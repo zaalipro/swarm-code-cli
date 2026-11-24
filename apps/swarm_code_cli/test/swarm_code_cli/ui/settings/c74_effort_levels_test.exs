@@ -260,6 +260,12 @@ defmodule SwarmCodeCLI.UI.Settings.C74EffortLevelsTest do
 
     assert text(row(rows(c, @ids.ollama), "fld:levels:preset").value) ==
              "Gemini thinking_level ▾"
+
+    # A saved override of the model (no draft: a save discards it) is the model's own rows too.
+    c = at.(Map.put(f, "model_effort_levels", %{"gemini-4-neon" => four}), nil)
+
+    assert text(row(rows(c, @ids.ollama), "fld:levels:preset").value) ==
+             "Gemini thinking_level ▾"
   end
 
   test "reset to built-in asks when custom levels would be lost; a model override can be removed" do

@@ -136,7 +136,7 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
         kind: :field,
         label: "preset",
         value: [
-          {preset_name(f, levels, if(d, do: model)) || "none", :text_primary},
+          {preset_name(f, levels, if(d || stored(f, model), do: model)) || "none", :text_primary},
           {" ▾", :text_faint}
         ],
         tag: [{"r", :key}, {" reset to built-in", :text_faint}],
@@ -264,8 +264,9 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
   defp kind_words("anthropic"), do: "Anthropic"
   defp kind_words(_), do: "OpenAI-compatible"
 
-  # A draft's rows are matched with what a pick at its scope puts there (`preset_rows/2`);
-  # without a draft (`model` nil) the levels shown match the provider-scope `levels`.
+  # A scope's own rows (a draft, or a saved override of the model) are matched with what a pick
+  # at that scope puts there (`preset_rows/2`); inherited levels (`model` nil) match the
+  # provider-scope `levels`.
   defp preset_name(f, levels, model) do
     Enum.find_value(R.field(f, "presets") || [], fn p ->
       if preset_rows(p, model) == levels, do: R.field(p, "name")

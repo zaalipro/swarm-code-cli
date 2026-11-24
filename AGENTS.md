@@ -791,7 +791,7 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   names, so case variants of one id are one entry and the map stays inside the client decoder's
   256 entries), declared on the core `effort_preset` record kind so the client decoder keeps it;
   a model-scope pick on the efforts page takes them (the draft keeps the id as picked), and the
-  picker's hint and a draft's preset name follow the scope; without a draft the preset name still
-  matches the provider-scope levels. The in-force rows of a model scope still show the
-  provider-scope built-in levels (`builtin_levels`), so Neon/Hydrogen read without `xhigh` there:
-  a known, accepted display drift.
+  picker's hint and the preset name of a scope's own rows (a draft, or a saved override of the
+  model) follow the scope; inherited levels still match the provider-scope levels. The in-force
+  rows of a model scope still show the provider-scope built-in levels (`builtin_levels`), so
+  Neon/Hydrogen read without `xhigh` there: a known, accepted display drift.
