@@ -18,7 +18,10 @@ defmodule SwarmCode.Domain.Checkpoints.Checkpoint do
 
   # spec 68 T3: ownership IDs removed from cast/3; set via put_change in
   # Checkpoints.insert/3 from trusted runtime context.
-  @fields ~w(path previous_content restorable inserted_at)a
+  # pass 78 SAFE-2: previous_content is also set via put_change/3 rather than
+  # cast/3 so Ecto's empty-value trimming never collapses "" or whitespace-only
+  # file contents into nil ("file did not exist").
+  @fields ~w(path restorable inserted_at)a
 
   def changeset(checkpoint, attrs) do
     checkpoint

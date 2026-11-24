@@ -178,17 +178,41 @@ defmodule SwarmCode.Domain.Search do
     end
   end
 
+  @doc "True when the selected `research_reader` is configured and ready to fetch URLs."
+  @spec reader_configured?() :: boolean()
+  def reader_configured?, do: reader(settings()) != nil
+
   @doc """
   A URL as text, through the configured reader; falls back to `{:error, …}` so
   `web_fetch` can use its own plain fetch instead.
   """
   @spec read(String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def read(url, opts \\ []) do
+    case read_with_kind(url, opts) do
+      {:ok, text, _kind} -> {:ok, text}
+      {:error, reason, _kind} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Like `read/2`, also returning the selected reader's kind (`"jina"` or
+  `"firecrawl"`), or `nil` when plain fetch is selected or the selected reader
+  is unconfigured.
+  """
+  @spec read_with_kind(String.t(), keyword()) ::
+          {:ok, String.t(), String.t()} | {:error, String.t(), String.t() | nil}
+  def read_with_kind(url, opts \\ []) do
     settings = settings()
 
     case reader(settings) do
-      nil -> {:error, "no reader configured"}
-      cfg -> cfg.module.read(cfg, url, with_defaults(opts, settings))
+      nil ->
+        {:error, "no reader configured", nil}
+
+      cfg ->
+        case cfg.module.read(cfg, url, with_defaults(opts, settings)) do
+          {:ok, text} -> {:ok, text, cfg.kind}
+          {:error, reason} -> {:error, reason, cfg.kind}
+        end
     end
   end
 

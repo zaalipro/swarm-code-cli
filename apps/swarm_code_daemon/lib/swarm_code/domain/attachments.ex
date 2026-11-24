@@ -363,6 +363,104 @@ defmodule SwarmCode.Domain.Attachments do
 
   defp jpeg_frame(_binary), do: nil
 
+  @doc """
+  Whether any persisted message references `id` in its `attachments` list.
+  """
+  @spec referenced?(term()) :: boolean()
+  def referenced?(id) do
+    case canonical_id(id) do
+      {:ok, uuid} -> Repo.exists?(referencing(uuid))
+      :error -> false
+    end
+  end
+
+  @doc """
+  pass 78 fix R24: `referenced?/1` among the messages of one conversation — the upload was sent
+  there. Reads that conversation's rows only.
+  """
+  @spec referenced_in?(String.t(), term()) :: boolean()
+  def referenced_in?(conversation_id, id) when is_binary(conversation_id) do
+    case canonical_id(id) do
+      {:ok, uuid} ->
+        Repo.exists?(from(m in referencing(uuid), where: m.conversation_id == ^conversation_id))
+
+      :error ->
+        false
+    end
+  end
+
+  def referenced_in?(_conversation_id, _id), do: false
+
+  # `ecto_sqlite3` stores `{:array, :map}` as a JSON array of JSON-encoded
+  # map strings (`type = 'text'`), while legacy or raw JSON arrays store
+  # inline objects (`type = 'object'`). Both shapes are checked safely.
+  defp referencing(uuid) do
+    from(m in Message,
+      where:
+        not is_nil(m.attachments) and
+          fragment(
+            "? != '[]' AND instr(lower(?), ?) > 0 AND CASE WHEN json_valid(?) THEN CASE WHEN json_type(?) = 'array' THEN EXISTS (SELECT 1 FROM json_each(?) WHERE CASE WHEN type = 'object' THEN lower(json_extract(value, '$.id')) = ? WHEN type = 'text' THEN CASE WHEN json_valid(value) THEN CASE WHEN json_type(value) = 'object' THEN lower(json_extract(value, '$.id')) = ? ELSE 0 END ELSE 0 END ELSE 0 END) ELSE 0 END ELSE 0 END",
+            m.attachments,
+            m.attachments,
+            ^uuid,
+            m.attachments,
+            m.attachments,
+            m.attachments,
+            ^uuid,
+            ^uuid
+          )
+    )
+  end
+
+  @doc """
+  pass 78 fix R23: the ids among `attachments` of staged uploads that are gone — a chip another
+  window removed: no file on disk, and no stored message that references the id. An image a
+  stored message already shows is not one of them (an edited message is resent with the images
+  it has, whatever became of their files), nor is an entry without an upload id (an answers
+  card). The database is read only for an id whose file is missing.
+  """
+  @spec missing([map()]) :: [String.t()]
+  def missing(attachments) when is_list(attachments) do
+    for %{"id" => id} <- attachments,
+        valid_id?(id),
+        path(id) == :error,
+        not referenced?(id),
+        do: id
+  end
+
+  def missing(_attachments), do: []
+
+  @doc """
+  Deletes an attachment file only when no persisted message references its id.
+  """
+  @spec delete_unreferenced(term()) :: :ok | {:error, File.posix() | :database_busy}
+  def delete_unreferenced(id) do
+    case canonical_id(id) do
+      {:ok, uuid} ->
+        # pass 78 fix R23: the check and the unlink happen under the writer lock. A message is
+        # stored in an IMMEDIATE transaction too, so one that references this file either
+        # committed before the check (the file is kept) or begins after the unlink; the check
+        # used to be a plain read, and a message committed between it and the unlink was left
+        # pointing at a file that was gone. A busy database deletes nothing — the boot prune
+        # (`prune_abandoned/3`) takes an upload nothing references.
+        result =
+          Repo.retry(:attachment_delete, fn ->
+            Repo.transaction(
+              fn -> if referenced?(uuid), do: :ok, else: delete(uuid) end,
+              mode: :immediate
+            )
+          end)
+
+        case result do
+          {:ok, outcome} -> outcome
+          {:error, reason} -> {:error, reason}
+        end
+
+      :error ->
+        :ok
+    end
+  end
+
   def delete(id) do
     case path(id) do
       {:ok, file, _mime} -> File.rm(file)

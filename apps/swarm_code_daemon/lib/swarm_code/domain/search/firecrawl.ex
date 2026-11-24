@@ -17,14 +17,16 @@ defmodule SwarmCode.Domain.Search.Firecrawl do
     # the right trade for a connection the pool had already lost. A streamed
     # response is never decoded, so the JSON is decoded here.
     # spec 60 T10: no credentialed redirect across origins.
+    timeout = opts[:timeout] || 120_000
+
     result =
       Req.post(
         SwarmCode.Domain.LLM.HTTP.request((cfg[:base_url] || default_base_url()) <> "/scrape"),
         json: %{"url" => url, "formats" => ["markdown"], "onlyMainContent" => true},
         headers: [{"authorization", "Bearer " <> (cfg[:api_key] || "")}],
-        retry: :transient,
+        retry: Body.retry_policy(methods: :any, timeout: timeout),
         max_retries: 1,
-        receive_timeout: opts[:timeout] || 120_000,
+        receive_timeout: timeout,
         into: Body.collector()
       )
 

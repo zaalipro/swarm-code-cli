@@ -283,10 +283,15 @@ defmodule SwarmCode.Daemon.Service.Pass71JobsTest do
   end
 
   defp checkpoint!(c, run, op) do
-    %Checkpoint{conversation_id: c.conv.id, run_id: run.id, node_id: op.id}
+    # Desktop pass 78 SAFE-2: `previous_content` is set on the struct, not cast.
+    %Checkpoint{
+      conversation_id: c.conv.id,
+      run_id: run.id,
+      node_id: op.id,
+      previous_content: "a\n"
+    }
     |> Checkpoint.changeset(%{
       path: Path.join(c.root, "lib/swarm.ex"),
-      previous_content: "a\n",
       restorable: true,
       inserted_at: DateTime.utc_now()
     })

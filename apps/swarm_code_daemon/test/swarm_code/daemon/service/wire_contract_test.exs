@@ -650,11 +650,16 @@ defmodule SwarmCode.Daemon.Service.WireContractTest do
     Process.sleep(2)
 
     # The ownership ids come from trusted context, not the cast (desktop spec
-    # 68 T3, synced in pass 70).
-    %Checkpoint{conversation_id: c.run.conversation_id, run_id: c.run.id, node_id: node_id}
+    # 68 T3, synced in pass 70), and so does the content since desktop pass 78
+    # SAFE-2 (cast/3 trimmed "" to nil).
+    %Checkpoint{
+      conversation_id: c.run.conversation_id,
+      run_id: c.run.id,
+      node_id: node_id,
+      previous_content: "before"
+    }
     |> Checkpoint.changeset(%{
       path: path,
-      previous_content: "before",
       restorable: restorable,
       inserted_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)
     })

@@ -98,6 +98,7 @@ defmodule SwarmCode.Domain.Tools.MissionStart do
           max_live: parallel,
           created_by: "model",
           auto_continue: true,
+          approval_mode: ctx[:approval_override],
           launched_by_run_id: ctx[:run_id]
         }
 

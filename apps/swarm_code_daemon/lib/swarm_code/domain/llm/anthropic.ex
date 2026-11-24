@@ -989,7 +989,7 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
         if(acc.thinking? and acc.signed?, do: Enum.reverse(acc.done_blocks), else: []),
       usage: acc.usage,
       stop_reason: map_stop(acc.stop, calls),
-      stop_details: acc.stop_details,
+      stop_details: redact_details(acc.stop_details, acc.secret),
       model: model
     }
   end
@@ -1011,6 +1011,19 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
   # on a real refusal, so anything that is not an object is simply absent.
   defp details(%{} = map), do: map
   defp details(_other), do: nil
+
+  # pass 78 refix LLM-V1: the category and the explanation become the agent's error and the
+  # conversation's stored error message (`AgentServer.refusal_message/1`). An
+  # Anthropic-compatible endpoint that echoes the request's key in either must not put it
+  # there: the exact key first, then the usual shapes, as for every other provider text.
+  defp redact_details(%{} = map, secret),
+    do: Map.new(map, fn {k, v} -> {k, redact_details(v, secret)} end)
+
+  defp redact_details(list, secret) when is_list(list),
+    do: Enum.map(list, &redact_details(&1, secret))
+
+  defp redact_details(text, secret) when is_binary(text), do: HTTP.redact_key(text, [secret])
+  defp redact_details(other, _secret), do: other
 
   defp base_url(provider), do: String.trim_trailing(provider.base_url, "/")
 

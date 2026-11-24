@@ -554,10 +554,15 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
       })
 
   defp checkpoint!(run, node_id, path) do
-    %Checkpoint{conversation_id: run.conversation_id, run_id: run.id, node_id: node_id}
+    # Desktop pass 78 SAFE-2: `previous_content` is set on the struct, not cast.
+    %Checkpoint{
+      conversation_id: run.conversation_id,
+      run_id: run.id,
+      node_id: node_id,
+      previous_content: "before"
+    }
     |> Checkpoint.changeset(%{
       path: path,
-      previous_content: "before",
       restorable: true,
       inserted_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)
     })

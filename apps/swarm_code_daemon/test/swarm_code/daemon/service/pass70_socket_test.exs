@@ -167,11 +167,16 @@ defmodule SwarmCode.Daemon.Service.Pass70SocketTest do
 
     file = Path.join(c.root, "lib/app.ex")
 
+    # Desktop pass 78 SAFE-2: `previous_content` is set on the struct, not cast.
     checkpoint =
-      %Checkpoint{conversation_id: c.conv.id, run_id: run.id, node_id: nil}
+      %Checkpoint{
+        conversation_id: c.conv.id,
+        run_id: run.id,
+        node_id: nil,
+        previous_content: "defmodule Old do\nend\n"
+      }
       |> Checkpoint.changeset(%{
         path: file,
-        previous_content: "defmodule Old do\nend\n",
         restorable: true,
         inserted_at: DateTime.utc_now()
       })

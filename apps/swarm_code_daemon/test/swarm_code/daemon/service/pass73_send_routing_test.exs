@@ -265,6 +265,11 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
   end
 
   test "a refusal that remains says why and what to do", c do
+    # Desktop pass 78 PROD-01: a keyless provider on a loopback URL is a fallback
+    # (`Providers.fallback/0`), and other tests of this module leave such rows in its shared
+    # database. This test needs no provider at all.
+    Enum.each(Providers.list(), &Providers.delete/1)
+
     assert {:ok, %{"value" => %{"reason" => %{"code" => "not_configured", "text" => said}}}} =
              request(c, "unconfigured", send_request("/compact"))
 

@@ -45,6 +45,33 @@ defmodule SwarmCode.Domain.Tools.GitToolsTest do
     assert {:ok, "On branch main\nworking tree clean"} = Tools.run("git_status", %{}, ctx, p)
   end
 
+  test "git_commit rejects empty or non-list paths without staging", %{dir: dir, ctx: ctx, p: p} do
+    File.write!(Path.join(dir, "a.txt"), "changed\n")
+    File.write!(Path.join(dir, "b.txt"), "untracked\n")
+
+    for bad <- [[], "a.txt", nil, 42, %{"path" => "a.txt"}] do
+      assert {:error, msg} =
+               Tools.run("git_commit", %{"message" => "bad", "paths" => bad}, ctx, p)
+
+      assert msg =~ "paths"
+      assert {:ok, ""} = Git.run(dir, ["diff", "--cached", "--name-only"])
+    end
+
+    assert {:ok, log} = Tools.run("git_log", %{"n" => 5}, ctx, p)
+    assert log =~ "init"
+    refute log =~ "bad"
+
+    assert {:ok, _} =
+             Tools.run("git_commit", %{"message" => "only a", "paths" => ["a.txt"]}, ctx, p)
+
+    assert {:ok, status} = Tools.run("git_status", %{}, ctx, p)
+    assert status =~ "?? b.txt"
+
+    assert {:ok, _} = Git.run(dir, ["add", "--", "b.txt"])
+    assert {:ok, _} = Git.commit(dir, "ui staged b", [])
+    assert {:ok, "On branch main\nworking tree clean"} = Tools.run("git_status", %{}, ctx, p)
+  end
+
   test "the read-only git tools are offered in plan mode" do
     names = Enum.map(Tools.for_agent("assistant", 0, 2, "plan"), & &1.name)
     assert "git_status" in names

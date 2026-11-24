@@ -1142,7 +1142,11 @@ defmodule SwarmCode.Domain.Workflows do
         # spec 60 T37: only a run that is still going has anything to pause — the
         # fallback used to flip a finished row to paused and move its finished_at.
         # spec 73 T43: the run the guard fetched is the one set_status writes.
-        with %Run{} = wf <- get_run(run_id),
+        # pass 78 fix R3: nor a run whose RunServer is still up without its Runner. That is a
+        # run being stopped (the stop ends the Runner first and writes `stopped` when its
+        # flush batch lands); `paused` written here would be put over it.
+        with false <- run_server_live?(run_id),
+             %Run{} = wf <- get_run(run_id),
              %{status: status} = run when status in ["running", "waiting_user"] <-
                Conversations.get_run(run_id) do
           set_status(wf, run, "paused", %{
@@ -1164,7 +1168,12 @@ defmodule SwarmCode.Domain.Workflows do
     # spec 67 T12 (B17): `get_run!/1` for a `runs` row the retention sweep may
     # already have deleted raised `Ecto.NoResultsError` out of a control call
     # that has `{:error, :not_found}` in its contract.
-    with %Run{} = wf <- get_run(run_id),
+    # pass 78 fix R2: the fallback is for a run nobody owns. Since ENG-01 the stop returns after
+    # `:stop_wait_ms` even when the RunServer is still waiting to write its terminal rows; this
+    # caller (a LiveView) then wrote them itself, on the very writer lock the stop no longer
+    # waits for, and the RunServer wrote and broadcast them a second time.
+    with false <- run_server_live?(run_id),
+         %Run{} = wf <- get_run(run_id),
          %{status: status} = run when status not in ["done", "failed", "stopped"] <-
            Conversations.get_run(run_id) do
       set_status(wf, run, "stopped", %{})
@@ -1504,6 +1513,9 @@ defmodule SwarmCode.Domain.Workflows do
   end
 
   def atomize_args(_meta, _args), do: %{}
+
+  defp run_server_live?(run_id),
+    do: is_pid(GenServer.whereis(SwarmCode.Domain.Engine.RunServer.via(run_id)))
 
   # spec 73 T43: both callers fetch the engine run with `get_run/1` in their
   # guards (the spec 67 T12 contract); re-fetching it here with `get_run!/1`

@@ -378,8 +378,23 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     GenServer.cast(via(run_id), {:workflow_finished, status, attrs})
   end
 
-  @spec stop(String.t()) :: :ok | {:error, :not_running}
-  def stop(run_id), do: safe_call(run_id, :stop)
+  @doc """
+  Stops the run. pass 78 ENG-01: the server signals its agents (and a workflow's Runner) and
+  answers before any database wait; the terminal rows are written after that answer. This
+  call then waits for the server to end, which with a free database is right after those rows,
+  but never longer than `:stop_wait_ms` (2.5 s): a contended writer delays the rows, never the
+  stop. `drain: false` (a bulk stop that holds the queue) keeps this chat's finish from
+  starting the next queued message.
+  """
+  @spec stop(String.t(), keyword()) :: :ok | {:error, :not_running}
+  def stop(run_id, opts \\ []), do: stop_call(run_id, {:stop, opts}, 5_000)
+
+  @doc """
+  pass 78 ENG-01: `stop/2` without the wait, for a caller that stops several runs and
+  monitors them itself (`Engine.stop_all`): every run gets its stop at once.
+  """
+  @spec stop_async(String.t(), keyword()) :: :ok
+  def stop_async(run_id, opts \\ []), do: GenServer.cast(via(run_id), {:stop, opts})
 
   @doc """
   Spec 45 §5.2: the run stays alive; every agent finishes the step it is on
@@ -408,16 +423,54 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     do: GenServer.cast(via(run_id), {:consensus_round_done, entry})
 
   @spec stop_agent(String.t(), String.t()) :: :ok | {:error, :not_running}
-  def stop_agent(run_id, node_id), do: patient_call(run_id, {:stop_agent, node_id})
+  def stop_agent(run_id, node_id), do: stop_call(run_id, {:stop_agent, node_id}, :infinity)
 
   @doc "`stop_agent/2` for the LiveView: bounded, it never blocks the socket."
   @spec stop_agent_bounded(String.t(), String.t()) :: :ok | {:error, :not_running}
-  def stop_agent_bounded(run_id, node_id), do: safe_call(run_id, {:stop_agent, node_id})
+  def stop_agent_bounded(run_id, node_id),
+    do: stop_call(run_id, {:stop_agent, node_id}, 5_000)
 
   # spec 72 B7: a timed-out sub-agent gets :spawn_timeout, not :user_stopped.
   @spec stop_agent_timeout(String.t(), String.t()) :: :ok | {:error, :not_running}
   def stop_agent_timeout(run_id, node_id),
-    do: patient_call(run_id, {:stop_agent_timeout, node_id})
+    do: stop_call(run_id, {:stop_agent_timeout, node_id}, :infinity)
+
+  # pass 78 ENG-01: a stop of the whole run answers `{:ok, :stopping}` once its agents are
+  # signalled; the caller then waits (bounded) for the server to end, so a free database still
+  # has the terminal rows written when the stop returns. Any other answer is returned as is.
+  defp stop_call(run_id, msg, timeout) do
+    case GenServer.whereis(via(run_id)) do
+      pid when is_pid(pid) ->
+        ref = Process.monitor(pid)
+
+        reply =
+          try do
+            GenServer.call(pid, msg, timeout)
+          catch
+            :exit, _ -> {:error, :not_running}
+          end
+
+        case reply do
+          {:ok, :stopping} ->
+            receive do
+              {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+            after
+              stop_wait_ms() -> Process.demonitor(ref, [:flush])
+            end
+
+            :ok
+
+          other ->
+            Process.demonitor(ref, [:flush])
+            other
+        end
+
+      nil ->
+        {:error, :not_running}
+    end
+  end
+
+  defp stop_wait_ms, do: Application.get_env(:swarm_code_daemon, :stop_wait_ms, 2_500)
 
   # spec 72 R7: the stop reason as the state owner has it. The row is written
   # up to a flush later, so a parent that reads the DB the moment
@@ -570,8 +623,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
     # pass 77 D-ARCH-2 (step 2): the periodic batch in flight is joined first (an older batch must
     # not land after the terminal one), inside the same budget as the flush attempts below.
-    state = settle_flush_task(state, terminal_flush_ms())
-    state = flush_for_terminate(state, 1, started + terminal_flush_ms())
+    # pass 78 ENG-02: the join may use half of that budget, never all of it: a parked batch left
+    # the flush attempts 0 ms, so the last columns were never written.
+    flush_budget = terminal_flush_ms()
+    state = settle_flush_task(state, div(flush_budget, 2))
+    state = flush_for_terminate(state, 1, started + flush_budget)
 
     # spec 55 T11: the terminal row is written even when the flush could not be.
     # pass76 fix-m5-engine (M5-DB-001): bounded inside the supervisor's budget too, so this process
@@ -613,10 +669,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # repeats it, so every attempt runs in a monitored process that is abandoned at `deadline`. The
   # deadline is a third of the supervisor's shutdown budget: the rest is for the terminal row and
   # the identified final log, which must be written before the supervisor kills this process.
+  # pass 78 fix (ENG-01, the gate): a stop now ends the producers before its terminal writes, and
+  # under the test sandbox a producer killed inside a query takes the test's one connection with
+  # it. Every write then raises `DBConnection.OwnershipError` (which only the sandbox pool
+  # raises), no wait brings that owner back, and the 2 s of retries below outlived the test's
+  # drain. As in `QueueDrain` and `Research.Server`: nothing is left to do for a gone sandbox.
   defp flush_for_terminate(state, attempt, deadline) do
     {outcome, state} =
-      case bounded(fn -> flush_writes(state, true) end, deadline) do
-        {:ok, flushed} -> {:ok, flushed}
+      case bounded(fn -> flush_writes_answer(state) end, deadline) do
+        {:ok, {flushed, {:raised, %DBConnection.OwnershipError{}}}} -> {:no_owner, flushed}
+        {:ok, {flushed, _answer}} -> {:ok, flushed}
         other -> {other, state}
       end
 
@@ -632,7 +694,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       not flush_owed?(state) ->
         state
 
-      attempt < @terminate_flush_attempts and now + backoff < deadline ->
+      outcome != :no_owner and attempt < @terminate_flush_attempts and now + backoff < deadline ->
         Process.sleep(backoff)
         flush_for_terminate(state, attempt + 1, deadline)
 
@@ -716,6 +778,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # Spec 51 §4.3: an abnormal end writes the row the boot sweep would have
   # written — `stopped` for a supervisor shutdown (a quit), `failed` for a crash
   # — so the run is resumable now, not after the next restart.
+  # pass 78 fix R7: the terminal row the database refused while the run was finishing.
+  defp write_terminal(_reason, %{run_row_owed: {%{} = row, attrs}} = state) do
+    case Conversations.with_busy_retry(fn -> Conversations.update_run_row(row, attrs) end) do
+      {:ok, _run} ->
+        :ok
+
+      {:error, error} ->
+        Logger.error(
+          "swarm_code: run #{state.run.id} ended #{attrs[:status]} but its row could not be " <>
+            "written (#{inspect(error, limit: 20, printable_limit: 200)}); the boot sweep settles it"
+        )
+    end
+  end
+
   defp write_terminal(reason, state) do
     unless reason == :normal or terminal?(state.run) do
       status = if shutdown?(reason), do: "stopped", else: "failed"
@@ -834,7 +910,17 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         stripped: MapSet.new(),
         busy_warned?: false,
         # spec 55 T8: a busy terminal write waits here for :finish_retry
+        # pass 78 ENG-01: or, with `flush_ref:`, a stop waits here for that flush batch to land
         finish_pending: nil,
+        # pass 78 ENG-01: a stop has signalled the agents and the Runner; nothing new is admitted
+        # and a late finish of the program does not overrule the stop.
+        stopping: false,
+        # pass 78 fix R7: `{row, attrs}` of a terminal run-row write the database refused
+        # (`update_run/2`); `terminate/2` tries it once more.
+        run_row_owed: nil,
+        # pass 78 ENG-01 (RD-3): false once a bulk stop (`Engine.stop_all`) holds the queue, so
+        # this chat's finish does not start the next queued message, however late it lands.
+        queue_drain: true,
         # spec 74 BUGS-4: the RunSup this server runs under — the run-end
         # cleanup waits for it (and so for every agent) to be gone.
         run_sup: run_sup(),
@@ -985,6 +1071,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp effective_effort(_args), do: "medium"
 
   @impl true
+  # pass 78 ENG-01: the terminal half of a stop, right after its answer. spec 55 T8: a busy
+  # terminal write keeps the process for `:finish_retry`; a flush batch that is still out keeps
+  # it until that batch lands (`finish_pending.flush_ref`).
+  def handle_continue(:finish_stop, state), do: state |> finish_stop() |> stop_or_retry()
+
   # Spec 13 §11 A-5: `isolate/3` (a `git worktree add` that can take a minute)
   # runs here, after the caller already has its `{:ok, node_id}`.
   def handle_continue({:start_agent_process, node_id}, state),
@@ -1213,6 +1304,13 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   end
 
   @impl true
+  # pass 78 fix R5: a run that is being stopped registers nothing. Its agents have their exit
+  # signal already (it is delivered before this answer), so no caller is left to start the
+  # operation; the answer is the one a gone run gives, which `Operation.start/3` takes as
+  # "do not start", and no op row is written for work that never began.
+  def handle_call({:register_node, _attrs}, _from, %{stopping: true} = state),
+    do: {:reply, {:error, :not_running}, state}
+
   def handle_call({:register_node, attrs}, _from, state) do
     # spec 74 BUGS-48: a register queued behind the stop of its owner's
     # subtree used to insert a `running` op that nothing would ever settle.
@@ -1329,6 +1427,12 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   def handle_call(:consensus_config, _from, state),
     do: {:reply, Map.get(state, :consensus), state}
 
+  # pass 78 fix R3: a run that is being stopped is neither paused nor continued. Both wrote the
+  # run row from this process (a busy writer then held the mailbox the stop's flush batch lands
+  # in) and put `paused`/`running` over a run whose `stopped` row is still to come.
+  def handle_call(action, _from, %{stopping: true} = state) when action in [:pause, :continue],
+    do: {:reply, {:error, :not_running}, state}
+
   # Spec 45 §5.2: nothing is killed — every live agent is told to hold before
   # its next think step, the queue stops admitting, the run row says so.
   def handle_call(:pause, _from, %{paused?: true} = state), do: {:reply, :ok, state}
@@ -1363,9 +1467,17 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # checks and the start below answer `{:start_agent_live, attrs}`, which
   # only this clause sends.
   def handle_call({:start_agent, attrs}, from, state) do
-    if owner_live?(state, attrs[:parent_id]),
-      do: handle_call({:start_agent_live, attrs}, from, state),
-      else: {:reply, {:error, "parent stopped"}, state}
+    cond do
+      # pass 78 ENG-01: nothing is admitted once a stop has signalled the run.
+      state.stopping ->
+        {:reply, {:error, "run stopped"}, state}
+
+      owner_live?(state, attrs[:parent_id]) ->
+        handle_call({:start_agent_live, attrs}, from, state)
+
+      true ->
+        {:reply, {:error, "parent stopped"}, state}
+    end
   end
 
   def handle_call({:start_agent_live, %{role: "worker"} = attrs}, _from, state) do
@@ -1850,17 +1962,18 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     {:reply, :ok, %{state | queue: []}}
   end
 
-  def handle_call(:stop, _from, state) do
-    # spec 55 T8: a busy terminal write keeps the process for `:finish_retry`.
-    state = stop_everything(state)
+  def handle_call(:stop, from, state), do: handle_call({:stop, []}, from, state)
 
-    if state.finish_pending do
-      # spec 60 T1: the process stays for the retry; the agents do not.
-      Enum.each(state.agents, fn {_id, agent} -> stop_agent_async(state.run.id, agent) end)
-      {:reply, :ok, state}
-    else
-      {:stop, :normal, :ok, state}
-    end
+  # pass 78 ENG-01: the stop reaches the agents (and the Runner) first and is answered before
+  # any database wait: a contended writer lock held the answer for 5 s while the agents kept
+  # streaming. The terminal rows follow in `handle_continue(:finish_stop, …)`, before any other
+  # message, exactly as they did inside this call. A second stop finds it under way.
+  def handle_call({:stop, opts}, _from, %{stopping: true} = state),
+    do: {:reply, {:ok, :stopping}, stop_opts(state, opts)}
+
+  def handle_call({:stop, opts}, _from, state) do
+    state = state |> stop_opts(opts) |> stop_producers()
+    {:reply, {:ok, :stopping}, state, {:continue, :finish_stop}}
   end
 
   def handle_call({:stop_agent, node_id}, from, state) do
@@ -1868,6 +1981,12 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       do: handle_call(:stop, from, state),
       else: {:reply, :ok, stop_subtree(state, node_id, "user_stopped", "was stopped by the user")}
   end
+
+  # pass 78 refix ENG-01: nothing is left to time out in a run that is being stopped. The
+  # `spawn_agent` op of a stopped parent can still ask (it outlives the exit signal by a
+  # moment), and the clause below wrote `spawn_timeout` over the stop's `user_stopped`.
+  def handle_call({:stop_agent_timeout, _node_id}, _from, %{stopping: true} = state),
+    do: {:reply, :ok, state}
 
   # spec 72 B7: a timed-out sub-agent gets :spawn_timeout, not :user_stopped.
   def handle_call({:stop_agent_timeout, node_id}, from, state) do
@@ -1884,6 +2003,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   def handle_call({:steer, text, images, node_id}, from, state),
     do: handle_call({:steer, text, images, node_id, []}, from, state)
+
+  # pass 78 refix ENG-01: a run that is being stopped takes no steer. Its started agents are gone
+  # (`{:error, :finished}` below), but a worker still in the queue has no server by design, and
+  # its clause answered `:ok`: the message was stored as sent to an agent that never starts.
+  def handle_call(
+        {:steer, _text, _images, _node_id, _research_ids},
+        _from,
+        %{stopping: true} = s
+      ),
+      do: {:reply, {:error, :finished}, s}
 
   def handle_call({:steer, text, images, node_id, research_ids}, _from, state) do
     target = node_id || state.root_node_id
@@ -1969,6 +2098,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
   end
 
+  # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
+  # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync
+  # flush joined that batch with no timeout and took its result out of the mailbox, so the stop
+  # never continued: the run stayed `running` for ever. The totals in memory are exact
+  # (`bump_totals/3`), and the stop's own finish flushes them.
+  def handle_call(:finish_totals, _from, %{stopping: true} = state),
+    do: {:reply, Map.take(state.run, [:tokens_in, :tokens_out, :cost_usd]), state}
+
   def handle_call(:finish_totals, _from, state) do
     state = flush(state)
     {:reply, Map.take(state.run, [:tokens_in, :tokens_out, :cost_usd]), state}
@@ -2034,10 +2171,31 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           (node == nil or node.status in ~w(done failed stopped interrupted)) ->
         {:noreply, state}
 
+      # pass 78 refix ENG-01: a stop answers the op that waits for an approval or a question
+      # (`:denied`, `{:error, "stopped"}`), and that op, or a tool that ends at that moment,
+      # casts its result before its exit signal reaches it. A stop that waits (for its flush
+      # batch, for `:finish_retry`) reads the cast, and so does a run whose sub-agent was
+      # stopped: `failed · denied by user` or `done` went over `stopped` and into the row.
+      # The stop's status stands. A cast without a status (an agent's last usage) still counts.
+      Map.has_key?(attrs, :status) and match?(%{status: "stopped"}, node) ->
+        {:noreply, state}
+
       true ->
         {:noreply, put_node(state, node_id, attrs)}
     end
   end
+
+  # pass 78 fix R6: the stopped answer is what had streamed when the stop arrived. An op task
+  # outlives its agent's exit signal by a moment, and the stop may wait (for its flush batch, or
+  # for `:finish_retry`) before the answer is written, so a delta or a reset still in flight
+  # would otherwise be written into that answer.
+  def handle_cast({kind, _node_id, _text}, %{stopping: true} = state)
+      when kind in [:reasoning_delta, :text_delta],
+      do: {:noreply, state}
+
+  def handle_cast({kind, _node_id}, %{stopping: true} = state)
+      when kind in [:text_reset, :reasoning_reset],
+      do: {:noreply, state}
 
   def handle_cast({:reasoning_delta, node_id, text}, state) do
     case state.nodes[node_id] do
@@ -2289,15 +2447,36 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # Spec 51 §5.8: the round's outcome lives on the run row from the moment it
   # is produced — the prune may null the judge's text later, the card still
   # reads the verdict. No migration: `runs.consensus_config` is a map column.
+  # pass 78 fix R3: not written while a stop is under way (it is a run-row write in this process).
+  def handle_cast({:consensus_round_done, _entry}, %{stopping: true} = state),
+    do: {:noreply, state}
+
   def handle_cast({:consensus_round_done, entry}, state) do
     config = state.run.consensus_config || %{}
     rounds = List.wrap(config["rounds_done"]) ++ [entry]
     {:noreply, update_run(state, %{consensus_config: Map.put(config, "rounds_done", rounds)})}
   end
 
+  # pass 78 ENG-01: `stop_async/2`.
+  def handle_cast({:stop, opts}, %{stopping: true} = state),
+    do: {:noreply, stop_opts(state, opts)}
+
+  def handle_cast({:stop, opts}, state) do
+    state = state |> stop_opts(opts) |> stop_producers()
+    {:noreply, state, {:continue, :finish_stop}}
+  end
+
+  # pass 78 ENG-01: once a stop has won, a late finish of the program does not overrule it (nor
+  # re-enter a flush join while the stop waits for its batch).
+  def handle_cast({:research_finished, _status, _attrs}, %{stopping: true} = state),
+    do: {:noreply, state}
+
   def handle_cast({:research_finished, status, attrs}, state) do
     {:stop, :normal, finish_research(state, status, attrs)}
   end
+
+  def handle_cast({:workflow_finished, _status, _attrs}, %{stopping: true} = state),
+    do: {:noreply, state}
 
   def handle_cast({:workflow_finished, status, attrs}, state) do
     {:stop, :normal, finish_workflow(state, status, attrs)}
@@ -2326,7 +2505,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   def handle_info({ref, result}, %{flush_task: %{task: %Task{ref: ref}} = flight} = state)
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, apply_flush_result(%{state | flush_task: nil}, flight.plan, result, :task)}
+    state = apply_flush_result(%{state | flush_task: nil}, flight.plan, result, :task)
+    after_flush_landed(state, ref)
   end
 
   def handle_info(
@@ -2334,7 +2514,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         %{flush_task: %{task: %Task{ref: ref}} = flight} = state
       ) do
     result = {:raised, {:exit, reason}}
-    {:noreply, apply_flush_result(%{state | flush_task: nil}, flight.plan, result, :task)}
+    state = apply_flush_result(%{state | flush_task: nil}, flight.plan, result, :task)
+    after_flush_landed(state, ref)
   end
 
   def handle_info({:answer_checkpoint, _stale}, state), do: {:noreply, state}
@@ -2351,6 +2532,12 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         {:noreply, state}
     end
   end
+
+  # pass 78 ENG-01: a retry timer armed before a stop that now waits for its flush batch is stale;
+  # the batch's landing continues the stop (`after_flush_landed/2`).
+  def handle_info(:finish_retry, %{finish_pending: %{flush_ref: ref}} = state)
+      when is_reference(ref),
+      do: {:noreply, state}
 
   # spec 55 T8 (55a A2): the bounded retry of a busy terminal write.
   def handle_info(:finish_retry, %{finish_pending: %{status: s, result: r}} = state),
@@ -2746,7 +2933,13 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     # keep the light shape (§1.10). The persisted fields of a finished op
     # never change again (mark_stopped/2 skips @finished), so the light
     # struct is never written back.
-    new = if new.kind == "op" and new.status in @finished, do: Node.light(new), else: new
+    {new, state} =
+      if new.kind == "op" and new.status in @finished do
+        light = Node.light(new)
+        {light, keep_owed_insert(state, node_id, new, light)}
+      else
+        {new, state}
+      end
 
     state = %{state | nodes: Map.put(state.nodes, node_id, new)}
 
@@ -2764,6 +2957,27 @@ defmodule SwarmCode.Domain.Engine.RunServer do
          else: state
 
     mark_dirty(state, node_id, MapSet.new(Map.keys(attrs)))
+  end
+
+  # pass 78 ENG-V1: an op whose INSERT is still owed is written from `nodes` merged with
+  # `unsaved` (`Nodes.pending_writes/1`). What the light projection cuts away (the register's
+  # `input`, a long `result`) stays in `unsaved` until that INSERT is acknowledged, or the
+  # replayed row would carry nil (or the cut text) over what the table holds or should hold.
+  defp keep_owed_insert(state, node_id, full, light) do
+    kept =
+      if MapSet.member?(state.uninserted, node_id),
+        do:
+          for(
+            k <- [:input, :result],
+            Map.get(full, k) != Map.get(light, k),
+            into: %{},
+            do: {k, Map.get(full, k)}
+          ),
+        else: %{}
+
+    if kept == %{},
+      do: state,
+      else: %{state | unsaved: Map.update(state.unsaved, node_id, kept, &Map.merge(&1, kept))}
   end
 
   defp progress_only?(attrs) when is_map(attrs) and map_size(attrs) > 0,
@@ -3017,6 +3231,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   # `:sync` (every caller but the two periodic timers) writes in this process, after joining the
   # periodic batch in flight; `:async` (pass 77 D-ARCH-2 step 2) hands the write to that one task.
+  # pass 78 ENG-02: every `:sync` caller is a terminal one (a finish, `:finish_totals`), so it
+  # writes even while a failure backoff is active; the backoff gates the `:async` entry only.
   defp flush(state, mode \\ :sync) do
     state = flush_previews(state)
 
@@ -3138,24 +3354,22 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # `{:error, :database_busy}` nothing was written and nothing is dropped: the
   # columns stay in `unsaved` and the next flush tries again. The run never dies
   # for a contended write.
-  defp flush_writes(state, force? \\ false)
+  #
+  # pass 78 ENG-02: only the synchronous writers (`flush(state, :sync)`, `flush_for_terminate/3`)
+  # come here, and a terminal write is never skipped for the backoff. The pass76 M5-DB-002 gate
+  # (an immediate caller attempts at most once per backoff interval) is `flush_writes_async/1`'s.
+  defp flush_writes(state), do: state |> flush_writes_answer() |> elem(0)
 
-  # pass76 fix-m5-engine (M5-DB-002): while a failure series is active, an immediate caller
-  # (resync, question, answer checkpoint) attempts at most once per backoff interval. Only the
-  # database write waits; the broadcasts of `flush/1` go out regardless.
-  defp flush_writes(%{flush_backoff: backoff, flush_next_at: next_at} = state, false)
-       when backoff > 0 and is_integer(next_at) do
-    now = System.monotonic_time(:millisecond)
-
-    if now < next_at,
-      do: rearm_flush(state, next_at - now),
-      else: flush_writes(state, true)
-  end
-
-  defp flush_writes(state, _force?) do
+  # The same write, with what the database answered (`:idle` when nothing was owed) for the one
+  # caller that decides on it, `flush_for_terminate/3`.
+  defp flush_writes_answer(state) do
     case prepare_flush(state) do
-      {:idle, state} -> state
-      {:write, state, plan} -> apply_flush_result(state, plan, write_plan(plan), :inline)
+      {:idle, state} ->
+        {state, :idle}
+
+      {:write, state, plan} ->
+        answer = write_plan(plan)
+        {apply_flush_result(state, plan, answer, :inline), answer}
     end
   end
 
@@ -3163,7 +3377,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # monitored task (`flush_task`); this process keeps serving approvals, stop, mailbox calls and
   # streaming events while a contended writer lock is waited for. One batch at a time: a timer
   # that fires while it is out only broadcasts, and the result re-arms whatever moved meanwhile.
-  # The backoff gate of `flush_writes/2` applies unchanged.
+  # pass76 fix-m5-engine (M5-DB-002): while a failure series is active, a caller (the timer,
+  # resync, question, answer checkpoint) attempts at most once per backoff interval. Only the
+  # database write waits; the broadcasts of `flush/2` go out regardless.
   defp flush_writes_async(%{flush_task: %{}} = state), do: state
 
   defp flush_writes_async(%{flush_backoff: backoff, flush_next_at: next_at} = state)
@@ -3248,7 +3464,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     %{batch: batch, triple: triple, checkpoint: checkpoint} = plan
 
     case result do
-      {:ok, run} ->
+      {:ok, run, failed_inserts} ->
         state =
           cond do
             run == nil -> state
@@ -3272,11 +3488,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
               state
           end
 
-        state =
-          %{state | flush_backoff: 0, flush_next_at: nil, flush_log_until: nil}
-          |> SwarmCode.Domain.Engine.RunServer.Nodes.ack_batch(batch)
+        state = SwarmCode.Domain.Engine.RunServer.Nodes.ack_batch(state, batch, failed_inserts)
 
-        if source == :task, do: rearm_if_owed(state), else: state
+        cond do
+          # pass 78 ENG-02: a refused INSERT stays owed (`ack_batch/3`); like a raise, it is
+          # retried on the backoff, not every 100 ms, so one bad row cannot spin the writer.
+          MapSet.size(failed_inserts) > 0 ->
+            back_off_flush(state)
+
+          source == :task ->
+            rearm_if_owed(%{state | flush_backoff: 0, flush_next_at: nil, flush_log_until: nil})
+
+          true ->
+            %{state | flush_backoff: 0, flush_next_at: nil, flush_log_until: nil}
+        end
 
       {:error, :database_busy} ->
         state |> warn_busy("flush of #{plan.updates_count} node writes") |> rearm_flush()
@@ -3293,10 +3518,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         # pass76 fix-db-flush-backoff: a persistent non-busy error (one bad node row) must not
         # re-arm every 100 ms and log every time. Back off exponentially up to a cap; log the
         # first failure and then only the attempts that run at the cap.
-        previous = state.flush_backoff
-        delay = if previous == 0, do: @flush_ms, else: min(previous * 2, flush_backoff_cap())
-
-        now = System.monotonic_time(:millisecond)
+        {delay, now} = next_backoff(state)
 
         state =
           if state.flush_log_until == nil or now >= state.flush_log_until do
@@ -3311,11 +3533,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
             state
           end
 
-        state = %{state | flush_next_at: now + delay}
-
         # pass76 db-writer-stall: re-arm the flush itself, not only the checkpoint — a raised
         # flush left the columns in `unsaved` with nothing scheduled to write them.
-        rearm_flush(%{state | flush_backoff: delay}, delay)
+        back_off_flush(state, {delay, now})
 
       # A bounded join (terminate) gave up on the task: nothing was acknowledged, so the
       # terminal flush owes the same columns again.
@@ -3323,6 +3543,17 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         state
     end
   end
+
+  defp next_backoff(state) do
+    previous = state.flush_backoff
+    delay = if previous == 0, do: @flush_ms, else: min(previous * 2, flush_backoff_cap())
+    {delay, System.monotonic_time(:millisecond)}
+  end
+
+  defp back_off_flush(state), do: back_off_flush(state, next_backoff(state))
+
+  defp back_off_flush(state, {delay, now}),
+    do: rearm_flush(%{state | flush_backoff: delay, flush_next_at: now + delay}, delay)
 
   defp flush_error_message(error) when is_exception(error), do: Exception.message(error)
 
@@ -3345,31 +3576,39 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # (a column written twice, an INSERT twice); `terminate/2` calls it with the remaining
   # terminal-flush budget. A task that is not done at `timeout` is killed and the batch counts as
   # not written.
-  defp settle_flush_task(state, timeout \\ :infinity)
-  defp settle_flush_task(%{flush_task: nil} = state, _timeout), do: state
+  defp settle_flush_task(state, timeout \\ :infinity) do
+    case await_flush_task(state, timeout) do
+      {:settled, state} ->
+        state
 
-  defp settle_flush_task(
+      {:pending, ref, %{flush_task: %{task: %Task{pid: pid}, plan: plan}} = state} ->
+        # A process inside a SQLite busy wait dies only when the NIF returns, so it is not
+        # awaited (as in `bounded/2`).
+        Process.exit(pid, :kill)
+        Process.demonitor(ref, [:flush])
+        apply_flush_result(%{state | flush_task: nil}, plan, :timeout, :task)
+    end
+  end
+
+  # pass 78 ENG-01: waits up to `timeout` for the batch in flight and applies its result
+  # (`{:settled, state}`), or leaves it running (`{:pending, task_ref, state}`).
+  defp await_flush_task(%{flush_task: nil} = state, _timeout), do: {:settled, state}
+
+  defp await_flush_task(
          %{flush_task: %{task: %Task{ref: ref, pid: pid}, plan: plan}} = state,
          timeout
        ) do
-    result =
-      receive do
-        {^ref, reply} ->
-          Process.demonitor(ref, [:flush])
-          reply
+    receive do
+      {^ref, reply} ->
+        Process.demonitor(ref, [:flush])
+        {:settled, apply_flush_result(%{state | flush_task: nil}, plan, reply, :task)}
 
-        {:DOWN, ^ref, :process, ^pid, reason} ->
-          {:raised, {:exit, reason}}
-      after
-        timeout ->
-          # A process inside a SQLite busy wait dies only when the NIF returns, so it is not
-          # awaited (as in `bounded/2`).
-          Process.exit(pid, :kill)
-          Process.demonitor(ref, [:flush])
-          :timeout
-      end
-
-    apply_flush_result(%{state | flush_task: nil}, plan, result, :task)
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        result = {:raised, {:exit, reason}}
+        {:settled, apply_flush_result(%{state | flush_task: nil}, plan, result, :task)}
+    after
+      timeout -> {:pending, ref, state}
+    end
   end
 
   # pass76 eng-answer-checkpoint: a brutal kill runs no `terminate/2`, so the
@@ -3503,11 +3742,13 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     do: %{cancel_checkpoint_timer(state) | answer_checkpoint: :retired}
 
   # spec 60 T7: a busy flush re-arms itself; `mark_dirty/3` only arms on new events.
+  # pass 78 ENG-02: totals alone are owed too (`flush_owed?/1`): a refused totals-only flush
+  # (a label's usage, the last token tick) was otherwise never tried again.
   defp rearm_flush(state, delay \\ @flush_ms)
 
   defp rearm_flush(%{flush_ref: nil} = state, delay) do
     state =
-      if MapSet.size(state.persist_pending) > 0 or MapSet.size(state.uninserted) > 0,
+      if flush_owed?(state),
         do: %{state | flush_ref: Process.send_after(self(), :flush, delay)},
         else: state
 
@@ -5146,7 +5387,26 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     }
   end
 
-  defp stop_everything(state) do
+  defp stop_everything(state), do: state |> stop_producers() |> finish_stop()
+
+  defp stop_opts(state, opts) do
+    if Keyword.get(opts, :drain, true), do: state, else: %{state | queue_drain: false}
+  end
+
+  # pass 78 ENG-01: everything a stop does before any wait — no database, no join. Idempotent.
+  defp stop_producers(state) do
+    # Spec 51 §2.7: out of the queue first, so a released slot admits nobody.
+    state = %{state | queue: [], stopping: true}
+
+    # pass 78 ENG-01: the agents are signalled first, before the shutdown waits below, the flush
+    # join and SQLite: a stop used to wait for all three while they kept streaming and spending.
+    # `kill_agent/2` drops the monitor before the exit signal (spec 43 §1.2: the RunServer never
+    # waits for an agent to die), so nothing that dies now is read as a crash. `RunSup`
+    # (one_for_all, auto_shutdown on the RunServer) still ends the run tree exactly once when
+    # this process ends.
+    state = Enum.reduce(Map.keys(state.agents), state, &kill_agent(&2, &1))
+    state = stop_runner(state)
+
     # spec 73 T41: the two settle loops were a byte-for-byte copy of
     # `settle_pending_interactions/2`; every pending approval and question of
     # the run is settled through the one function the stop paths share.
@@ -5161,21 +5421,59 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     # the stop for 500 ms each. Quit keeps the synchronous `kill/2`.
     SwarmCode.Domain.Tools.BackgroundProcs.kill_all_async(state.run.id)
 
-    state = %{state | approvals: %{}, questions: %{}, queue: []} |> cancel_background_work(:all)
-    # Spec 43 §1.2: nothing is killed here. The `{:stop, :normal, …}` that
-    # follows ends this process, and `RunSup` (one_for_all, auto_shutdown on
-    # the RunServer) tears the agents down exactly once — it always did, after
-    # the loop below had already done it agent by agent, synchronously. The
-    # monitors go first so nothing that dies now is read as a crash.
-    state = Enum.reduce(Map.keys(state.agents), state, fn id, acc -> demonitor(acc, id) end)
-    state = Enum.reduce(Map.keys(state.nodes), state, fn id, acc -> mark_stopped(acc, id) end)
+    state = %{state | approvals: %{}, questions: %{}} |> cancel_background_work(:all)
+    Enum.reduce(Map.keys(state.nodes), state, fn id, acc -> mark_stopped(acc, id) end)
+  end
 
+  # pass 78 ENG-01: the workflow program is a producer too (it admits workers and reports the
+  # end); its monitor goes first so its exit is not read as "the runner crashed".
+  defp stop_runner(%{runner: pid, runner_ref: ref} = state) when is_pid(pid) do
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    Process.exit(pid, :shutdown)
+    %{state | runner: nil, runner_ref: nil}
+  end
+
+  # Spec 39 §1.2: the research closes as stopped; told now, its program admits no more agents
+  # while the terminal rows wait (`finish_research/3` says it again; the server is gone then).
+  defp stop_runner(%{run: %{kind: "research"}, research: %{id: id}} = state) do
+    SwarmCode.Domain.Research.Server.run_finished(id, "stopped")
+    state
+  end
+
+  defp stop_runner(state), do: state
+
+  # pass 78 ENG-01: the terminal rows of a stop. The flush batch in flight is joined for at most
+  # `:stop_flush_join_ms`; one that is still out then is not killed (it may be committing) — the
+  # stop waits for it in `finish_pending` and finishes when it lands (`after_flush_landed/2`).
+  defp finish_stop(state) do
+    case await_flush_task(state, stop_flush_join_ms()) do
+      {:settled, state} ->
+        finish_stopped(state)
+
+      {:pending, ref, state} ->
+        %{
+          state
+          | finish_pending: %{status: "stopped", result: :stopped, attempts: 0, flush_ref: ref}
+        }
+    end
+  end
+
+  defp finish_stopped(state) do
     case state.run.kind do
       "workflow" -> finish_workflow(state, "stopped", %{})
       "research" -> finish_research(state, "stopped", %{})
       _other -> finish_run(state, "stopped", :stopped)
     end
   end
+
+  # The batch a stop was waiting for landed: the stop finishes now. Any other landing (a timer
+  # batch while a busy terminal write waits for `:finish_retry`) changes nothing.
+  defp after_flush_landed(%{finish_pending: %{flush_ref: ref}} = state, ref),
+    do: %{state | finish_pending: nil} |> finish_stopped() |> stop_or_retry()
+
+  defp after_flush_landed(state, _ref), do: {:noreply, state}
+
+  defp stop_flush_join_ms, do: Application.get_env(:swarm_code_daemon, :stop_flush_join_ms, 2_000)
 
   defp notify_waiting(state, node_id, kind) do
     if MapSet.member?(state.waiting_notified, node_id) do
@@ -5430,7 +5728,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   # pass 77 D-BUG-2 / D-VER-2: the end of a chat turn asks the queue's one owner to start the
   # next queued message — with no window open as well (`QueueDrain` never runs in this process).
-  defp queue_after_finish(%{run: %{kind: "chat"}} = state),
+  defp queue_after_finish(%{run: %{kind: "chat"}, queue_drain: true} = state),
     do: SwarmCode.Domain.Engine.QueueDrain.after_finish(state.conversation.id, state.run.id)
 
   defp queue_after_finish(_state), do: :ok
@@ -5729,7 +6027,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       # does for a swarm, so a headless `-p` follows it.
       SwarmCode.Domain.Engine.start_chat_turn(conversation, text, [],
         store_user: false,
-        launched_by_run_id: state.run.id
+        launched_by_run_id: state.run.id,
+        approval_mode: Map.get(state, :approval_override)
       )
     end
   end
@@ -5801,12 +6100,29 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         %{state | run: run, run_dirty: true} |> note_totals_written(attrs)
 
       {:error, :database_busy} ->
-        state = warn_busy(state, "run row")
+        state = state |> warn_busy("run row") |> owe_run_row(attrs)
         %{state | run: struct(state.run, attrs), run_dirty: true}
 
       {:error, cs} ->
         Logger.error("swarm_code db write failed: #{inspect(cs.errors)}")
         %{state | run: struct(state.run, attrs), run_dirty: true}
+    end
+  end
+
+  # pass 78 fix R7: a workflow or research finish (and a chat's last-resort `failed`) falls back
+  # to this writer when its transaction is refused. When this is refused too, the status lived
+  # only in memory: the process then ended `:normal`, `terminate/2` saw a terminal run and
+  # wrote nothing, and the row said `running` until the next boot. The row as it is stored and
+  # the terminal columns are kept, and `write_terminal/2` writes them inside its own budget.
+  defp owe_run_row(state, attrs) do
+    attrs = Map.new(attrs)
+
+    if terminal?(%{status: attrs[:status]}) do
+      # The first refusal has the row as it is stored; a later one only adds columns.
+      {row, owed} = state.run_row_owed || {state.run, %{}}
+      %{state | run_row_owed: {row, Map.merge(owed, attrs)}}
+    else
+      state
     end
   end
 
@@ -5826,16 +6142,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # ------------------------------------------------------------------ approvals (spec 66)
 
   # T21: the same teardown `handle_call(:stop, …)` does, from a cast.
-  defp stop_after_deny(state) do
-    state = stop_everything(state)
-
-    if state.finish_pending do
-      Enum.each(state.agents, fn {_id, agent} -> stop_agent_async(state.run.id, agent) end)
-      {:noreply, state}
-    else
-      {:stop, :normal, state}
-    end
-  end
+  defp stop_after_deny(state), do: state |> stop_everything() |> stop_or_retry()
 
   # T3: what the user is actually being asked to approve — the command (or the
   # path, the query, the url) and the model's one-line justification for it. The

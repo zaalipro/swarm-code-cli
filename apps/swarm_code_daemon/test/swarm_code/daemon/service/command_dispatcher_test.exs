@@ -203,6 +203,11 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
   test "engine errors remain failures while goal and custom mode changes persist", %{
     conversation: c
   } do
+    # Desktop pass 78 PROD-01: a keyless provider on a loopback URL is a fallback
+    # (`Providers.fallback/0`), and other tests of this module leave such rows in its shared
+    # database. This test needs no provider at all.
+    Enum.each(Providers.list(), &Providers.delete/1)
+
     for command <- [
           "/swarm task",
           "/review",

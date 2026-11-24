@@ -3200,9 +3200,12 @@ defmodule SwarmCode.Domain.Conversations do
   (spec 54 §1.1, 54a A1).
 
   `inserts` are whole node attribute maps whose INSERT a busy database refused
-  earlier, `updates` are `{node_id, set}` pairs of changed columns, `run_totals`
-  is `{run, attrs}` or `nil`. Returns the run row as written (`{:ok, run | nil}`)
-  or `{:error, :database_busy}` after `with_busy_retry/2` gave up — in which case
+  earlier (written idempotently: an id already in the table is overwritten with
+  them, pass 78 ENG-V1), `updates` are `{node_id, set}` pairs of changed columns, `run_totals`
+  is `{run, attrs}` or `nil`. Returns the run row as written and the ids of the
+  inserts that were refused (`{:ok, run | nil, failed_ids}`, pass 78 ENG-02: the
+  caller keeps those owed, everything else of the batch is committed) or
+  `{:error, :database_busy}` after `with_busy_retry/2` gave up — in which case
   nothing was written and the caller keeps its pending columns for the next
   flush. Before this, each of those was its own autocommit statement and its own
   acquisition of SQLite's single writer lock: 322 write statements per second
@@ -3216,7 +3219,7 @@ defmodule SwarmCode.Domain.Conversations do
           {Run.t(), map()} | nil,
           keyword()
         ) ::
-          {:ok, Run.t() | nil} | {:error, :database_busy | term()}
+          {:ok, Run.t() | nil, MapSet.t(String.t())} | {:error, :database_busy | term()}
   def flush_run_writes(inserts, updates, run_totals, opts \\ []) do
     # spec 60 T27: the sidebar's status event goes out after the commit, not
     # from inside a transaction a busy retry may still roll back.
@@ -3230,12 +3233,17 @@ defmodule SwarmCode.Domain.Conversations do
       Repo.retry(:flush_run_writes, fn ->
         Repo.transaction(
           fn ->
-            Enum.each(inserts, fn attrs ->
-              case insert_node(attrs) do
-                {:ok, _} -> :ok
-                {:error, cs} -> log_write_failure(inspect(cs.errors))
-              end
-            end)
+            failed =
+              Enum.reduce(inserts, MapSet.new(), fn attrs, failed ->
+                case upsert_node(attrs) do
+                  {:ok, _} ->
+                    failed
+
+                  {:error, cs} ->
+                    log_write_failure(inspect(cs.errors))
+                    MapSet.put(failed, Map.get(attrs, :id) || Map.get(attrs, "id"))
+                end
+              end)
 
             Enum.each(updates, fn {id, set} ->
               case update_node_fields(id, set) do
@@ -3252,31 +3260,51 @@ defmodule SwarmCode.Domain.Conversations do
               )
             end
 
-            case run_totals do
-              nil ->
-                nil
+            written =
+              case run_totals do
+                nil ->
+                  nil
 
-              {run, attrs} ->
-                case update_run_row(run, attrs, broadcast: false) do
-                  {:ok, updated} ->
-                    updated
+                {run, attrs} ->
+                  case update_run_row(run, attrs, broadcast: false) do
+                    {:ok, updated} ->
+                      updated
 
-                  {:error, cs} ->
-                    log_write_failure(inspect(cs.errors))
-                    nil
-                end
-            end
+                    {:error, cs} ->
+                      log_write_failure(inspect(cs.errors))
+                      nil
+                  end
+              end
+
+            {written, failed}
           end,
           mode: :immediate
         )
       end)
 
     case result do
-      {:ok, %Run{status: status} = updated} when status != before -> broadcast_run(updated)
-      _ -> :ok
-    end
+      {:ok, {written, failed}} ->
+        case written do
+          %Run{status: status} when status != before -> broadcast_run(written)
+          _ -> :ok
+        end
 
-    result
+        {:ok, written, failed}
+
+      other ->
+        other
+    end
+  end
+
+  # pass 78 ENG-V1: the INSERT a flush owes may already be in the table (a batch that committed
+  # but was never acknowledged: killed at the terminate deadline, or its task died after the
+  # commit). The attrs are the whole node as the server holds it now, so writing them over the
+  # row is the same as the INSERT landing; a bare INSERT raised on the duplicate id and rolled
+  # back every other write of the transaction.
+  defp upsert_node(attrs) do
+    %Node{}
+    |> Node.changeset(attrs)
+    |> Repo.insert(on_conflict: {:replace_all_except, [:id, :inserted_at]}, conflict_target: :id)
   end
 
   defp log_write_failure(reason), do: Logger.error("swarm_code db write failed: #{reason}")

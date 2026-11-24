@@ -195,16 +195,34 @@ defmodule SwarmCode.Domain.Tools.GitCommit do
   @impl true
   def run(args, ctx, progress) do
     root = ctx.project_root
-    paths = if is_list(args["paths"]) and args["paths"] != [], do: args["paths"], else: :all
-    progress.(50, "committing")
 
-    case Git.commit(root, to_string(args["message"]), paths) do
-      {:ok, out} ->
-        progress.(100, "committed")
-        {:ok, out}
+    with {:ok, paths} <- resolve_paths(args) do
+      progress.(50, "committing")
 
-      {:error, out} ->
-        {:error, out}
+      case Git.commit(root, to_string(args["message"]), paths) do
+        {:ok, out} ->
+          progress.(100, "committed")
+          {:ok, out}
+
+        {:error, out} ->
+          {:error, out}
+      end
+    end
+  end
+
+  defp resolve_paths(args) do
+    case Map.fetch(args, "paths") do
+      :error ->
+        {:ok, :all}
+
+      {:ok, []} ->
+        {:error, "paths must not be empty; omit paths to commit all changes"}
+
+      {:ok, list} when is_list(list) ->
+        {:ok, list}
+
+      {:ok, _other} ->
+        {:error, "paths must be a non-empty list of file paths; omit paths to commit all changes"}
     end
   end
 end

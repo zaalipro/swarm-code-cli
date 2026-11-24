@@ -179,6 +179,31 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
     %{task: task, format: format, output: output, error: error}
   end
 
+  # Pauses the conversation's workflow run by hand once it runs. Desktop pass 78 fix R3: a pause
+  # is refused (`{:error, :not_running}`) while the run's RunServer is up without its Runner. The
+  # row says running from its insert on, and the RunServer starts the Runner only in its boot
+  # continue, so a poll can land in that gap (2 of 41 repeats did, and the test then waited out
+  # the one-shot's 60 s): a refused pause is asked again until the Runner takes it. The task's
+  # answer is `:ok`, or nil when no pause was taken within 10 s.
+  defp pause_workflow_when_running(c) do
+    Task.async(fn ->
+      Enum.find_value(1..400, fn _ ->
+        Process.sleep(25)
+
+        with %{} = run <-
+               Enum.find(
+                 Conversations.list_runs(c.conversation.id),
+                 &(&1.kind == "workflow" and &1.status == "running")
+               ),
+             :ok <- Workflows.control(run.id, :pause) do
+          :ok
+        else
+          _ -> nil
+        end
+      end)
+    end)
+  end
+
   defp finish_one_shot(%{task: task, format: format, output: output, error: error}) do
     code = Task.await(task, 60_000)
     {code, summary(format, output), error |> StringIO.contents() |> elem(1)}
@@ -380,20 +405,7 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
     c = provider(c, {"workflow_run", %{"source" => @workflow, "budget" => 1}}, &hang/1)
 
     # Parked by hand, the way the provider being down would park it.
-    pauser =
-      Task.async(fn ->
-        run =
-          Enum.find_value(1..400, fn _ ->
-            Process.sleep(25)
-
-            Enum.find(
-              Conversations.list_runs(c.conversation.id),
-              &(&1.kind == "workflow" and &1.status == "running")
-            )
-          end)
-
-        Workflows.control(run.id, :pause)
-      end)
+    pauser = pause_workflow_when_running(c)
 
     {code, json, stderr} = one_shot(c, approval_mode: "full_access")
     assert Task.await(pauser, 30_000) == :ok
@@ -450,20 +462,7 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
 
     c = provider(c, {"workflow_run", %{"source" => @workflow, "budget" => 1}}, resumed)
 
-    pauser =
-      Task.async(fn ->
-        run =
-          Enum.find_value(1..400, fn _ ->
-            Process.sleep(25)
-
-            Enum.find(
-              Conversations.list_runs(c.conversation.id),
-              &(&1.kind == "workflow" and &1.status == "running")
-            )
-          end)
-
-        Workflows.control(run.id, :pause)
-      end)
+    pauser = pause_workflow_when_running(c)
 
     {1, %{"state" => "paused", "runs" => [_chat, %{"id" => flow_id}]}, _stderr} =
       one_shot(c, approval_mode: "full_access")
