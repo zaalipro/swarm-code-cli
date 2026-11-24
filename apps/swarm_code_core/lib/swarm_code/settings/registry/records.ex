@@ -73,7 +73,10 @@ defmodule SwarmCode.Settings.Registry.Records do
           f("id", :string),
           f("name", :string),
           f("kinds", :list, max: 8),
-          f("levels", {:records, "effort_level"}, max: 32)
+          f("levels", {:records, "effort_level"}, max: 32),
+          # desktop pass 78 LLM-4: model id => the levels this preset gives that model
+          # (`Efforts.preset_levels/2`), only where they differ from `levels`
+          f("model_levels", :map, max: 64)
         ],
         role: :nested
       ),

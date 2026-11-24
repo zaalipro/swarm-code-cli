@@ -544,12 +544,25 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
         []
 
       p ->
+        model = scope(ctx, id)
+
         [
           {:draft_put, @draft,
-           %{"provider_id" => id, "model" => scope(ctx, id), "rows" => R.field(p, "levels") || []}}
+           %{"provider_id" => id, "model" => model, "rows" => preset_rows(p, model)}}
         ]
     end
   end
+
+  # Desktop pass 78 LLM-4: the daemon names the models a preset gives other levels
+  # (`model_levels`, from `Efforts.preset_levels/2`); a provider-scope pick takes `levels`.
+  defp preset_rows(p, model) when is_binary(model) do
+    case R.field(p, "model_levels") do
+      %{} = by_model -> Map.get(by_model, model) || R.field(p, "levels") || []
+      _ -> R.field(p, "levels") || []
+    end
+  end
+
+  defp preset_rows(p, _model), do: R.field(p, "levels") || []
 
   @doc "Parses one level edited as JSON: `{:ok, level}` or `{:error, words}`."
   def parse_level(text) when is_binary(text) do

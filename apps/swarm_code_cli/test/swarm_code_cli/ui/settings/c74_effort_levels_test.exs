@@ -164,6 +164,67 @@ defmodule SwarmCodeCLI.UI.Settings.C74EffortLevelsTest do
              Providers.commit(c, scope, "qwen3-coder")
   end
 
+  # Desktop pass 78 LLM-4: the daemon names the levels a preset gives one model of the provider
+  # (`model_levels`, from `Efforts.preset_levels/2`); the record decoder keeps that field and a
+  # model-scope pick takes those levels.
+  test "a preset picked for a model takes that model's levels from the decoded record" do
+    four =
+      for k <- ~w(low medium high xhigh) do
+        %{
+          "key" => k,
+          "label" => k,
+          "hint" => "",
+          "body" => %{
+            "google" => %{
+              "thinking_config" => %{"thinking_level" => k, "include_thoughts" => true}
+            }
+          },
+          "drop" => []
+        }
+      end
+
+    three = Enum.take(four, 3)
+
+    wire = %{
+      "kind" => "provider",
+      "id" => @ids.ollama,
+      "fields" => %{
+        "presets" => [
+          %{
+            "id" => "gemini_level",
+            "name" => "Gemini thinking_level",
+            "kinds" => ["openai_compatible"],
+            "levels" => three,
+            "model_levels" => %{"gemini-4-neon" => four}
+          }
+        ]
+      }
+    }
+
+    assert {:ok, %{fields: f}} = SwarmCodeCLI.UI.DataSource.DTO.SettingsRecord.decode(wire)
+    assert [%{"levels" => ^three, "model_levels" => %{"gemini-4-neon" => ^four}}] = f["presets"]
+
+    pick = fn model ->
+      c =
+        page_ctx(@ids.ollama,
+          draft: %{
+            fields: %{"provider_id" => @ids.ollama, "model" => model, "rows" => []},
+            errors: %{},
+            dirty?: false
+          }
+        )
+
+      EffortLevels.preset_ops(c, @ids.ollama, f, "gemini_level")
+    end
+
+    assert [{:draft_put, _, %{"model" => "gemini-4-neon", "rows" => ^four}}] =
+             pick.("gemini-4-neon")
+
+    # The provider scope, and a model the preset names no levels for, take its own levels.
+    assert [{:draft_put, _, %{"model" => nil, "rows" => ^three}}] = pick.(nil)
+    assert [{:draft_put, _, %{"model" => "qwen3-coder", "rows" => ^three}}] = pick.("qwen3-coder")
+  end
+
   test "reset to built-in asks when custom levels would be lost; a model override can be removed" do
     c = page_ctx(@ids.deepseek)
 
