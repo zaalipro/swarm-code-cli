@@ -119,6 +119,22 @@ defmodule SwarmCode.Test.C74S2 do
     provider
   end
 
+  @doc "`n` distinct capitalisations of `id`, the first `id` itself (bit i of the index upcases its i-th letter)."
+  def capitalisations(id, n) do
+    letters = String.graphemes(id)
+
+    for i <- 0..(n - 1) do
+      letters
+      |> Enum.map_reduce(i, fn ch, bits ->
+        if ch =~ ~r/^[a-z]$/,
+          do: {if(rem(bits, 2) == 1, do: String.upcase(ch), else: ch), div(bits, 2)},
+          else: {ch, bits}
+      end)
+      |> elem(0)
+      |> Enum.join()
+    end
+  end
+
   @doc "An MCP row written without starting its client."
   def mcp_server!(attrs) do
     {:ok, server} = %Server{} |> Server.changeset(attrs) |> Repo.insert()

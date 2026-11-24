@@ -113,6 +113,31 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ProvidersTest do
       assert {:ok, _} = SwarmCode.Protocol.JsonLimits.decode(Jason.encode!(record))
     end
 
+    # Review fix (LLM-4): a models list keeps case variants apart, `gemini_xhigh_model?/1` does
+    # not; `model_levels` is keyed by the trimmed, lowercased id, so they are one entry (the
+    # terminal's record decoder refuses a map of more than 256).
+    test "capitalisations of one Gemini xhigh model give the preset one model_levels entry", c do
+      variants = C74S2.capitalisations("gemini-4-neon", 257)
+      assert length(Enum.uniq(variants)) == 257
+      assert {:ok, ^variants} = Handler.normalise_models(variants)
+
+      provider =
+        C74S2.provider!(%{
+          name: "Gemini capitalised",
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:9/v1",
+          models: variants,
+          default_model: "gemini-4-neon"
+        })
+
+      {:ok, record} = Handler.query("record", "provider", %{"id" => provider.id}, c.ctx)
+      gemini = Enum.find(record["fields"]["presets"], &(&1["id"] == "gemini_level"))
+
+      assert map_size(gemini["model_levels"]) == 1
+      assert %{"gemini-4-neon" => levels} = gemini["model_levels"]
+      assert Enum.map(levels, & &1["key"]) == ~w(low medium high xhigh)
+    end
+
     test "a gone provider is not_found", c do
       assert {:error, %{code: :not_found}} =
                Handler.query("record", "provider", %{"id" => Ecto.UUID.generate()}, c.ctx)

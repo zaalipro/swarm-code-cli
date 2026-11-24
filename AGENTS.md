@@ -785,10 +785,13 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   `domain/ui_state.ex` and the live-runtime tools (`tools/atomic_file.ex`, `tools/edit_file.ex`,
   `tools/path.ex`, `daemon/runtime/run.ex`); `provenance.drift` lists them as moved upstream,
   which is expected (its verdict line is what must say "none").
-- Effort presets (pass 78 LLM-4): a provider record's presets carry `model_levels` (model id =>
-  the levels `Efforts.preset_levels/2` gives it, only where they differ; today the Gemini
-  thinking_level preset's `xhigh` for the models `Efforts.gemini_xhigh_model?/1` names), declared
-  on the core `effort_preset` record kind so the client decoder keeps it; a model-scope pick on
-  the efforts page takes them. The in-force rows of a model scope still show the provider-scope
-  built-in levels (`builtin_levels`), so Neon/Hydrogen read without `xhigh` there: a known,
-  accepted display drift.
+- Effort presets (pass 78 LLM-4): a provider record's presets carry `model_levels` (the trimmed,
+  lowercased model id => the levels `Efforts.preset_levels/2` gives it, only where they differ;
+  today the Gemini thinking_level preset's `xhigh` for the models `Efforts.gemini_xhigh_model?/1`
+  names, so case variants of one id are one entry and the map stays inside the client decoder's
+  256 entries), declared on the core `effort_preset` record kind so the client decoder keeps it;
+  a model-scope pick on the efforts page takes them (the draft keeps the id as picked), and the
+  picker's hint and a draft's preset name follow the scope; without a draft the preset name still
+  matches the provider-scope levels. The in-force rows of a model scope still show the
+  provider-scope built-in levels (`builtin_levels`), so Neon/Hydrogen read without `xhigh` there:
+  a known, accepted display drift.

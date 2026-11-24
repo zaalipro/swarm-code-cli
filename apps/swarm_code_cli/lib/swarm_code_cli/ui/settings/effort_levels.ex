@@ -135,7 +135,10 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
         id: "fld:levels:preset",
         kind: :field,
         label: "preset",
-        value: [{preset_name(f, levels) || "none", :text_primary}, {" ▾", :text_faint}],
+        value: [
+          {preset_name(f, levels, if(d, do: model)) || "none", :text_primary},
+          {" ▾", :text_faint}
+        ],
         tag: [{"r", :key}, {" reset to built-in", :text_faint}],
         keys: [{"Enter", :open_row, "pick a preset"}, {"r", :reset, "reset to built-in"}],
         target: {:levels_preset, id}
@@ -261,9 +264,11 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
   defp kind_words("anthropic"), do: "Anthropic"
   defp kind_words(_), do: "OpenAI-compatible"
 
-  defp preset_name(f, levels) do
+  # A draft's rows are matched with what a pick at its scope puts there (`preset_rows/2`);
+  # without a draft (`model` nil) the levels shown match the provider-scope `levels`.
+  defp preset_name(f, levels, model) do
     Enum.find_value(R.field(f, "presets") || [], fn p ->
-      if R.field(p, "levels") == levels, do: R.field(p, "name")
+      if preset_rows(p, model) == levels, do: R.field(p, "name")
     end) ||
       if(levels == R.field(f, "builtin_levels"), do: "built-in", else: nil)
   end
@@ -336,7 +341,7 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
       {{:level, _, i}, :delete} -> put_rows(ctx, id, f, &List.delete_at(&1, i))
       {{:level, _, i}, :move_down} -> put_rows(ctx, id, f, &swap(&1, i, i + 1))
       {{:level, _, i}, :move_up} -> put_rows(ctx, id, f, &swap(&1, i, i - 1))
-      {{:levels_preset, _}, :open_row} -> [preset_picker(f)]
+      {{:levels_preset, _}, :open_row} -> [preset_picker(f, scope(ctx, id))]
       {_, :reset} -> reset_ops(ctx, id, f)
       {{:levels_reset, _}, :open_row} -> reset_ops(ctx, id, f)
       {_, :save} -> save_ops(ctx, id, f)
@@ -394,14 +399,15 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
 
   defp swap(list, _, _), do: list
 
-  defp preset_picker(f) do
+  # The hint names the levels a pick puts in the draft: a model scope's own (`preset_rows/2`).
+  defp preset_picker(f, model) do
     {:picker,
      R.picker(
        id: "effort_levels.preset",
        title: "Effort preset",
        options:
          for p <- R.field(f, "presets") || [] do
-           levels = R.field(p, "levels") || []
+           levels = preset_rows(p, model)
 
            %{
              value: R.field(p, "id"),
@@ -554,11 +560,16 @@ defmodule SwarmCodeCLI.UI.Settings.EffortLevels do
   end
 
   # Desktop pass 78 LLM-4: the daemon names the models a preset gives other levels
-  # (`model_levels`, from `Efforts.preset_levels/2`); a provider-scope pick takes `levels`.
+  # (`model_levels`, from `Efforts.preset_levels/2`, keyed by the trimmed, lowercased id);
+  # a provider-scope pick takes `levels`.
   defp preset_rows(p, model) when is_binary(model) do
     case R.field(p, "model_levels") do
-      %{} = by_model -> Map.get(by_model, model) || R.field(p, "levels") || []
-      _ -> R.field(p, "levels") || []
+      %{} = by_model ->
+        Map.get(by_model, model |> String.trim() |> String.downcase()) ||
+          R.field(p, "levels") || []
+
+      _ ->
+        R.field(p, "levels") || []
     end
   end
 

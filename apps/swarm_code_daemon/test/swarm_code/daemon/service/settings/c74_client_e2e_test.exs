@@ -161,6 +161,35 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ClientE2ETest do
     HTTP.stop(server)
   end
 
+  # Review fix (desktop pass 78 LLM-4): the terminal's record decoder refuses the whole
+  # provider record when one map has more than 256 entries; 257 capitalisations of one
+  # Gemini xhigh model are one `model_levels` entry, so the record decodes.
+  test "a provider listing 257 capitalisations of a Gemini xhigh model has a record the terminal decodes",
+       c do
+    provider =
+      C74S2.provider!(%{
+        name: "Gemini capitalised",
+        kind: "openai_compatible",
+        base_url: "http://127.0.0.1:9/v1",
+        models: C74S2.capitalisations("gemini-4-neon", 257),
+        default_model: "gemini-4-neon"
+      })
+
+    {:ok, record} =
+      SwarmCode.Daemon.Service.Settings.Providers.query(
+        "record",
+        "provider",
+        %{"id" => provider.id},
+        C74S2.context(c.ailogic, c.conversation)
+      )
+
+    wire = record |> Jason.encode!() |> Jason.decode!()
+    assert {:ok, %{fields: f}} = SwarmCodeCLI.UI.DataSource.DTO.SettingsRecord.decode(wire)
+    assert length(f["models"]) == 257
+    gemini = Enum.find(f["presets"], &(&1["id"] == "gemini_level"))
+    assert Map.keys(gemini["model_levels"]) == ["gemini-4-neon"]
+  end
+
   # ---------------------------------------------------------------- driving
 
   # The session's shell watch, where the service reports its settings tasks.

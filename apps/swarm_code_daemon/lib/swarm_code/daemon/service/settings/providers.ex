@@ -138,13 +138,19 @@ defmodule SwarmCode.Daemon.Service.Settings.Providers do
   The presets of `Efforts.presets/0` whose kinds include `kind`. `model_levels` maps each model
   of `models` that a preset gives other levels than its `levels` to those levels (desktop pass
   78 LLM-4, `Efforts.preset_levels/2`: the Gemini thinking_level preset has `xhigh` for the
-  models `Efforts.gemini_xhigh_model?/1` names).
+  models `Efforts.gemini_xhigh_model?/1` names), keyed by the trimmed, lowercased model id.
   """
   @spec presets(String.t(), [String.t()]) :: [map()]
   def presets(kind, models \\ []) do
     # Only the Gemini xhigh models get levels of their own, so only they are asked: a provider
-    # may list 2,000 models, and each `preset_levels/2` call rebuilds the preset list.
-    xhigh = models |> Enum.filter(&Efforts.gemini_xhigh_model?/1) |> Enum.uniq()
+    # may list 2,000 models, and each `preset_levels/2` call rebuilds the preset list. Keyed as
+    # `gemini_xhigh_model?/1` compares them, the case variants a models list keeps apart are
+    # one entry (at most four), inside the client decoder's 256-entry maps.
+    xhigh =
+      models
+      |> Enum.filter(&Efforts.gemini_xhigh_model?/1)
+      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+      |> Enum.uniq()
 
     for preset <- Efforts.presets(), kind in preset.kinds do
       %{
