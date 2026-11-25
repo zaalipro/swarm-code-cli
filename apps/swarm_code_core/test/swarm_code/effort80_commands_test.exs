@@ -42,4 +42,11 @@ defmodule SwarmCode.Effort80CommandsTest do
 
     assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
   end
+
+  test "effort command usage hints match any model level" do
+    assert Enum.find(Commands.catalogue(), &(&1.name == "effort")).args == "[default|<level>]"
+
+    assert Enum.find(Commands.catalogue(), &(&1.name == "worker_effort")).args ==
+             "[default|<level>]"
+  end
 end

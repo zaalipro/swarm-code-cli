@@ -75,12 +75,12 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
     %{name: "delete", args: "", desc: "Delete this conversation (asks first)"},
     %{
       name: "effort",
-      args: "[default|low|medium|high|max]",
+      args: "[default|<level>]",
       desc: "Reasoning effort of this conversation's chat model; bare: pick one"
     },
     %{
       name: "worker_effort",
-      args: "[default|low|medium|high|max]",
+      args: "[default|<level>]",
       desc: "Reasoning effort of this conversation's worker model; bare: pick one"
     },
     %{name: "help", args: "", desc: "List the commands and the keys"},
