@@ -2001,6 +2001,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, %{type: :updated, mode: mode}} ->
         {accepted(id, [state.opts[:conversation_id]], notice_feedback(mode)), refresh(state)}
 
+      # Effort review C7: a run that is live keeps its level; say when the new one applies.
+      {:ok, %{type: :updated, command: command}} when command in ["effort", "worker_effort"] ->
+        {accepted(id, [state.opts[:conversation_id]], effort_notice(state, command)),
+         refresh(state)}
+
       {:ok, %{type: :stopped}} ->
         state = pause_queue(state, :run_control, %{"action" => "stop"})
         {accepted(id, [state.opts[:conversation_id]]), refresh(state)}
@@ -2131,6 +2136,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "text" => text,
       "conversation_id" => nil
     }
+
+  defp effort_notice(state, command) do
+    if state.opts[:conversation_id] in LiveRuns.conversation_ids() do
+      if command == "effort",
+        do: notice("Effort", "Applies from the next turn."),
+        else: notice("Worker effort", "Applies from the next run.")
+    end
+  end
 
   # cli020 finisher: the running turns whose processes are alive. The
   # registry drops a run's entry only after its process is gone, so right
