@@ -15,7 +15,10 @@ defmodule SwarmCodeCLI.UI.Cli022.Effort80PickerTest do
 
   defp leveled(fields, caps \\ []) do
     size = %Size{columns: 150, rows: 40}
-    init_opts = if caps == [], do: [], else: [capabilities: struct!(%Capabilities{size: size}, caps)]
+
+    init_opts =
+      if caps == [], do: [], else: [capabilities: struct!(%Capabilities{size: size}, caps)]
+
     state = ready([], init: init_opts)
 
     workspace =

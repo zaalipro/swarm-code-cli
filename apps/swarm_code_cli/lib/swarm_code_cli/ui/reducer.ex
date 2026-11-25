@@ -1471,14 +1471,20 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
     form =
       cond do
-        item -> item.form
+        item ->
+          item.form
+
         id == "new" and feature == :schedules ->
           SwarmCodeCLI.UI.Library.new_form(
             :schedules,
             Map.get(state.read_model.snapshots, :workspace)
           )
-        id == "new" and feature == :mcp -> SwarmCodeCLI.UI.Library.new_form(:mcp)
-        true -> nil
+
+        id == "new" and feature == :mcp ->
+          SwarmCodeCLI.UI.Library.new_form(:mcp)
+
+        true ->
+          nil
       end
 
     # cli022 F1: a scheduled task's effort is unset by default (`default`).
