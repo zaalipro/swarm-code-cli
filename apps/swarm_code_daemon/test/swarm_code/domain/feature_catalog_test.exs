@@ -431,6 +431,63 @@ defmodule SwarmCode.Domain.FeatureCatalogTest do
              "Reasoning effort · xhigh is not offered by this model, runs use high"
   end
 
+  test "A5 scheduled task edit form treats a valid 17th effort key as offered while keeping it in choices",
+       c do
+    levels =
+      for n <- 1..17 do
+        key = "level-#{n}"
+
+        %{
+          "key" => key,
+          "label" => "Level #{n}",
+          "hint" => "",
+          "body" => %{"reasoning_effort" => key},
+          "drop" => []
+        }
+      end
+
+    {:ok, p} =
+      Providers.create(%{
+        name: "catalog-zz-17-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: "http://127.0.0.1:9/v1",
+        models: ["m17"],
+        default_model: "m17",
+        effort_levels: levels
+      })
+
+    on_exit(fn ->
+      Providers.delete(p)
+      Cache.clear()
+    end)
+
+    attrs = %{
+      "name" => "Seventeen task",
+      "prompt" => "Review changes",
+      "project_id" => c.project.id,
+      "timezone" => "Etc/UTC",
+      "schedule_kind" => "daily",
+      "time_of_day" => "09:00",
+      "provider_id" => p.id,
+      "model" => "m17",
+      "effort" => "level-17"
+    }
+
+    assert {:ok, task} = FeatureCatalog.save_schedule(attrs)
+
+    assert {:ok, %{items: [item]}} =
+             FeatureCatalog.query(:schedules, %Scope{
+               kind: :schedule,
+               id: task.id,
+               generation: 0
+             })
+
+    field = Enum.find(item.form["fields"], &(&1["key"] == "effort"))
+    assert field["hint"] == "Reasoning effort"
+    assert List.last(field["choices"]) == "level-17"
+    assert field["value"] == "level-17"
+  end
+
   defp eventually(check, attempts \\ 100)
   defp eventually(check, 0), do: check.()
 

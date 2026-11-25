@@ -1306,9 +1306,12 @@ defmodule SwarmCode.Domain.FeatureCatalog do
 
   defp schedule_field(:effort, task) do
     model = schedule_effort_model(task)
-    keys = model |> effort_keys_of() |> Enum.take(16)
+    all = effort_keys_of(model)
+    keys = Enum.take(all, 16)
     stored = Map.get(task, :effort)
-    missing? = is_binary(stored) and stored != "" and stored not in keys
+    non_blank? = is_binary(stored) and stored != ""
+    missing? = non_blank? and stored not in all
+    not_in_keys? = non_blank? and stored not in keys
 
     hint =
       if missing? do
@@ -1324,7 +1327,7 @@ defmodule SwarmCode.Domain.FeatureCatalog do
       "choice",
       stored,
       false,
-      if(missing?, do: keys ++ [stored], else: keys),
+      if(not_in_keys?, do: keys ++ [stored], else: keys),
       hint
     )
   end
