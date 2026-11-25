@@ -804,25 +804,37 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
 - `/effort` and `/worker_effort` keep the model's own level key as a string (`SwarmCode.Commands.parse/2`,
   checked against `effort_key_format/0` and the overlaid model's `:efforts`/`:swarm_efforts` from
   `CommandDispatcher.parser_opts/2`, never `String.to_atom/1`). Usage hints in `Commands` and
-  `SlashPalette` read `[default|<level>]`; `SlashArgs` describes `off` as `No thinking` and `on` as
-  `Thinking on`.
+  `SlashPalette` read `[default|<level>]` (and `SlashPalette.runs_bare?/1` lets `effort` and
+  `worker_effort` run bare so Enter opens the picker); `SlashArgs` describes `off` as `No thinking`
+  and `on` as `Thinking on`.
 - `effort_effective` / `swarm_effort_effective` carry the level the request sends and
   `effort_not_offered` / `swarm_effort_not_offered` carry the asked key when the model in force lacks
   it (`SessionConfiguration.sent_effort/2` via `Efforts.normalise_key/3` on `overlay/1`). The client
   reads them only through `Reducer.EffortPicker` (`effective/2`, `source/2`, `not_offered/2`,
-  `shown/2`): the status line shows `shown/2` in `:warning` when `not_offered/2` is set, the picker
-  and `/effort` dropdown open on and mark the sent row with `· <asked> not offered`, bare `/effort`
-  reports the sent level and overlaid levels, and `Companion.View.header/3` reads the run's own
-  slot only.
+  `shown/2`): `Status.facts/4` shows `:chat` only (`shown(state, :chat)` with `workspace.effort`
+  fallback, in `:warning` when `not_offered(state, :chat)` is set and `:text_muted` otherwise); when
+  the conversation stores an unoffered effort, the picker (`Projector.Dialog`) and `/effort` /
+  `/worker_effort` dropdown (`SlashArgs` + `SlashPalette`) open on and mark the sent row with
+  `· <asked> not offered`, whereas when no effort is stored and the active default is unoffered they
+  open on and mark `default` showing `shown/2` (`default · <sent> (<asked> not offered)` in the
+  picker, `Follow NCODE_EFFORT · <sent> (<asked> not offered)` or
+  `Follow the global default · <sent> (<asked> not offered)` in the dropdown); bare `/effort` and
+  `/worker_effort` report the sent level and overlaid levels; and `Companion.View.build/3` (via
+  private `header/3`) sets `header.effort` from `EffortPicker.effective/2` (else the slot's stored
+  field) for the run's own slot only.
 - `SessionConfiguration.follow_effort/3` moves a slot's stored effort to `Efforts.default_key/2` in
   the same write whenever a model change gives that slot a model lacking its stored effort:
   `/model`, `/worker_model` (`CommandDispatcher`), and the five Settings model rows (`Values`
   `:conversation_pair`); `/profile` keeps the stored effort (desktop parity). `session.judge_effort`
   and `session.implementer_effort` validate with `{:svc, :effort_of_model}`.
-- `FeatureCatalog.schedule_effort_keys/1` fills the scheduled edit form's effort choices from the
-  task model's levels (retaining an unoffered stored key with a hint) and feeds
-  `workspace.scheduled_effort_levels` so `Library.new_form(:schedules, workspace)` offers the
-  scheduled default model's levels.
-- When any run of the conversation is live (`LiveRuns.conversation_ids/0`), `/effort` returns a
-  notice `"Applies from the next turn."` and `/worker_effort` returns `"Applies from the next run."`
-  (`PersistedBackend.settle_send/4`).
+- `FeatureCatalog.schedule_effort_keys/1` feeds `workspace.scheduled_effort_levels` so
+  `Library.new_form(:schedules, workspace)` offers the scheduled default model's levels, while
+  `FeatureCatalog.schedule_field(:effort, task)` fills the scheduled edit form's effort choices from
+  the task model's levels (checking missingness against all offered levels before slicing to 16,
+  retaining an unoffered stored key with an unoffered hint, and letting `Projector.Dialog` render the
+  focused field's `hint` in `{:feature_form, _, _}`).
+- When any run of the conversation is live (`LiveRuns.conversation_ids/0`), setting
+  `/effort <level|default>` or `/worker_effort <level|default>` (including hidden alias
+  `/swarm_effort`) returns a notice `"Applies from the next turn."` or `"Applies from the next run."`
+  (`PersistedBackend.settle_send/4`); bare `/effort` and `/worker_effort` return `:report` without
+  that notice, and idle conversations carry no feedback.
