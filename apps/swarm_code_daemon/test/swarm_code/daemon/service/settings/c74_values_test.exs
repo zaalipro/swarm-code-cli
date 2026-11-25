@@ -443,4 +443,28 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
     Application.delete_env(:swarm_code_daemon, :settings_values_seam)
     assert Projects.get_cached(id).approval_mode == "full_access"
   end
+
+  test "A4 switching session.model moves an effort the new model lacks", fixture do
+    p =
+      C74S1.provider!(%{
+        name: "MiniMax",
+        kind: "openai_compatible",
+        base_url: "https://api.minimax.io/v1",
+        api_key: "sk-test-minimax-00000000",
+        models: ["minimax-m3"],
+        default_model: "minimax-m3",
+        effort_levels: SwarmCode.Domain.LLM.Efforts.preset("minimax").levels
+      })
+
+    ctx = C74S1.context(fixture)
+
+    assert {:ok, %Result{status: :accepted}} =
+             patch(
+               ctx,
+               [{"session.model", %{"provider_id" => p.id, "model" => "minimax-m3"}}],
+               %{"session.model" => %{"$any" => true}}
+             )
+
+    assert Conversations.get(fixture.conversation.id).effort == "on"
+  end
 end

@@ -29,6 +29,13 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   @override_key :session_model_override
   @notice_key :session_provider_notice
   @effort_key :session_effort_env
+  @follow_fields %{
+    chat: :effort,
+    swarm: :swarm_effort,
+    judge: :judge_effort,
+    implementer: :implementer_effort,
+    validator: :validator_effort
+  }
   @first_run_keys ~w(SWARM_MODEL SWARM_BASE_URL OPENAI_MODEL ANTHROPIC_MODEL
                      OPENAI_API_KEY ANTHROPIC_API_KEY)
 
@@ -131,6 +138,29 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
 
       _ ->
         {asked, nil}
+    end
+  end
+
+  @doc """
+  Effort review C3, the desktop's `follow_effort/4` (spec 45 §3.6): when `attrs`
+  give the `kind` slot a model whose levels lack the slot's stored effort, the effort
+  moves to that list's default in the same write. A nil effort, an effort `attrs`
+  set themselves and a model that does not resolve stay as they are.
+  """
+  @spec follow_effort(struct(), map(), :chat | :swarm | :judge | :implementer | :validator) ::
+          map()
+  def follow_effort(%{} = conversation, attrs, kind) when is_map_key(@follow_fields, kind) do
+    field = Map.fetch!(@follow_fields, kind)
+    current = Map.get(conversation, field)
+
+    with false <- Map.has_key?(attrs, field),
+         true <- is_binary(current),
+         {:ok, %{provider: provider, model: model}} <-
+           Providers.effective_model(struct(conversation, attrs), kind),
+         false <- current in Efforts.keys(provider, model) do
+      Map.put(attrs, field, Efforts.default_key(provider, model))
+    else
+      _ -> attrs
     end
   end
 

@@ -544,6 +544,76 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
       assert {:ok, %{type: :report, text: default_text}} = Dispatcher.dispatch(conv.id, "/effort")
       assert String.starts_with?(default_text, "Effort: default · high (chat model). Levels:")
     end
+
+    test "A4 /model and /worker_model move a stored effort the new model lacks", %{
+      conversation: c
+    } do
+      {:ok, classic} =
+        Providers.create(%{
+          name: "zz-a4-classic-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["c-model"],
+          default_model: "c-model"
+        })
+
+      {:ok, on} =
+        Providers.create(%{
+          name: "zz-a4-on-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["on-model"],
+          default_model: "on-model",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("minimax").levels
+        })
+
+      on_exit(fn ->
+        Providers.delete(classic)
+        Providers.delete(on)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{
+          chat_provider_id: classic.id,
+          chat_model: "c-model",
+          effort: "high",
+          swarm_effort: "low"
+        })
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{on.id}|on-model")
+
+      updated = Conversations.get!(conv.id)
+      assert updated.effort == "on"
+      assert updated.swarm_effort == "low"
+
+      assert {:ok, %{type: :updated, value: "c-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{classic.id}|c-model")
+
+      assert Conversations.get!(conv.id).effort == "medium"
+
+      {:ok, _} = Conversations.update(Conversations.get!(conv.id), %{effort: "high"})
+
+      assert {:ok, %{type: :updated, value: "c-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{classic.id}|c-model")
+
+      assert Conversations.get!(conv.id).effort == "high"
+
+      {:ok, _} = Conversations.update(Conversations.get!(conv.id), %{effort: nil})
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{on.id}|on-model")
+
+      assert Conversations.get!(conv.id).effort == nil
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/worker_model #{on.id}|on-model")
+
+      assert Conversations.get!(conv.id).swarm_effort == "on"
+    end
   end
 
   defp loopback_chat(conversation) do

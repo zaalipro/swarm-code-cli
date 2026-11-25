@@ -40,6 +40,13 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
   @max_changes 256
   @session_only "only this session's conversation can be changed here"
   @project_gone "That project no longer exists"
+  @follow_kinds %{
+    chat_provider_id: :chat,
+    swarm_provider_id: :swarm,
+    judge_provider_id: :judge,
+    implementer_provider_id: :implementer,
+    validator_provider_id: :validator
+  }
 
   @impl true
   def actions, do: ~w(values.patch values.reset profile.apply)
@@ -993,6 +1000,17 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
           {:conversation_mode} ->
             Map.merge(attrs, mode_fields(value))
         end
+      end)
+
+    # Effort review C3: a model row's write moves an effort the new model lacks.
+    attrs =
+      Enum.reduce(changes, attrs, fn
+        %{entry: %{storage: {:conversation_pair, pf, _mf}}}, acc
+        when is_map_key(@follow_kinds, pf) ->
+          SessionConfiguration.follow_effort(conversation, acc, Map.fetch!(@follow_kinds, pf))
+
+        _change, acc ->
+          acc
       end)
 
     case Conversations.update(conversation, attrs) do

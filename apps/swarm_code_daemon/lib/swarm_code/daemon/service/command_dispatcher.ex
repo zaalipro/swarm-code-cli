@@ -344,6 +344,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
             else: {:swarm_provider_id, :swarm_model}
 
         fields = %{id_field => provider_id, model_field => model}
+        fields = SessionConfiguration.follow_effort(conv, fields, cmd.target)
 
         # An explicit `/model` wins over the launcher's `--model` from here on
         # (the override lives only in memory, pass70 D3).
