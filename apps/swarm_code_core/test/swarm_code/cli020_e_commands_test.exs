@@ -44,7 +44,7 @@ defmodule SwarmCode.Cli020ECommandsTest do
       assert {:ok, %{action: :show_effort, target: :chat}} = Commands.parse("/effort")
       assert {:ok, %{action: :show_effort, target: :swarm}} = Commands.parse("/worker_effort")
 
-      assert {:ok, %{action: :set_effort, effort: :high, target: :chat}} =
+      assert {:ok, %{action: :set_effort, effort: "high", target: :chat}} =
                Commands.parse("/effort high")
     end
 

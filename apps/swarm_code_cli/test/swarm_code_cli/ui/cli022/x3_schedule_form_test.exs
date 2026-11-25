@@ -6,6 +6,8 @@ defmodule SwarmCodeCLI.UI.Cli022.X3ScheduleFormTest do
   """
   use ExUnit.Case, async: true
 
+  alias SwarmCodeCLI.Cli020EHelpers
+
   alias SwarmCodeCLI.UI.{
     Capabilities,
     FeatureForm,
@@ -60,7 +62,7 @@ defmodule SwarmCodeCLI.UI.Cli022.X3ScheduleFormTest do
     assert Library.schedule_form(Library.schedule_form(form)) == Library.schedule_form(form)
   end
 
-  defp open_new_form do
+  defp open_new_form(workspace \\ nil) do
     size = %Size{columns: 120, rows: 40}
 
     {state, _} =
@@ -79,6 +81,11 @@ defmodule SwarmCodeCLI.UI.Cli022.X3ScheduleFormTest do
         request_id: request.request_id,
         items: []
       })
+
+    state =
+      if workspace,
+        do: put_in(state.read_model.snapshots[:workspace], workspace),
+        else: state
 
     {state, []} = Reducer.update(state, {:open_layer, {:feature_form, :schedules, "new"}})
     state
@@ -143,5 +150,64 @@ defmodule SwarmCodeCLI.UI.Cli022.X3ScheduleFormTest do
       Library.schedule_form(Library.new_form(:schedules), %{ws | scheduled_effort_default: nil})
 
     refute field(unset, "effort").label =~ "·"
+  end
+
+  # Effort review C9 (spec 80, B3): a new scheduled task offers the levels of
+  # the model it would run on (`workspace.scheduled_effort_levels`).
+  test "the new schedule form takes its effort choices from scheduled_effort_levels" do
+    state =
+      open_new_form(%DTO.WorkspaceSnapshot{scheduled_effort_levels: ~w(off high max)})
+
+    assert field(state.feature_form.form, "effort").choices == ~w(default off high max)
+
+    state = %{state | focus: "field:effort"}
+    {:ok, right} = Keymap.resolve(Input.key(:right), state, %{})
+    {next, _} = Reducer.update(state, right)
+    assert FeatureForm.value(next, "effort") == "off"
+  end
+
+  test "painted schedule edit form renders the focused effort field's hint" do
+    size = %Size{columns: 120, rows: 40}
+
+    {state, _} =
+      Reducer.init(%Init{
+        size: size,
+        capabilities: %Capabilities{size: size, color_mode: :truecolor},
+        source_epoch: "epoch",
+        destination: {:conversation, "conversation"}
+      })
+
+    {state, [{:query, request}]} = Reducer.update(state, {:open_layer, {:library, :schedules}})
+
+    form = %DTO.FeatureForm{
+      title: "Edit schedule",
+      submit_label: "Save",
+      action: :save,
+      fields: [
+        %DTO.FormField{key: "name", label: "Name", value: "Nightly", required: true},
+        %DTO.FormField{
+          key: "effort",
+          label: "Effort",
+          kind: :choice,
+          choices: ~w(low medium high max xhigh),
+          value: "xhigh",
+          hint: "Reasoning effort · xhigh is not offered by this model, runs use medium"
+        }
+      ]
+    }
+
+    {state, []} =
+      Library.response(state, request, %DTO.LibrarySnapshot{
+        feature: :schedules,
+        request_id: request.request_id,
+        items: [%DTO.LibraryItem{id: "sched-1", title: "Nightly", form: form}]
+      })
+
+    {state, []} = Reducer.update(state, {:open_layer, {:feature_form, :schedules, "sched-1"}})
+    state = %{state | focus: "field:effort"}
+    screen = Cli020EHelpers.screen_text(state)
+    assert screen =~ "runs use medium"
+    assert screen =~ "2 of 2"
+    refute Cli020EHelpers.screen_text(%{state | focus: "field:name"}) =~ "runs use medium"
   end
 end

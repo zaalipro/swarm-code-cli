@@ -12,6 +12,7 @@ defmodule SwarmCode.Domain.FeatureCatalog do
     MCP,
     Memory,
     Projects,
+    Providers,
     Repo,
     Research,
     Scheduled,
@@ -20,6 +21,8 @@ defmodule SwarmCode.Domain.FeatureCatalog do
   }
 
   alias SwarmCode.Domain.Checkpoints.Checkpoint
+  alias SwarmCode.Domain.Conversations.Conversation
+  alias SwarmCode.Domain.LLM.Efforts
   alias SwarmCode.Governance.ProvenanceSync.UnifiedDiff
   import Ecto.Query, only: [from: 2]
 
@@ -1257,6 +1260,78 @@ defmodule SwarmCode.Domain.FeatureCatalog do
         )
     }
 
+  @doc """
+  Effort review C9: the effort keys of the model a scheduled task runs on, resolved
+  as `Scheduled.model_attrs/2` and a new conversation do: the task's own provider and
+  model, else Settings' scheduled default, else the chat default.
+  """
+  @spec schedule_effort_keys(map()) :: [String.t()]
+  def schedule_effort_keys(task), do: task |> schedule_effort_model() |> effort_keys_of()
+
+  defp effort_keys_of({provider, model}), do: Efforts.keys(provider, model)
+  defp effort_keys_of(nil), do: Enum.map(Settings.efforts(), &elem(&1, 0))
+
+  defp schedule_effort_model(task) do
+    settings = Settings.get_cached()
+
+    cond do
+      present?(Map.get(task, :provider_id)) and present?(Map.get(task, :model)) ->
+        schedule_pair(Map.get(task, :provider_id), Map.get(task, :model)) || chat_default_model()
+
+      present?(settings.default_scheduled_provider_id) and
+          present?(settings.default_scheduled_model) ->
+        schedule_pair(settings.default_scheduled_provider_id, settings.default_scheduled_model) ||
+          chat_default_model()
+
+      true ->
+        chat_default_model()
+    end
+  end
+
+  defp schedule_pair(id, model) do
+    case Providers.get_cached(id) do
+      nil -> nil
+      provider -> {provider, model}
+    end
+  end
+
+  defp chat_default_model do
+    case Providers.effective_model(%Conversation{}, :chat) do
+      {:ok, %{provider: provider, model: model}} -> {provider, model}
+      _ -> nil
+    end
+  end
+
+  defp present?(value), do: is_binary(value) and value != ""
+
+  defp schedule_field(:effort, task) do
+    model = schedule_effort_model(task)
+    all = effort_keys_of(model)
+    keys = Enum.take(all, 16)
+    stored = Map.get(task, :effort)
+    non_blank? = is_binary(stored) and stored != ""
+    missing? = non_blank? and stored not in all
+    not_in_keys? = non_blank? and stored not in keys
+
+    hint =
+      if missing? do
+        sent = if model, do: Efforts.default_key(elem(model, 0), elem(model, 1)), else: "medium"
+        "Reasoning effort · #{stored} is not offered by this model, runs use #{sent}"
+      else
+        "Reasoning effort"
+      end
+
+    field(
+      "effort",
+      "Effort",
+      "choice",
+      stored,
+      false,
+      if(not_in_keys?, do: keys ++ [stored], else: keys),
+      hint
+    )
+  end
+
   defp schedule_field(k, task) do
     {kind, choices, hint} =
       case k do
@@ -1268,7 +1343,6 @@ defmodule SwarmCode.Domain.FeatureCatalog do
         :day_of_month -> {"integer", [], "1..31"}
         :enabled -> {"boolean", [], ""}
         :catch_up -> {"boolean", [], ""}
-        :effort -> {"choice", ~w(low medium high max), "Reasoning effort"}
         _ -> {"text", [], ""}
       end
 

@@ -22,7 +22,23 @@ defmodule SwarmCodeCLI.UI.Library do
   def title(:memory), do: "Memory"
   def title(feature), do: feature |> Atom.to_string() |> String.capitalize()
 
-  def new_form(:schedules) do
+  def new_form(feature), do: new_form(feature, nil)
+
+  def new_form(:schedules, workspace) do
+    # Effort review C9: the levels of the model a new task runs on (the daemon's
+    # `scheduled_effort_levels`); an older daemon sends none.
+    levels =
+      case is_map(workspace) && Map.get(workspace, :scheduled_effort_levels) do
+        [_ | _] = levels ->
+          case Enum.filter(levels, &(is_binary(&1) and &1 != "")) do
+            [_ | _] = valid -> valid
+            _ -> ~w(low medium high max)
+          end
+
+        _ ->
+          ~w(low medium high max)
+      end
+
     %DTO.FeatureForm{
       title: "New scheduled task",
       submit_label: "Save",
@@ -85,7 +101,7 @@ defmodule SwarmCodeCLI.UI.Library do
           key: "effort",
           label: "Effort (default follows Settings)",
           kind: :choice,
-          choices: ~w(default low medium high max),
+          choices: ["default" | levels],
           value: "default"
         },
         %DTO.FormField{
@@ -99,7 +115,7 @@ defmodule SwarmCodeCLI.UI.Library do
     }
   end
 
-  def new_form(:mcp) do
+  def new_form(:mcp, _workspace) do
     %DTO.FeatureForm{
       title: "New MCP server",
       submit_label: "Save",

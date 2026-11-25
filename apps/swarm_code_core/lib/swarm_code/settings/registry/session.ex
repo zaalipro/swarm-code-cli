@@ -188,7 +188,7 @@ defmodule SwarmCode.Settings.Registry.Session do
       dynamic_choices: {:effort_of, :session_judge},
       nullable: true,
       null_label: "the default",
-      validate: @effort_format,
+      validate: @effort_format ++ [{:svc, :effort_of_model}],
       applies: :next_turn,
       parity: "D§15a"
     ),
@@ -219,7 +219,7 @@ defmodule SwarmCode.Settings.Registry.Session do
       null_label: "the default implementer effort",
       layers: [:session, :global, :default],
       follows: "efforts.implementer",
-      validate: @effort_format,
+      validate: @effort_format ++ [{:svc, :effort_of_model}],
       applies: :next_turn,
       parity: "D§15a"
     ),

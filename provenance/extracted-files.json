@@ -124,7 +124,7 @@
     {
       "classification": "source",
       "destination": "apps/swarm_code_core/lib/swarm_code/commands.ex",
-      "sha256": "b2030cce0ecd4d634421b5bc5f9ed554edd1aa7fa4d86e18b178450da448c368",
+      "sha256": "5f83ace879743c45c44ff0206bd7d8c391977c56048a3f281f2055b149f16112",
       "upstream_commit": "fb1b4ff82354ac8ff2e82d4f6516121fd55ff212",
       "upstream_path": "lib/swarm_code_web/components/chat.ex",
       "upstream_sha256": "948925c1f35087f7198e370abdd91945a298127fe9fb1b438060ef39476a9fbb"
@@ -1612,7 +1612,7 @@
     {
       "classification": "source",
       "destination": "apps/swarm_code_daemon/lib/swarm_code/daemon/service/command_dispatcher.ex",
-      "sha256": "f0236a9cf52fb7825ed709b4f144011c0c0e87c07da822a5d8a2487c4c8fd250",
+      "sha256": "fb79c9c62df53c055e9f55e8f1deb4202c9e9faad3e309579ff46b5e6d3cf7ba",
       "upstream_commit": "fb1b4ff82354ac8ff2e82d4f6516121fd55ff212",
       "upstream_path": "lib/swarm_code_web/live/workspace_live.ex",
       "upstream_sha256": "5b081d749d362ab34b1838acede8e593d64aa83c42f93a5865f7d4d2483dd4b9"

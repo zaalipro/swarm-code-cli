@@ -1,6 +1,17 @@
 defmodule SwarmCode.Domain.FeatureCatalogTest do
   use ExUnit.Case, async: false
-  alias SwarmCode.Domain.{Conversations, FeatureCatalog, Projects, Repo, Research, Settings}
+
+  alias SwarmCode.Domain.{
+    Cache,
+    Conversations,
+    FeatureCatalog,
+    Projects,
+    Providers,
+    Repo,
+    Research,
+    Settings
+  }
+
   alias SwarmCode.Protocol.Scope
 
   setup_all do
@@ -355,6 +366,126 @@ defmodule SwarmCode.Domain.FeatureCatalogTest do
     assert :ok = SwarmCode.Domain.Memory.write(:project, c.project.root_path, "project fact")
     assert {:ok, %{items: items}} = FeatureCatalog.query(:memory, c.scope, id: c.project.id)
     assert hd(items).detail =~ "project fact"
+  end
+
+  test "A5 scheduled task edit form offers the task model's levels and keeps a missing stored effort",
+       c do
+    {:ok, p} =
+      Providers.create(%{
+        name: "catalog-zz-deepseek-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: "http://127.0.0.1:9/v1",
+        models: ["m"],
+        default_model: "m",
+        effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+      })
+
+    on_exit(fn ->
+      Providers.delete(p)
+      Cache.clear()
+    end)
+
+    attrs = %{
+      "name" => "DeepSeek task",
+      "prompt" => "Review changes",
+      "project_id" => c.project.id,
+      "timezone" => "Etc/UTC",
+      "schedule_kind" => "daily",
+      "time_of_day" => "09:00",
+      "provider_id" => p.id,
+      "model" => "m",
+      "effort" => "off"
+    }
+
+    assert {:ok, task} = FeatureCatalog.save_schedule(attrs)
+
+    assert {:ok, %{items: [item]}} =
+             FeatureCatalog.query(:schedules, %Scope{
+               kind: :schedule,
+               id: task.id,
+               generation: 0
+             })
+
+    field = Enum.find(item.form["fields"], &(&1["key"] == "effort"))
+    assert field["choices"] == ["off", "high", "max"]
+    assert field["value"] == "off"
+    assert field["hint"] == "Reasoning effort"
+
+    assert {:ok, _updated} =
+             FeatureCatalog.save_schedule(
+               Map.merge(attrs, %{"id" => task.id, "effort" => "xhigh"})
+             )
+
+    assert {:ok, %{items: [item2]}} =
+             FeatureCatalog.query(:schedules, %Scope{
+               kind: :schedule,
+               id: task.id,
+               generation: 0
+             })
+
+    field2 = Enum.find(item2.form["fields"], &(&1["key"] == "effort"))
+    assert field2["choices"] == ["off", "high", "max", "xhigh"]
+    assert field2["value"] == "xhigh"
+
+    assert field2["hint"] ==
+             "Reasoning effort · xhigh is not offered by this model, runs use high"
+  end
+
+  test "A5 scheduled task edit form treats a valid 17th effort key as offered while keeping it in choices",
+       c do
+    levels =
+      for n <- 1..17 do
+        key = "level-#{n}"
+
+        %{
+          "key" => key,
+          "label" => "Level #{n}",
+          "hint" => "",
+          "body" => %{"reasoning_effort" => key},
+          "drop" => []
+        }
+      end
+
+    {:ok, p} =
+      Providers.create(%{
+        name: "catalog-zz-17-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: "http://127.0.0.1:9/v1",
+        models: ["m17"],
+        default_model: "m17",
+        effort_levels: levels
+      })
+
+    on_exit(fn ->
+      Providers.delete(p)
+      Cache.clear()
+    end)
+
+    attrs = %{
+      "name" => "Seventeen task",
+      "prompt" => "Review changes",
+      "project_id" => c.project.id,
+      "timezone" => "Etc/UTC",
+      "schedule_kind" => "daily",
+      "time_of_day" => "09:00",
+      "provider_id" => p.id,
+      "model" => "m17",
+      "effort" => "level-17"
+    }
+
+    assert {:ok, task} = FeatureCatalog.save_schedule(attrs)
+
+    assert {:ok, %{items: [item]}} =
+             FeatureCatalog.query(:schedules, %Scope{
+               kind: :schedule,
+               id: task.id,
+               generation: 0
+             })
+
+    field = Enum.find(item.form["fields"], &(&1["key"] == "effort"))
+    assert field["hint"] == "Reasoning effort"
+    assert List.last(field["choices"]) == "level-17"
+    assert field["value"] == "level-17"
   end
 
   defp eventually(check, attempts \\ 100)

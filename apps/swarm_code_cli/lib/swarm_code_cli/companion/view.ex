@@ -104,7 +104,7 @@ defmodule SwarmCodeCLI.Companion.View do
       mode: workspace && workspace.mode && word(workspace.mode),
       approval: approval_words(workspace && Map.get(workspace, :approval_mode)),
       keymap: word(state.keymap),
-      effort: pick(workspace, swarm?, :swarm_effort, :effort),
+      effort: slot_effort(state, workspace, swarm?),
       cost: (run && run.cost_usd) || (workspace && Map.get(workspace, :cost_usd)),
       context_tokens:
         (run && sum_tokens(run.tokens_in, run.tokens_out)) ||
@@ -129,6 +129,18 @@ defmodule SwarmCodeCLI.Companion.View do
   defp pick(workspace, swarm?, swarm_field, chat_field) do
     {first, second} = if swarm?, do: {swarm_field, chat_field}, else: {chat_field, swarm_field}
     blank_to_nil(Map.get(workspace, first)) || blank_to_nil(Map.get(workspace, second))
+  end
+
+  # Effort review C12: the run's own slot only, at the level sent
+  # (`EffortPicker.effective/2`), else that slot's stored value (an older
+  # daemon); never the other slot's.
+  defp slot_effort(_state, nil, _swarm?), do: nil
+
+  defp slot_effort(state, workspace, swarm?) do
+    {slot, field} = if swarm?, do: {:swarm, :swarm_effort}, else: {:chat, :effort}
+
+    SwarmCodeCLI.UI.Reducer.EffortPicker.effective(state, slot) ||
+      blank_to_nil(Map.get(workspace, field))
   end
 
   # -- tabs and run ---------------------------------------------------------

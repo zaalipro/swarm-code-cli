@@ -75,12 +75,12 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
     %{name: "delete", args: "", desc: "Delete this conversation (asks first)"},
     %{
       name: "effort",
-      args: "[default|low|medium|high|max]",
+      args: "[default|<level>]",
       desc: "Reasoning effort of this conversation's chat model; bare: pick one"
     },
     %{
       name: "worker_effort",
-      args: "[default|low|medium|high|max]",
+      args: "[default|<level>]",
       desc: "Reasoning effort of this conversation's worker model; bare: pick one"
     },
     %{name: "help", args: "", desc: "List the commands and the keys"},
@@ -465,6 +465,9 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
       # A workflow starts agents: Enter completes `/name ` (arguments, or a
       # second Enter) instead of running it from a prefix match.
       Map.get(item, :kind) == :workflow -> false
+      # Bare /effort and /worker_effort open the picker; `[default|<level>]`
+      # contains `<` as a placeholder name, not a required argument.
+      name in ~w(effort worker_effort) -> true
       String.trim(args) == "" -> true
       String.contains?(args, "<") -> false
       name in @wants_text -> false

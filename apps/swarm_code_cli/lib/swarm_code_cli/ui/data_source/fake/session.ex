@@ -740,10 +740,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
   # effort, so the status line shows it (the picker's PTY test).
   defp slash_command(script, _request, :set_effort, %{effort: effort, target: target}) do
     field = if target == :chat, do: :effort, else: :swarm_effort
-    # cli022 F2/F4: `/effort default` arrives with a nil effort (X's parser; a
-    # `:default` atom is taken the same way) and clears the value, so the slot
-    # follows the demo's default level again (`effective_effort/2`).
-    level = if effort && effort != :default, do: Atom.to_string(effort)
+    # cli022 F2/F4: `/effort default` arrives with a nil effort and clears the
+    # value, so the slot follows the demo's default level again (`effective_effort/2`).
+    level = if is_binary(effort), do: effort
     next = Map.put(script.session, field, level)
 
     deltas =

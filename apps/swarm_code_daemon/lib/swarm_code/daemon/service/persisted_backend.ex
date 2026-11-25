@@ -2001,6 +2001,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, %{type: :updated, mode: mode}} ->
         {accepted(id, [state.opts[:conversation_id]], notice_feedback(mode)), refresh(state)}
 
+      # Effort review C7: a run that is live keeps its level; say when the new one applies.
+      {:ok, %{type: :updated, command: command}} when command in ["effort", "worker_effort"] ->
+        {accepted(id, [state.opts[:conversation_id]], effort_notice(state, command)),
+         refresh(state)}
+
       {:ok, %{type: :stopped}} ->
         state = pause_queue(state, :run_control, %{"action" => "stop"})
         {accepted(id, [state.opts[:conversation_id]]), refresh(state)}
@@ -2131,6 +2136,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "text" => text,
       "conversation_id" => nil
     }
+
+  defp effort_notice(state, command) do
+    if state.opts[:conversation_id] in LiveRuns.conversation_ids() do
+      if command == "effort",
+        do: notice("Effort", "Applies from the next turn."),
+        else: notice("Worker effort", "Applies from the next run.")
+    end
+  end
 
   # cli020 finisher: the running turns whose processes are alive. The
   # registry drops a run's entry only after its process is gone, so right
@@ -5703,10 +5716,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp workspace_mode(_), do: "build"
 
   defp workspace_metadata(conversation, state) do
-    # cli022 F4: the levels each slot runs at, from the stored row (the
-    # overlay below fills an unset chat effort from NCODE_EFFORT).
-    {effort, effort_source} = SessionConfiguration.effective_effort(conversation, :chat)
-    {swarm_effort, swarm_source} = SessionConfiguration.effective_effort(conversation, :swarm)
+    # cli022 F4 / effort review C2: what each slot is sent at (and any asked key
+    # the model in force lacks) and where the asked key came from (the overlay
+    # below fills an unset chat effort from NCODE_EFFORT).
+    {_asked, effort_source} = SessionConfiguration.effective_effort(conversation, :chat)
+    {_asked, swarm_source} = SessionConfiguration.effective_effort(conversation, :swarm)
+    {effort, effort_not_offered} = SessionConfiguration.sent_effort(conversation, :chat)
+    {swarm_effort, swarm_not_offered} = SessionConfiguration.sent_effort(conversation, :swarm)
     stored = conversation
 
     # The status line names the model this session runs (a `--model` override).
@@ -5723,15 +5739,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # The conversation's own values (nil: it follows a default) ...
       "effort" => stored.effort,
       "swarm_effort" => stored.swarm_effort,
-      # ... and cli022 F4: what each slot really uses, and where it came from.
+      # ... and cli022 F4 / effort review C2: what each slot is sent at, and where it came from.
       "effort_effective" => effort,
       "effort_source" => Atom.to_string(effort_source),
+      "effort_not_offered" => effort_not_offered,
       "swarm_effort_effective" => swarm_effort,
       "swarm_effort_source" => Atom.to_string(swarm_source),
+      "swarm_effort_not_offered" => swarm_not_offered,
       # cli022 int (F1): what a new scheduled task follows, Settings' scheduled
       # effort (nil: medium), and the Mac's zone the desktop's form starts on.
       "scheduled_effort_default" =>
         SwarmCode.Domain.Settings.get_cached().default_scheduled_effort,
+      # Effort review C9: the levels a new scheduled task's model offers.
+      "scheduled_effort_levels" =>
+        %{}
+        |> SwarmCode.Domain.FeatureCatalog.schedule_effort_keys()
+        |> Enum.take(16)
+        |> Enum.map(&preview(&1, 32)),
       "local_zone" => local_zone(),
       "models" => model_options(),
       # pass70 C1/C2: the status line's facts.

@@ -1,6 +1,7 @@
 defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
   use ExUnit.Case, async: false
   alias SwarmCode.Daemon.Service.CommandDispatcher, as: Dispatcher
+  alias SwarmCode.Daemon.Service.SessionConfiguration
 
   alias SwarmCode.Domain.{
     Cache,
@@ -10,6 +11,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
     Providers,
     Repo,
     Research,
+    Settings,
     Workflows
   }
 
@@ -108,8 +110,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
   test "cli022 F2: /effort default and /worker_effort default clear the stored effort", %{
     conversation: c
   } do
-    assert {:ok, %{value: :high}} = Dispatcher.dispatch(c.id, "/effort high")
-    assert {:ok, %{value: :max}} = Dispatcher.dispatch(c.id, "/worker_effort max")
+    assert {:ok, %{value: "high"}} = Dispatcher.dispatch(c.id, "/effort high")
+    assert {:ok, %{value: "max"}} = Dispatcher.dispatch(c.id, "/worker_effort max")
     assert %{effort: "high", swarm_effort: "max"} = Conversations.get!(c.id)
 
     assert {:ok, %{type: :updated, fields: %{effort: nil}, value: nil}} =
@@ -127,8 +129,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
 
   test "mode flags are normalized on every pick and effort is persisted", %{conversation: c} do
     assert {:ok, %{mode: :plan}} = Dispatcher.dispatch(c.id, "/plan")
-    assert {:ok, %{value: :high}} = Dispatcher.dispatch(c.id, "/effort high")
-    assert {:ok, %{value: :max}} = Dispatcher.dispatch(c.id, "/swarm_effort max")
+    assert {:ok, %{value: "high"}} = Dispatcher.dispatch(c.id, "/effort high")
+    assert {:ok, %{value: "max"}} = Dispatcher.dispatch(c.id, "/swarm_effort max")
     assert Conversations.get!(c.id).effort == "high"
     assert {:error, :invalid_effort} = Dispatcher.dispatch(c.id, "/effort high", efforts: [:low])
     assert {:ok, %{mode: :ultra}} = Dispatcher.dispatch(c.id, "/ultra on")
@@ -430,6 +432,189 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
              )
 
       Engine.stop_all(c.id)
+    end
+  end
+
+  describe "effort review 80" do
+    test "A1 key format matches domain and /effort accepts a provider's custom effort key", %{
+      conversation: c
+    } do
+      assert Regex.source(SwarmCode.Commands.effort_key_format()) ==
+               Regex.source(SwarmCode.Domain.LLM.Efforts.key_format())
+
+      {:ok, provider} =
+        Providers.create(%{
+          name: "deepseek-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m"],
+          default_model: "m",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+        })
+
+      on_exit(fn ->
+        Providers.delete(provider)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{chat_provider_id: provider.id, chat_model: "m"})
+
+      assert Dispatcher.efforts(conv, :chat) == ["off", "high", "max"]
+
+      assert {:ok, %{type: :updated, value: "off"}} = Dispatcher.dispatch(conv.id, "/effort off")
+      assert Conversations.get!(conv.id).effort == "off"
+      assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort medium")
+    end
+
+    test "A3 /effort validates against the --model override and bare /effort says what is sent",
+         %{
+           conversation: c
+         } do
+      prior_effort = Settings.get().default_effort
+
+      on_exit(fn ->
+        SessionConfiguration.clear_override()
+        SessionConfiguration.clear_env_effort()
+        Settings.update(%{default_effort: prior_effort})
+        Cache.clear()
+      end)
+
+      {:ok, p1} =
+        Providers.create(%{
+          name: "p1-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m"],
+          default_model: "m",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+        })
+
+      {:ok, p2} =
+        Providers.create(%{
+          name: "p2-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m2"],
+          default_model: "m2"
+        })
+
+      on_exit(fn ->
+        Providers.delete(p1)
+        Providers.delete(p2)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{chat_provider_id: p1.id, chat_model: "m"})
+
+      # C4: --model override to P2 classic.
+      Application.put_env(:swarm_code_daemon, :session_model_override, %{
+        provider_id: p2.id,
+        model: "m2"
+      })
+
+      assert {:ok, %{value: "low"}} = Dispatcher.dispatch(conv.id, "/effort low")
+      assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort off")
+      assert {:ok, %{type: :report, text: report}} = Dispatcher.dispatch(conv.id, "/effort")
+
+      assert report ==
+               "Effort: low (chat model). Levels: low, medium, high, max. /effort <level> sets it."
+
+      # C2/C11: without override, conversation on P2 with unoffered xhigh.
+      SessionConfiguration.clear_override()
+
+      {:ok, conv} =
+        Conversations.update(Conversations.get!(conv.id), %{
+          chat_provider_id: p2.id,
+          chat_model: "m2",
+          effort: "xhigh"
+        })
+
+      assert {:ok, %{type: :report, text: text}} = Dispatcher.dispatch(conv.id, "/effort")
+
+      assert text ==
+               "Effort: medium (chat model). xhigh is not offered here. Levels: low, medium, high, max. /effort <level> sets it."
+
+      {:ok, _} = Conversations.update(conv, %{effort: nil})
+      {:ok, _} = Settings.update(%{default_effort: "high"})
+      Cache.clear()
+
+      assert {:ok, %{type: :report, text: default_text}} = Dispatcher.dispatch(conv.id, "/effort")
+      assert String.starts_with?(default_text, "Effort: default · high (chat model). Levels:")
+    end
+
+    test "A4 /model and /worker_model move a stored effort the new model lacks", %{
+      conversation: c
+    } do
+      {:ok, classic} =
+        Providers.create(%{
+          name: "zz-a4-classic-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["c-model"],
+          default_model: "c-model"
+        })
+
+      {:ok, on} =
+        Providers.create(%{
+          name: "zz-a4-on-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["on-model"],
+          default_model: "on-model",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("minimax").levels
+        })
+
+      on_exit(fn ->
+        Providers.delete(classic)
+        Providers.delete(on)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{
+          chat_provider_id: classic.id,
+          chat_model: "c-model",
+          effort: "high",
+          swarm_effort: "low"
+        })
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{on.id}|on-model")
+
+      updated = Conversations.get!(conv.id)
+      assert updated.effort == "on"
+      assert updated.swarm_effort == "low"
+
+      assert {:ok, %{type: :updated, value: "c-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{classic.id}|c-model")
+
+      assert Conversations.get!(conv.id).effort == "medium"
+
+      {:ok, _} = Conversations.update(Conversations.get!(conv.id), %{effort: "high"})
+
+      assert {:ok, %{type: :updated, value: "c-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{classic.id}|c-model")
+
+      assert Conversations.get!(conv.id).effort == "high"
+
+      {:ok, _} = Conversations.update(Conversations.get!(conv.id), %{effort: nil})
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/model #{on.id}|on-model")
+
+      assert Conversations.get!(conv.id).effort == nil
+
+      assert {:ok, %{type: :updated, value: "on-model"}} =
+               Dispatcher.dispatch(conv.id, "/worker_model #{on.id}|on-model")
+
+      assert Conversations.get!(conv.id).swarm_effort == "on"
     end
   end
 

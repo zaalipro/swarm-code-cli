@@ -46,19 +46,26 @@ defmodule SwarmCodeCLI.Cli022.YF4EffortStatusTest do
       "swarm_effort" => nil,
       "effort_effective" => "medium",
       "effort_source" => "env",
+      "effort_not_offered" => "xhigh",
       "swarm_effort_effective" => "low",
-      "swarm_effort_source" => "default"
+      "swarm_effort_source" => "default",
+      "scheduled_effort_levels" => ["off", "high", "max"]
     }
 
     assert {:ok, %DTO.WorkspaceMetadata{} = meta} = DTO.WorkspaceMetadata.decode(body)
     assert {meta.effort_effective, meta.effort_source} == {"medium", :env}
+    assert meta.effort_not_offered == "xhigh"
     assert {meta.swarm_effort_effective, meta.swarm_effort_source} == {"low", :default}
+    assert meta.scheduled_effort_levels == ["off", "high", "max"]
 
     assert {:error, _} = DTO.WorkspaceMetadata.decode(%{body | "effort_source" => "flag"})
     # Optional on the wire: a daemon from before cli022 omits them.
-    assert {:ok, %DTO.WorkspaceMetadata{effort_effective: nil}} =
-             DTO.WorkspaceMetadata.decode(Map.drop(body, ~w(effort_effective effort_source
-             swarm_effort_effective swarm_effort_source)))
+    assert {:ok, %DTO.WorkspaceMetadata{effort_effective: nil, scheduled_effort_levels: []}} =
+             DTO.WorkspaceMetadata.decode(
+               Map.drop(body, ~w(effort_effective effort_source effort_not_offered
+               swarm_effort_effective swarm_effort_source swarm_effort_not_offered
+               scheduled_effort_levels))
+             )
   end
 
   test "the demo session reports its defaults until a level is set, and default clears it" do

@@ -470,6 +470,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   defp selectable?({:history_search, _}, id), do: String.starts_with?(id, "history-")
   defp selectable?({:queue_list}, id), do: String.starts_with?(id, "queued-")
   defp selectable?({:rewind_confirm, _}, id), do: id in ["both", "conversation", "files"]
+  defp selectable?({:feature_form, _, _}, id), do: String.starts_with?(id, "field:")
   defp selectable?(_layer, _id), do: true
 
   # A picker row in colour: rail, an optional check, the title with the
@@ -1174,6 +1175,18 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
         {"field:" <> field.key, Density.safe(label, state, rect.width * 3), nil}
       end)
 
+    hint =
+      Enum.find_value(form.fields, fn field ->
+        if state.focus == "field:" <> field.key and is_binary(field.hint) and
+             String.trim(field.hint) != "",
+           do: field.hint
+      end)
+
+    options =
+      if hint,
+        do: options ++ [{"hint", Density.safe(hint, state, rect.width * 4), nil}],
+        else: options
+
     options =
       if state.feature_form.error,
         do:
@@ -1426,18 +1439,26 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
         _ -> @classic_efforts
       end
 
+    offered = levels
+    stored = current
+
     # fix round U4 / cli022 F2: a `default` row is always there (picking it
     # gives the level back to the global default); it is ticked while no
     # effort is set, and then names the level in effect when the daemon says.
     levels = ["default" | levels]
     current = current || "default"
-    effective = SwarmCodeCLI.UI.Reducer.EffortPicker.effective(state, scope)
+    shown = SwarmCodeCLI.UI.Reducer.EffortPicker.shown(state, scope)
+
     # cli022 int: a session's NCODE_EFFORT is named beside its level (F4).
     effective =
-      if is_binary(effective) and
-           SwarmCodeCLI.UI.Reducer.EffortPicker.source(state, scope) == :env,
-         do: effective <> " (NCODE_EFFORT)",
-         else: effective
+      if is_binary(shown) and SwarmCodeCLI.UI.Reducer.EffortPicker.source(state, scope) == :env and
+           is_nil(SwarmCodeCLI.UI.Reducer.EffortPicker.not_offered(state, scope)),
+         do: shown <> " (NCODE_EFFORT)",
+         else: shown
+
+    # Effort review C2: a stored level the model lacks is shown on the row sent.
+    sent = SwarmCodeCLI.UI.Reducer.EffortPicker.effective(state, scope)
+    missing = if is_binary(stored) and stored != "" and stored not in offered, do: stored
 
     mark = SafeText.value(Support.glyph(:check, state))
 
@@ -1445,9 +1466,13 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
       levels
       |> Enum.map(fn level ->
         id = "effort-" <> level
-        current? = level == current
+        current? = level == current or (missing != nil and level == sent)
         # The ticked `default` row names the level in effect ("default · medium").
-        words = effort_words(level, current?, effective)
+        words =
+          if missing != nil and level == sent,
+            do: " · " <> missing <> " not offered",
+            else: effort_words(level, current?, effective)
+
         label = if(current?, do: mark, else: " ") <> " " <> level <> words
 
         {{id, Density.safe(label, state, rect.width * 4), effort_target(level)},
@@ -1475,9 +1500,11 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
           Enum.at(ids, min(max(at, 0), length(ids) - 1))
 
         _ ->
-          if is_binary(current) and ("effort-" <> current) in ids,
-            do: "effort-" <> current,
-            else: List.first(ids)
+          cond do
+            is_binary(current) and ("effort-" <> current) in ids -> "effort-" <> current
+            is_binary(sent) and ("effort-" <> sent) in ids -> "effort-" <> sent
+            true -> List.first(ids)
+          end
       end
 
     {Density.safe(title, state, rect.width - 2), options,

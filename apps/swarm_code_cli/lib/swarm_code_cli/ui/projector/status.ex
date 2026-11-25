@@ -185,11 +185,16 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     chat_model = workspace && Map.get(workspace, :chat_model)
     swarm_model = workspace && Map.get(workspace, :swarm_model)
 
-    # cli020 E4 (ux-live-14): the chat effort beside its model. cli022 F4: the
-    # level the next turn really uses (the conversation's, else NCODE_EFFORT,
-    # else Settings' default); the stored value only from an older daemon.
+    # Effort review C2: the level the next turn is sent at, marked when the asked
+    # one is not offered; the stored value only from an older daemon.
     effort =
-      workspace && (Map.get(workspace, :effort_effective) || Map.get(workspace, :effort))
+      SwarmCodeCLI.UI.Reducer.EffortPicker.shown(state, :chat) ||
+        (workspace && Map.get(workspace, :effort))
+
+    effort_role =
+      if SwarmCodeCLI.UI.Reducer.EffortPicker.not_offered(state, :chat),
+        do: :warning,
+        else: :text_muted
 
     model =
       if is_binary(chat_model) and chat_model != "",
@@ -197,7 +202,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
 
     # cli020 E28: the effort is its own item (`model · effort` as before).
     effort =
-      if is_binary(effort) and effort != "", do: {effort, tint(:plain, state, :text_muted, [])}
+      if is_binary(effort) and effort != "", do: {effort, tint(:plain, state, effort_role, [])}
 
     branch = branch_words(state, workspace)
 
