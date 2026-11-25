@@ -54,10 +54,11 @@ defmodule SwarmCodeCLI.UI.Reducer.EffortPicker do
   end
 
   @doc """
-  The level in effect for `target`: the conversation's value, else the
-  environment's (`NCODE_EFFORT`, chat only), else the global default (cli022
-  F4, the workspace's `effort_effective` / `swarm_effort_effective`); nil
-  while the daemon does not say (an older daemon, the live launcher).
+  The level in effect for `target`: the level the request carries (normalised by
+  the daemon, `effort_effective` / `swarm_effort_effective` in the workspace
+  snapshot: the conversation's value, else `NCODE_EFFORT` for chat only, else
+  the global default); nil while the daemon does not say (an older daemon, the
+  live launcher).
   """
   @spec effective(map(), :chat | :swarm) :: binary() | nil
   def effective(state, target) do
@@ -92,6 +93,36 @@ defmodule SwarmCodeCLI.UI.Reducer.EffortPicker do
 
       _ ->
         nil
+    end
+  end
+
+  @doc """
+  Effort review C2: the level asked for when the model in force lacks it (the
+  workspace's `effort_not_offered` / `swarm_effort_not_offered`), or nil.
+  """
+  @spec not_offered(map(), :chat | :swarm) :: binary() | nil
+  def not_offered(state, target) do
+    field = if target == :chat, do: :effort_not_offered, else: :swarm_effort_not_offered
+
+    case Map.get(state.read_model.snapshots, :workspace) do
+      %{} = workspace ->
+        case Map.get(workspace, field) do
+          level when is_binary(level) and level != "" -> level
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  @doc "The level sent, marked when the asked one is not offered: `medium (xhigh not offered)`."
+  @spec shown(map(), :chat | :swarm) :: binary() | nil
+  def shown(state, target) do
+    case {effective(state, target), not_offered(state, target)} do
+      {nil, _} -> nil
+      {level, nil} -> level
+      {level, asked} -> level <> " (" <> asked <> " not offered)"
     end
   end
 
