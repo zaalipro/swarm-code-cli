@@ -467,4 +467,18 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
 
     assert Conversations.get(fixture.conversation.id).effort == "on"
   end
+
+  test "A7 judge and implementer efforts are checked against their models", fixture do
+    ctx = C74S1.context(fixture)
+
+    for key <- ["session.judge_effort", "session.implementer_effort"] do
+      assert {:ok, %Result{results: [%{status: :rejected, message: message}]}} =
+               patch(ctx, [{key, "xhigh"}], %{key => %{"$any" => true}})
+
+      assert message =~ "is not a level of deepseek-v4"
+
+      assert {:ok, %Result{status: :accepted}} =
+               patch(ctx, [{key, "high"}], %{key => %{"$any" => true}})
+    end
+  end
 end
