@@ -143,7 +143,7 @@ defmodule SwarmCodeCLI.UI.SlashArgs do
     # cli022 int: the level in effect comes from the daemon (F4); a session's
     # NCODE_EFFORT is named as such, since it is not the global default.
     default =
-      case {EffortPicker.effective(state, target), EffortPicker.source(state, target)} do
+      case {EffortPicker.shown(state, target), EffortPicker.source(state, target)} do
         {level, :env} when is_binary(level) and is_nil(current) ->
           "Follow NCODE_EFFORT · " <> level
 
@@ -159,8 +159,15 @@ defmodule SwarmCodeCLI.UI.SlashArgs do
         []
 
       levels ->
+        sent = EffortPicker.effective(state, target)
+        missing = if is_binary(current) and current != "" and current not in levels, do: current
+
         [pick("default", default, is_nil(current))] ++
-          for level <- levels, do: pick(level, effort_words(level), level == current)
+          for level <- levels do
+            if missing != nil and level == sent,
+              do: pick(level, effort_words(level) <> " · " <> missing <> " not offered", true),
+              else: pick(level, effort_words(level), level == current)
+          end
     end
   end
 
@@ -213,6 +220,8 @@ defmodule SwarmCodeCLI.UI.SlashArgs do
     [pick("on", on, current == true), pick("off", off, current == false)]
   end
 
+  defp effort_words("off"), do: "No thinking"
+  defp effort_words("on"), do: "Thinking on"
   defp effort_words("none"), do: "No reasoning"
   defp effort_words("minimal"), do: "Barely any reasoning"
   defp effort_words("low"), do: "Quick, little reasoning"

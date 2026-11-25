@@ -148,7 +148,9 @@ defmodule SwarmCodeCLI.UI.Reducer.EffortPicker do
          }, []}
 
       true ->
-        at = Enum.find_index(rows, &(&1 == (current(state, target) || "default"))) || 0
+        at =
+          Enum.find_index(rows, &(&1 == (current(state, target) || "default"))) ||
+            Enum.find_index(rows, &(&1 == effective(state, target))) || 0
 
         {%{
            state
