@@ -576,6 +576,30 @@ defmodule SwarmCodeCLI.Companion.ViewTest do
     assert View.build(chat(), 0, started_at: 42).session.started_at == 42
   end
 
+  test "header reads the run's own effort slot at the level sent, never the other slot's" do
+    sent_ws = %DTO.WorkspaceSnapshot{
+      effort: nil,
+      swarm_effort: "max",
+      effort_effective: "high"
+    }
+
+    chat_sent = put_in(chat().read_model.snapshots[:workspace], sent_ws)
+    assert View.build(chat_sent, 0).header.effort == "high"
+
+    unset_ws = %DTO.WorkspaceSnapshot{effort: nil, swarm_effort: "max"}
+    chat_unset = put_in(chat().read_model.snapshots[:workspace], unset_ws)
+    assert View.build(chat_unset, 0).header.effort == nil
+
+    swarm_ws = %DTO.WorkspaceSnapshot{
+      effort: "low",
+      swarm_effort: nil,
+      swarm_effort_effective: "medium"
+    }
+
+    swarm_sent = put_in(swarm().read_model.snapshots[:workspace], swarm_ws)
+    assert View.build(swarm_sent, 0).header.effort == "medium"
+  end
+
   test "notice is the feedback text or a readable label" do
     state = chat()
     assert View.build(state, 0).notice == nil
