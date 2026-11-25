@@ -151,4 +151,18 @@ defmodule SwarmCodeCLI.UI.Cli022.Effort80PickerTest do
     assert by_value["off"] == "No thinking"
     assert by_value["on"] == "Thinking on"
   end
+
+  test "Enter on /eff and /worker_eff in the slash palette opens the effort picker instead of completing" do
+    {chat_state, chat_effects} = base([]) |> type("/eff") |> press(Input.key(:enter))
+    assert [{:effort_picker, :chat} | _] = chat_state.layers
+    assert text(chat_state) == ""
+    assert requests(chat_effects) == []
+
+    {worker_state, worker_effects} =
+      base([]) |> type("/worker_eff") |> press(Input.key(:enter))
+
+    assert [{:effort_picker, :swarm} | _] = worker_state.layers
+    assert text(worker_state) == ""
+    assert requests(worker_effects) == []
+  end
 end

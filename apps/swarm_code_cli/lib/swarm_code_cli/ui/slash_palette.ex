@@ -465,6 +465,9 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
       # A workflow starts agents: Enter completes `/name ` (arguments, or a
       # second Enter) instead of running it from a prefix match.
       Map.get(item, :kind) == :workflow -> false
+      # Bare /effort and /worker_effort open the picker; `[default|<level>]`
+      # contains `<` as a placeholder name, not a required argument.
+      name in ~w(effort worker_effort) -> true
       String.trim(args) == "" -> true
       String.contains?(args, "<") -> false
       name in @wants_text -> false
