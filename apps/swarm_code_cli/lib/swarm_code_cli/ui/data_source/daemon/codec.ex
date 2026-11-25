@@ -85,8 +85,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :queue_revision,
       :effort_effective,
       :effort_source,
+      :effort_not_offered,
       :swarm_effort_effective,
       :swarm_effort_source,
+      :swarm_effort_not_offered,
       :scheduled_effort_default,
       :local_zone,
       :slash_extras
@@ -115,8 +117,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :queue_revision,
       :effort_effective,
       :effort_source,
+      :effort_not_offered,
       :swarm_effort_effective,
       :swarm_effort_source,
+      :swarm_effort_not_offered,
       :scheduled_effort_default,
       :local_zone,
       :slash_extras

@@ -114,6 +114,7 @@ defmodule SwarmCode.Daemon.Service.Cli022EffectiveEffortTest do
     s = snapshot(c)
     assert s["effort"] == nil
     assert s["swarm_effort"] == nil
+    assert s["effort_not_offered"] == nil and s["swarm_effort_not_offered"] == nil
     assert {s["effort_effective"], s["effort_source"]} == {"high", "default"}
     assert {s["swarm_effort_effective"], s["swarm_effort_source"]} == {"low", "default"}
 
@@ -136,13 +137,14 @@ defmodule SwarmCode.Daemon.Service.Cli022EffectiveEffortTest do
     assert overlaid.effort == "medium"
     assert SessionConfiguration.env_effort() == %{value: "medium", name: "NCODE_EFFORT"}
 
-    # `/effort xhigh` stores a value: the conversation's own wins.
+    # Effort review C2: big-model has no xhigh; the request carries medium.
     {:ok, _} = Conversations.update(Conversations.get!(c.current.id), %{effort: "xhigh"})
     s = snapshot(c)
 
-    assert {s["effort"], s["effort_effective"], s["effort_source"]} ==
-             {"xhigh", "xhigh", "conversation"}
+    assert {s["effort"], s["effort_effective"], s["effort_source"], s["effort_not_offered"]} ==
+             {"xhigh", "medium", "conversation", "xhigh"}
 
+    # The engine still starts from the stored key and normalises it itself.
     assert SessionConfiguration.overlay(Conversations.get!(c.current.id)).effort == "xhigh"
 
     # Back to nil (`/effort default`): the environment's level again.
@@ -172,6 +174,24 @@ defmodule SwarmCode.Daemon.Service.Cli022EffectiveEffortTest do
 
     assert {s["swarm_effort"], s["swarm_effort_effective"], s["swarm_effort_source"]} ==
              {"max", "max", "conversation"}
+  end
+
+  test "unoffered NCODE_EFFORT sends the model default and names what was not offered", c do
+    prepare!(c, %{"NCODE_EFFORT" => "off"})
+    s = snapshot(c)
+
+    assert {s["effort"], s["effort_effective"], s["effort_source"], s["effort_not_offered"]} ==
+             {nil, "medium", "env", "off"}
+
+    assert {:ok, %DTO.WorkspaceSnapshot{} = dto} = DTO.WorkspaceSnapshot.decode(s)
+    assert dto.effort_not_offered == "off"
+  end
+
+  test "unoffered worker level sends the model default and names swarm_effort_not_offered", c do
+    {:ok, _} = Conversations.update(Conversations.get!(c.current.id), %{swarm_effort: "xhigh"})
+    s = snapshot(c)
+
+    assert {s["swarm_effort_effective"], s["swarm_effort_not_offered"]} == {"medium", "xhigh"}
   end
 
   defp conversation(id), do: %Scope{kind: :conversation, id: id, generation: 1}

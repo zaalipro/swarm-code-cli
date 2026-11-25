@@ -38,8 +38,10 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queue_revision: nil,
       effort_effective: nil,
       effort_source: nil,
+      effort_not_offered: nil,
       swarm_effort_effective: nil,
       swarm_effort_source: nil,
+      swarm_effort_not_offered: nil,
       scheduled_effort_default: nil,
       local_zone: nil,
       slash_extras: %{"custom" => [], "workflows" => []}
@@ -88,14 +90,18 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queued_count: :count,
       queue_paused: :boolean,
       queue_revision: {:optional, {:text, 16}},
-      # cli022 F4: the level each slot really uses (`effort`/`swarm_effort`
+      # cli022 F4: the level each slot sends (`effort`/`swarm_effort`
       # are the conversation's own, nil while it follows a default) and where
-      # it came from: the conversation, this session's NCODE_EFFORT (chat
+      # the asked level came from: the conversation, this session's NCODE_EFFORT (chat
       # only) or Settings' default.
       effort_effective: {:optional, {:text, 32}},
       effort_source: {:optional, {:enum, [:conversation, :env, :default]}},
+      # Effort review C2: the asked level when the model in force lacks it
+      # (`effort_effective` is then the model's default).
+      effort_not_offered: {:optional, {:text, 32}},
       swarm_effort_effective: {:optional, {:text, 32}},
       swarm_effort_source: {:optional, {:enum, [:conversation, :env, :default]}},
+      swarm_effort_not_offered: {:optional, {:text, 32}},
       # cli022 int (F1): Settings' scheduled effort and the Mac's zone, the
       # defaults a new scheduled task shows.
       scheduled_effort_default: {:optional, {:text, 32}},
@@ -155,8 +161,10 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queue_revision: nil,
       effort_effective: nil,
       effort_source: nil,
+      effort_not_offered: nil,
       swarm_effort_effective: nil,
       swarm_effort_source: nil,
+      swarm_effort_not_offered: nil,
       scheduled_effort_default: nil,
       local_zone: nil,
       slash_extras: %SwarmCodeCLI.UI.DataSource.DTO.SlashExtras{},

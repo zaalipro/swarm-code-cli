@@ -23,6 +23,7 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   own value (`/effort`) wins; the worker slot keeps Settings' worker default.
   """
   alias SwarmCode.Daemon.Runtime.Configuration
+  alias SwarmCode.Domain.LLM.Efforts
   alias SwarmCode.Domain.{Providers, Settings}
 
   @override_key :session_model_override
@@ -111,6 +112,27 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   end
 
   defp present?(value), do: is_binary(value) and value != ""
+
+  @doc """
+  Effort review C2: the level a slot of `conversation` (as stored) is sent at, and
+  the level asked for when the model in force lacks it: `{sent, not_offered | nil}`.
+  The asked level is `effective_effort/2`'s; the model is the overlaid
+  conversation's (`--model`); the engine's `Efforts.normalise_key/3` decides. Without
+  a model that resolves, the asked level is returned as it is.
+  """
+  @spec sent_effort(map(), :chat | :swarm) :: {String.t(), String.t() | nil}
+  def sent_effort(%{} = conversation, slot) when slot in [:chat, :swarm] do
+    {asked, _source} = effective_effort(conversation, slot)
+
+    case Providers.effective_model(overlay(conversation), slot) do
+      {:ok, %{provider: provider, model: model}} ->
+        sent = Efforts.normalise_key(asked, provider, model)
+        {sent, if(sent == asked, do: nil, else: asked)}
+
+      _ ->
+        {asked, nil}
+    end
+  end
 
   @doc """
   cli022 F4: this session's `NCODE_EFFORT`/`SWARM_EFFORT` (`%{value:, name:}`,

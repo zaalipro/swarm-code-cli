@@ -5703,10 +5703,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp workspace_mode(_), do: "build"
 
   defp workspace_metadata(conversation, state) do
-    # cli022 F4: the levels each slot runs at, from the stored row (the
-    # overlay below fills an unset chat effort from NCODE_EFFORT).
-    {effort, effort_source} = SessionConfiguration.effective_effort(conversation, :chat)
-    {swarm_effort, swarm_source} = SessionConfiguration.effective_effort(conversation, :swarm)
+    # cli022 F4 / effort review C2: what each slot is sent at (and any asked key
+    # the model in force lacks) and where the asked key came from (the overlay
+    # below fills an unset chat effort from NCODE_EFFORT).
+    {_asked, effort_source} = SessionConfiguration.effective_effort(conversation, :chat)
+    {_asked, swarm_source} = SessionConfiguration.effective_effort(conversation, :swarm)
+    {effort, effort_not_offered} = SessionConfiguration.sent_effort(conversation, :chat)
+    {swarm_effort, swarm_not_offered} = SessionConfiguration.sent_effort(conversation, :swarm)
     stored = conversation
 
     # The status line names the model this session runs (a `--model` override).
@@ -5723,11 +5726,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # The conversation's own values (nil: it follows a default) ...
       "effort" => stored.effort,
       "swarm_effort" => stored.swarm_effort,
-      # ... and cli022 F4: what each slot really uses, and where it came from.
+      # ... and cli022 F4 / effort review C2: what each slot is sent at, and where it came from.
       "effort_effective" => effort,
       "effort_source" => Atom.to_string(effort_source),
+      "effort_not_offered" => effort_not_offered,
       "swarm_effort_effective" => swarm_effort,
       "swarm_effort_source" => Atom.to_string(swarm_source),
+      "swarm_effort_not_offered" => swarm_not_offered,
       # cli022 int (F1): what a new scheduled task follows, Settings' scheduled
       # effort (nil: medium), and the Mac's zone the desktop's form starts on.
       "scheduled_effort_default" =>
