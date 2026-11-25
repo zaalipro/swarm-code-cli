@@ -10,10 +10,10 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
 
   @app_version Application.spec(:swarm_code_daemon, :vsn) |> to_string()
   @backup_operation_id "5cebddf0-68ee-4f79-9129-b17f1ca2d6de"
-  @manifest_sha256 "32dd14f0d9ad6a4a3c489ccd76da7247982549b8e5e5d499951f77ba629e8779"
-  @newest_migration 20_261_018_000_001
-  # The installed desktop at pass 63: 53 migrations, five behind the pin
-  # (desktop 0.2.0, 58), all five forward compatible.
+  @manifest_sha256 "26c865d4c000ea169083c5b4ad7ef3c4e409b15b29644f3e851796d1e7e8a00b"
+  @newest_migration 20_261_125_051_910
+  # The installed desktop at pass 63: 53 migrations, seven behind the pin
+  # (desktop main 1be615c9, 60), all seven forward compatible.
   @desktop_53 20_261_015_000_003
   @now ~U[2026-09-01 12:00:00Z]
 
@@ -87,7 +87,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
     assert ready.identity == identity(root)
     assert ready.schema.status == :ready
     assert ready.backup == nil
-    assert length(ready.schema.applied) == 58
+    assert length(ready.schema.applied) == 60
     assert List.last(ready.schema.applied) == @newest_migration
     owner = CrossAppLease.owner(ready.lease)
     assert owner.schema_epoch == 0
@@ -649,7 +649,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
     assert database_state(fixture) == before
   end
 
-  test "the desktop's 53-migration database is backed up before the five forward migrations" do
+  test "the desktop's 53-migration database is backed up before the seven forward migrations" do
     fixture = fixture_database!({:prefix, @desktop_53})
 
     SchemaFixture.insert_project!(
@@ -669,7 +669,9 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
              20_261_016_000_001,
              20_261_016_000_002,
              20_261_017_000_004,
-             20_261_018_000_001
+             20_261_018_000_001,
+             20_261_124_143_329,
+             20_261_125_051_910
            ]
 
     opts = test_opts(fixture, fn -> :none end)
@@ -728,7 +730,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
 
   test "a database migrated by a newer desktop is refused unchanged with no backup" do
     fixture = fixture_database!(:current)
-    SchemaFixture.insert_migration!(fixture, 20_261_101_000_000)
+    SchemaFixture.insert_migration!(fixture, 20_261_201_000_000)
     before = database_state(fixture)
     opts = test_opts(fixture, fn -> :none end)
 
@@ -1057,7 +1059,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
     :swarm_code_daemon
     |> :code.priv_dir()
     |> to_string()
-    |> Path.join("schema/desktop-4c7c577.json")
+    |> Path.join("schema/desktop-1be615c.json")
   end
 
   defp private_tmp!(label) do

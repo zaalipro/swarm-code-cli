@@ -68,7 +68,7 @@ defmodule SwarmCode.Domain.Research.Research do
     |> validate_required([:question])
     |> validate_length(:question, max: @question_max)
     |> validate_inclusion(:status, @statuses)
-    |> validate_inclusion(:effort, ["low", "medium", "high", "max"])
+    |> validate_format(:effort, SwarmCode.Domain.LLM.Efforts.key_format())
     |> validate_inclusion(:design_state, ~w(rendered designing designed failed))
     |> validate_change(:level, fn :level, level ->
       if Levels.valid?(level), do: [], else: [level: "is not a research level"]

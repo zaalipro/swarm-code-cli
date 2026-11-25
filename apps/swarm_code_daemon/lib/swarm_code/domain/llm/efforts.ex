@@ -66,6 +66,20 @@ defmodule SwarmCode.Domain.LLM.Efforts do
   @spec adaptive_keys() :: [String.t()]
   def adaptive_keys, do: ["low", "medium", "high", "xhigh", "max"]
 
+  # pass 80 W3: Opus 4.6 and Sonnet 4.6 take low, medium, high and max; xhigh
+  # arrived with Opus 4.7. A dated snapshot (claude-opus-4-6-2026...) is the same model.
+  @no_xhigh ~r/^claude-(?:opus|sonnet)-4-6(?!\d)/
+
+  @doc "The adaptive keys `model` takes, in order (pass 80 W3)."
+  @spec adaptive_keys(String.t() | nil) :: [String.t()]
+  def adaptive_keys(model) when is_binary(model) do
+    if Regex.match?(@no_xhigh, String.downcase(model)),
+      do: ["low", "medium", "high", "max"],
+      else: adaptive_keys()
+  end
+
+  def adaptive_keys(_model), do: adaptive_keys()
+
   @doc "The regex a level key (and every effort column) must match."
   def key_format, do: @key_format
 
@@ -164,7 +178,7 @@ defmodule SwarmCode.Domain.LLM.Efforts do
   def defaults("anthropic", model) do
     case Anthropic.thinking_mode(model) do
       :adaptive ->
-        for key <- adaptive_keys() do
+        for key <- adaptive_keys(model) do
           key
           |> level(adaptive_body(key))
           |> Map.put("drop", ["temperature", "top_p", "top_k"])
@@ -419,7 +433,8 @@ defmodule SwarmCode.Domain.LLM.Efforts do
   The levels the preset `id` gives one `model` (nil: a provider's own list), or nil for an
   unknown id. pass 78 refix LLM-4: a model's own list is used as it is saved (`levels/2`), so
   the Gemini `thinking_level` preset picked for a model Google documents `xhigh` for has to
-  carry that level itself; every other pick is the preset's list.
+  carry that level itself; pass 80 W3: the Anthropic adaptive preset picked for one model
+  carries only that model's adaptive keys. Every other pick is the preset's list.
   """
   @spec preset_levels(term(), String.t() | nil) :: [level()] | nil
   def preset_levels(id, model) do
@@ -431,6 +446,12 @@ defmodule SwarmCode.Domain.LLM.Efforts do
         if gemini_xhigh_model?(model),
           do: gemini_thinking_levels(~w(low medium high xhigh)),
           else: preset.levels
+
+      # pass 80 W3 (K8): picked for one model, the adaptive preset carries only the
+      # keys that model takes (no xhigh on Opus 4.6 and Sonnet 4.6).
+      %{id: "anthropic_adaptive"} when is_binary(model) ->
+        for k <- adaptive_keys(model),
+            do: k |> level(adaptive_body(k)) |> Map.put("drop", ["temperature", "top_p", "top_k"])
 
       preset ->
         preset.levels

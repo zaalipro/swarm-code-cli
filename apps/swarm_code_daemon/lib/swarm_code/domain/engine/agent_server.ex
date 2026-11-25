@@ -733,7 +733,13 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
 
     request = if Map.get(state, :cache) == :none, do: one_shot(request), else: request
 
-    RunServer.update_node(state.run_id, state.node_id, %{turn: turn, max_turns: state.max_turns})
+    RunServer.update_node(state.run_id, state.node_id, %{
+      turn: turn,
+      max_turns: state.max_turns,
+      # pass 80 E5: what this request carries, and what the agent was given.
+      effort: request.effort,
+      effort_asked: asked_effort(Map.get(state, :effort))
+    })
 
     {:ok, id, pid} =
       start_operation(state, %{
@@ -798,6 +804,14 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
 
   defp cache_key(%{run_id: run_id}) when is_binary(run_id), do: run_id
   defp cache_key(_state), do: nil
+
+  # A workflow's `effort: :high` is an atom (K12); it is shown, never made into one.
+  defp asked_effort(effort) when is_binary(effort), do: effort
+
+  defp asked_effort(effort) when is_atom(effort) and not is_nil(effort),
+    do: Atom.to_string(effort)
+
+  defp asked_effort(_effort), do: nil
 
   # spec 66 T14: the fraction of the budget a root chat agent compacts at, and
   # the smallest number of turns between two compactions of one agent.

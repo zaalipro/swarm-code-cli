@@ -488,6 +488,11 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
     assert_receive {:resumed_request, handler}, 30_000
     assert running?(second)
 
+    # Desktop pass 79: the resumed run keeps the mode it was launched with (stored on the
+    # workflow row). The resume command passes no mode of its own (`Workflows.control/3`).
+    assert %{approval_override: "full_access"} =
+             SwarmCode.Domain.Engine.RunServer.get_state(flow_id)
+
     send(handler, :release)
     {code, json, _stderr} = finish_one_shot(second)
 
