@@ -13,7 +13,7 @@ defmodule SwarmCode.Cli021BCommandsTest do
   end
 
   test "the old names still parse, as the worker commands" do
-    assert {:ok, %{action: :set_effort, target: :swarm, effort: :high, name: "worker_effort"}} =
+    assert {:ok, %{action: :set_effort, target: :swarm, effort: "high", name: "worker_effort"}} =
              Commands.parse("/SWARM_EFFORT high")
 
     assert {:ok, %{action: :set_model, target: :swarm, model: "p|m", name: "worker_model"}} =

@@ -108,8 +108,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
   test "cli022 F2: /effort default and /worker_effort default clear the stored effort", %{
     conversation: c
   } do
-    assert {:ok, %{value: :high}} = Dispatcher.dispatch(c.id, "/effort high")
-    assert {:ok, %{value: :max}} = Dispatcher.dispatch(c.id, "/worker_effort max")
+    assert {:ok, %{value: "high"}} = Dispatcher.dispatch(c.id, "/effort high")
+    assert {:ok, %{value: "max"}} = Dispatcher.dispatch(c.id, "/worker_effort max")
     assert %{effort: "high", swarm_effort: "max"} = Conversations.get!(c.id)
 
     assert {:ok, %{type: :updated, fields: %{effort: nil}, value: nil}} =
@@ -127,8 +127,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
 
   test "mode flags are normalized on every pick and effort is persisted", %{conversation: c} do
     assert {:ok, %{mode: :plan}} = Dispatcher.dispatch(c.id, "/plan")
-    assert {:ok, %{value: :high}} = Dispatcher.dispatch(c.id, "/effort high")
-    assert {:ok, %{value: :max}} = Dispatcher.dispatch(c.id, "/swarm_effort max")
+    assert {:ok, %{value: "high"}} = Dispatcher.dispatch(c.id, "/effort high")
+    assert {:ok, %{value: "max"}} = Dispatcher.dispatch(c.id, "/swarm_effort max")
     assert Conversations.get!(c.id).effort == "high"
     assert {:error, :invalid_effort} = Dispatcher.dispatch(c.id, "/effort high", efforts: [:low])
     assert {:ok, %{mode: :ultra}} = Dispatcher.dispatch(c.id, "/ultra on")
@@ -430,6 +430,40 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
              )
 
       Engine.stop_all(c.id)
+    end
+  end
+
+  describe "effort review 80" do
+    test "A1 key format matches domain and /effort accepts a provider's custom effort key", %{
+      conversation: c
+    } do
+      assert Regex.source(SwarmCode.Commands.effort_key_format()) ==
+               Regex.source(SwarmCode.Domain.LLM.Efforts.key_format())
+
+      {:ok, provider} =
+        Providers.create(%{
+          name: "deepseek-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m"],
+          default_model: "m",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+        })
+
+      on_exit(fn ->
+        Providers.delete(provider)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{chat_provider_id: provider.id, chat_model: "m"})
+
+      assert Dispatcher.efforts(conv, :chat) == ["off", "high", "max"]
+
+      assert {:ok, %{type: :updated, value: "off"}} = Dispatcher.dispatch(conv.id, "/effort off")
+      assert Conversations.get!(conv.id).effort == "off"
+      assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort medium")
     end
   end
 

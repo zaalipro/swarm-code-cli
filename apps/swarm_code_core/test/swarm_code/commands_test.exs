@@ -52,11 +52,11 @@ defmodule SwarmCode.CommandsTest do
   end
 
   test "mode and effort" do
-    assert {:ok, %{name: "effort", effort: :high}} = Commands.parse("/effort high")
+    assert {:ok, %{name: "effort", effort: "high"}} = Commands.parse("/effort high")
     assert {:ok, %{name: "plan", mode: :plan}} = Commands.parse("/plan")
-    assert {:ok, %{name: "worker_effort", effort: :max}} = Commands.parse("/worker_effort max")
+    assert {:ok, %{name: "worker_effort", effort: "max"}} = Commands.parse("/worker_effort max")
     # cli021 B2: the old name is a hidden alias of the same command.
-    assert {:ok, %{name: "worker_effort", effort: :max}} = Commands.parse("/swarm_effort max")
+    assert {:ok, %{name: "worker_effort", effort: "max"}} = Commands.parse("/swarm_effort max")
     assert {:error, %{type: :invalid_effort}} = Commands.parse("/effort extreme")
   end
 
@@ -197,10 +197,10 @@ defmodule SwarmCode.CommandsTest do
   end
 
   test "effort values can be limited to model supported fixed atoms" do
-    assert {:ok, %{action: :set_effort, effort: :high, target: :chat}} =
+    assert {:ok, %{action: :set_effort, effort: "high", target: :chat}} =
              Commands.parse("/effort HIGH")
 
-    assert {:ok, %{effort: :xhigh}} = Commands.parse("/effort xhigh", efforts: [:low, :xhigh])
+    assert {:ok, %{effort: "xhigh"}} = Commands.parse("/effort xhigh", efforts: [:low, :xhigh])
     assert {:error, %{type: :invalid_effort}} = Commands.parse("/effort high", efforts: [:low])
     # cli020 E3: bare, it shows the effort (the TUI's picker, D18/D20).
     assert {:ok, %{action: :show_effort, target: :swarm}} = Commands.parse("/worker_effort")

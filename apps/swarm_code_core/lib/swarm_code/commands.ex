@@ -91,15 +91,16 @@ defmodule SwarmCode.Commands do
   @positional ~r/\$[1-9]/
   @max_label 256
   @max_entries 1_024
-  @efforts %{
-    "none" => :none,
-    "minimal" => :minimal,
-    "low" => :low,
-    "medium" => :medium,
-    "high" => :high,
-    "xhigh" => :xhigh,
-    "max" => :max
-  }
+  # Effort review C1: a level is the model's own key, kept as a string. It has the
+  # domain's key format (`SwarmCode.Domain.LLM.Efforts.key_format/0`; a daemon test
+  # pins the two equal) and is in the model's list (`:efforts` / `:swarm_efforts`;
+  # atoms there compare by name). No input becomes an atom.
+  @effort_key ~r/^[a-z0-9][a-z0-9_-]{0,23}$/
+  @default_efforts ~w(low medium high max)
+
+  @doc false
+  def effort_key_format, do: @effort_key
+
   @mode_atoms %{
     "build" => :build,
     "plan" => :plan,
@@ -165,7 +166,8 @@ defmodule SwarmCode.Commands do
   Parses a slash command into an explicit intent without executing it. Text is
   limited to 262144 bytes and names to 256 bytes. Errors contain only fixed atoms.
   Options accept `:custom`, `:workflows`, and model effort lists `:efforts` and
-  `:swarm_efforts`. Dynamic identifiers stay strings; no input becomes an atom.
+  `:swarm_efforts` (level keys as strings; atoms compare by name). Dynamic identifiers
+  stay strings; no input becomes an atom.
   """
   @spec parse(term(), keyword()) :: {:ok, command()} | {:error, error()}
   def parse(text, opts \\ []) do
@@ -240,38 +242,33 @@ defmodule SwarmCode.Commands do
     do: workflow_launch(item, item.name, args)
 
   defp parse_known(%{name: name} = item, args, opts) when name in ["effort", "worker_effort"] do
-    effort = Map.get(@efforts, String.downcase(args))
-    key = if name == "effort", do: :efforts, else: :swarm_efforts
-    allowed = Keyword.get(opts, key, [:low, :medium, :high, :max])
+    key = String.downcase(args)
+    target = if name == "effort", do: :chat, else: :swarm
+    option = if name == "effort", do: :efforts, else: :swarm_efforts
+    allowed = Keyword.get(opts, option, @default_efforts)
 
     cond do
       # cli020 E3 (decision 4f): bare, it reports the effort and its levels
       # (the TUI opens its picker locally instead, D20).
       args == "" ->
-        ok(item, :show_effort, %{target: if(name == "effort", do: :chat, else: :swarm)})
+        ok(item, :show_effort, %{target: target})
 
       not is_list(allowed) ->
         error(:invalid_options)
 
       # cli022 F2: `default` clears the conversation's effort (nil follows the
       # global default), whatever levels the model offers.
-      String.downcase(args) == "default" ->
-        ok(item, :set_effort, %{
-          effort: nil,
-          target: if(name == "effort", do: :chat, else: :swarm)
-        })
+      key == "default" ->
+        ok(item, :set_effort, %{effort: nil, target: target})
 
-      effort == nil ->
+      not Regex.match?(@effort_key, key) ->
         error(:invalid_effort)
 
-      not Enum.any?(allowed, &(effort_atom(&1) == effort)) ->
+      key not in Enum.map(allowed, &effort_name/1) ->
         error(:invalid_effort)
 
       true ->
-        ok(item, :set_effort, %{
-          effort: effort,
-          target: if(name == "effort", do: :chat, else: :swarm)
-        })
+        ok(item, :set_effort, %{effort: key, target: target})
     end
   end
 
@@ -673,8 +670,8 @@ defmodule SwarmCode.Commands do
   defp scope_atom(_), do: nil
   defp mode_atom(value) when is_atom(value), do: Map.get(@mode_atoms, Atom.to_string(value))
   defp mode_atom(value), do: Map.get(@mode_atoms, value)
-  defp effort_atom(value) when is_atom(value), do: Map.get(@efforts, Atom.to_string(value))
-  defp effort_atom(value), do: Map.get(@efforts, value)
+  defp effort_name(value) when is_atom(value), do: Atom.to_string(value)
+  defp effort_name(value), do: value
 
   # pass 77 C-FEAT-8 (desktop D3-3, `SwarmCode.Domain.Commands.expand/2`): one
   # pass fills `$ARGUMENTS` with everything typed after the command and `$1`-`$9`
