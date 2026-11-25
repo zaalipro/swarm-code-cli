@@ -470,6 +470,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   defp selectable?({:history_search, _}, id), do: String.starts_with?(id, "history-")
   defp selectable?({:queue_list}, id), do: String.starts_with?(id, "queued-")
   defp selectable?({:rewind_confirm, _}, id), do: id in ["both", "conversation", "files"]
+  defp selectable?({:feature_form, _, _}, id), do: String.starts_with?(id, "field:")
   defp selectable?(_layer, _id), do: true
 
   # A picker row in colour: rail, an optional check, the title with the
@@ -1173,6 +1174,18 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
         label = field.label <> ": " <> if(value == "", do: "(empty)", else: value)
         {"field:" <> field.key, Density.safe(label, state, rect.width * 3), nil}
       end)
+
+    hint =
+      Enum.find_value(form.fields, fn field ->
+        if state.focus == "field:" <> field.key and is_binary(field.hint) and
+             String.trim(field.hint) != "",
+           do: field.hint
+      end)
+
+    options =
+      if hint,
+        do: options ++ [{"hint", Density.safe(hint, state, rect.width * 4), nil}],
+        else: options
 
     options =
       if state.feature_form.error,
