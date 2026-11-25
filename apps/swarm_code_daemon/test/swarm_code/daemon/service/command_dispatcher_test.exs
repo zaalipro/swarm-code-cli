@@ -520,7 +520,9 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
       assert {:ok, %{value: "low"}} = Dispatcher.dispatch(conv.id, "/effort low")
       assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort off")
       assert {:ok, %{type: :report, text: report}} = Dispatcher.dispatch(conv.id, "/effort")
-      assert report =~ "Levels: low, medium, high, max."
+
+      assert report ==
+               "Effort: low (chat model). Levels: low, medium, high, max. /effort <level> sets it."
 
       # C2/C11: without override, conversation on P2 with unoffered xhigh.
       SessionConfiguration.clear_override()
