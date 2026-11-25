@@ -635,12 +635,15 @@ of `docs/research/2026-10-07-cli020-outcome.md`. No desktop change, no sync, no 
 
 - Effort (F2/F4): the workspace (snapshot and metadata) sends `effort`/`swarm_effort` (the
   conversation's own, nil = follows a default) and `effort_effective`/`effort_source`,
-  `swarm_effort_effective`/`swarm_effort_source` (`:conversation | :env | :default`), computed
-  by `SessionConfiguration.effective_effort/2`: the conversation's value, else the session's
-  `NCODE_EFFORT` (else `SWARM_EFFORT`; chat slot only, kept in memory by
-  `SessionConfiguration.prepare/2`, applied by `overlay/1` so the engine runs at it), else
-  Settings' default, else `medium`. The status line shows `effort_effective || effort`. The
-  client reads them only through `Reducer.EffortPicker.effective/2` and `source/2`.
+  `swarm_effort_effective`/`swarm_effort_source` (`:conversation | :env | :default`), where the
+  asked key comes from `SessionConfiguration.effective_effort/2` (the conversation's value, else the
+  session's `NCODE_EFFORT` / `SWARM_EFFORT` for chat only, kept in memory by
+  `SessionConfiguration.prepare/2` and applied by `overlay/1` so the engine runs at it, else
+  Settings' default, else `medium`) and is then normalised against the overlaid model in force by
+  `SessionConfiguration.sent_effort/2` (which also sends
+  `effort_not_offered`/`swarm_effort_not_offered` when the asked key is not offered). The status
+  line shows `EffortPicker.shown/2` (else the stored `effort`). The client reads them only through
+  `Reducer.EffortPicker` (`effective/2`, `source/2`, `not_offered/2`, `shown/2`).
 - Both effort pickers and the `/effort`/`/worker_effort` dropdowns always offer `default` first;
   `/effort default` (also `/worker_effort default`) parses to `:set_effort` with `effort: nil`
   and clears the stored value. `default` is the current row while nothing is stored; it names the
@@ -795,3 +798,31 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   model) follow the scope; inherited levels still match the provider-scope levels. The in-force
   rows of a model scope still show the provider-scope built-in levels (`builtin_levels`), so
   Neon/Hydrogen read without `xhigh` there: a known, accepted display drift.
+
+## Effort review 80 facts
+
+- `/effort` and `/worker_effort` keep the model's own level key as a string (`SwarmCode.Commands.parse/2`,
+  checked against `effort_key_format/0` and the overlaid model's `:efforts`/`:swarm_efforts` from
+  `CommandDispatcher.parser_opts/2`, never `String.to_atom/1`). Usage hints in `Commands` and
+  `SlashPalette` read `[default|<level>]`; `SlashArgs` describes `off` as `No thinking` and `on` as
+  `Thinking on`.
+- `effort_effective` / `swarm_effort_effective` carry the level the request sends and
+  `effort_not_offered` / `swarm_effort_not_offered` carry the asked key when the model in force lacks
+  it (`SessionConfiguration.sent_effort/2` via `Efforts.normalise_key/3` on `overlay/1`). The client
+  reads them only through `Reducer.EffortPicker` (`effective/2`, `source/2`, `not_offered/2`,
+  `shown/2`): the status line shows `shown/2` in `:warning` when `not_offered/2` is set, the picker
+  and `/effort` dropdown open on and mark the sent row with `· <asked> not offered`, bare `/effort`
+  reports the sent level and overlaid levels, and `Companion.View.header/3` reads the run's own
+  slot only.
+- `SessionConfiguration.follow_effort/3` moves a slot's stored effort to `Efforts.default_key/2` in
+  the same write whenever a model change gives that slot a model lacking its stored effort:
+  `/model`, `/worker_model` (`CommandDispatcher`), and the five Settings model rows (`Values`
+  `:conversation_pair`); `/profile` keeps the stored effort (desktop parity). `session.judge_effort`
+  and `session.implementer_effort` validate with `{:svc, :effort_of_model}`.
+- `FeatureCatalog.schedule_effort_keys/1` fills the scheduled edit form's effort choices from the
+  task model's levels (retaining an unoffered stored key with a hint) and feeds
+  `workspace.scheduled_effort_levels` so `Library.new_form(:schedules, workspace)` offers the
+  scheduled default model's levels.
+- When any run of the conversation is live (`LiveRuns.conversation_ids/0`), `/effort` returns a
+  notice `"Applies from the next turn."` and `/worker_effort` returns `"Applies from the next run."`
+  (`PersistedBackend.settle_send/4`).
