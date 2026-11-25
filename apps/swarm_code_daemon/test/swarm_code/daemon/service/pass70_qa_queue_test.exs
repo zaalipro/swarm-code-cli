@@ -230,6 +230,11 @@ defmodule SwarmCode.Daemon.Service.Pass70QaQueueTest do
   # waited for ever (the flake S saw under load). It is retried, then the
   # user is told, and the prompt stays queued.
   test "a queued prompt whose start is refused is retried, then reported", c do
+    # Desktop pass 78 PROD-01: a keyless provider on a loopback URL is a fallback
+    # (`Providers.fallback/0`), and other tests of this module leave such rows in its shared
+    # database. This test needs no provider at all.
+    Enum.each(Providers.list(), &Providers.delete/1)
+
     {:ok, conversation} = Conversations.set_queued(c.conversation, ["Never starts"])
     # No provider: every start is refused with :not_configured.
     {:ok, _} = Conversations.update(conversation, %{chat_provider_id: nil, chat_model: nil})

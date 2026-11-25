@@ -113,7 +113,11 @@ defmodule SwarmCode.Domain.Tools.EditFile do
   def title(args), do: "edit " <> SwarmCode.Domain.Tools.arg_text(args["path"] || "")
 
   @impl true
-  def run(args, ctx, progress) do
+  def run(args, ctx, progress), do: run(args, ctx, progress, [])
+
+  @doc false
+  # `opts` is the batch owner's test seam (`rename:`), as in `EditFiles.run/4`.
+  def run(args, ctx, progress, opts) when is_list(opts) do
     # spec 66 T11: `.git/`, `.swarm_code/` and `.claude/` are read-only to tools.
     with {:ok, edits} <- edits(args),
          {:ok, abs} <- Path.resolve_write(ctx.project_root, args["path"]) do
@@ -134,7 +138,7 @@ defmodule SwarmCode.Domain.Tools.EditFile do
            "file too large to edit: #{rel} (#{size} bytes) — use run_command with sed or perl"}
 
         {:ok, _stat} ->
-          read_and_edit(abs, rel, ctx, edits, progress)
+          read_and_edit(abs, rel, ctx, edits, progress, opts)
       end
     end
   end
@@ -178,7 +182,7 @@ defmodule SwarmCode.Domain.Tools.EditFile do
   # spec 68 T20: delegate to the shared Tools.received/1.
   defp received(args), do: SwarmCode.Domain.Tools.received(args)
 
-  defp read_and_edit(abs, rel, ctx, edits, progress) do
+  defp read_and_edit(abs, rel, ctx, edits, progress, opts) do
     case File.read(abs) do
       {:error, :enoent} ->
         {:error, "file not found: #{rel}"}
@@ -190,38 +194,60 @@ defmodule SwarmCode.Domain.Tools.EditFile do
         if Grep.binary?(content) do
           {:error, "cannot edit a binary file: #{rel}"}
         else
-          # spec 55 T16 (55a A17): no checkpoint, no edit.
-          # spec 60 T26: any failure, not only busy, refuses the edit.
-          case SwarmCode.Domain.Checkpoints.snapshot(ctx, abs) do
-            :ok -> edit(content, ctx.project_root, abs, rel, edits, progress)
-            {:error, reason} -> {:error, SwarmCode.Domain.Checkpoints.error_message(reason)}
-          end
+          edit(content, ctx, abs, rel, edits, progress, opts)
         end
     end
   end
 
-  defp edit(content, root, abs, rel, edits, progress) do
+  defp edit(content, ctx, abs, rel, edits, progress, opts) do
     with {:ok, new_content, applied} <- apply_edits(content, edits, rel) do
-      cond do
+      if byte_size(new_content) > @max_size do
         # spec 60 T18: the tool's contract is "text under 5 MB" — for the
         # result too. spec 66 T10: checked once, against the final content.
-        byte_size(new_content) > @max_size ->
-          {:error,
-           "edit would grow #{rel} past 5 MB (#{byte_size(new_content)} bytes) — " <>
-             "use run_command with sed or perl"}
+        {:error,
+         "edit would grow #{rel} past 5 MB (#{byte_size(new_content)} bytes) — " <>
+           "use run_command with sed or perl"}
+      else
+        # spec 55 T16 (55a A17): no checkpoint, no edit.
+        # spec 60 T26: any failure, not only busy, refuses the edit.
+        # pass 78 SAFE-6: match and size checks finish before any checkpoint is
+        # reserved, and a failed write cleans up any newly inserted row.
+        # Spec 32 §1: the replacement lands whole or not at all.
+        # pass 78 fix R11 / R12: staged, checkpointed and renamed by the batch owner
+        # (`EditFiles.publish_single/3`), which outlives a stopped operation and compares the
+        # file with `content` under the run's checkpoint lock right before the rename.
+        total = Enum.sum(Enum.map(applied, & &1.count))
 
-        true ->
-          # Spec 32 §1: the replacement lands whole or not at all.
-          case AtomicFile.replace(root, abs, new_content) do
-            :ok ->
-              total = Enum.sum(Enum.map(applied, & &1.count))
-              progress.(100, "#{total} replacement(s)")
-              {:ok, result_line(rel, edits, applied, total)}
-
-            {:error, reason} ->
-              {:error, "cannot write #{rel}: #{AtomicFile.format_error(reason)}"}
-          end
+        with {:ok, item} <- single_item(ctx.project_root, abs, rel, content, new_content, total),
+             :ok <- SwarmCode.Domain.Tools.EditFiles.publish_single(item, ctx, opts) do
+          progress.(100, "#{total} replacement(s)")
+          {:ok, result_line(rel, edits, applied, total)}
+        end
       end
+    end
+  end
+
+  # What the batch owner needs to know about the one file: where the write lands (an in-root
+  # link is followed, as before) and the identity and mode the content was read under.
+  defp single_item(root, abs, rel, content, new_content, count) do
+    with {:ok, real_target} <- AtomicFile.target(root, abs),
+         {:ok, %File.Stat{type: :regular, major_device: dev, inode: ino, mode: mode}} <-
+           File.stat(real_target) do
+      {:ok,
+       %{
+         input_path: abs,
+         abs: abs,
+         rel: rel,
+         real_target: real_target,
+         orig_identity: {dev, ino},
+         orig_mode: Bitwise.band(mode, 0o7777),
+         original_content: content,
+         new_content: new_content,
+         count: count
+       }}
+    else
+      {:ok, %File.Stat{}} -> {:error, "cannot write #{rel}: not a regular file"}
+      {:error, reason} -> {:error, "cannot write #{rel}: #{AtomicFile.format_error(reason)}"}
     end
   end
 

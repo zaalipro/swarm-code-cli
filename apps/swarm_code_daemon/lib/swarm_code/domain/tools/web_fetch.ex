@@ -19,7 +19,8 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
       checked, the fetch is refused;
     * non-http(s) targets, URLs carrying a user name or password, and
       unspecified, multicast or broadcast addresses are refused; a private
-      hop never goes to the third-party reader.
+      hop never goes to the third-party reader, and neither does any hop of
+      a fetch that started on a private host.
 
   The result header names the final URL.
   """
@@ -125,30 +126,22 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
   end
 
   # One hop of the fetch: check the URL, resolve its host, decide whether this
-  # hop may go there, then read it (the reader only for a public first hop)
-  # or follow its redirect.
+  # hop may go there, then fetch the origin first so redirects, 404s, failures
+  # and PDFs are classified locally before any configured reader is used.
+  #
+  # pass 78 refix CRIT-2: the reader may be asked for a public hop of a fetch that started on a
+  # public host, the first hop or one a redirect led to (`allowed/4` lets such a fetch reach
+  # public hops only). It was the first hop alone, so `http → https`, `apex → www` and a DOI
+  # lost the reader they had before the origin was asked first. A fetch that started on a
+  # private host never reaches the reader, whatever it redirects to: the `Location` of a
+  # private page is not handed to a third party.
   defp hop(url, state, args, progress, timeout) do
     with {:ok, uri, host} <- target(url),
          {:ok, class, addrs} <- inspect_host(host),
          :ok <- allowed(state, class, host, url) do
       state = if state.first, do: state, else: %{state | first: {host, class}}
-
-      # Spec 24 §4.4: a configured reader (Jina, Firecrawl) returns markdown
-      # with the tables and code blocks intact, which is worth far more to a
-      # research agent than a stripped DOM. It is never fatal — anything that
-      # goes wrong falls straight through to the plain fetch below.
-      # spec 73 T105: a localhost, private or link-local address is never
-      # handed to the reader — `http://localhost:4812/…` or an intranet URL
-      # with a token in its query went to the third party first. spec 74
-      # BUGS-47: nor is a name that only resolves to one, or a dotless name.
-      if class == :public and state.hops_left == @max_hops do
-        case SwarmCode.Domain.Search.read(url, timeout: timeout) do
-          {:ok, text} -> readable(url, text, args, progress)
-          {:error, _reason} -> fetch(url, uri, host, addrs, state, args, progress, timeout)
-        end
-      else
-        fetch(url, uri, host, addrs, state, args, progress, timeout)
-      end
+      reader? = class == :public and match?({_first, :public}, state.first)
+      fetch(url, uri, host, addrs, state, reader?, args, progress, timeout)
     end
   end
 
@@ -179,7 +172,7 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
        "redirect refused: #{url} is another private host (#{host}) than the one approved; " <>
          "fetch it directly to be asked"}
 
-  defp readable(url, text, args, progress) do
+  defp readable(url, text, label, args, progress) do
     progress.(70, "extracting")
     # Spec 51 §7.4 (M7): a reader is free to hand back a Latin-1 page verbatim.
     text = String.replace_invalid(text)
@@ -193,7 +186,7 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
         else: text
 
     progress.(100, "#{chars} chars")
-    {:ok, "#{url} (markdown, #{chars} chars)\n#{body}"}
+    {:ok, "#{url} (#{label}, #{chars} chars)\n#{body}"}
   end
 
   # Spec 51 §7.4 (M7): the body is streamed into a 4 MB cap and refused up front
@@ -202,37 +195,174 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
   # when Req's own safe-GET retry would have answered them.
   # spec 74 BUGS-47: `redirect: false` — every `Location` is a new hop, checked
   # like the first — and a plain-http hop is pinned to its checked address.
-  defp fetch(url, uri, host, addrs, state, args, progress, timeout) do
+  # pass 78 CRIT-2: `Body.retry_policy/1` avoids Req's crashing `get_retry_after/1`,
+  # 404 returns a plain "the page does not exist" error, and a public hop's failure,
+  # PDF or oversized page tries the configured reader once (`reader?`, see `hop/5`)
+  # while keeping redirect and private-host guards intact.
+  defp fetch(url, uri, host, addrs, state, reader?, args, progress, timeout) do
     {request_url, headers} = pinned(uri, host, addrs)
+    retry_429? = not (reader? and SwarmCode.Domain.Search.reader_configured?())
+
+    base_options = [
+      headers: headers,
+      redirect: false,
+      retry: Body.retry_policy(retry_429: retry_429?, timeout: timeout),
+      max_retries: 1,
+      receive_timeout: timeout,
+      into: Body.collector()
+    ]
 
     options =
-      [
-        headers: headers,
-        redirect: false,
-        retry: :safe_transient,
-        max_retries: 1,
-        receive_timeout: timeout,
-        into: Body.collector()
-      ] ++ Application.get_env(:swarm_code_daemon, :web_fetch_req_options, [])
+      Keyword.merge(
+        base_options,
+        Application.get_env(:swarm_code_daemon, :web_fetch_req_options, [])
+      )
 
     case Req.get(request_url, options) do
       {:ok, %{status: s} = resp} when s in [301, 302, 303, 307, 308] ->
         redirect(url, uri, s, resp, state, args, progress, timeout)
 
+      {:ok, %{status: 404}} ->
+        {:error, "HTTP 404 for #{url}: the page does not exist"}
+
+      # pass 78 refix CRIT-2: every other answer that is not the page (403 and 429, and the
+      # 406, 451 or 503 of a bot block) and an origin that cannot be reached at all (reset,
+      # TLS, timeout) go to the reader once. Before the origin was asked first the reader
+      # read those pages; only 403 and 429 had kept it.
       {:ok, %{status: s}} when s < 200 or s >= 300 ->
-        {:error, "HTTP #{s} for #{url}"}
+        problem = {"HTTP #{s} for #{url}", "HTTP #{s}"}
+        reader_after_failure(url, problem, reader?, args, progress, timeout)
 
       {:ok, resp} ->
         case Body.read(resp) do
-          {:skip, :type, ct} -> {:error, "unsupported content type: #{ct}"}
-          {:skip, :length, _ct} -> {:error, "the page is larger than 4 MB"}
-          {:ok, raw} -> extracted(url, raw, Body.content_type(resp), args, progress)
+          {:skip, :type, ct} ->
+            handle_unsupported_type(url, ct, reader?, args, progress, timeout)
+
+          {:skip, :length, _ct} ->
+            oversized(url, reader?, args, progress, timeout)
+
+          {:ok, raw} ->
+            maybe_reader_on_ok(
+              url,
+              raw,
+              Body.content_type(resp),
+              reader?,
+              args,
+              progress,
+              timeout
+            )
         end
 
       {:error, e} ->
-        {:error, "fetch failed: " <> Exception.message(e)}
+        problem = {"fetch failed: " <> Exception.message(e), "a failed fetch"}
+        reader_after_failure(url, problem, reader?, args, progress, timeout)
     end
   end
+
+  # The selected reader's markdown for `url`: `{:ok, text, kind}`, or `{:error, kind}` with the
+  # kind of the reader that was asked and failed (`nil`: none is selected or configured).
+  # pass 78 fix R22: an answer with nothing but whitespace in it is a failed read, not a page.
+  defp read_through_reader(url, timeout) do
+    case SwarmCode.Domain.Search.read_with_kind(url, timeout: timeout) do
+      {:ok, text, kind} -> if String.trim(text) == "", do: {:error, kind}, else: {:ok, text, kind}
+      {:error, _reason, kind} -> {:error, kind}
+    end
+  end
+
+  # The origin did not give the page: `error` is what the tool answers when no reader does
+  # either, `cause` what the result says the reader was asked after.
+  defp reader_after_failure(url, {error, cause}, true, args, progress, timeout) do
+    case read_through_reader(url, timeout) do
+      {:ok, text, kind} ->
+        note = "markdown via #{SwarmCode.Domain.Search.label(kind)} after #{cause}"
+        readable(url, text, note, args, progress)
+
+      {:error, nil} ->
+        {:error, error}
+
+      # pass 78 fix R21: the reader was asked and failed as well — said, so the same reader
+      # is not tried again for this page. No detail of the provider's answer.
+      {:error, kind} ->
+        {:error, "#{error} (#{SwarmCode.Domain.Search.label(kind)} could not read it either)"}
+    end
+  end
+
+  defp reader_after_failure(_url, {error, _cause}, false, _args, _progress, _timeout),
+    do: {:error, error}
+
+  # pass 78 fix R18: the 4 MB limit is on what this tool keeps of the origin's body. A public
+  # page over it still goes to the selected reader, which returns its markdown (the
+  # origin's body was refused on its headers and never kept); the size is the error only when
+  # no reader answers.
+  defp oversized(url, true, args, progress, timeout) do
+    case read_through_reader(url, timeout) do
+      {:ok, text, kind} ->
+        readable(url, text, "markdown via #{SwarmCode.Domain.Search.label(kind)}", args, progress)
+
+      {:error, _kind} ->
+        {:error, "the page is larger than 4 MB"}
+    end
+  end
+
+  defp oversized(_url, false, _args, _progress, _timeout),
+    do: {:error, "the page is larger than 4 MB"}
+
+  defp handle_unsupported_type(url, ct, reader?, args, progress, timeout) do
+    if pdf_type?(ct) do
+      handle_pdf(url, reader?, args, progress, timeout)
+    else
+      {:error, "unsupported content type: #{ct}"}
+    end
+  end
+
+  defp pdf_type?(ct), do: Body.media_type(ct) in ["application/pdf", "application/x-pdf"]
+
+  defp handle_pdf(url, true, args, progress, timeout) do
+    case read_through_reader(url, timeout) do
+      {:ok, text, kind} ->
+        note = "markdown via #{SwarmCode.Domain.Search.label(kind)}"
+        readable(url, text, note, args, progress)
+
+      {:error, nil} ->
+        {:error, pdf_error(url, nil)}
+
+      {:error, kind} ->
+        {:error, pdf_error(url, SwarmCode.Domain.Search.label(kind))}
+    end
+  end
+
+  defp handle_pdf(url, false, _args, _progress, _timeout),
+    do: {:error, pdf_error(url, nil)}
+
+  defp pdf_error(url, nil) do
+    "#{url} is a PDF, which web_fetch cannot extract directly. " <>
+      "Select a page reader (Jina Reader or Firecrawl) in Settings → Deep research for public PDFs, " <>
+      "or download it and extract text locally (for example with pdftotext)."
+  end
+
+  defp pdf_error(url, reader_label) do
+    "#{url} is a PDF and #{reader_label} could not extract text from it. " <>
+      "Download the file and extract text locally (for example with pdftotext), " <>
+      "or switch the page reader in Settings → Deep research."
+  end
+
+  # Spec 24 §4.4: when a configured reader (Jina, Firecrawl) is selected, a
+  # public page still gets clean markdown after the origin check confirms it
+  # is neither a redirect nor a 404. Failure falls back to the already-fetched
+  # plain body without a second origin request.
+  defp maybe_reader_on_ok(url, raw, ct, true, args, progress, timeout) do
+    case read_through_reader(url, timeout) do
+      {:ok, text, kind} ->
+        note = "markdown via #{SwarmCode.Domain.Search.label(kind)}"
+        readable(url, text, note, args, progress)
+
+      {:error, _kind} ->
+        extracted(url, raw, ct, args, progress)
+    end
+  end
+
+  defp maybe_reader_on_ok(url, raw, ct, false, args, progress, _timeout),
+    do: extracted(url, raw, ct, args, progress)
 
   defp redirect(url, uri, status, resp, state, args, progress, timeout) do
     case Req.Response.get_header(resp, "location") do
@@ -317,39 +447,51 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
   @doc false
   @spec private_host?(String.t()) :: boolean()
   def private_host?(url) do
-    case host_of(URI.parse(url)) do
-      host when is_binary(host) and host != "" ->
-        host = host |> String.downcase() |> String.trim_trailing(".")
+    if is_binary(url) and String.valid?(url) do
+      case host_of(URI.parse(url)) do
+        host when is_binary(host) and host != "" ->
+          host = host |> String.downcase() |> String.trim_trailing(".")
 
-        host == "localhost" or
-          String.ends_with?(host, [".localhost", ".local", ".internal", ".home.arpa"]) or
-          private_ip?(host)
+          host == "localhost" or
+            String.ends_with?(host, [".localhost", ".local", ".internal", ".home.arpa"]) or
+            private_ip?(host)
 
-      _no_host ->
-        true
+        _no_host ->
+          true
+      end
+    else
+      true
     end
   end
 
   # ------------------------------------------------------------------ spec 74 BUGS-47
 
-  # The URL as one hop sees it: http(s) only, a host, no credentials in it.
-  # The host comes back lower-cased, without a trailing dot.
+  # The URL as one hop sees it: valid UTF-8, http(s) only, a host, an in-range
+  # port if specified, no credentials in it. The host comes back lower-cased,
+  # without a trailing dot.
   defp target(url) do
-    uri = URI.parse(url)
-    host = host_of(uri)
+    if String.valid?(url) do
+      uri = URI.parse(url)
+      host = host_of(uri)
 
-    cond do
-      uri.scheme not in ["http", "https"] ->
-        {:error, "invalid url: #{url}"}
+      cond do
+        uri.scheme not in ["http", "https"] ->
+          {:error, "invalid url: #{url}"}
 
-      not is_binary(host) or host == "" ->
-        {:error, "invalid url: #{url}"}
+        not is_binary(host) or host == "" ->
+          {:error, "invalid url: #{url}"}
 
-      uri.userinfo != nil ->
-        {:error, "a URL with a user name or password in it is not fetched"}
+        uri.userinfo != nil ->
+          {:error, "a URL with a user name or password in it is not fetched"}
 
-      true ->
-        {:ok, uri, host |> String.downcase() |> String.trim_trailing(".")}
+        is_integer(uri.port) and uri.port not in 1..65_535 ->
+          {:error, "invalid url: #{url}"}
+
+        true ->
+          {:ok, uri, host |> String.downcase() |> String.trim_trailing(".")}
+      end
+    else
+      {:error, "invalid url: #{String.replace_invalid(url)}"}
     end
   end
 

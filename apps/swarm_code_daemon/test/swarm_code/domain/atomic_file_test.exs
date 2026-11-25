@@ -173,12 +173,73 @@ defmodule SwarmCode.Domain.AtomicFileTest do
       assert AtomicFile.remove(root, victim) == {:error, :outside_root}
       assert File.exists?(victim)
     end
+
+    test "remove refuses symlinks, directories, and the root itself without following links", %{
+      root: root,
+      outside: outside
+    } do
+      target = Path.join(root, "real.txt")
+      link = Path.join(root, "link.txt")
+      File.write!(target, "keep")
+      File.ln_s!("real.txt", link)
+
+      assert AtomicFile.remove(root, "link.txt") == {:error, :symlink}
+      assert File.lstat!(link).type == :symlink
+      assert File.read_link!(link) == "real.txt"
+      assert File.read!(target) == "keep"
+
+      dangling = Path.join(root, "dangling.txt")
+      File.ln_s!("missing.txt", dangling)
+      assert AtomicFile.remove(root, "dangling.txt") == {:error, :symlink}
+      assert File.read_link!(dangling) == "missing.txt"
+
+      subdir = Path.join(root, "sub")
+      File.mkdir_p!(subdir)
+      assert AtomicFile.remove(root, "sub") == {:error, :not_regular}
+      assert File.dir?(subdir)
+
+      assert AtomicFile.remove(root, ".") == {:error, :not_regular}
+      assert AtomicFile.remove(root, "") == {:error, :not_regular}
+      assert File.dir?(root)
+
+      File.write!(Path.join(outside, "safe.txt"), "safe")
+      File.ln_s!(outside, Path.join(root, "away"))
+      assert AtomicFile.remove(root, "away/safe.txt") == {:error, :outside_root}
+      assert File.read!(Path.join(outside, "safe.txt")) == "safe"
+    end
+  end
+
+  describe "stage/4, publish/2, and cleanup_staged/1" do
+    test "stages beside the target, records identity, publishes, and cleans up", %{root: root} do
+      path = Path.join(root, "staged.txt")
+      File.write!(path, "before")
+      File.chmod!(path, 0o444)
+
+      assert {:ok, staged} = AtomicFile.stage(root, "staged.txt", "after")
+      assert File.read!(path) == "before"
+      assert File.exists?(staged.temp_path)
+      assert staged.mode == 0o444
+      assert Path.dirname(staged.temp_path) == Path.dirname(staged.target)
+
+      assert :ok = AtomicFile.publish(staged)
+      assert File.read!(path) == "after"
+      assert mode(path) == 0o444
+      {:ok, %File.Stat{major_device: dev, inode: ino}} = File.lstat(path)
+      assert staged.identity == {dev, ino}
+
+      # Already published + unused staged temp cleanup are both safe.
+      assert {:ok, unused} = AtomicFile.stage(root, "staged.txt", "never")
+      assert File.exists?(unused.temp_path)
+      assert :ok = AtomicFile.cleanup_staged([staged, unused, nil])
+      assert temps(root) == []
+    end
   end
 
   describe "format_error/1" do
     test "says what happened" do
       assert AtomicFile.format_error(:outside_root) == "path is outside the allowed root"
       assert AtomicFile.format_error(:symlink_cycle) == "the path links to itself"
+      assert AtomicFile.format_error(:symlink) == "path is a symbolic link"
       assert AtomicFile.format_error(:eacces) == "permission denied"
       assert AtomicFile.format_error("already a sentence") == "already a sentence"
     end

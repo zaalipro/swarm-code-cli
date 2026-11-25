@@ -99,6 +99,9 @@ defmodule SwarmCode.Domain.Conversations.Node do
     |> validate_required([:run_id, :kind])
     |> validate_inclusion(:kind, ["agent", "op", "workflow", "research"])
     |> validate_inclusion(:status, @statuses)
+    # pass 78 ENG-V1: a duplicate id is a changeset error, not a raise (`do_register_node/2`
+    # then keeps the id owed and the flush's idempotent INSERT settles it).
+    |> unique_constraint(:id)
   end
 
   defp truncate(nil, _limit), do: nil

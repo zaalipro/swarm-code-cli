@@ -111,7 +111,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `344acc2d` (desktop 0.3.0 on `main`; before it `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `591f7072` (desktop pass 78 on `main`; before it `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -185,7 +185,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration); its schema contract is
   `desktop-4c7c577` (58 migrations, `apps/swarm_code_daemon/priv/schema/desktop-4c7c577.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004` and `20261018000001` itself after the verified backup.
@@ -416,7 +416,8 @@ Provenance and domain (lane A):
   so that patch is gone (cli021 K7). `domain/mcp/client.ex` and `domain/lsp/client.ex` carry one
   recorded patch each: `clientInfo` says the CLI's own version (the desktop says its own, 0.2.2
   at pass 74; at CLI 0.2.2 the two agree, so each patch is only its comment line until either
-  moves). A version stamp changes both literals and `version_test.exs`, then re-runs
+  moves). A version stamp changes both literals, `version_test.exs` and the daemon's
+  `schema/refusal_test.exs` (the 0.3.0 stamp missed it), then re-runs
   `mix swarm_code.provenance.sync --ref <pin>` to re-record them.
 - Test fixtures the mapped tests call from `SwarmCode.Fixtures` live in
   `apps/swarm_code_daemon/test/support/domain_fixtures.ex` (`assistant_identity/0`, `eventually/2`).
@@ -754,3 +755,43 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   put-back (`QueueState.keep_held/3`). The slash listing task is owned and bounded.
 - Rewind: `state.rewind` is a map `request_id => origin`, so overlapping `rewind.turns` and
   `rewind.apply` requests each answer to their own composer.
+
+## Desktop pass 78 re-sync facts
+
+- Pin: `provenance/sync-rules.json` pins `591f7072` (desktop `main` after the pass 78 merge, no
+  migration; schema contract still `desktop-4c7c577`), admitted in `@adaptation_pins` with a
+  `SOURCE_AUTHORIZATION.md` addendum. `domain/outcomes.ex` is synced, compiled and unused. The
+  sync's one conflict was `run_server.ex` (the CLI's `:pending_interactions` and
+  `{:answer_question, …}` clauses and pass 78's `finish_totals` clause for a stopping run insert
+  at the same place: keep both, then the plain `finish_totals`); a hand-resolved file is
+  formatted before `--resolved`, since the sync records it verbatim.
+- Checkpoint fixtures set `previous_content` on the struct: `Checkpoint.changeset/2` no longer
+  casts it (pass 78 SAFE-2, cast/3 trimmed `""` to nil).
+- A keyless provider on a loopback URL is a fallback (`Providers.fallback/0`, pass 78 PROD-01),
+  so a test that expects `:not_configured` in a module's shared fixture database deletes the
+  providers first (`Enum.each(Providers.list(), &Providers.delete/1)`).
+- Stop (pass 78 ENG-01): `RunServer.stop/2` calls `{:stop, opts}` and answers before the
+  terminal rows (`:stop_wait_ms`/`:stop_flush_join_ms`, defaults only); `Engine.stop_all`
+  casts `{:stop, opts}` to every run at once (`stop_async/2`) and awaits their ends (3 s). A test
+  that fakes a RunServer answers those messages, not the old `:stop` call. The quit's and
+  Rewind's registry waits cover the rows written after the answer.
+- Pause (pass 78 fix R3): `Workflows.control(id, :pause)` answers `{:error, :not_running}` while
+  the run's RunServer is up without its Runner (the row says running from its insert; the
+  Runner starts in the RunServer's boot continue). A test that pauses a workflow by hand asks
+  again until the pause is taken (`headless_follow_test.exs`, `pause_workflow_when_running/1`).
+- `edit_files` owners and the checkpoint run lock use `Domain.Engine.CleanupSupervisor` and
+  `Domain.Registry` (`{:checkpoint_run, run_id}`), both already started by `Domain.Runtime`.
+- Taken nothing from pass 78: the frozen `command_dispatcher.ex` (WEB-1/R23, MCP prompt queue),
+  `domain/ui_state.ex` and the live-runtime tools (`tools/atomic_file.ex`, `tools/edit_file.ex`,
+  `tools/path.ex`, `daemon/runtime/run.ex`); `provenance.drift` lists them as moved upstream,
+  which is expected (its verdict line is what must say "none").
+- Effort presets (pass 78 LLM-4): a provider record's presets carry `model_levels` (the trimmed,
+  lowercased model id => the levels `Efforts.preset_levels/2` gives it, only where they differ;
+  today the Gemini thinking_level preset's `xhigh` for the models `Efforts.gemini_xhigh_model?/1`
+  names, so case variants of one id are one entry and the map stays inside the client decoder's
+  256 entries), declared on the core `effort_preset` record kind so the client decoder keeps it;
+  a model-scope pick on the efforts page takes them (the draft keeps the id as picked), and the
+  picker's hint and the preset name of a scope's own rows (a draft, or a saved override of the
+  model) follow the scope; inherited levels still match the provider-scope levels. The in-force
+  rows of a model scope still show the provider-scope built-in levels (`builtin_levels`), so
+  Neon/Hydrogen read without `xhigh` there: a known, accepted display drift.

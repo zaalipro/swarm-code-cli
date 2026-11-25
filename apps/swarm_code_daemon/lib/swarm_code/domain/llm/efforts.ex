@@ -69,6 +69,21 @@ defmodule SwarmCode.Domain.LLM.Efforts do
   @doc "The regex a level key (and every effort column) must match."
   def key_format, do: @key_format
 
+  @gemini_xhigh_models ~w(
+    gemini-4-hydrogen
+    gemini-4-neon
+    models/gemini-4-hydrogen
+    models/gemini-4-neon
+  )
+
+  @doc "True when Google's Gemini API documents `xhigh` for `model`."
+  @spec gemini_xhigh_model?(term()) :: boolean()
+  def gemini_xhigh_model?(model) when is_binary(model) do
+    String.downcase(String.trim(model)) in @gemini_xhigh_models
+  end
+
+  def gemini_xhigh_model?(_model), do: false
+
   # ------------------------------------------------------------ resolution
 
   @doc """
@@ -77,7 +92,7 @@ defmodule SwarmCode.Domain.LLM.Efforts do
   A nil provider takes the OpenAI-compatible defaults.
   """
   @spec levels(map() | nil, String.t() | nil) :: [level()]
-  def levels(nil, _model), do: defaults("openai_compatible", nil)
+  def levels(nil, model), do: defaults("openai_compatible", model)
 
   def levels(provider, model) when is_map(provider) do
     overrides = Map.get(provider, :model_effort_levels) || %{}
@@ -88,7 +103,9 @@ defmodule SwarmCode.Domain.LLM.Efforts do
         overrides[model]
 
       is_list(own) and own != [] ->
-        own
+        if gemini_xhigh_model?(model) and own == gemini_thinking_levels(~w(low medium high)),
+          do: gemini_thinking_levels(~w(low medium high xhigh)),
+          else: own
 
       true ->
         defaults(Map.get(provider, :kind) || "openai_compatible", model)
@@ -166,13 +183,29 @@ defmodule SwarmCode.Domain.LLM.Efforts do
     end
   end
 
-  def defaults(_kind, _model) do
-    [
+  def defaults(_kind, model) do
+    base = [
       level("low", %{"reasoning_effort" => "low"}),
       level("medium", %{"reasoning_effort" => "medium"}),
-      level("high", %{"reasoning_effort" => "high"}),
-      level("max", %{"reasoning_effort" => "max", "max_tokens" => 16_384})
+      level("high", %{"reasoning_effort" => "high"})
     ]
+
+    mid =
+      if gemini_xhigh_model?(model),
+        do: [level("xhigh", %{"reasoning_effort" => "xhigh"})],
+        else: []
+
+    base ++ mid ++ [level("max", %{"reasoning_effort" => "max", "max_tokens" => 16_384})]
+  end
+
+  defp gemini_thinking_levels(keys) do
+    for k <- keys do
+      level(k, %{
+        "google" => %{
+          "thinking_config" => %{"thinking_level" => k, "include_thoughts" => true}
+        }
+      })
+    end
   end
 
   defp level(key, body, hint \\ nil) do
@@ -341,13 +374,7 @@ defmodule SwarmCode.Domain.LLM.Efforts do
         "gemini_level",
         "Gemini thinking_level",
         openai,
-        for k <- ~w(low medium high) do
-          level(k, %{
-            "google" => %{
-              "thinking_config" => %{"thinking_level" => k, "include_thoughts" => true}
-            }
-          })
-        end
+        gemini_thinking_levels(~w(low medium high))
       ),
       preset(
         "gemini_budget",
@@ -387,6 +414,28 @@ defmodule SwarmCode.Domain.LLM.Efforts do
 
   @doc "The preset with `id`, or nil."
   def preset(id), do: Enum.find(presets(), &(&1.id == id))
+
+  @doc """
+  The levels the preset `id` gives one `model` (nil: a provider's own list), or nil for an
+  unknown id. pass 78 refix LLM-4: a model's own list is used as it is saved (`levels/2`), so
+  the Gemini `thinking_level` preset picked for a model Google documents `xhigh` for has to
+  carry that level itself; every other pick is the preset's list.
+  """
+  @spec preset_levels(term(), String.t() | nil) :: [level()] | nil
+  def preset_levels(id, model) do
+    case preset(id) do
+      nil ->
+        nil
+
+      %{id: "gemini_level"} = preset ->
+        if gemini_xhigh_model?(model),
+          do: gemini_thinking_levels(~w(low medium high xhigh)),
+          else: preset.levels
+
+      preset ->
+        preset.levels
+    end
+  end
 
   # ------------------------------------------------------------- validation
 

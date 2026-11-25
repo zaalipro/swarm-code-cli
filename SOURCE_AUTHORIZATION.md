@@ -256,3 +256,20 @@ The provenance sync pins this commit (`provenance/sync-rules.json`), and 284 of 
 `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 2 records at thirteen
 adaptation pins: the twelve named above and this commit. The recorded copyright, MIT license and
 NOTICE terms remain in place. This addendum does not publish or modify the desktop repository.
+
+## Addendum: desktop commit 591f7072 (desktop pass 78, 2026-11-24)
+
+**Date:** 2026-11-24
+
+The re-sync after desktop pass 78 ("trust the run") re-pins the extracted domain to desktop
+commit `591f7072209bb41b10f718560c3df80aa662a05a`, desktop `main` after the pass 78 merge, the
+same project and owner as the commits named above. It follows
+`344acc2dbc75acc59592c83ea22fcc922b34b8a5` with the pass 78 engine, checkpoint, edit-tool,
+provider and `web_fetch` changes and one new module (`outcomes.ex`). It adds no migration, so the
+schema contract stays `desktop-4c7c577` (58 migrations). The provenance sync pins this commit
+(`provenance/sync-rules.json`), and 285 of the 309 entries in `provenance/extracted-files.json`
+record it as their upstream commit; 23 record `fb1b4ff82354ac8ff2e82d4f6516121fd55ff212` and one,
+the frozen `domain/format.ex`, records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier
+admits version 2 records at fourteen adaptation pins: the thirteen named above and this commit.
+The recorded copyright, MIT license and NOTICE terms remain in place. This addendum does not
+publish or modify the desktop repository.

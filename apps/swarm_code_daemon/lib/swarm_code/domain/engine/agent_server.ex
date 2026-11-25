@@ -340,7 +340,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
       # `stop_details`, which is informational and can be null on a real
       # refusal.
       result.stop_reason == "refusal" ->
-        finish(state, {:error, refusal_message(result)})
+        finish(state, {:error, refusal_message(result)}, :refusal)
 
       result.tool_calls != [] ->
         dispatch_tools(state, result.tool_calls)
@@ -543,9 +543,20 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   # "reasoning_extraction", …) and is what tells the user whether re-asking
   # differently is worth anything. It is optional and can be null on a real
   # refusal, so the message reads without it too.
+  defp refusal_message(%LLM.Result{
+         stop_details: %{"category" => category, "explanation" => explanation}
+       })
+       when is_binary(category) and category != "" and is_binary(explanation) and
+              explanation != "",
+       do: "the model declined this request (#{category}): #{explanation}"
+
   defp refusal_message(%LLM.Result{stop_details: %{"category" => category}})
        when is_binary(category) and category != "",
        do: "the model declined this request (#{category})"
+
+  defp refusal_message(%LLM.Result{stop_details: %{"explanation" => explanation}})
+       when is_binary(explanation) and explanation != "",
+       do: "the model declined this request: #{explanation}"
 
   defp refusal_message(_result), do: "the model declined this request"
 

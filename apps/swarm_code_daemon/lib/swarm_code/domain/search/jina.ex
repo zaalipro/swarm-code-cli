@@ -26,13 +26,15 @@ defmodule SwarmCode.Domain.Search.Jina do
     # `web_fetch` — a 300 MB asset behind a URL is 4 MB here — and Req's
     # safe-GET retry, so one stale pooled connection is not a failed op.
     # spec 60 T10: no credentialed redirect across origins.
+    timeout = opts[:timeout] || 120_000
+
     result =
       Req.get(
         SwarmCode.Domain.LLM.HTTP.request((cfg[:base_url] || default_base_url()) <> "/" <> url),
         headers: headers,
-        retry: :safe_transient,
+        retry: Body.retry_policy(timeout: timeout),
         max_retries: 1,
-        receive_timeout: opts[:timeout] || 120_000,
+        receive_timeout: timeout,
         into: Body.collector()
       )
 

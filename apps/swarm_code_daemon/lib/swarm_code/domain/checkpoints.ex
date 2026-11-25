@@ -7,6 +7,8 @@ defmodule SwarmCode.Domain.Checkpoints do
   """
   import Ecto.Query, warn: false
 
+  require Logger
+
   alias SwarmCode.Domain.AtomicFile
   alias SwarmCode.Domain.Checkpoints.Checkpoint
   alias SwarmCode.Domain.Conversations
@@ -25,6 +27,11 @@ defmodule SwarmCode.Domain.Checkpoints do
   # spec 74 BUGS-3: why a path was left alone by a rewind.
   @unrestorable_reason "binary or over 2 MB"
   @only_copy "kept: the moved copy of a file whose snapshot is binary or over 2 MB"
+
+  # pass 78 SAFE-6: bounded per-run lock over `SwarmCode.Domain.Registry` so snapshot
+  # lookup, insertion, and failed-write cleanup serialize within a run.
+  @run_lock_timeout_ms 30_000
+  @run_lock_poll_ms 5
 
   @doc """
   Records the current content of `abs_path` for the run in `ctx`. A no-op when
@@ -46,6 +53,15 @@ defmodule SwarmCode.Domain.Checkpoints do
     run_id = Map.get(ctx, :run_id)
     require? = Keyword.get(opts, :require_restorable, false)
 
+    case with_run_lock(run_id, fn -> do_snapshot(ctx, run_id, abs_path, require?) end) do
+      {:error, :lock_timeout} -> {:error, :database_busy}
+      other -> other
+    end
+  rescue
+    e -> {:error, e}
+  end
+
+  defp do_snapshot(ctx, run_id, abs_path, require?) do
     case Repo.retry(:checkpoint, fn -> conversation_id(ctx, run_id) end) do
       {:error, :database_busy} ->
         {:error, :database_busy}
@@ -66,8 +82,228 @@ defmodule SwarmCode.Domain.Checkpoints do
       _none ->
         if require? and not elem(read(abs_path), 1), do: {:error, :unrestorable}, else: :ok
     end
+  end
+
+  @doc """
+  Reserves checkpoints for `abs_paths` in one short transaction under the run's
+  lock, runs `fun`, and deletes any rows newly inserted by this call if
+  publication fails or raises (pass 78 SAFE-6 / SAFE-5).
+
+  `fun` returns:
+  - `:ok` or `{:ok, value}` — keep every reserved checkpoint and return it
+  - `{:error, reason}` — delete every newly inserted row and return `{:error, reason}`
+  - `{:error, reason, %{keep_paths: paths}}` — keep newly inserted rows for
+    `paths` (files that remained modified after a rollback conflict), delete the
+    rest, and return `{:error, reason}`
+
+  Pre-existing rows for `(run_id, path)` are reused and never deleted. When
+  checkpoint reservation itself fails, `fun` is not called and
+  `{:error, {:checkpoint, reason}}` is returned.
+
+  pass 78 fix R9: `require_restorable: true` (`move_file`, `delete_file`) refuses a path whose
+  snapshot could not be rewound, as `snapshot/3` does: nothing is reserved, `fun` is not called
+  and the result is `{:error, {:checkpoint, {:unrestorable, path}}}`.
+  """
+  @spec with_edit_snapshots(map(), [String.t()], (-> term()), keyword()) :: term()
+  def with_edit_snapshots(ctx, abs_paths, fun, opts \\ [])
+      when is_map(ctx) and is_list(abs_paths) and is_function(fun, 0) do
+    run_id = Map.get(ctx, :run_id)
+    paths = Enum.uniq(abs_paths)
+    require? = Keyword.get(opts, :require_restorable, false)
+
+    case with_run_lock(run_id, fn ->
+           case reserve_snapshots(ctx, paths, require?) do
+             {:ok, inserted} -> run_with_reserved(run_id, inserted, fun)
+             {:error, reason} -> {:error, {:checkpoint, reason}}
+           end
+         end) do
+      {:error, :lock_timeout} -> {:error, {:checkpoint, :database_busy}}
+      result -> result
+    end
+  end
+
+  defp reserve_snapshots(_ctx, [], _require?), do: {:ok, []}
+
+  defp reserve_snapshots(ctx, paths, require?) do
+    run_id = Map.get(ctx, :run_id)
+
+    case Repo.retry(:checkpoint, fn -> conversation_id(ctx, run_id) end) do
+      {:error, :database_busy} ->
+        {:error, :database_busy}
+
+      conversation_id when is_binary(conversation_id) ->
+        # Read file preimages before opening the SQLite transaction or retry loop.
+        captured = Map.new(paths, &{&1, read(&1)})
+        insert_batch(conversation_id, ctx, run_id, paths, captured, require?)
+
+      _none ->
+        # spec 74 BUGS-3: the check runs with no conversation too (a direct tool call).
+        case require? && Enum.find(paths, &(not elem(read(&1), 1))) do
+          path when is_binary(path) -> {:error, {:unrestorable, path}}
+          _none -> {:ok, []}
+        end
+    end
   rescue
     e -> {:error, e}
+  end
+
+  defp insert_batch(conversation_id, ctx, run_id, paths, captured, require?) do
+    case Repo.retry(:checkpoint, fn ->
+           Repo.transaction(fn ->
+             existing = existing_paths(run_id, paths)
+             timestamp = now()
+
+             paths
+             |> Enum.reduce([], fn abs_path, acc ->
+               case existing do
+                 # The run's existing row for the path decides when there is one.
+                 %{^abs_path => restorable?} ->
+                   if require? and not restorable?,
+                     do: Repo.rollback({:unrestorable, abs_path}),
+                     else: acc
+
+                 _not_recorded ->
+                   {content, restorable?} = Map.fetch!(captured, abs_path)
+                   if require? and not restorable?, do: Repo.rollback({:unrestorable, abs_path})
+
+                   case build_changeset(
+                          conversation_id,
+                          ctx,
+                          abs_path,
+                          content,
+                          restorable?,
+                          timestamp
+                        )
+                        |> Repo.insert() do
+                     {:ok, row} -> [%{id: row.id, path: abs_path} | acc]
+                     {:error, %Ecto.Changeset{}} -> Repo.rollback(:invalid_checkpoint)
+                   end
+               end
+             end)
+             |> Enum.reverse()
+           end)
+         end) do
+      {:error, :database_busy} -> {:error, :database_busy}
+      {:ok, inserted} -> {:ok, inserted}
+      {:error, :invalid_checkpoint} -> {:error, :invalid_checkpoint}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_with_reserved(run_id, inserted, fun) do
+    case fun.() do
+      :ok ->
+        :ok
+
+      {:ok, _value} = ok ->
+        ok
+
+      {:error, reason, %{keep_paths: keep_paths}} ->
+        run_id |> cleanup_snapshots(inserted, MapSet.new(keep_paths)) |> left({:error, reason})
+
+      {:error, _reason} = error ->
+        run_id |> cleanup_snapshots(inserted, MapSet.new()) |> left(error)
+
+      other ->
+        cleanup_snapshots(run_id, inserted, MapSet.new())
+        other
+    end
+  catch
+    kind, reason ->
+      cleanup_snapshots(run_id, inserted, MapSet.new())
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp left(:ok, error), do: error
+  defp left({:left, paths}, {:error, reason}), do: {:error, reason, {:checkpoints_left, paths}}
+
+  @doc """
+  pass 78 fix R10: what a tool result adds when the write failed and the checkpoints reserved
+  for it could not be removed either (`{:error, reason, {:checkpoints_left, paths}}`).
+  """
+  @spec left_note(String.t(), [String.t()]) :: String.t()
+  def left_note(root, paths) do
+    files = Enum.map_join(paths, ", ", &SwarmCode.Domain.Tools.Path.relative(root, &1))
+
+    "; the rewind point recorded for this write could not be removed (database busy), so " <>
+      "rewinding this turn would put back the content these files have now: #{files}"
+  end
+
+  defp cleanup_snapshots(_run_id, [], _keep_paths), do: :ok
+
+  defp cleanup_snapshots(run_id, inserted, keep_paths) do
+    dropped = Enum.reject(inserted, &MapSet.member?(keep_paths, &1.path))
+    ids = Enum.map(dropped, & &1.id)
+
+    # pass 78 fix R10: a delete the database refused used to pass for a clean rollback. The
+    # rows then stay in the run's rewind set although their files were not changed, so the
+    # failure is named (run and paths), never dropped.
+    outcome =
+      try do
+        if ids == [],
+          do: :ok,
+          else:
+            Repo.retry(:checkpoint, fn ->
+              Repo.delete_all(from(c in Checkpoint, where: c.id in ^ids))
+            end)
+      rescue
+        error -> {:error, error}
+      end
+
+    case outcome do
+      {:error, reason} ->
+        Logger.error(
+          "swarm_code: the checkpoints of a write that did not happen could not be removed " <>
+            "(run #{run_id || "none"}, #{inspect(reason, limit: 5, printable_limit: 120)}); " <>
+            "a rewind of this run would restore: #{Enum.map_join(dropped, ", ", & &1.path)}"
+        )
+
+        {:left, Enum.map(dropped, & &1.path)}
+
+      _deleted ->
+        :ok
+    end
+  end
+
+  defp with_run_lock(run_id, fun) when is_binary(run_id) do
+    if Process.whereis(SwarmCode.Domain.Registry) do
+      key = {:checkpoint_run, run_id}
+      deadline = System.monotonic_time(:millisecond) + @run_lock_timeout_ms
+      acquire_run_lock(key, deadline, fun)
+    else
+      fun.()
+    end
+  end
+
+  defp with_run_lock(_run_id, fun), do: fun.()
+
+  defp acquire_run_lock(key, deadline, fun) do
+    case Registry.register(SwarmCode.Domain.Registry, key, nil) do
+      {:ok, _owner} ->
+        try do
+          fun.()
+        after
+          Registry.unregister(SwarmCode.Domain.Registry, key)
+        end
+
+      {:error, {:already_registered, holder}} when holder == self() ->
+        fun.()
+
+      {:error, {:already_registered, holder}} ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          {:error, :lock_timeout}
+        else
+          ref = Process.monitor(holder)
+
+          receive do
+            {:DOWN, ^ref, :process, ^holder, _reason} -> :ok
+          after
+            @run_lock_poll_ms -> Process.demonitor(ref, [:flush])
+          end
+
+          acquire_run_lock(key, deadline, fun)
+        end
+    end
   end
 
   @doc "A `snapshot/2` failure as the sentence a tool result or a flash shows (spec 60 T26)."
@@ -95,25 +331,27 @@ defmodule SwarmCode.Domain.Checkpoints do
 
   defp existing_restorable(_run_id, _abs_path), do: nil
 
+  # path => restorable of the rows the run already has (`existing_restorable/2`, in one query).
+  defp existing_paths(run_id, paths) when is_binary(run_id) and paths != [] do
+    from(c in Checkpoint,
+      where: c.run_id == ^run_id and c.path in ^paths,
+      order_by: [desc: c.inserted_at, desc: c.id],
+      select: {c.path, c.restorable}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp existing_paths(_run_id, _paths), do: %{}
+
   defp insert(_conversation_id, _ctx, _abs_path, {_content, false}, true = _require?),
     do: {:error, :unrestorable}
 
   defp insert(conversation_id, ctx, abs_path, {content, restorable?}, _require?) do
     # spec 55 T16 (55a A17): a busy database refuses the write instead of
     # letting the file go without a rewind point.
-    # spec 68 T3: ownership IDs set via put_change from trusted context.
     case SwarmCode.Domain.Repo.retry(:checkpoint, fn ->
-           %Checkpoint{}
-           |> Checkpoint.changeset(%{
-             path: abs_path,
-             previous_content: content,
-             restorable: restorable?,
-             inserted_at: now()
-           })
-           |> Ecto.Changeset.put_change(:conversation_id, conversation_id)
-           |> Ecto.Changeset.put_change(:run_id, Map.get(ctx, :run_id))
-           |> Ecto.Changeset.put_change(:node_id, Map.get(ctx, :node_id))
-           |> Checkpoint.validate()
+           build_changeset(conversation_id, ctx, abs_path, content, restorable?, now())
            |> Repo.insert()
          end) do
       {:error, :database_busy} -> {:error, :database_busy}
@@ -121,6 +359,23 @@ defmodule SwarmCode.Domain.Checkpoints do
       # spec 60 T26
       {:error, %Ecto.Changeset{}} -> {:error, :invalid_checkpoint}
     end
+  end
+
+  defp build_changeset(conversation_id, ctx, abs_path, content, restorable?, timestamp) do
+    # spec 68 T3: ownership IDs set via put_change from trusted context.
+    # pass 78 SAFE-2: previous_content is set via put_change so "", whitespace,
+    # and nil ("did not exist") remain distinct without cast/3's empty trimming.
+    %Checkpoint{}
+    |> Checkpoint.changeset(%{
+      path: abs_path,
+      restorable: restorable?,
+      inserted_at: timestamp
+    })
+    |> Ecto.Changeset.put_change(:previous_content, content)
+    |> Ecto.Changeset.put_change(:conversation_id, conversation_id)
+    |> Ecto.Changeset.put_change(:run_id, Map.get(ctx, :run_id))
+    |> Ecto.Changeset.put_change(:node_id, Map.get(ctx, :node_id))
+    |> Checkpoint.validate()
   end
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:microsecond)

@@ -110,10 +110,16 @@ defmodule SwarmCode.Daemon.Service.Pass70ChangesTest do
   end
 
   defp checkpoint!(c, run, op, path, before) do
-    %Checkpoint{conversation_id: c.conv.id, run_id: run.id, node_id: op.id}
+    # Desktop pass 78 SAFE-2: `previous_content` is not cast any more (cast/3 trimmed "" to
+    # nil); like the ownership ids it is set on the struct.
+    %Checkpoint{
+      conversation_id: c.conv.id,
+      run_id: run.id,
+      node_id: op.id,
+      previous_content: before
+    }
     |> Checkpoint.changeset(%{
       path: path,
-      previous_content: before,
       restorable: true,
       inserted_at: DateTime.utc_now()
     })

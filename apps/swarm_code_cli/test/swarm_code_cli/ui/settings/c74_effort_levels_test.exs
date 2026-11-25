@@ -164,6 +164,110 @@ defmodule SwarmCodeCLI.UI.Settings.C74EffortLevelsTest do
              Providers.commit(c, scope, "qwen3-coder")
   end
 
+  # Desktop pass 78 LLM-4: the daemon names the levels a preset gives one model of the provider
+  # (`model_levels`, from `Efforts.preset_levels/2`); the record decoder keeps that field and a
+  # model-scope pick takes those levels.
+  test "a preset picked for a model takes that model's levels from the decoded record" do
+    four =
+      for k <- ~w(low medium high xhigh) do
+        %{
+          "key" => k,
+          "label" => k,
+          "hint" => "",
+          "body" => %{
+            "google" => %{
+              "thinking_config" => %{"thinking_level" => k, "include_thoughts" => true}
+            }
+          },
+          "drop" => []
+        }
+      end
+
+    three = Enum.take(four, 3)
+
+    wire = %{
+      "kind" => "provider",
+      "id" => @ids.ollama,
+      "fields" => %{
+        "presets" => [
+          %{
+            "id" => "gemini_level",
+            "name" => "Gemini thinking_level",
+            "kinds" => ["openai_compatible"],
+            "levels" => three,
+            "model_levels" => %{"gemini-4-neon" => four}
+          }
+        ]
+      }
+    }
+
+    assert {:ok, %{fields: f}} = SwarmCodeCLI.UI.DataSource.DTO.SettingsRecord.decode(wire)
+    assert [%{"levels" => ^three, "model_levels" => %{"gemini-4-neon" => ^four}}] = f["presets"]
+
+    pick = fn model ->
+      c =
+        page_ctx(@ids.ollama,
+          draft: %{
+            fields: %{"provider_id" => @ids.ollama, "model" => model, "rows" => []},
+            errors: %{},
+            dirty?: false
+          }
+        )
+
+      EffortLevels.preset_ops(c, @ids.ollama, f, "gemini_level")
+    end
+
+    assert [{:draft_put, _, %{"model" => "gemini-4-neon", "rows" => ^four}}] =
+             pick.("gemini-4-neon")
+
+    # The provider scope, and a model the preset names no levels for, take its own levels.
+    assert [{:draft_put, _, %{"model" => nil, "rows" => ^three}}] = pick.(nil)
+    assert [{:draft_put, _, %{"model" => "qwen3-coder", "rows" => ^three}}] = pick.("qwen3-coder")
+
+    # Review fix: `model_levels` is keyed by the lowercased id; the draft keeps the id as picked.
+    assert [{:draft_put, _, %{"model" => "Gemini-4-Neon", "rows" => ^four}}] =
+             pick.("Gemini-4-Neon")
+
+    # Review fix: at a model scope the picker's hint and the preset field read the model's levels.
+    seeded = rfields(page_ctx(@ids.ollama), @ids.ollama)
+
+    at = fn fields, draft ->
+      c =
+        page_ctx(@ids.ollama, draft: draft)
+        |> put_in([:data, :record, {"provider", @ids.ollama}, :fields], Map.merge(seeded, fields))
+
+      put_layer(c, :staged, %{{"provider", @ids.ollama} => %{"effort_scope" => "gemini-4-neon"}})
+    end
+
+    c = at.(f, nil)
+
+    [{:picker, picker}] =
+      Providers.act(c, row(rows(c, @ids.ollama), "fld:levels:preset"), :open_row)
+
+    assert [%{value: "gemini_level", hint: "low medium high xhigh"}] = picker.options
+
+    [{:draft_put, "effort_levels", drafted}] =
+      Providers.picked(c, picker.on_pick |> elem(2), "gemini_level")
+
+    assert %{"model" => "gemini-4-neon", "rows" => ^four} = drafted
+    c = at.(f, %{fields: drafted, errors: %{}, dirty?: true})
+
+    assert text(row(rows(c, @ids.ollama), "fld:levels:preset").value) ==
+             "Gemini thinking_level ▾"
+
+    # Levels a model scope inherits (no draft) still name the provider's preset.
+    c = at.(Map.put(f, "effort_levels", three), nil)
+
+    assert text(row(rows(c, @ids.ollama), "fld:levels:preset").value) ==
+             "Gemini thinking_level ▾"
+
+    # A saved override of the model (no draft: a save discards it) is the model's own rows too.
+    c = at.(Map.put(f, "model_effort_levels", %{"gemini-4-neon" => four}), nil)
+
+    assert text(row(rows(c, @ids.ollama), "fld:levels:preset").value) ==
+             "Gemini thinking_level ▾"
+  end
+
   test "reset to built-in asks when custom levels would be lost; a model override can be removed" do
     c = page_ctx(@ids.deepseek)
 

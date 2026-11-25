@@ -129,6 +129,22 @@ defmodule SwarmCode.Domain.Engine.Pass77FlushBatchTest do
     assert acked.persist_pending == MapSet.new()
   end
 
+  # pass 78 ENG-02: an INSERT the database refused is still owed, with everything it carried.
+  test "ack_batch/3 keeps a refused insert uninserted with its unsaved columns" do
+    s =
+      state(
+        unsaved: %{"a" => %{status: "done", result: "whole"}, "b" => %{status: "done"}},
+        persist_pending: MapSet.new(["a", "b"]),
+        uninserted: MapSet.new(["a", "b"])
+      )
+
+    acked = Nodes.ack_batch(s, Nodes.build_batch(s), MapSet.new(["a"]))
+
+    assert acked.uninserted == MapSet.new(["a"])
+    assert acked.unsaved == %{"a" => %{status: "done", result: "whole"}}
+    assert acked.persist_pending == MapSet.new(["a"])
+  end
+
   test "an uninserted-only node keeps its unsaved row, exactly as the old flush left it" do
     s = state(unsaved: %{"b" => %{detail: "x"}}, uninserted: MapSet.new(["b"]))
     acked = Nodes.ack_batch(s, Nodes.build_batch(s))

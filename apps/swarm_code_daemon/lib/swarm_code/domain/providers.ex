@@ -290,11 +290,84 @@ defmodule SwarmCode.Domain.Providers do
 
   defp fallback do
     case Enum.find(list(), fn p ->
-           p.default_model not in [nil, ""] and is_binary(p.api_key) and
-             String.trim(p.api_key) != ""
+           non_blank?(p.default_model) and usable_credentials?(p)
          end) do
       nil -> {:error, :not_configured}
       p -> {:ok, %{provider: p, model: p.default_model}}
     end
+  end
+
+  defp non_blank?(value) when is_binary(value), do: String.trim(value) != ""
+  defp non_blank?(_value), do: false
+
+  defp usable_credentials?(provider) do
+    non_blank?(provider.api_key) or loopback_url?(provider.base_url)
+  end
+
+  defp loopback_url?(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    with true <- trimmed != "" and String.valid?(trimmed),
+         %URI{scheme: scheme, userinfo: nil, authority: authority}
+         when scheme in ["http", "https"] and is_binary(authority) <- URI.parse(trimmed),
+         {:ok, host} <- parse_authority(authority) do
+      loopback_host?(host)
+    else
+      _ -> false
+    end
+  end
+
+  defp loopback_url?(_url), do: false
+
+  # pass 78 fix R17: the two forms are told apart. `[localhost]`, `[127.0.0.1]` and `[::1.]` were
+  # read as the name or the address inside the brackets, and any text ending in `.localhost`
+  # (two dots, a space, a backslash) passed for a loopback name.
+  defp parse_authority("[" <> _ = authority) do
+    case Regex.run(~r/^\[([^\]]+)\](?::(\d+))?$/, authority) do
+      [_, ipv6] -> {:ok, {:ipv6, ipv6}}
+      [_, ipv6, port_str] -> if valid_port_str?(port_str), do: {:ok, {:ipv6, ipv6}}, else: :error
+      _ -> :error
+    end
+  end
+
+  defp parse_authority(authority) do
+    case Regex.run(~r/^([^:\[\]@]+)(?::(\d+))?$/, authority) do
+      [_, host] -> {:ok, {:host, host}}
+      [_, host, port_str] -> if valid_port_str?(port_str), do: {:ok, {:host, host}}, else: :error
+      _ -> :error
+    end
+  end
+
+  defp valid_port_str?(port_str) when is_binary(port_str) do
+    case Integer.parse(port_str) do
+      {port, ""} -> port in 1..65_535
+      _ -> false
+    end
+  end
+
+  # Brackets hold an IPv6 literal: `::1`, or an IPv4-mapped 127.0.0.0/8.
+  defp loopback_host?({:ipv6, literal}) do
+    case :inet.parse_ipv6strict_address(String.to_charlist(literal)) do
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0xFFFF, hi, _lo}} -> div(hi, 256) == 127
+      _ -> false
+    end
+  end
+
+  # An IPv4 address is taken as written (no trailing dot); a name may end in one dot.
+  defp loopback_host?({:host, host}) do
+    case :inet.parse_ipv4strict_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      {:ok, _other} -> false
+      {:error, _not_an_address} -> localhost_name?(host)
+    end
+  end
+
+  @dns_label ~r/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
+
+  # `localhost` or a name under it, every label a DNS label (RFC 1035).
+  defp localhost_name?(host) do
+    labels = host |> String.downcase() |> String.replace_suffix(".", "") |> String.split(".")
+    List.last(labels) == "localhost" and Enum.all?(labels, &Regex.match?(@dns_label, &1))
   end
 end

@@ -1489,7 +1489,7 @@ defmodule SwarmCode.Domain.Engine do
   @spec stop_superseded_family(String.t(), String.t()) ::
           {:ok, [String.t()]} | {:error, :database_busy}
   def stop_superseded_family(conversation_id, run_id) do
-    if run_id in running_runs(conversation_id), do: stop_and_await(run_id)
+    if run_id in running_runs(conversation_id), do: stop_and_await([run_id])
     settle_family(conversation_id, run_id, @family_rounds)
   end
 
@@ -1503,7 +1503,7 @@ defmodule SwarmCode.Domain.Engine do
       cancel_chains_of(conversation_id, [run_id | family])
       running = running_runs(conversation_id)
       live = Enum.filter(family, &(&1 in running))
-      Enum.each(live, &stop_and_await/1)
+      stop_and_await(live)
 
       cond do
         live == [] -> {:ok, family}
@@ -1515,23 +1515,38 @@ defmodule SwarmCode.Domain.Engine do
 
   @stop_await_ms 5_000
 
-  defp stop_and_await(run_id) do
-    case Registry.lookup(SwarmCode.Domain.Registry, {:run, run_id}) do
-      [{pid, _value}] ->
-        ref = Process.monitor(pid)
-        stop_run(run_id)
+  # pass 78 fix R4: the live members of a family get their stop at once and share one wait.
+  # They were stopped one after the other, each for up to `:stop_wait_ms` plus this wait, while
+  # the later ones kept streaming. The queue is not held here (as before): the edited turn's
+  # own finish is what starts the next queued message.
+  defp stop_and_await(run_ids) do
+    monitors =
+      for run_id <- run_ids,
+          {pid, _value} <- Registry.lookup(SwarmCode.Domain.Registry, {:run, run_id}) do
+        monitor = Process.monitor(pid)
+        RunServer.stop_async(run_id)
+        {pid, monitor}
+      end
 
-        receive do
-          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
-        after
-          @stop_await_ms ->
-            Process.demonitor(ref, [:flush])
-            :ok
-        end
+    await_down(monitors, @stop_await_ms)
+  end
 
-      [] ->
-        :ok
-    end
+  # One shared deadline for every monitored run; a run that is still up at the deadline is left
+  # to finish its terminal write on its own.
+  defp await_down(monitors, wait_ms) do
+    deadline = System.monotonic_time(:millisecond) + wait_ms
+
+    Enum.each(monitors, fn {pid, monitor} ->
+      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      receive do
+        {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+      after
+        remaining -> Process.demonitor(monitor, [:flush])
+      end
+    end)
+
+    :ok
   end
 
   @spec stop_run(String.t()) :: :ok
@@ -1921,27 +1936,19 @@ defmodule SwarmCode.Domain.Engine do
 
   @stopped_runs_ms 3_000
 
+  # pass 78 ENG-01: every run gets its stop at once (`RunServer.stop_async/2`, a cast): one run
+  # whose terminal write waits on the writer lock no longer holds the stop of the next for 5 s,
+  # its agents still streaming. `drain: false` carries the hold with the stop, so a chat whose
+  # terminal write lands after this returns still does not start the next queued message.
   defp stop_runs_and_await(runs) do
     monitors =
       for %{run_id: run_id, pid: pid} <- runs do
         monitor = Process.monitor(pid)
-        stop_run(run_id)
+        RunServer.stop_async(run_id, drain: false)
         {pid, monitor}
       end
 
-    deadline = System.monotonic_time(:millisecond) + @stopped_runs_ms
-
-    Enum.each(monitors, fn {pid, monitor} ->
-      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-      receive do
-        {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
-      after
-        remaining -> Process.demonitor(monitor, [:flush])
-      end
-    end)
-
-    :ok
+    await_down(monitors, @stopped_runs_ms)
   end
 
   @spec stop_agent(String.t(), String.t()) :: :ok

@@ -272,6 +272,25 @@ defmodule SwarmCode.Domain.Tools.Path do
   @spec inside?(String.t(), String.t()) :: boolean()
   def inside?(root, path), do: path == root or String.starts_with?(path, root <> "/")
 
+  @doc """
+  Inspects the final directory entry of `abs_path` without following a trailing
+  symlink (`File.lstat/1`, pass 78 SAFE-3).
+
+  Returns `{:error, :symlink}` when the entry itself is a symbolic link,
+  `{:ok, :missing}` when it does not exist, `{:ok, type}` for any other existing
+  entry, or `{:error, reason}` on stat failure.
+  """
+  @spec final_entry_type(String.t()) ::
+          {:ok, :missing | atom()} | {:error, :symlink | File.posix()}
+  def final_entry_type(abs_path) do
+    case File.lstat(abs_path) do
+      {:ok, %File.Stat{type: :symlink}} -> {:error, :symlink}
+      {:ok, %File.Stat{type: type}} -> {:ok, type}
+      {:error, :enoent} -> {:ok, :missing}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   def relative(root, abs) do
     root = Elixir.Path.expand(root)
 

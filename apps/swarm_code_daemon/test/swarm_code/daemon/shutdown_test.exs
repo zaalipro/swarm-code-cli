@@ -275,8 +275,14 @@ defmodule SwarmCode.Daemon.ShutdownTest do
         {:ok, _} = Registry.register(SwarmCode.Domain.Registry, {:run, run_id}, value)
         send(parent, {:registered, self()})
 
+        # Desktop pass 78 ENG-01: the quit's `Engine.stop_all/0` casts `{:stop, opts}` to every
+        # run at once (`RunServer.stop_async/2`) and waits for each to end; `RunServer.stop/2`
+        # calls `{:stop, opts}`. Both end the server.
         receive do
-          {:"$gen_call", from, :stop} ->
+          {:"$gen_cast", {:stop, _opts}} ->
+            send(test, {:stopped, self()})
+
+          {:"$gen_call", from, {:stop, _opts}} ->
             GenServer.reply(from, :ok)
             send(test, {:stopped, self()})
         end

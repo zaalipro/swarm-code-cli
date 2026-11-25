@@ -107,6 +107,7 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
       # error text before the heuristic masks can cut it.
       secret: key(r.provider),
       text: Chunks.new(),
+      refusal: Chunks.new(),
       reasoning: Chunks.new(),
       # pass74 (spec 74) BUGS-77: the reasoning came as `reasoning_content` —
       # the field a thinking model wants back inside its tool loop.
@@ -158,7 +159,13 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
 
       {:ok, acc} ->
         max_tokens = body["max_tokens"] || body["max_completion_tokens"] || r.max_tokens
-        {:ok, to_result(acc, r.model, max_tokens)}
+        result = to_result(acc, r.model, max_tokens)
+
+        if result.stop_reason == "refusal" and not Chunks.empty?(acc.text) do
+          on_event.({:text_reset})
+        end
+
+        {:ok, result}
 
       # spec 67 T30 (G42): the transport's kind survives the one-shot retries.
       {:error, kind, message} ->
@@ -695,6 +702,7 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
     |> apply_reasoning(delta["reasoning_content"] || delta["reasoning"], on_event)
     |> note_reasoning_content(delta["reasoning_content"])
     |> apply_content(delta["content"], on_event)
+    |> apply_refusal(delta["refusal"])
     |> apply_tool_calls(delta["tool_calls"])
     |> apply_finish(choice["finish_reason"])
     |> apply_usage(chunk["usage"])
@@ -716,6 +724,12 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   end
 
   defp apply_content(acc, _content, _on_event), do: acc
+
+  defp apply_refusal(acc, refusal) when is_binary(refusal) and refusal != "" do
+    %{acc | refusal: Chunks.append(acc.refusal, refusal)}
+  end
+
+  defp apply_refusal(acc, _refusal), do: acc
 
   # Reasoning/thinking text. OpenAI-compatible servers use `delta.reasoning_content`
   # (DeepSeek, vLLM); some use plain `delta.reasoning`.
@@ -784,46 +798,75 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   defp apply_usage(acc, _usage), do: acc
 
   defp to_result(acc, model, max_tokens) do
-    tool_calls =
-      acc.calls
-      |> Enum.sort_by(fn {index, _call} -> index end)
-      |> Enum.map(fn {index, call} ->
-        raw = Chunks.to_string(call.args)
-
-        case ToolArgs.decode(raw) do
-          {:ok, args} ->
-            %{id: call.id || "call_#{index}", name: clean_name(call.name), args: args}
-
-          {:error, reason} ->
-            %{
-              id: call.id || "call_#{index}",
-              name: clean_name(call.name),
-              args: %{},
-              args_error: reason,
-              args_raw: raw
-            }
-        end
-      end)
-
-    # pass74 (spec 74) BUGS-29: `finish_reason: "length"` — an undecodable
-    # call was cut off at the output limit, not malformed.
-    tool_calls =
-      if acc.finish == "length",
-        do: Result.mark_truncated(tool_calls, max_tokens),
-        else: tool_calls
-
     reasoning = Chunks.to_string(acc.reasoning)
+    refusal_chunks = Map.get(acc, :refusal, Chunks.new())
+    refused? = acc.finish == "content_filter" or not Chunks.empty?(refusal_chunks)
 
-    %Result{
-      text: Chunks.to_string(acc.text),
-      reasoning: reasoning,
-      tool_calls: tool_calls,
-      provider_blocks: continuation_blocks(acc, reasoning, tool_calls),
-      usage: acc.usage,
-      stop_reason: stop_reason(acc.finish, tool_calls),
-      model: model
-    }
+    if refused? do
+      explanation =
+        refusal_chunks
+        |> Chunks.to_string()
+        |> HTTP.redact_key([Map.get(acc, :secret, "")])
+        |> String.trim()
+
+      %Result{
+        text: "",
+        reasoning: reasoning,
+        tool_calls: [],
+        provider_blocks: [],
+        usage: acc.usage,
+        stop_reason: "refusal",
+        stop_details: refusal_details(acc.finish, explanation),
+        model: model
+      }
+    else
+      tool_calls =
+        acc.calls
+        |> Enum.sort_by(fn {index, _call} -> index end)
+        |> Enum.map(fn {index, call} ->
+          raw = Chunks.to_string(call.args)
+
+          case ToolArgs.decode(raw) do
+            {:ok, args} ->
+              %{id: call.id || "call_#{index}", name: clean_name(call.name), args: args}
+
+            {:error, reason} ->
+              %{
+                id: call.id || "call_#{index}",
+                name: clean_name(call.name),
+                args: %{},
+                args_error: reason,
+                args_raw: raw
+              }
+          end
+        end)
+
+      # pass74 (spec 74) BUGS-29: `finish_reason: "length"` — an undecodable
+      # call was cut off at the output limit, not malformed.
+      tool_calls =
+        if acc.finish == "length",
+          do: Result.mark_truncated(tool_calls, max_tokens),
+          else: tool_calls
+
+      %Result{
+        text: Chunks.to_string(acc.text),
+        reasoning: reasoning,
+        tool_calls: tool_calls,
+        provider_blocks: continuation_blocks(acc, reasoning, tool_calls),
+        usage: acc.usage,
+        stop_reason: stop_reason(acc.finish, tool_calls),
+        model: model
+      }
+    end
   end
+
+  defp refusal_details("content_filter", ""), do: %{"category" => "content_filter"}
+
+  defp refusal_details("content_filter", explanation),
+    do: %{"category" => "content_filter", "explanation" => explanation}
+
+  defp refusal_details(_finish, ""), do: nil
+  defp refusal_details(_finish, explanation), do: %{"explanation" => explanation}
 
   # pass74 (spec 74) BUGS-77: the state a thinking model needs back inside its
   # tool loop, kept (in memory only, like Anthropic's signed blocks) on a turn
