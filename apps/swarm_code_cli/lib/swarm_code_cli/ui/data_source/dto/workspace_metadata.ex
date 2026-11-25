@@ -30,6 +30,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceMetadata do
       swarm_effort_source: nil,
       swarm_effort_not_offered: nil,
       scheduled_effort_default: nil,
+      scheduled_effort_levels: [],
       local_zone: nil,
       slash_extras: %{"custom" => [], "workflows" => []}
     ],
@@ -90,6 +91,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceMetadata do
       # cli022 int (F1): Settings' scheduled effort and the Mac's zone, the
       # defaults a new scheduled task shows.
       scheduled_effort_default: {:optional, {:text, 32}},
+      # Effort review C9: the levels a new scheduled task's model offers.
+      scheduled_effort_levels: {:list, {:text, 32}, 16},
       local_zone: {:optional, {:text, 64}},
       # C-FEAT-1/8: the project's custom commands and workflows, for the `/`
       # popup and /help (an older daemon sends none).
@@ -130,6 +133,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceMetadata do
       swarm_effort_source: nil,
       swarm_effort_not_offered: nil,
       scheduled_effort_default: nil,
+      scheduled_effort_levels: [],
       local_zone: nil,
       slash_extras: %SwarmCodeCLI.UI.DataSource.DTO.SlashExtras{}
     ]

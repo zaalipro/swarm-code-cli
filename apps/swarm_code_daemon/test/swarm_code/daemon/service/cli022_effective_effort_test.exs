@@ -194,6 +194,35 @@ defmodule SwarmCode.Daemon.Service.Cli022EffectiveEffortTest do
     assert {s["swarm_effort_effective"], s["swarm_effort_not_offered"]} == {"medium", "xhigh"}
   end
 
+  test "A5 workspace scheduled_effort_levels follows the default scheduled model", c do
+    assert snapshot(c)["scheduled_effort_levels"] == ["low", "medium", "high", "max"]
+
+    {:ok, p} =
+      Providers.create(%{
+        name: "effort-zz-deepseek-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: "http://127.0.0.1:9/v1",
+        models: ["m"],
+        default_model: "m",
+        effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+      })
+
+    on_exit(fn ->
+      Settings.update(%{default_scheduled_provider_id: nil, default_scheduled_model: nil})
+      Providers.delete(p)
+      Cache.clear()
+    end)
+
+    {:ok, _} =
+      Settings.update(%{default_scheduled_provider_id: p.id, default_scheduled_model: "m"})
+
+    Cache.clear()
+    s = snapshot(c)
+    assert s["scheduled_effort_levels"] == ["off", "high", "max"]
+    assert {:ok, %DTO.WorkspaceSnapshot{} = dto} = DTO.WorkspaceSnapshot.decode(s)
+    assert dto.scheduled_effort_levels == ["off", "high", "max"]
+  end
+
   defp conversation(id), do: %Scope{kind: :conversation, id: id, generation: 1}
 
   defp query(backend, scope),

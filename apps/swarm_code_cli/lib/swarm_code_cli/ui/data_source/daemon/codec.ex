@@ -90,6 +90,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :swarm_effort_source,
       :swarm_effort_not_offered,
       :scheduled_effort_default,
+      :scheduled_effort_levels,
       :local_zone,
       :slash_extras
     ],
@@ -122,6 +123,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :swarm_effort_source,
       :swarm_effort_not_offered,
       :scheduled_effort_default,
+      :scheduled_effort_levels,
       :local_zone,
       :slash_extras
     ],

@@ -5737,6 +5737,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # effort (nil: medium), and the Mac's zone the desktop's form starts on.
       "scheduled_effort_default" =>
         SwarmCode.Domain.Settings.get_cached().default_scheduled_effort,
+      # Effort review C9: the levels a new scheduled task's model offers.
+      "scheduled_effort_levels" =>
+        %{}
+        |> SwarmCode.Domain.FeatureCatalog.schedule_effort_keys()
+        |> Enum.take(16)
+        |> Enum.map(&preview(&1, 32)),
       "local_zone" => local_zone(),
       "models" => model_options(),
       # pass70 C1/C2: the status line's facts.
