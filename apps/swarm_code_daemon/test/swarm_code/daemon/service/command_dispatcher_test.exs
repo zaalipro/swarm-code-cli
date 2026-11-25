@@ -1,6 +1,7 @@
 defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
   use ExUnit.Case, async: false
   alias SwarmCode.Daemon.Service.CommandDispatcher, as: Dispatcher
+  alias SwarmCode.Daemon.Service.SessionConfiguration
 
   alias SwarmCode.Domain.{
     Cache,
@@ -10,6 +11,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
     Providers,
     Repo,
     Research,
+    Settings,
     Workflows
   }
 
@@ -464,6 +466,83 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
       assert {:ok, %{type: :updated, value: "off"}} = Dispatcher.dispatch(conv.id, "/effort off")
       assert Conversations.get!(conv.id).effort == "off"
       assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort medium")
+    end
+
+    test "A3 /effort validates against the --model override and bare /effort says what is sent",
+         %{
+           conversation: c
+         } do
+      prior_effort = Settings.get().default_effort
+
+      on_exit(fn ->
+        SessionConfiguration.clear_override()
+        SessionConfiguration.clear_env_effort()
+        Settings.update(%{default_effort: prior_effort})
+        Cache.clear()
+      end)
+
+      {:ok, p1} =
+        Providers.create(%{
+          name: "p1-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m"],
+          default_model: "m",
+          effort_levels: SwarmCode.Domain.LLM.Efforts.preset("deepseek").levels
+        })
+
+      {:ok, p2} =
+        Providers.create(%{
+          name: "p2-" <> c.id,
+          kind: "openai_compatible",
+          base_url: "http://127.0.0.1:1/v1",
+          api_key: "",
+          models: ["m2"],
+          default_model: "m2"
+        })
+
+      on_exit(fn ->
+        Providers.delete(p1)
+        Providers.delete(p2)
+        Cache.clear()
+      end)
+
+      {:ok, conv} =
+        Conversations.update(c, %{chat_provider_id: p1.id, chat_model: "m"})
+
+      # C4: --model override to P2 classic.
+      Application.put_env(:swarm_code_daemon, :session_model_override, %{
+        provider_id: p2.id,
+        model: "m2"
+      })
+
+      assert {:ok, %{value: "low"}} = Dispatcher.dispatch(conv.id, "/effort low")
+      assert {:error, :invalid_effort} = Dispatcher.dispatch(conv.id, "/effort off")
+      assert {:ok, %{type: :report, text: report}} = Dispatcher.dispatch(conv.id, "/effort")
+      assert report =~ "Levels: low, medium, high, max."
+
+      # C2/C11: without override, conversation on P2 with unoffered xhigh.
+      SessionConfiguration.clear_override()
+
+      {:ok, conv} =
+        Conversations.update(Conversations.get!(conv.id), %{
+          chat_provider_id: p2.id,
+          chat_model: "m2",
+          effort: "xhigh"
+        })
+
+      assert {:ok, %{type: :report, text: text}} = Dispatcher.dispatch(conv.id, "/effort")
+
+      assert text ==
+               "Effort: medium (chat model). xhigh is not offered here. Levels: low, medium, high, max. /effort <level> sets it."
+
+      {:ok, _} = Conversations.update(conv, %{effort: nil})
+      {:ok, _} = Settings.update(%{default_effort: "high"})
+      Cache.clear()
+
+      assert {:ok, %{type: :report, text: default_text}} = Dispatcher.dispatch(conv.id, "/effort")
+      assert String.starts_with?(default_text, "Effort: default · high (chat model). Levels:")
     end
   end
 

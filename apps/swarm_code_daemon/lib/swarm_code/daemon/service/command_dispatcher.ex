@@ -123,12 +123,14 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   end
 
   defp parser_opts(conv, opts) do
+    overlaid = SessionConfiguration.overlay(conv)
+
     [
       custom:
         Keyword.get_lazy(opts, :custom, fn -> SwarmCode.Domain.Commands.list(conv.project) end),
       workflows: Keyword.get_lazy(opts, :workflows, fn -> Workflows.list(conv.project) end),
-      efforts: Keyword.get_lazy(opts, :efforts, fn -> efforts(conv, :chat) end),
-      swarm_efforts: Keyword.get_lazy(opts, :swarm_efforts, fn -> efforts(conv, :swarm) end)
+      efforts: Keyword.get_lazy(opts, :efforts, fn -> efforts(overlaid, :chat) end),
+      swarm_efforts: Keyword.get_lazy(opts, :swarm_efforts, fn -> efforts(overlaid, :swarm) end)
     ]
   end
 
@@ -605,12 +607,17 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
 
     kind = if field == :swarm_effort, do: :swarm, else: :chat
     model = if kind == :swarm, do: "worker model", else: "chat model"
-    current = Map.get(conv, field) || "default"
-    levels = Enum.join(efforts(conv, kind), ", ")
+    # Effort review C4/C2: the levels of the model in force (`--model`) and the
+    # level the request carries; nil names the level it follows.
+    {sent, not_offered} = SessionConfiguration.sent_effort(conv, kind)
+    current = if Map.get(conv, field), do: sent, else: "default · " <> sent
+    missing = if not_offered, do: " #{not_offered} is not offered here.", else: ""
+    levels = Enum.join(efforts(SessionConfiguration.overlay(conv), kind), ", ")
 
     result(conv, cmd.name, :report, %{
       title: "Effort",
-      text: "#{words}: #{current} (#{model}). Levels: #{levels}. #{command} <level> sets it."
+      text:
+        "#{words}: #{current} (#{model}).#{missing} Levels: #{levels}. #{command} <level> sets it."
     })
   end
 
