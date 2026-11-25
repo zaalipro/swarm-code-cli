@@ -111,7 +111,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `591f7072` (desktop pass 78 on `main`; before it `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `1be615c9` (desktop passes 79 and 80 on `main`; before it `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -185,10 +185,11 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration); its schema contract is
-  `desktop-4c7c577` (58 migrations, `apps/swarm_code_daemon/priv/schema/desktop-4c7c577.json`),
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations); its schema contract is
+  `desktop-1be615c` (60 migrations, `apps/swarm_code_daemon/priv/schema/desktop-1be615c.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
-  `20261016000002`, `20261017000004` and `20261018000001` itself after the verified backup.
+  `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329` and `20261125051910`
+  itself after the verified backup.
   `mix swarm_code.provenance.drift` (in `mix precommit`; `--strict` in
   `scripts/dev/build_release.sh`, override `NCODE_ALLOW_DRIFT=1`) fails when the desktop's `main`
   has migrations the pin lacks: re-pin (sync, contract, manifest) before any release; the
@@ -761,8 +762,8 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
 
 ## Desktop pass 78 re-sync facts
 
-- Pin: `provenance/sync-rules.json` pins `591f7072` (desktop `main` after the pass 78 merge, no
-  migration; schema contract still `desktop-4c7c577`), admitted in `@adaptation_pins` with a
+- Pin: pass 78 pinned `591f7072` (desktop `main` after the pass 78 merge, no migration; schema
+  contract then still `desktop-4c7c577`), admitted in `@adaptation_pins` with a
   `SOURCE_AUTHORIZATION.md` addendum. `domain/outcomes.ex` is synced, compiled and unused. The
   sync's one conflict was `run_server.ex` (the CLI's `:pending_interactions` and
   `{:answer_question, …}` clauses and pass 78's `finish_totals` clause for a stopping run insert
@@ -797,7 +798,12 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   picker's hint and the preset name of a scope's own rows (a draft, or a saved override of the
   model) follow the scope; inherited levels still match the provider-scope levels. The in-force
   rows of a model scope still show the provider-scope built-in levels (`builtin_levels`), so
-  Neon/Hydrogen read without `xhigh` there: a known, accepted display drift.
+  Neon/Hydrogen read without `xhigh` there: a known, accepted display drift. Since the re-pin to
+  desktop `1be615c9` the engine's built-in levels for Opus 4.6 and Sonnet 4.6 have no `xhigh`
+  (desktop pass 80 W3, `Efforts.adaptive_keys/1`), and the efforts page does not follow yet:
+  those rows still show `xhigh` for the two models, and the Anthropic adaptive preset picked for
+  one of them still saves `xhigh`. Not ported in that re-pin (it needs a preset field the client
+  decoder does not have); open.
 
 ## Effort review 80 facts
 
