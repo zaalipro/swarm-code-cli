@@ -544,14 +544,14 @@ they do not run a terminal, daemon, or provider. Each export gets a fresh direct
 
 The existing foundation gate covers canonical paths, identity, private directories, leases,
 read-only schema admission, and verified backups. It is not a normal startup path.
-Its current schema contract describes all 58 migrations at desktop `4c7c577`
-(desktop 0.2.0); a database from desktop pass 63 (53 migrations) or pass 69 and CLI
-0.1.0 (57) is backed up and migrated through the contract's `forward_compatible`
-allowlist, and any other pending or unknown migration is refused with one sentence
-(a newer desktop's database names the CLI version to replace). The domain itself
-is re-derived with `mix swarm_code.provenance.sync` (see AGENTS.md), now from desktop
-`68bc97cd` (desktop pass 76, which adds no migration; CLI 0.2.1 and 0.2.2 shipped
-from `a93d6d8`).
+Its current schema contract describes all 60 migrations at desktop `1be615c`
+(desktop passes 79 and 80); a database from desktop pass 63 (53 migrations), pass 69
+and CLI 0.1.0 (57), desktop 0.2.0 to pass 78 (58) or pass 79 (59) is backed up and
+migrated through the contract's `forward_compatible` allowlist, and any other pending
+or unknown migration is refused with one sentence
+(a newer desktop's database names the CLI version to replace). The domain itself is
+re-derived with `mix swarm_code.provenance.sync` (see AGENTS.md), now from desktop
+`1be615c9` (desktop passes 79 and 80).
 
 - [Approved CLI architecture](docs/superpowers/specs/2026-09-01-swarm-code-cli-design.md)
 - [Foundation safety and macOS residual risk](docs/foundation-safety.md)

@@ -1,6 +1,6 @@
 defmodule SwarmCode.Domain.Engine.Pass70SavedTurnTest do
   @moduledoc """
-  Pass 70 A6: the synced (desktop 4c7c577) engine runs a saved-mode chat turn
+  Pass 70 A6: the synced (desktop 1be615c9) engine runs a saved-mode chat turn
   end to end under the guarded Repo. The database starts at the desktop's 53
   migrations, so the CLI's own backup and forward migration to 60 (the FTS5
   index and its triggers included) happen first; then a loopback provider asks

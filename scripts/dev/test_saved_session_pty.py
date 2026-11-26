@@ -200,7 +200,7 @@ class SavedSession(unittest.TestCase):
                 self.assertIn(('Remember saved terminal',), messages)
                 self.assertIn(('Saved terminal verified.',), messages)
                 self.assertEqual(database.execute('SELECT count(*) FROM conversations').fetchone()[0], 1)
-                self.assertEqual(database.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 58)
+                self.assertEqual(database.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 60)
             database.close()
 
     def test_fresh_database_without_provider_opens_providers(self):
