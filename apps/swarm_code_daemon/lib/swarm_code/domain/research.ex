@@ -891,7 +891,9 @@ defmodule SwarmCode.Domain.Research do
   Spec 40 §1.0: `override` — `%{provider_id:, model:, effort:}` from the row,
   or nil — wins over every tier when its pair resolves; its effort (when set)
   wins over the tier's effort. An override whose provider is gone falls
-  through to the tiers, and `setup/2` says so.
+  through to the tiers, and `setup/2` says so. pass 80 K2: an override that
+  names no model (a level picked with the model on Default) sets the effort of
+  every tier and leaves the model to the tiers.
   """
   @spec model(:lead | :worker | :reporter, map(), map() | nil, map() | nil) :: keyword()
   def model(tier, settings, fallback \\ nil, override \\ nil) do
@@ -906,7 +908,8 @@ defmodule SwarmCode.Domain.Research do
         fallback
 
     effort =
-      (forced && override[:effort]) || effort || settings.default_swarm_effort || "medium"
+      override_effort(override || %{}, forced) || effort || settings.default_swarm_effort ||
+        "medium"
 
     [model_map: map, effort: effort]
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
@@ -931,7 +934,8 @@ defmodule SwarmCode.Domain.Research do
            "medium"}
       else
         {settings.research_worker_model || settings.default_swarm_model || "default model",
-         settings.research_worker_effort || settings.default_swarm_effort || "medium"}
+         override_effort(override || %{}, nil) || settings.research_worker_effort ||
+           settings.default_swarm_effort || "medium"}
       end
 
     tiers = [
@@ -946,7 +950,8 @@ defmodule SwarmCode.Domain.Research do
       model: model,
       effort: effort,
       tiers?: is_nil(forced) and length(Enum.uniq(tiers)) > 1,
-      gone?: override != nil and is_nil(forced)
+      # pass 80 K2: an effort-only row names no model, so none is gone.
+      gone?: override != nil and override.provider_id != nil and is_nil(forced)
     }
   end
 
@@ -970,7 +975,16 @@ defmodule SwarmCode.Domain.Research do
   def override(%Row{provider_id: pid, model: model} = r) when is_binary(pid) and is_binary(model),
     do: %{provider_id: pid, model: model, effort: r.effort}
 
+  # pass 80 K2: the level alone, the model left to the tiers.
+  def override(%Row{effort: effort}) when is_binary(effort),
+    do: %{provider_id: nil, model: nil, effort: effort}
+
   def override(_research), do: nil
+
+  # pass 80 K2: the override's level applies when its model resolved, or when it named none.
+  defp override_effort(%{provider_id: nil, effort: effort}, _forced), do: effort
+  defp override_effort(%{effort: effort}, forced) when forced != nil, do: effort
+  defp override_effort(_override, _forced), do: nil
 
   defp tier_fields(:lead, s),
     do: {s.research_lead_provider_id, s.research_lead_model, s.research_lead_effort}

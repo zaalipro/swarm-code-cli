@@ -38,7 +38,7 @@ Override: the environment variable or flag that wins over the stored value. The 
 | `session.consensus_checks` | Consensus checks | session | checklist | the 7 defaults | next turn | — |
 | `session.consensus_rounds` | Consensus rounds | session | enum | 2 | next turn | — |
 | `session.judge_model` | Judge model | session | model | the worker model | next turn | — |
-| `session.judge_effort` | Judge effort | session | effort | the default | next turn | — |
+| `session.judge_effort` | Judge effort | session | effort | the worker effort | next turn | — |
 | `session.implementer_model` | Implementer model · this conversation | session | model | the default implementer | next turn | — |
 | `session.implementer_effort` | Implementer effort · this conversation | session | effort | the default implementer effort | next turn | — |
 

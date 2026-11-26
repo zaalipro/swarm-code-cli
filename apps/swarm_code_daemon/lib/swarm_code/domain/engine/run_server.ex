@@ -56,7 +56,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # more column, so a failed node says what kind of failure it was.
   @persisted ~w(status progress detail result error error_kind tokens_in tokens_out cache_read
                 cache_write cost_usd turn max_turns title started_at finished_at workspace_path
-                branch base_sha changes_stat integrated phase group)a
+                branch base_sha changes_stat integrated phase group effort)a
   # Clock model (spec 51 §4.12, verified on OTP 28 defaults `multi_time_warp` +
   # `CLOCK_UPTIME_RAW`): every deadline here and in `run_command`/`program` is
   # monotonic and pauses while the machine sleeps; every timestamp is wall-clock
@@ -1043,32 +1043,28 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp max_live(%{research: %{max_live: n}}) when is_integer(n), do: n
   defp max_live(args), do: args.settings.max_concurrent_agents
 
-  # The conversation's own reasoning effort wins over the global default; every
-  # agent of the run (lead, subs, assistant) uses the same level. A swarm run
-  # has its own level, so a cheap chat model can sit next to a deep-thinking
-  # swarm (spec 06 §9).
+  # The conversation's own reasoning effort wins over the global default. A swarm
+  # run has its own level, so a cheap chat model can sit next to a deep-thinking
+  # swarm (spec 06 §9). A swarm run's workers use the worker level; its Lead runs
+  # on the main model, so it takes the main level (pass 80 E1, `root_spec/1`).
   # Spec 45 §3.3: any well-formed key passes here; `AgentServer` normalises it
   # against the list of the model each agent actually calls.
-  defp effective_effort(%{run: %{kind: "swarm"}} = args) do
-    case args do
-      %{conversation: %{swarm_effort: effort}} when is_binary(effort) ->
-        SwarmCode.Domain.LLM.Request.effort(effort)
+  defp effective_effort(%{run: %{kind: "swarm"}} = args), do: swarm_effort(args)
+  defp effective_effort(args), do: main_effort(args)
 
-      %{settings: %{default_swarm_effort: effort}} ->
-        SwarmCode.Domain.LLM.Request.effort(effort)
+  defp swarm_effort(%{conversation: %{swarm_effort: e}}) when is_binary(e),
+    do: SwarmCode.Domain.LLM.Request.effort(e)
 
-      _ ->
-        "medium"
-    end
-  end
+  defp swarm_effort(%{settings: %{default_swarm_effort: e}}),
+    do: SwarmCode.Domain.LLM.Request.effort(e)
 
-  defp effective_effort(%{conversation: %{effort: effort}}) when is_binary(effort),
-    do: SwarmCode.Domain.LLM.Request.effort(effort)
+  defp swarm_effort(_args), do: "medium"
 
-  defp effective_effort(%{settings: %{default_effort: effort}}),
-    do: SwarmCode.Domain.LLM.Request.effort(effort)
+  defp main_effort(%{conversation: %{effort: e}}) when is_binary(e),
+    do: SwarmCode.Domain.LLM.Request.effort(e)
 
-  defp effective_effort(_args), do: "medium"
+  defp main_effort(%{settings: %{default_effort: e}}), do: SwarmCode.Domain.LLM.Request.effort(e)
+  defp main_effort(_args), do: "medium"
 
   @impl true
   # pass 78 ENG-01: the terminal half of a stop, right after its answer. spec 55 T8: a busy
@@ -1529,7 +1525,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       project_root: state.project.root_path,
       tools: tools,
       max_turns: opts[:max_turns] || state.settings.max_agent_turns,
-      effort: role_effort || SwarmCode.Domain.Workflows.effort(opts, state.settings),
+      effort:
+        role_effort || SwarmCode.Domain.Workflows.effort(opts, state.settings, state.conversation),
       require_tool: if(schema, do: "structured_output"),
       isolation: opts[:isolation] || :shared,
       # Spec 75 §5.2: the model slot the speed monitor files this agent under.
@@ -2891,7 +2888,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         Enum.any?([:tokens_in, :tokens_out, :cost_usd], &Map.has_key?(attrs, &1)) or
         Map.has_key?(attrs, :result) or
         Map.has_key?(attrs, :turn) or Map.has_key?(attrs, :branch) or
-        Map.has_key?(attrs, :changes_stat) or Map.has_key?(attrs, :integrated)
+        Map.has_key?(attrs, :changes_stat) or Map.has_key?(attrs, :integrated) or
+        Map.has_key?(attrs, :effort)
 
     # Spec 51 §2.5: register was the one full INSERT; everything after is
     # an UPDATE of the changed persisted columns — an agent's 20 KB prompt
@@ -3911,6 +3909,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         Prompts.lead(state.project, state.settings.max_concurrent_agents, prompt_opts(state)),
       messages: [%{role: "user", content: state.prompt}],
       model: state.chat_model,
+      # pass 80 E1: the Lead runs on the main model, at the main level.
+      effort: main_effort(state),
       depth: 0,
       project_root: state.project.root_path
     }
@@ -6018,18 +6018,24 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   end
 
   defp continue_assistant(state, wf) do
-    conversation = state.conversation
+    # pass 80 E2: the row as it is now, as the compaction chain and every resume read it;
+    # `state.conversation` is the struct of the last launch or resume.
+    case Conversations.get(state.conversation.id) do
+      nil ->
+        :ok
 
-    if SwarmCode.Domain.Engine.chat_run_ids(conversation.id) == [] do
-      text = "[workflow #{wf.display_name} finished]\n" <> workflow_summary(wf)
+      conversation ->
+        if SwarmCode.Domain.Engine.chat_run_ids(conversation.id) == [] do
+          text = "[workflow #{wf.display_name} finished]\n" <> workflow_summary(wf)
 
-      # CLI: the turn records the workflow as its launcher, as `start_swarm`
-      # does for a swarm, so a headless `-p` follows it.
-      SwarmCode.Domain.Engine.start_chat_turn(conversation, text, [],
-        store_user: false,
-        launched_by_run_id: state.run.id,
-        approval_mode: Map.get(state, :approval_override)
-      )
+          # CLI: the turn records the workflow as its launcher, as `start_swarm`
+          # does for a swarm, so a headless `-p` follows it.
+          SwarmCode.Domain.Engine.start_chat_turn(conversation, text, [],
+            store_user: false,
+            launched_by_run_id: state.run.id,
+            approval_mode: Map.get(state, :approval_override)
+          )
+        end
     end
   end
 

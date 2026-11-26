@@ -187,7 +187,7 @@ defmodule SwarmCode.Settings.Registry.Session do
       type: :effort,
       dynamic_choices: {:effort_of, :session_judge},
       nullable: true,
-      null_label: "the default",
+      null_label: "the worker effort",
       validate: @effort_format ++ [{:svc, :effort_of_model}],
       applies: :next_turn,
       parity: "D§15a"

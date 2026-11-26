@@ -263,7 +263,11 @@ defmodule SwarmCode.Domain.Engine.Consensus do
       rounds: conversation.consensus_rounds || 2,
       mode: conversation.mode || "build",
       judge: judge,
-      judge_effort: conversation.judge_effort,
+      # pass 80 K1: the judge is a worker; with no level of its own it takes the worker
+      # level, as the chooser shows it.
+      judge_effort:
+        conversation.judge_effort || conversation.swarm_effort ||
+          SwarmCode.Domain.Settings.get_cached().default_swarm_effort || "medium",
       implementer: implementer,
       implementer_effort: implementer_effort
     }

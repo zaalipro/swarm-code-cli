@@ -11,6 +11,7 @@ defmodule SwarmCode.Domain.Scheduled do
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Conversation
   alias SwarmCode.Domain.Engine
+  alias SwarmCode.Domain.Providers
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Scheduled.{Run, Task}
   alias SwarmCode.Domain.Scheduler.Next
@@ -683,6 +684,61 @@ defmodule SwarmCode.Domain.Scheduled do
 
   defp put_unless_nil(map, _key, nil), do: map
   defp put_unless_nil(map, key, value), do: Map.put(map, key, value)
+
+  @doc """
+  pass 80 (K6, U2): per task, `%{asked:, sent:, levels:}`: the level an occurrence asks for (the
+  task's, the scheduled default, then the default of the task's kind), the key it goes out as on
+  the task's model, and that model's `{key, label, hint}` list. The kind defaults are read once.
+  """
+  @spec effort_views([Task.t()], map()) :: %{optional(term()) => map()}
+  def effort_views(tasks, settings) do
+    blank = %Conversation{}
+    scheduled = pair(settings.default_scheduled_provider_id, settings.default_scheduled_model)
+
+    kind_model = %{
+      "chat" => ok_model(Providers.effective_model(blank, :chat)),
+      "swarm" => ok_model(Providers.effective_model(blank, :swarm)),
+      "workflow" => SwarmCode.Domain.Workflows.resolve_model([], settings, blank)
+    }
+
+    Map.new(tasks, fn task ->
+      model =
+        pair(task.provider_id, task.model) || scheduled || kind_model[task.kind] ||
+          kind_model["chat"]
+
+      {provider, name} = if model, do: {model.provider, model.model}, else: {nil, nil}
+      asked = effort_for(task, settings)
+
+      {task.id,
+       %{
+         asked: asked,
+         sent: SwarmCode.Domain.LLM.Efforts.normalise_key(asked, provider, name),
+         levels: SwarmCode.Domain.Settings.efforts(provider, name)
+       }}
+    end)
+  end
+
+  @doc "pass 80 K6: the level an occurrence of `task` asks for."
+  def effort_for(task, settings) do
+    task.effort || settings.default_scheduled_effort ||
+      case task.kind do
+        "swarm" -> settings.default_swarm_effort
+        "workflow" -> settings.default_workflow_effort
+        _chat -> settings.default_effort
+      end || "medium"
+  end
+
+  defp pair(pid, model) when is_binary(pid) and is_binary(model) do
+    case Providers.get_cached(pid) do
+      nil -> nil
+      provider -> %{provider: provider, model: model}
+    end
+  end
+
+  defp pair(_pid, _model), do: nil
+
+  defp ok_model({:ok, model}), do: model
+  defp ok_model(_none), do: nil
 
   defp title(task, scheduled_for) do
     stamp =

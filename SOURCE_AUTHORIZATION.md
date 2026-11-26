@@ -273,3 +273,22 @@ the frozen `domain/format.ex`, records `4c7c577aa909274b009dc1bf0f216e5179acddc9
 admits version 2 records at fourteen adaptation pins: the thirteen named above and this commit.
 The recorded copyright, MIT license and NOTICE terms remain in place. This addendum does not
 publish or modify the desktop repository.
+
+## Addendum: desktop commit 1be615c9 (desktop passes 79 and 80, 2026-11-25)
+
+**Date:** 2026-11-25
+
+The re-pin after desktop passes 79 ("approval override survives a workflow resume") and 80
+("the effort level shown is the level sent") re-pins the extracted domain to desktop commit
+`1be615c94b26b011b80fb1702c39799226eaf4c8`, desktop `main` after the pass 80 merge, the same
+project and owner as the commits named above. It follows
+`591f7072209bb41b10f718560c3df80aa662a05a` with the pass 79 workflow-resume and pass 80 effort
+changes and two new migrations (`20261124143329_workflow_run_approval_override.exs` and
+`20261125051910_node_effort.exs`), so the schema contract becomes `desktop-1be615c` (60
+migrations). The provenance sync pins this commit (`provenance/sync-rules.json`), and 287 of
+the 311 entries in `provenance/extracted-files.json` record it as their upstream commit; 23
+record `fb1b4ff82354ac8ff2e82d4f6516121fd55ff212` and one, the frozen `domain/format.ex`,
+records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 2 records at
+fifteen adaptation pins: the fourteen named above and this commit. The recorded copyright, MIT
+license and NOTICE terms remain in place. This addendum does not publish or modify the desktop
+repository.

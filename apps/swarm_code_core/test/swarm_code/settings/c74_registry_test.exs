@@ -156,4 +156,9 @@ defmodule SwarmCode.Settings.C74RegistryTest do
     assert Entry.choice_values(mode) == ~w(build plan consensus ultra workflow)
     assert mode.storage == {:conversation_mode}
   end
+
+  # Desktop pass 80 K1: a judge with no level of its own runs at the worker level.
+  test "an unset judge effort reads as the worker effort" do
+    assert Registry.fetch!("session.judge_effort").null_label == "the worker effort"
+  end
 end

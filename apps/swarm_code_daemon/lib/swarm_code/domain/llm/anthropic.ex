@@ -21,6 +21,8 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
     # remembered the rejection left this one without its one-shot retry.
     sent_cache? = cache?(r)
     sent_fallbacks? = fallbacks?(r)
+    # pass 80 W1: the level this request carried, read before it goes out (same rule).
+    sent_level = SwarmCode.Domain.LLM.Efforts.level(r)
 
     case attempt(r, on_event) do
       {:error, _kind, message} = error ->
@@ -32,12 +34,20 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
           # OpenAI-compatible `reasoning_effort` fallback.
           thinking_rejected?(message, r) ->
             # pass74 (spec 74) EFFICIENCY-41: with no continuation state in
-            # the request, the parameter itself is what this model refuses —
-            # remembered per model, so the next turn does not pay the 400.
-            if not Enum.any?(r.messages, &(Map.get(&1, :provider_blocks, []) != [])),
-              do: ProviderCaps.remember_no_thinking(r.provider, r.model)
+            # the request, what this model refused is remembered, so the next
+            # turn does not pay the 400. pass 80 W1: only as wide as the 400
+            # says (`thinking_refusal/1`): the `thinking` key, one level, or nothing.
+            blocks? = Enum.any?(r.messages, &(Map.get(&1, :provider_blocks, []) != []))
+            if not blocks?, do: remember_thinking_refusal(r, sent_level, message)
 
-            SwarmCode.Domain.LLM.on_retry(on_event).(1, 1, "continuation state", true)
+            # The "continuation state" label keys the history strip (`Operation`).
+            SwarmCode.Domain.LLM.on_retry(on_event).(
+              1,
+              1,
+              if(blocks?, do: "continuation state", else: "thinking not accepted"),
+              true
+            )
+
             attempt(without_thinking(r), on_event)
 
           # Spec 51 §6.4: a gateway in front of the Messages API that does not
@@ -86,6 +96,51 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
 
     (r.effort != nil or Enum.any?(r.messages, &(Map.get(&1, :provider_blocks, []) != []))) and
       String.contains?(text, "400") and String.contains?(text, "thinking")
+  end
+
+  # pass 80 W1: the words that make a thinking 400 a refusal (`thinking_refusal/1`).
+  @thinking_refusals [
+    "not supported",
+    "does not support",
+    "unsupported",
+    "not available",
+    "extra inputs are not permitted"
+  ]
+
+  @doc false
+  # pass 80 W1: how far a thinking 400 without continuation state reaches. `:model` when the
+  # `thinking` key itself is unknown (a gateway), `:level` when the server refused this level's
+  # shape (a budget on a 4.7+ model, adaptive on a 4.5 one), nil for anything else.
+  @spec thinking_refusal(term()) :: :model | :level | nil
+  def thinking_refusal(message) do
+    text = String.downcase(to_string(message))
+
+    cond do
+      Regex.match?(~r/(?<![\w.])thinking: extra inputs are not permitted/, text) ->
+        :model
+
+      String.contains?(text, "thinking") and
+          Enum.any?(@thinking_refusals, &String.contains?(text, &1)) ->
+        :level
+
+      true ->
+        nil
+    end
+  end
+
+  # pass 80 W1: a refused level falls back to the model's default level from now on
+  # (`Efforts.level/1`); only an unknown `thinking` key turns thinking off for the model.
+  defp remember_thinking_refusal(%Request{} = r, level, message) do
+    case thinking_refusal(message) do
+      :model ->
+        ProviderCaps.remember_no_thinking(r.provider, r.model)
+
+      :level when is_map(level) ->
+        ProviderCaps.remember_rejected_level(r.provider, r.model, level["key"])
+
+      _other ->
+        :ok
+    end
   end
 
   defp without_thinking(%Request{} = r) do

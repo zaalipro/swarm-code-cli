@@ -91,7 +91,7 @@ defmodule SwarmCode.Daemon.Schema.Contract do
   # adds nullable columns (three on `conversations`, three on `settings`), so
   # it joins the additive versions the CLI may run itself after the verified
   # backup (`forward_compatible`, see `Schema.Gate.admit_migration/2`).
-  @current %{
+  @desktop_4c7c577 %{
     commit: "4c7c577aa909274b009dc1bf0f216e5179acddc9",
     name: "desktop-4c7c577",
     migration_count: 58,
@@ -124,6 +124,46 @@ defmodule SwarmCode.Daemon.Schema.Contract do
     ]
   }
 
+  # Desktop passes 79 and 80 (main 1be615c9). The two migrations after 4c7c577 each add one
+  # nullable column (`workflow_runs.approval_override`, `nodes.effort`), so they join the
+  # additive versions the CLI may run itself after the verified backup (`forward_compatible`).
+  @current %{
+    commit: "1be615c94b26b011b80fb1702c39799226eaf4c8",
+    name: "desktop-1be615c",
+    migration_count: 60,
+    migration_set_sha256: "26c865d4c000ea169083c5b4ad7ef3c4e409b15b29644f3e851796d1e7e8a00b",
+    final_schema_sha256: "4b327263f43109b3cee24a27d22848565a697d2878db44f4bf5b4c2eb04e68fa",
+    lineage_sha256: "8c8fe852966525d448f8cbf24c45ede4781ab5e6b3c5b5e5717b999777d0d14b",
+    last_version: 20_261_125_051_910,
+    last_filename: "20261125051910_node_effort.exs",
+    last_source_sha256: "cb23f9e416b15395942bd96535523999132957b5b16fc8ef6fb393be70d84691",
+    snapshot_versions: [
+      20_260_923_000_000,
+      20_260_924_000_000,
+      20_260_926_000_000,
+      20_260_927_000_000,
+      20_260_928_000_000,
+      20_260_929_000_000,
+      20_261_015_000_003,
+      20_261_015_000_004,
+      20_261_016_000_001,
+      20_261_016_000_002,
+      20_261_017_000_004,
+      20_261_018_000_001,
+      20_261_124_143_329,
+      20_261_125_051_910
+    ],
+    forward_compatible: [
+      20_261_015_000_004,
+      20_261_016_000_001,
+      20_261_016_000_002,
+      20_261_017_000_004,
+      20_261_018_000_001,
+      20_261_124_143_329,
+      20_261_125_051_910
+    ]
+  }
+
   @spec current() :: map()
   def current, do: @current
 
@@ -132,7 +172,8 @@ defmodule SwarmCode.Daemon.Schema.Contract do
   def fetch("fb1b4ff82354ac8ff2e82d4f6516121fd55ff212"), do: {:ok, @previous}
   def fetch("ccb19732c7225a6bc88556f8f743bab7bda41a5b"), do: {:ok, @ccb1973}
   def fetch("6dd8d82ef29f9a6608b942259e1801846bb87ed9"), do: {:ok, @desktop_6dd8d82}
-  def fetch("4c7c577aa909274b009dc1bf0f216e5179acddc9"), do: {:ok, @current}
+  def fetch("4c7c577aa909274b009dc1bf0f216e5179acddc9"), do: {:ok, @desktop_4c7c577}
+  def fetch("1be615c94b26b011b80fb1702c39799226eaf4c8"), do: {:ok, @current}
   def fetch(_), do: :error
 
   @spec maximum_migrations() :: pos_integer()

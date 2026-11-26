@@ -490,7 +490,14 @@ defmodule SwarmCode.Domain.Workflows do
     )
   end
 
-  def insert_run(attrs), do: %Run{} |> Run.changeset(attrs) |> Repo.insert()
+  # pass 79: `approval_override` is the mode `launch/1` checked, or nil; it is
+  # put, never cast, so only a trusted launch context writes it.
+  def insert_run(attrs, approval_override \\ nil) do
+    %Run{}
+    |> Run.changeset(attrs)
+    |> Run.put_approval_override(approval_override)
+    |> Repo.insert()
+  end
 
   @spec update_run(Run.t(), map()) ::
           {:ok, Run.t()} | {:error, Ecto.Changeset.t() | :database_busy}
@@ -741,8 +748,10 @@ defmodule SwarmCode.Domain.Workflows do
   like `Engine.start_chat_turn/4`'s `approval_mode:` (pass 72 F8): every agent
   of the run decides in it, the project row is never written, and an untrusted
   project refuses `auto` and `full_access` (`{:error, :untrusted_project}`)
-  before anything is written. A run resumed after a restart decides in the
-  project's mode again.
+  before anything is written. pass 79: the mode is stored on the
+  `workflow_runs` row (`approval_override`), and every resume (a gate, a
+  pause, an infrastructure park, a restart, Retry failed) decides in it again,
+  re-checked against the project (`resume_override/2`).
   """
   @spec launch(map()) :: {:ok, Run.t()} | {:error, term()}
   def launch(attrs) do
@@ -762,7 +771,7 @@ defmodule SwarmCode.Domain.Workflows do
         |> Map.put("carry", :carry)
 
       args = merge_carry(cast, attrs[:carry], declared)
-      # pass 77 D-BUG-6: only the base name here; `create_rows/5` numbers it inside the
+      # pass 77 D-BUG-6: only the base name here; `create_rows/6` numbers it inside the
       # insert transaction so two simultaneous launches cannot take the same name.
       display_name = definition.name || "adhoc"
       budget = attrs[:budget] || definition.meta[:budget] || settings.workflow_budget || 128
@@ -782,22 +791,29 @@ defmodule SwarmCode.Domain.Workflows do
       # create both rows in one transaction.
       with :ok <- validate_limits(budget, max_live),
            {:ok, {run, wf}} <-
-             create_rows(conversation, prompt, model, attrs[:launched_by_run_id], %{
-               run_id: nil,
-               conversation_id: conversation.id,
-               definition_name: definition.name,
-               scope: definition.scope,
-               display_name: display_name,
-               source: definition.source,
-               args: SwarmCode.Domain.Workflows.Runner.encodable(args),
-               budget: budget,
-               max_live: max_live,
-               phases: Definition.phase_titles(definition.meta),
-               phase_details: Definition.phase_details(definition.meta),
-               created_by: attrs[:created_by] || "user",
-               auto_continue: !!attrs[:auto_continue],
-               launch_message_id: attrs[:launch_message_id]
-             }) do
+             create_rows(
+               conversation,
+               prompt,
+               model,
+               attrs[:launched_by_run_id],
+               approval_override,
+               %{
+                 run_id: nil,
+                 conversation_id: conversation.id,
+                 definition_name: definition.name,
+                 scope: definition.scope,
+                 display_name: display_name,
+                 source: definition.source,
+                 args: SwarmCode.Domain.Workflows.Runner.encodable(args),
+                 budget: budget,
+                 max_live: max_live,
+                 phases: Definition.phase_titles(definition.meta),
+                 phase_details: Definition.phase_details(definition.meta),
+                 created_by: attrs[:created_by] || "user",
+                 auto_continue: !!attrs[:auto_continue],
+                 launch_message_id: attrs[:launch_message_id]
+               }
+             ) do
         # Spec 17 §2.6: the user message that launched this workflow points at
         # the run, so `launch_messages/3` never has to guess.
         link_launch_message(attrs[:launch_message_id], run)
@@ -856,7 +872,7 @@ defmodule SwarmCode.Domain.Workflows do
 
   # Both rows or neither — and the `{:run_created, …}` broadcast only once the
   # transaction has committed, so the sidebar never sees a run that is gone.
-  defp create_rows(conversation, prompt, model, launched_by_run_id, wf_attrs) do
+  defp create_rows(conversation, prompt, model, launched_by_run_id, approval_override, wf_attrs) do
     # pass 77 D-BUG-6: `next_display_name/1` (a read) and the insert share one IMMEDIATE
     # transaction, so the write lock serialises the allocation; `Repo.retry/2` wraps the
     # whole transaction, never a statement inside it.
@@ -878,7 +894,10 @@ defmodule SwarmCode.Domain.Workflows do
                 started_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)
               })
 
-            case insert_run(%{wf_attrs | run_id: run.id, display_name: display_name}) do
+            case insert_run(
+                   %{wf_attrs | run_id: run.id, display_name: display_name},
+                   approval_override
+                 ) do
               {:ok, wf} -> {run, wf}
               {:error, changeset} -> Repo.rollback(changeset_message(changeset))
             end
@@ -1092,7 +1111,8 @@ defmodule SwarmCode.Domain.Workflows do
 
   defp safe_reason(reason), do: SwarmCode.Domain.LLM.HTTP.redact(inspect(reason))
 
-  # pass 74 K3: `approval_override` is nil, or the mode `launch/1` checked.
+  # pass 74 K3 / pass 79: `override` is nil, the mode `launch/1` checked, or on a
+  # resume `resume_override/2` of the stored one.
   defp start_run(run, wf, conversation, project, settings, definition, args, answer, override) do
     start_supervised_run(%{
       run: run,
@@ -1334,8 +1354,11 @@ defmodule SwarmCode.Domain.Workflows do
       answer = opts[:answer]
       # pass74 (spec 74) BUGS-58: the Runner learns where a retry starts.
       wf = %{wf | retry_from_seq: opts[:retry_from_seq]}
+      # pass 79 (SAFE-1 / FLOW-1): the override the run was launched with,
+      # checked against the project as it is now (`resume_override/2`).
+      override = resume_override(wf.approval_override, project)
 
-      case start_run(run, wf, conversation, project, settings, definition, args, answer, nil) do
+      case start_run(run, wf, conversation, project, settings, definition, args, answer, override) do
         {:ok, _pid} ->
           broadcast(conversation.id, wf)
           :ok
@@ -1349,6 +1372,23 @@ defmodule SwarmCode.Domain.Workflows do
         settle_resume_failure(was, wf, prior, {:invalid, problems})
         {:error, {:invalid, problems}}
     end
+  end
+
+  @doc false
+  # pass 79 (SAFE-1 / FLOW-1): a resume re-runs the fresh-launch check
+  # (`Engine.check_approval_mode/2`) on the stored override. A mode the project
+  # no longer admits (its trust was revoked while the run was parked) or an
+  # unknown value becomes "read_only", the mode every launch is allowed, so a
+  # resume never gets more permission than a fresh launch would get now. nil
+  # stays nil: the project's current mode decides, as before the column.
+  @spec resume_override(String.t() | nil, SwarmCode.Domain.Projects.Project.t() | nil) ::
+          String.t() | nil
+  def resume_override(nil, _project), do: nil
+
+  def resume_override(mode, project) do
+    if SwarmCode.Domain.Engine.check_approval_mode(project, mode) == :ok,
+      do: mode,
+      else: "read_only"
   end
 
   # A test-only seam, the same shape as `:workflow_run_starter`: a Runner test
@@ -1653,17 +1693,27 @@ defmodule SwarmCode.Domain.Workflows do
   # ------------------------------------------------------------------ models
 
   @doc """
-  The model a workflow agent runs on: the `model:`/`provider:` opts, then the
-  workflow default, then the swarm default, then the conversation's chat model.
+  The model a workflow agent runs on: the `model:`/`provider:` opts, then on a
+  scheduled task's conversation the task's worker slot, then the workflow
+  default, the swarm default, the conversation's chat model.
   """
   @spec resolve_model(keyword(), map(), map() | nil) ::
           %{provider: term(), model: String.t()} | nil
   def resolve_model(opts, settings, conversation \\ nil) do
     by_name(opts[:model], opts[:provider]) ||
+      scheduled_model(conversation) ||
       by_id(settings.default_workflow_provider_id, settings.default_workflow_model) ||
       by_id(settings.default_swarm_provider_id, settings.default_swarm_model) ||
       conversation_model(conversation)
   end
+
+  # pass 80 K5: an occurrence of a scheduled task carries the task's model and level in its
+  # worker slot (`Scheduled.model_attrs/2`); its workflows run their plain agents there.
+  defp scheduled_model(%{scheduled_task_id: id, swarm_provider_id: pid, swarm_model: m})
+       when is_binary(id),
+       do: by_id(pid, m)
+
+  defp scheduled_model(_conversation), do: nil
 
   # spec 60 T55: the Workflows page's launch form posts `"<provider_id>|<model>"`;
   # an unknown or empty pick falls back to the defaults exactly as before.
@@ -1707,10 +1757,21 @@ defmodule SwarmCode.Domain.Workflows do
     end
   end
 
-  @doc "The effort workflow agents use."
-  def effort(opts, settings) do
-    opts[:effort] || settings.default_workflow_effort || "medium"
+  @doc """
+  The effort workflow agents use: the `effort:` opt, then a scheduled task's
+  level, then the workflow default, then medium.
+  """
+  def effort(opts, settings, conversation \\ nil) do
+    opts[:effort] || scheduled_effort(conversation) || settings.default_workflow_effort ||
+      "medium"
   end
+
+  # pass 80 K5: the level the scheduler wrote in the occurrence's worker slot.
+  defp scheduled_effort(%{scheduled_task_id: id, swarm_effort: e})
+       when is_binary(id) and is_binary(e),
+       do: e
+
+  defp scheduled_effort(_conversation), do: nil
 
   # ------------------------------------------------------------------ pubsub
 

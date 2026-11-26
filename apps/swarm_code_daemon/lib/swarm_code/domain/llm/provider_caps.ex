@@ -69,6 +69,8 @@ defmodule SwarmCode.Domain.LLM.ProviderCaps do
   pass74 (spec 74) EFFICIENCY-41: false once `model` on this provider (an
   Anthropic gateway) 400'd on `thinking` with no continuation state in the
   request. Model-scoped: another model on the same provider keeps its level.
+  pass 80 W1: set only when the 400 says the `thinking` key itself is unknown;
+  a refused level is remembered with `remember_rejected_level/3` instead.
   """
   @spec thinking?(term(), String.t() | nil) :: boolean()
   def thinking?(provider, model),

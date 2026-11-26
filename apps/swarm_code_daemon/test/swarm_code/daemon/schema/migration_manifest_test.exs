@@ -39,19 +39,19 @@ defmodule SwarmCode.Daemon.Schema.MigrationManifestTest do
            } = List.last(manifest.migrations)
   end
 
-  test "the default contract covers the current 58-migration desktop (0.2.0)" do
+  test "the default contract covers the current 60-migration desktop (passes 79 and 80)" do
     manifest = MigrationManifest.load!()
-    assert manifest.contract == "desktop-4c7c577"
-    assert manifest.upstream_commit == "4c7c577aa909274b009dc1bf0f216e5179acddc9"
-    assert length(manifest.migrations) == 58
+    assert manifest.contract == "desktop-1be615c"
+    assert manifest.upstream_commit == "1be615c94b26b011b80fb1702c39799226eaf4c8"
+    assert length(manifest.migrations) == 60
 
     assert manifest.migration_set_sha256 ==
-             "32dd14f0d9ad6a4a3c489ccd76da7247982549b8e5e5d499951f77ba629e8779"
+             "26c865d4c000ea169083c5b4ad7ef3c4e409b15b29644f3e851796d1e7e8a00b"
 
     assert %MigrationManifest.Entry{
-             version: 20_261_018_000_001,
-             filename: "20261018000001_mission_validator_models.exs",
-             source_sha256: "e2ed2c9f26c8a128f0aa224fe4f3d1aba5b7a76df4a3f3efede97a05bb352ad8"
+             version: 20_261_125_051_910,
+             filename: "20261125051910_node_effort.exs",
+             source_sha256: "cb23f9e416b15395942bd96535523999132957b5b16fc8ef6fb393be70d84691"
            } = List.last(manifest.migrations)
 
     legacy = MigrationManifest.load!(default_manifest_path())
@@ -60,7 +60,8 @@ defmodule SwarmCode.Daemon.Schema.MigrationManifestTest do
     for {name, count} <- [
           {"desktop-fb1b4ff.json", 46},
           {"desktop-ccb1973.json", 53},
-          {"desktop-6dd8d82.json", 57}
+          {"desktop-6dd8d82.json", 57},
+          {"desktop-4c7c577.json", 58}
         ] do
       previous =
         MigrationManifest.load!(default_manifest_path() |> Path.dirname() |> Path.join(name))
