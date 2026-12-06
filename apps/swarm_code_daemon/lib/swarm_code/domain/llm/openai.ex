@@ -113,6 +113,9 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
       # the field a thinking model wants back inside its tool loop.
       reasoning_content?: false,
       calls: %{},
+      # pass 83 T-B6: the slot the last tool-call fragment went to, where a
+      # fragment without an `index` continues.
+      last_slot: nil,
       usage: %{input: 0, output: 0, cache_read: 0},
       finish: nil,
       error: nil,
@@ -752,7 +755,7 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   defp apply_tool_calls(acc, _tool_calls), do: acc
 
   defp put_call(tool_call, acc) when is_map(tool_call) do
-    index = tool_call["index"] || 0
+    index = call_slot(tool_call, acc)
     current = Map.get(acc.calls, index, %{id: nil, name: nil, args: Chunks.new(), extra: nil})
     function = tool_call["function"] || %{}
 
@@ -765,10 +768,34 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
         extra: merge_extra(current.extra, tool_call["extra_content"])
     }
 
-    %{acc | calls: Map.put(acc.calls, index, updated)}
+    %{acc | calls: Map.put(acc.calls, index, updated), last_slot: index}
   end
 
   defp put_call(_tool_call, acc), do: acc
+
+  # pass 83 T-B6: the slot a tool-call fragment belongs to. An integer `index`
+  # names it (the OpenAI wire). Some gateways leave `index` out: a fragment
+  # with a new `id` opens the next slot, one with the `id` of an earlier slot
+  # goes back to it (calls streamed interleaved: a, b, a), and one with no `id`
+  # (or the last slot's) continues the last slot. Every such fragment used to
+  # land in slot 0, merging parallel calls into one call that did not parse.
+  defp call_slot(%{"index" => index}, _acc) when is_integer(index), do: index
+
+  defp call_slot(tool_call, %{calls: calls, last_slot: last}) do
+    id = tool_call["id"]
+    last_id = if last, do: calls[last].id
+
+    cond do
+      last == nil -> next_slot(calls)
+      is_binary(id) and id != "" and id != last_id -> slot_of(calls, id) || next_slot(calls)
+      true -> last
+    end
+  end
+
+  defp slot_of(calls, id), do: Enum.find_value(calls, fn {i, call} -> call.id == id && i end)
+
+  defp next_slot(calls) when calls == %{}, do: 0
+  defp next_slot(calls), do: (calls |> Map.keys() |> Enum.max()) + 1
 
   defp merge_extra(nil, %{} = extra), do: extra
   defp merge_extra(%{} = current, %{} = extra), do: Efforts.merge(current, extra)
