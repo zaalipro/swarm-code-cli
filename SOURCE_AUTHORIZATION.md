@@ -292,3 +292,23 @@ records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 
 fifteen adaptation pins: the fourteen named above and this commit. The recorded copyright, MIT
 license and NOTICE terms remain in place. This addendum does not publish or modify the desktop
 repository.
+
+## Addendum: desktop commit f294ff0a (desktop pass 86 / pass 83 B6, 2026-12-06)
+
+**Date:** 2026-12-06
+
+The re-sync after desktop pass 86 re-pins the extracted domain to desktop commit
+`f294ff0a189c054fd747d25609e0ff956bd5f865`, desktop `main` after the pass 86 merge, the same
+project and owner as the commits named above. It follows
+`1be615c94b26b011b80fb1702c39799226eaf4c8` with one synced-file change, `lib/swarm_code/llm/openai.ex`
+(desktop pass 83 task B6, commit `04c287d4`: a tool-call fragment without `index` opens or
+continues its own slot instead of landing in slot 0); `lib/swarm_code/quit.ex` also changed in
+pass 83 B5 and is excluded from the sync, and desktop passes 81, 82, 84, 85 and 86 changed only
+the web layer, tests and docs. It adds no migration, so the schema contract stays
+`desktop-1be615c` (60 migrations). The provenance sync pins this commit
+(`provenance/sync-rules.json`), and 287 of the 311 entries in `provenance/extracted-files.json`
+record it as their upstream commit; 23 record `fb1b4ff82354ac8ff2e82d4f6516121fd55ff212` and one,
+the frozen `domain/format.ex`, records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier
+admits version 2 records at sixteen adaptation pins: the fifteen named above and this commit. The
+recorded copyright, MIT license and NOTICE terms remain in place. This addendum does not publish
+or modify the desktop repository.
