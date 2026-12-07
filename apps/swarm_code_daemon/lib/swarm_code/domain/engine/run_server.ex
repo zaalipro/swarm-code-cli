@@ -126,6 +126,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   Spec 74 BUGS-71: a window that subscribed mid-stream asks for what it
   missed. The pending delta goes to every subscriber first; then `pid` alone
   gets the whole text so far as a reset, which replaces what its deltas built.
+  It also gets any question still waiting, under `{:question_pending, ...}`.
   A cast — the LiveView never blocks on the run.
   """
   @spec resync_stream(String.t(), pid()) :: :ok
@@ -2268,6 +2269,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         :ok
     end
 
+    # pass 87 N7: PubSub has no replay, so a window that opened the conversation after a question
+    # was raised never saw `{:question, ...}`. It gets the questions still waiting, under their own
+    # tag: the receiver adopts one only while it holds none, so an interview in progress keeps its
+    # place and its partial answers.
+    Enum.each(state.questions, fn {node_id, %{questions: questions}} ->
+      send(pid, {:question_pending, state.run.id, node_id, questions})
+    end)
+
     {:noreply, state}
   end
 
@@ -3834,6 +3843,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     ]
   end
 
+  defp context_parts(state, %{role: "assistant"}) do
+    ctx = Map.get(state, :project_context) || %{}
+
+    %{
+      instructions: text_bytes(Map.get(ctx, :instructions)),
+      memory: text_bytes(Map.get(ctx, :memory))
+    }
+  end
+
+  defp context_parts(_state, _spec), do: nil
+
+  defp text_bytes(text) when is_binary(text), do: byte_size(text)
+  defp text_bytes(_none), do: 0
+
   # The command the user invoked for this run (spec 12 §5).
   # Spec 54 §5 (54c H7): the names `do_start_agent_process/3` will put in the
   # request, computed here so the prompt and the tool array cannot disagree.
@@ -3923,7 +3946,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # Spec 50 §4: neither is a plan-mode turn — it is the Planner, and §7's
   # approve gate hangs off exactly that. `Run.agent_name/1` is the one list, so
   # the node, the pane row and the transcript card cannot disagree;
-  # `mode(state)` is the value `runs.mode` was written from (engine.ex:82).
+  # `mode(state)` is the value `runs.mode` was written from, except for an Ultra turn (pass 87
+  # N6): its row is written as "ultra" by `Engine.run_mode/2`, while `mode(state)` stays the
+  # conversation's mode.
   defp chat_agent_name(state) do
     if command(state) == :create_workflow do
       "Workflow author"
@@ -3931,7 +3956,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       SwarmCode.Domain.Conversations.Run.agent_name(%{
         consensus: Map.get(state.run, :consensus),
         prompt: Map.get(state.run, :prompt),
-        mode: mode(state)
+        # Pass 87 N6: the root agent of an Ultra turn is the Orchestrator.
+        mode: if(ultra?(state), do: "ultra", else: mode(state))
       })
     end
   end
@@ -3999,6 +4025,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       name: spec.name,
       role: spec.role,
       system: agent_system(state, spec, root, branch),
+      # Pass 87 N5: the byte sizes of the two project texts inside the root chat agent's system
+      # prompt, for the context meter's breakdown. nil unless the agent's role is "assistant";
+      # `AgentServer` keeps it only for the root chat agent.
+      context_parts: context_parts(state, spec),
       messages: spec.messages,
       model: spec.model,
       # spec 72 C5: append structured_output ref when output_schema is present.

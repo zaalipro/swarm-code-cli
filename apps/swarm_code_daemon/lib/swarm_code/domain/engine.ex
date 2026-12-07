@@ -371,11 +371,19 @@ defmodule SwarmCode.Domain.Engine do
       launched_by_run_id: opts[:launched_by_run_id],
       # Spec 50 §4: the run remembers the mode it ran in; the conversation's
       # flag is free to change afterwards, and §7's gate asks the run.
-      mode: conversation.mode || "build",
+      mode: run_mode(conversation, judged?),
       # Spec 50 §7: the planner run this one implements.
       implements_run_id: opts[:implements_run_id],
       started_at: now()
     }
+  end
+
+  # Pass 87 N6: an Ultra turn says so on its row (`Run.persona/3` names it from there). A
+  # judged turn is a consensus whatever the Ultra flag says (`RunServer.ultra?/1`'s rule).
+  defp run_mode(conversation, judged?) do
+    if Map.get(conversation, :ultra) == true and judged? != true,
+      do: "ultra",
+      else: conversation.mode || "build"
   end
 
   # Spec 51 §1.2: `nil` when the caller stores no user message — a
