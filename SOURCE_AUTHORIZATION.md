@@ -334,3 +334,22 @@ pins this commit (`provenance/sync-rules.json`), and 287 of the 311 entries in
 adaptation pins: the sixteen named above and this commit. The recorded copyright, MIT license
 and NOTICE terms remain in place. This addendum does not publish or modify the desktop
 repository.
+
+## Addendum: desktop commit c057a514 (ncode 1.0.0, 2026-12-07)
+
+**Date:** 2026-12-07
+
+The ncode 1.0.0 release re-pins the extracted domain to desktop commit
+`c057a51427667fda9efee92e4ee44fed24000549`, desktop `main` after the 1.0.0 version change, the
+same project and owner as the commits named above. It follows
+`b2982d0fcc8bff219cb7c8856fdda42c384139af` with two synced-file changes,
+`lib/swarm_code/mcp/client.ex` and `lib/swarm_code/lsp/client.ex`, both only the 1.0.0 version
+in the MCP and LSP `clientInfo`; the rest of the desktop change is the version in `mix.exs`,
+tests and docs. It adds no migration, so the schema contract stays `desktop-1be615c` (60
+migrations). The provenance sync pins this commit (`provenance/sync-rules.json`), and 287 of
+the 311 entries in `provenance/extracted-files.json` record it as their upstream commit; 23
+record `fb1b4ff82354ac8ff2e82d4f6516121fd55ff212` and one, the frozen `domain/format.ex`,
+records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 2 records at
+eighteen adaptation pins: the seventeen named above and this commit. The recorded copyright,
+MIT license and NOTICE terms remain in place. This addendum does not publish or modify the
+desktop repository.

@@ -6,7 +6,7 @@ Claude Code reads this file directly when the project has no `CLAUDE.md`; do not
 
 ## What this is
 
-Product name (v0.3.0): **ncode**, lowercase; the installed command is `ncode`
+Product name (v1.0.0): **ncode**, lowercase; the installed command is `ncode`
 (`rel/overlays/bin/ncode`), with `swarmcode` and `swarm-code` kept as deprecated aliases that
 exec it. Internal names are unchanged on purpose: modules (`SwarmCode.*`, `SwarmCodeCLI.*`), OTP
 apps and the release (`swarm_code_*`), Mix tasks, the data folder
@@ -111,7 +111,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `b2982d0f` (desktop `main` after pass 87; before it `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `c057a514` (desktop 1.0.0 on `main`; before it `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -185,7 +185,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration); its schema contract is
   `desktop-1be615c` (60 migrations, `apps/swarm_code_daemon/priv/schema/desktop-1be615c.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329` and `20261125051910`
@@ -418,7 +418,7 @@ Provenance and domain (lane A):
   recorded patch each: `clientInfo` says the CLI's own version (the desktop says its own, 0.2.2
   at pass 74; at CLI 0.2.2 the two agree, so each patch is only its comment line until either
   moves). A version stamp changes both literals, `version_test.exs` and the daemon's
-  `schema/refusal_test.exs` (the 0.3.0 stamp missed it), then re-runs
+  `schema/refusal_test.exs` (the 0.3.0 stamp missed it; the 1.0.0 stamp changed all four), then re-runs
   `mix swarm_code.provenance.sync --ref <pin>` to re-record them.
 - Test fixtures the mapped tests call from `SwarmCode.Fixtures` live in
   `apps/swarm_code_daemon/test/support/domain_fixtures.ex` (`assistant_identity/0`, `eventually/2`).
@@ -885,3 +885,21 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   `apps/swarm_code_daemon/test/swarm_code/domain/pass87_synced_test.exs`.
 - Outside the sync: the rest of desktop pass 87 changed only the web layer, styles, tests and
   docs.
+
+## ncode 1.0.0 stamp facts
+
+- Version: the umbrella and its three apps are 1.0.0 (`mix.exs` at the root and in
+  `apps/swarm_code_core`, `apps/swarm_code_cli`, `apps/swarm_code_daemon`), pinned by
+  `version_test.exs` and the daemon's `schema/refusal_test.exs`. The desktop app carries the
+  same number.
+- Pin: `provenance/sync-rules.json` pins `c057a514` (desktop 1.0.0 on `main`, no migration;
+  schema contract still `desktop-1be615c`, 60 migrations), admitted in `@adaptation_pins` with
+  a `SOURCE_AUTHORIZATION.md` addendum. Two synced files changed upstream since `b2982d0f`,
+  `domain/mcp/client.ex` and `domain/lsp/client.ex`, and only in the `clientInfo` version. Both
+  carry the CLI patch, so the sync stopped on two conflicts; each was resolved by keeping the
+  patch's comment line with the new number, then the sync ran again with `--resolved`.
+- Since the desktop and the CLI say the same version again, each of the two patches is only
+  its comment line until either number moves.
+- The first `mix test` after a version stamp can fail in `version_test.exs` and
+  `refusal_test.exs` on beams compiled before the stamp; the same command passes once the apps
+  have recompiled.
