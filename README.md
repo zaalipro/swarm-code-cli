@@ -15,8 +15,8 @@ your projects.
 curl -fsSL https://code.llmotions.com/install.sh | sh
 ```
 
-ncode 0.2.2 is an unsigned developer preview for macOS 15 or later on Apple
-silicon. The installer downloads the release from GitHub Releases, checks its
+ncode 1.0.0 runs on macOS 15 or later on Apple silicon; it is not signed by
+Apple. The installer downloads the release from code.llmotions.com, checks its
 SHA-256 and installs the `ncode` command. Bring your own model provider: an
 Anthropic key or any OpenAI-compatible endpoint, added with
 `ncode settings providers` or exported as `NCODE_MODEL`, `NCODE_BASE_URL` and
@@ -551,7 +551,7 @@ migrated through the contract's `forward_compatible` allowlist, and any other pe
 or unknown migration is refused with one sentence
 (a newer desktop's database names the CLI version to replace). The domain itself is
 re-derived with `mix swarm_code.provenance.sync` (see AGENTS.md), now from desktop
-`b2982d0f` (desktop `main` after pass 87).
+`c057a514` (desktop 1.0.0 on `main`).
 
 - [Approved CLI architecture](docs/superpowers/specs/2026-09-01-swarm-code-cli-design.md)
 - [Foundation safety and macOS residual risk](docs/foundation-safety.md)
