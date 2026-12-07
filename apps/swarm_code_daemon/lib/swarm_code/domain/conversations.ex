@@ -6,6 +6,7 @@ defmodule SwarmCode.Domain.Conversations do
 
   require Logger
 
+  alias SwarmCode.Domain.Checkpoints.Checkpoint
   alias SwarmCode.Domain.Conversations.{Conversation, Goal, LaunchPairing, Message, Node, Run}
   alias SwarmCode.Domain.Engine
   alias SwarmCode.Domain.Projects
@@ -1984,6 +1985,168 @@ defmodule SwarmCode.Domain.Conversations do
 
       {:error, :database_busy} = busy ->
         busy
+    end
+  end
+
+  @doc """
+  Pass 87 N8: permanently deletes one turn: `run_id`, every run it launched (however deep), the
+  side-chat follow-up runs of any of them, and all their messages, node rows and rewind
+  checkpoints. Refused while any of those runs is live, and for a compaction (its summary is the
+  history the next turn reads). Announces `{:turns_deleted, conversation_id, %{runs: ids,
+  messages: ids}}` on the conversation topic after the rows are gone.
+
+  `opts[:launcher_id]`: the user message the transcript pairs with the run when that message has
+  no `run_id` of its own (rows written before pass 13); ignored unless it is such a message of
+  this conversation.
+  """
+  @spec delete_turn(String.t(), String.t(), keyword()) ::
+          {:ok, %{runs: [String.t()], messages: [String.t()]}}
+          | {:error, :not_found | :running | :compact | :database_busy}
+  def delete_turn(conversation_id, run_id, opts \\ [])
+
+  def delete_turn(conversation_id, run_id, opts)
+      when is_binary(conversation_id) and is_binary(run_id) do
+    case Repo.get_by(Run, id: run_id, conversation_id: conversation_id) do
+      nil ->
+        {:error, :not_found}
+
+      %Run{kind: "compact"} ->
+        {:error, :compact}
+
+      %Run{} ->
+        launcher_id = opts[:launcher_id]
+
+        result =
+          Repo.retry(:delete_turn, fn ->
+            Repo.transaction(
+              fn ->
+                if not Repo.exists?(
+                     from(r in Run,
+                       where: r.id == ^run_id and r.conversation_id == ^conversation_id
+                     )
+                   ),
+                   do: Repo.rollback(:not_found)
+
+                family = turn_family(conversation_id, [run_id])
+
+                running = MapSet.new(Engine.running_runs(conversation_id))
+                if Enum.any?(family, &MapSet.member?(running, &1)), do: Repo.rollback(:running)
+
+                if Repo.exists?(
+                     from(r in Run,
+                       where:
+                         r.conversation_id == ^conversation_id and r.id in ^family and
+                           r.kind == "compact"
+                     )
+                   ),
+                   do: Repo.rollback(:compact)
+
+                message_scope =
+                  from(m in Message,
+                    where:
+                      m.conversation_id == ^conversation_id and
+                        (m.run_id in ^family or m.reply_to_run_id in ^family)
+                  )
+
+                legacy_launcher_id =
+                  if is_binary(launcher_id) do
+                    Repo.one(
+                      from(m in Message,
+                        where:
+                          m.id == ^launcher_id and m.conversation_id == ^conversation_id and
+                            m.role == "user" and is_nil(m.run_id),
+                        select: m.id
+                      )
+                    )
+                  end
+
+                scoped_message_ids = Repo.all(from(m in message_scope, select: m.id))
+
+                message_ids =
+                  if is_binary(legacy_launcher_id) and
+                       legacy_launcher_id not in scoped_message_ids do
+                    scoped_message_ids ++ [legacy_launcher_id]
+                  else
+                    scoped_message_ids
+                  end
+
+                goal_ids =
+                  Repo.all(
+                    from(g in Goal,
+                      where:
+                        g.conversation_id == ^conversation_id and g.status == "active" and
+                          g.run_id in ^family,
+                      select: g.id
+                    )
+                  )
+
+                Repo.delete_all(
+                  from(c in Checkpoint,
+                    where: c.conversation_id == ^conversation_id and c.run_id in ^family
+                  )
+                )
+
+                Repo.delete_all(message_scope)
+
+                if is_binary(legacy_launcher_id) do
+                  Repo.delete_all(
+                    from(m in Message,
+                      where: m.id == ^legacy_launcher_id and m.conversation_id == ^conversation_id
+                    )
+                  )
+                end
+
+                Repo.delete_all(
+                  from(r in Run, where: r.conversation_id == ^conversation_id and r.id in ^family)
+                )
+
+                {family, message_ids, goal_ids}
+              end,
+              mode: :immediate
+            )
+          end)
+
+        case result do
+          {:ok, {family, message_ids, goal_ids}} ->
+            for goal_id <- goal_ids do
+              case Repo.get(Goal, goal_id) do
+                %Goal{} = goal -> clear_goal(goal)
+                nil -> :ok
+              end
+            end
+
+            payload = %{runs: family, messages: message_ids}
+            broadcast(conversation_id, {:turns_deleted, conversation_id, payload})
+            {:ok, payload}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  def delete_turn(_conversation_id, _run_id, _opts), do: {:error, :not_found}
+
+  defp turn_family(conv_id, ids) do
+    launched = launched_family(conv_id, ids)
+
+    followups =
+      Repo.all(
+        from(m in Message,
+          join: r in Run,
+          on: r.id == m.run_id and r.conversation_id == ^conv_id,
+          where:
+            m.conversation_id == ^conv_id and m.role == "user" and
+              m.reply_to_run_id in ^launched and not is_nil(m.run_id) and
+              m.run_id != m.reply_to_run_id and m.run_id not in ^launched,
+          select: m.run_id,
+          distinct: true
+        )
+      )
+
+    case followups do
+      [] -> launched
+      more -> turn_family(conv_id, launched ++ more)
     end
   end
 

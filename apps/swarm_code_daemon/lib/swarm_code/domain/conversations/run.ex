@@ -78,7 +78,7 @@ defmodule SwarmCode.Domain.Conversations.Run do
     |> validate_inclusion(:status, @statuses)
     # Spec 50 §4 / §7: both skip `nil`, so every row written before the
     # `20260923000000_plan_gate` migration stays valid.
-    |> validate_inclusion(:mode, ["build", "plan"])
+    |> validate_inclusion(:mode, ["build", "plan", "ultra"])
     |> validate_inclusion(:plan_state, ["approved", "declined", "revised"])
   end
 
@@ -173,6 +173,9 @@ defmodule SwarmCode.Domain.Conversations.Run do
       # Spec 50 §4: the Planner, with the mode menu's own glyph.
       {Map.get(run, :mode) == "plan",
        fn -> %{name: "Planner", glyph: "▤", kind: :ai, agent: "Planner"} end},
+      # Pass 87 N6: an Ultra turn is the Orchestrator, with the mode menu's own glyph.
+      {Map.get(run, :mode) == "ultra",
+       fn -> %{name: "Orchestrator", glyph: "⧉", kind: :ai, agent: "Orchestrator"} end},
       {true, fn -> %{name: "Assistant", glyph: "✱", kind: :ai, agent: "Assistant"} end}
     ]
   end
@@ -187,7 +190,7 @@ defmodule SwarmCode.Domain.Conversations.Run do
   @doc """
   What a chat run's root agent is called (spec 50 §4) — the persona's `agent`,
   read by the engine when it names the node, by the pane's row and by the
-  transcript card: Workflow author › Consensus › Planner › Assistant.
+  transcript card: Workflow author › Consensus › Planner › Orchestrator › Assistant.
   """
   @spec agent_name(map()) :: String.t()
   def agent_name(run), do: persona(run).agent

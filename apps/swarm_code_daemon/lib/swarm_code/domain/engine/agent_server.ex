@@ -166,6 +166,9 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
       )
 
     state = Map.put(state, :prompt_overhead, prompt_overhead)
+    # Pass 87 N5: what the fixed part of the prompt is made of, in estimated tokens (bytes / 4,
+    # the rule of `prompt_overhead`). Only the root chat agent reports it.
+    state = Map.put(state, :context_parts, context_parts(args, state))
 
     # spec 70 E2: structured telemetry — Logger metadata + agent span start.
     Telemetry.put_agent_metadata(args.run_id, args.node_id)
@@ -860,22 +863,49 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   # agent's context is before this think step, against the same budget and the
   # same threshold `auto_compact?/2` judges (0.9, not the 80 % the T14 comment
   # still says). One typed event per think step, scoped to the conversation;
-  # workers and nested runs emit none.
+  # workers and nested runs emit none. Pass 87 N5: also carries the model's
+  # whole `window` and a `breakdown` of the estimated tokens by category.
   defp broadcast_context_usage(state, budget) do
     if root_chat_agent?(state) do
+      history = Context.estimate_tokens(state.messages ++ state.steer)
+      used = max(Map.get(state, :last_input, 0), history + Map.get(state, :prompt_overhead, 0))
+
       SwarmCode.Domain.Engine.Events.broadcast(
         state.conversation_id,
         {:context_usage, state.run_id,
          %{
-           used: context_tokens(state),
+           used: used,
            budget: budget,
-           compact_at: round(budget * @auto_compact_at)
+           compact_at: round(budget * @auto_compact_at),
+           # Pass 87 N5: the model's whole window, and what fills the context now (estimates).
+           window: Context.effective_window(state.model.model, state.settings),
+           breakdown: Map.put(Map.get(state, :context_parts) || %{}, :messages, history)
          }}
       )
     end
 
     :ok
   end
+
+  defp context_parts(args, state) do
+    if root_chat_agent?(state) do
+      given = Map.get(args, :context_parts) || %{}
+      instructions = Map.get(given, :instructions, 0)
+      memory = Map.get(given, :memory, 0)
+      {mcp, builtin} = Enum.split_with(args.tools, &(&1.kind == :mcp))
+
+      %{
+        system: div(max(byte_size(args.system || "") - instructions - memory, 0), 4),
+        instructions: div(instructions, 4),
+        memory: div(memory, 4),
+        tools: spec_tokens(builtin),
+        mcp_tools: spec_tokens(mcp)
+      }
+    end
+  end
+
+  defp spec_tokens([]), do: 0
+  defp spec_tokens(refs), do: div(byte_size(Jason.encode!(Tools.specs(refs))), 4)
 
   # spec 67 T11 (G27): `result.usage.input` is what the provider charged for the
   # whole prompt — history, system prompt, tool schemas and cache reads — where

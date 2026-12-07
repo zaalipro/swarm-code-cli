@@ -111,7 +111,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `f294ff0a` (desktop `main` after pass 86; before it `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `b2982d0f` (desktop `main` after pass 87; before it `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -185,7 +185,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration); its schema contract is
   `desktop-1be615c` (60 migrations, `apps/swarm_code_daemon/priv/schema/desktop-1be615c.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329` and `20261125051910`
@@ -857,4 +857,31 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   `apps/swarm_code_daemon/test/swarm_code/llm/pass83_openai_tool_index_test.exs`.
 - Outside the sync: desktop `lib/swarm_code/quit.ex` also changed (pass 83 B5) but is excluded
   from the sync, and desktop passes 81, 82, 84, 85 and 86 changed only the web layer, tests and
+  docs.
+
+## Desktop pass 87 re-sync facts
+
+- Pin: `provenance/sync-rules.json` pins `b2982d0f` (desktop `main` after the pass 87 merge,
+  no migration; schema contract still `desktop-1be615c`, 60 migrations), admitted in
+  `@adaptation_pins` with a `SOURCE_AUTHORIZATION.md` addendum. Five synced files changed
+  upstream since `f294ff0a` (`domain/conversations.ex`, `domain/conversations/run.ex`,
+  `domain/engine.ex`, `domain/engine/agent_server.ex`, `domain/engine/run_server.ex`); the 15
+  files that carry a CLI patch merged without conflict.
+- An Ultra turn's row and agent: a plain chat turn of a conversation with `ultra: true` is
+  written with `runs.mode == "ultra"` (`run_mode/2` in `domain/engine.ex`; a judged consensus turn is not) and
+  its root agent node is named "Orchestrator" (`Run.persona/3`). The panel prints the node's
+  name (`Name.role_label/2`), so an Ultra turn reads "Orchestrator" where it read "Assistant".
+  The CLI's Ultra is unchanged otherwise: the workflow tool set and prompt (`cli_ultra_test.exs`).
+  No reader of `runs.mode` treats `"ultra"` differently from `"build"`.
+- `Conversations.delete_turn/3` is synced and compiled and has no CLI caller: it permanently
+  removes one finished run, every run it launched, their side-chat follow-ups and all their
+  messages, nodes and checkpoints, refuses a live turn (`{:error, :running}`) and a compaction,
+  and broadcasts `{:turns_deleted, conversation_id, %{runs: ids, messages: ids}}`, which nothing
+  in the CLI reads.
+- `{:context_usage, run_id, usage}` gains `window` and `breakdown` (estimated tokens by part),
+  and `RunServer.resync_stream/2` also sends the questions still waiting as
+  `{:question_pending, run_id, node_id, questions}`; nothing outside the domain reads either.
+- Covered by the CLI-local test
+  `apps/swarm_code_daemon/test/swarm_code/domain/pass87_synced_test.exs`.
+- Outside the sync: the rest of desktop pass 87 changed only the web layer, styles, tests and
   docs.

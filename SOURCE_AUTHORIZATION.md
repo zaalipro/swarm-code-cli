@@ -312,3 +312,25 @@ the frozen `domain/format.ex`, records `4c7c577aa909274b009dc1bf0f216e5179acddc9
 admits version 2 records at sixteen adaptation pins: the fifteen named above and this commit. The
 recorded copyright, MIT license and NOTICE terms remain in place. This addendum does not publish
 or modify the desktop repository.
+
+## Addendum: desktop commit b2982d0f (desktop pass 87, 2026-12-07)
+
+**Date:** 2026-12-07
+
+The re-sync after desktop pass 87 re-pins the extracted domain to desktop commit
+`b2982d0fcc8bff219cb7c8856fdda42c384139af`, desktop `main` after the pass 87 merge, the same
+project and owner as the commits named above. It follows
+`f294ff0a189c054fd747d25609e0ff956bd5f865` with five synced-file changes:
+`lib/swarm_code/conversations.ex` (`delete_turn/3`), `lib/swarm_code/conversations/run.ex` and
+`lib/swarm_code/engine.ex` (an Ultra turn's run mode and agent name),
+`lib/swarm_code/engine/agent_server.ex` (the context usage event's window and breakdown) and
+`lib/swarm_code/engine/run_server.ex` (waiting questions replayed to a late subscriber); the
+rest of desktop pass 87 changed only the web layer, styles, tests and docs. It adds no
+migration, so the schema contract stays `desktop-1be615c` (60 migrations). The provenance sync
+pins this commit (`provenance/sync-rules.json`), and 287 of the 311 entries in
+`provenance/extracted-files.json` record it as their upstream commit; 23 record
+`fb1b4ff82354ac8ff2e82d4f6516121fd55ff212` and one, the frozen `domain/format.ex`, records
+`4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 2 records at seventeen
+adaptation pins: the sixteen named above and this commit. The recorded copyright, MIT license
+and NOTICE terms remain in place. This addendum does not publish or modify the desktop
+repository.

@@ -262,6 +262,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73NamesTest do
 
   test "a chat turn's role label: the node's own name, the run's title, else Assistant" do
     assert Name.role_label(%{name: "Planner"}, nil) == "Planner"
+    assert Name.role_label(%{name: "Orchestrator"}, nil) == "Orchestrator"
 
     assert Name.role_label(%{name: "assistant"}, %{title: "/create-workflow x"}) ==
              "Workflow author"

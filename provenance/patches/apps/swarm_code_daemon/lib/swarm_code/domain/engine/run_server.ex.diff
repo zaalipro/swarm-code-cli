@@ -1,8 +1,8 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at f294ff0, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at b2982d0, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
-@@ -264,11 +264,48 @@
+@@ -265,11 +265,48 @@
    def consensus_round(run_id, stage),
      do: GenServer.call(via(run_id), {:consensus_round, stage}, :infinity)
  
@@ -51,7 +51,7 @@
    @doc "The questions waiting for an answer in this run, or `[]`."
    @spec pending_questions(String.t()) :: [{String.t(), [map()]}]
    # Spec 43 §1.4: its own call — `get_state/1` copied the whole run (nodes,
-@@ -281,6 +318,7 @@
+@@ -282,6 +319,7 @@
    end
  
    @spec start_agent(String.t(), %{
@@ -59,7 +59,7 @@
            parent_id: String.t(),
            name: String.t(),
            task: String.t(),
-@@ -1333,7 +1371,8 @@
+@@ -1334,7 +1372,8 @@
              from: from,
              permission: permission,
              safety: safety,
@@ -69,7 +69,7 @@
            })
            # spec 66 T3: the card used to render the node title alone — "run: " and
            # 60 characters of the command — and `detail` said "awaiting approval".
-@@ -1654,7 +1693,7 @@
+@@ -1655,7 +1694,7 @@
            parent_id: attrs.parent_id,
            name: name,
            role: "sub",
@@ -78,7 +78,7 @@
            depth: attrs.depth,
            prompt: attrs.task,
            status: if(queued?, do: "queued", else: "running")
-@@ -2010,6 +2049,52 @@
+@@ -2011,6 +2050,52 @@
  
    def handle_call(:get_state, _from, state), do: {:reply, state, state}
  
@@ -131,7 +131,7 @@
    # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
    # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync
    # flush joined that batch with no timeout and took its result out of the mailbox, so the stop
-@@ -5159,7 +5244,13 @@
+@@ -5189,7 +5274,13 @@
  
      state =
        state
