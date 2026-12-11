@@ -56,6 +56,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   alias SwarmCode.Daemon.Service.Settings.Deltas, as: SettingsDeltas
   alias SwarmCode.Daemon.Service.Settings.Jobs, as: SettingsJobs
   alias SwarmCode.Daemon.Service.Settings.Tasks, as: SettingsTasks
+  alias SwarmCode.Daemon.Serve.Claim
 
   alias SwarmCode.Daemon.Service.{
     ApprovalPick,
@@ -157,6 +158,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     unknown_outcome: "previous command outcome is unknown; refresh before retrying"
   }
 
+  # pass 89a: `ncode serve` holds a conversation in one backend at a time.
+  @claim_words %{
+    busy:
+      "That conversation is open in another ncode session; open it there or pick another one.",
+    queued:
+      "That conversation has queued prompts that would run under this session's --approval; open it without --approval first."
+  }
+
   def start_link(opts) do
     if Keyword.keyword?(opts) and opts[:mode] == :persisted and opts[:repo] == Repo and
          is_pid(Process.whereis(Repo)),
@@ -166,6 +175,54 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp normalize_start(:ignore), do: {:error, :invalid_backend_configuration}
   defp normalize_start(result), do: result
+
+  @doc false
+  # pass 89a: whether `ncode serve` may retire this backend now that no client
+  # is connected. Called from an owned task of the serve, never from a
+  # callback: the backend answers its memory (prompts held, a running `!cmd`,
+  # settings jobs), and the caller reads the run registry and the stored
+  # queue of the conversation the backend holds *now* (a switch is followed).
+  @spec retirable?(pid(), timeout()) :: boolean()
+  def retirable?(backend, timeout) do
+    case GenServer.call(backend, :retire_facts, timeout) do
+      %{conversation_id: id, busy?: false} ->
+        id not in LiveRuns.conversation_ids() and LiveRuns.chains(id) == [] and
+          not Conversations.queued?(id)
+
+      _busy ->
+        false
+    end
+  catch
+    :exit, _ -> false
+  end
+
+  # pass 89a: only a backend of `ncode serve` claims (`claim_conversation: true`).
+  defp claim(opts) do
+    if opts[:claim_conversation] == true,
+      do: Claim.take(opts[:conversation_id], own_policy?: opts[:approval_mode] != nil),
+      else: :ok
+  end
+
+  # pass 89a: a switch takes the new conversation first, then lets the old go.
+  defp claim_switch(state, target) do
+    cond do
+      state.opts[:claim_conversation] != true ->
+        :ok
+
+      target == state.opts[:conversation_id] ->
+        :ok
+
+      true ->
+        case Claim.take(target, own_policy?: state.opts[:approval_mode] != nil) do
+          :ok ->
+            Claim.release(state.opts[:conversation_id])
+            :ok
+
+          {:error, why} ->
+            {:busy, Map.fetch!(@claim_words, why)}
+        end
+    end
+  end
 
   @impl true
   def init(opts) do
@@ -177,7 +234,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
          %{root_path: project_root} <- Projects.get!(project_id),
          {:ok, root} <- SwarmCode.Domain.Tools.Path.real_path(opts[:project_root]),
          {:ok, ^root} <- SwarmCode.Domain.Tools.Path.real_path(project_root),
-         true <- File.dir?(root) do
+         true <- File.dir?(root),
+         :ok <- claim(opts) do
       :ok = CommandLedger.ensure!()
       # Review 1019 RC-3: prompts a stopped backend held and could not store are stored now.
       :ok = QueueRecovery.restore()
@@ -367,6 +425,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       send(self(), {:slash_extras, :start})
       {:ok, reload(state)}
     else
+      # pass 89a: the conversation is held by another serve backend.
+      {:error, why} when why in [:busy, :queued] ->
+        {:stop, {:conversation_busy, why}}
+
       # The refusal is the shape of the failed check (`false`, `nil`, a tagged
       # error): never the opts, which may hold prompts or paths.
       other ->
@@ -383,6 +445,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   @impl true
+  # pass 89a: what `retirable?/2` needs from this process's memory.
+  def handle_call(:retire_facts, _from, state) do
+    held? = Enum.any?(state.queues.entries, fn {_id, entry} -> QueueState.held(entry) != [] end)
+    busy? = held? or state.shell != nil or map_size(state.settings_jobs) > 0
+    {:reply, %{conversation_id: state.opts[:conversation_id], busy?: busy?}, state}
+  end
+
   def handle_call({:service_request, id, scope, request}, from, state) do
     with {:ok, _} <- ServiceRequest.encode(request, scope), true <- member?(state, scope) do
       admit_request(id, scope, request, from, state)
@@ -1342,7 +1411,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     case Conversations.get(target) do
       %{project_id: ^project} ->
-        {accepted(id, [target]), state |> switch_conversation(target) |> arm_home_stale()}
+        case claim_switch(state, target) do
+          :ok ->
+            {accepted(id, [target]), state |> switch_conversation(target) |> arm_home_stale()}
+
+          {:busy, words} ->
+            {refuse(id, {:busy, words}, "", "conversation.open"), state}
+        end
 
       _ ->
         {reject(id, :not_allowed), state}
@@ -1353,8 +1428,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp execute(%{operation: :conversation_new}, _scope, id, state) do
     case Conversations.create(state.opts[:project_id]) do
       {:ok, conversation} ->
-        {accepted(id, [conversation.id]),
-         state |> switch_conversation(conversation.id) |> arm_home_stale()}
+        case claim_switch(state, conversation.id) do
+          :ok ->
+            {accepted(id, [conversation.id]),
+             state |> switch_conversation(conversation.id) |> arm_home_stale()}
+
+          {:busy, words} ->
+            {refuse(id, {:busy, words}, "", "conversation.new"), state}
+        end
 
       {:error, _} ->
         {reject(id, :not_allowed), state}
@@ -2036,8 +2117,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # pass70 C7: `/new`, `/clear`, `/resume <which>` switch this service to
       # the conversation (identifiers: [its id]); the client re-scopes.
       {:ok, %{type: :conversation, conversation_id: target}} ->
-        {accepted(id, [target], navigation_feedback(:conversations)),
-         switch_conversation(state, target)}
+        case claim_switch(state, target) do
+          :ok ->
+            {accepted(id, [target], navigation_feedback(:conversations)),
+             switch_conversation(state, target)}
+
+          {:busy, words} ->
+            {refuse(id, {:busy, words}), state}
+        end
 
       {:ok, %{type: :navigate, destination: destination}}
       when destination in [:conversations, :changes] ->

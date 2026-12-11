@@ -72,6 +72,35 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   def prepare(_, _), do: {:error, :invalid_session}
 
   @doc """
+  pass 89a: `prepare/2` for a session of `ncode serve`, where every session
+  shares this VM's application env (Open question 1). It never clears the
+  override: a first-run provider override stays for the serve's life, and a
+  flag override cannot exist (an attached `--model` is refused by the client).
+  It sets the effort env only while none is set, so the first session fixes
+  the serve's effort from the serve's own environment. `SWARM_MODEL_OVERRIDE`
+  in the serve's environment is not read.
+  """
+  @spec prepare_shared(map(), map()) :: {:ok, map()} | {:error, atom()}
+  def prepare_shared(%{conversation: conversation, project: project} = session, env)
+      when is_map(env) do
+    Application.delete_env(:swarm_code_daemon, @notice_key)
+    if env_effort() == nil, do: put_env_effort(env)
+
+    result =
+      case override() do
+        nil -> from_database(session, conversation, project, env)
+        %{} -> {:ok, session}
+      end
+
+    with {:ok, session} <- result,
+         do: {:ok, %{session | conversation: overlay(session.conversation)}}
+  rescue
+    _ -> {:error, :provider_configuration_failed}
+  end
+
+  def prepare_shared(_, _), do: {:error, :invalid_session}
+
+  @doc """
   The conversation as this session runs it: the session override (if any)
   replaces the chat and swarm provider/model in memory. Callers that start a
   turn from a freshly loaded conversation (the backend, the dispatcher) pass
