@@ -17,37 +17,52 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   @held "7d01acff-9999-4999-8999-999999999999"
 
   # A backend that answers every request with its own name. A `run.pending`
-  # for `@held` is answered only after the test sends `:release`.
+  # for `@held` is answered only after the test sends `:release` (`:drop`
+  # forgets it); the backend keeps answering meanwhile. A watch is reported to
+  # the test, which answers it (or not) itself, and so is every unwatch.
   defp backend(name) do
     test = self()
 
     start_supervised!(
-      Supervisor.child_spec({Task, fn -> answer(name, test) end}, id: {:backend, name})
+      Supervisor.child_spec({Task, fn -> answer(name, test, %{held: nil, callers: %{}}) end},
+        id: {:backend, name}
+      )
     )
   end
 
-  defp answer(name, test) do
+  defp answer(name, test, %{held: held} = state) do
     receive do
       {:"$gen_call", from, {:service_request, _id, _scope, %{params: %{"run_id" => @held}}}} ->
         send(test, {:held, self()})
+        answer(name, test, %{state | held: from})
 
-        receive do
-          :release ->
-            GenServer.reply(
-              from,
-              {:ok,
-               %{
-                 "op" => "result",
-                 "response_kind" => "echo",
-                 "value" => %{"backend" => name, "op" => "held"}
-               }}
-            )
+      :release when held != nil ->
+        GenServer.reply(
+          held,
+          {:ok,
+           %{
+             "op" => "result",
+             "response_kind" => "echo",
+             "value" => %{"backend" => name, "op" => "held"}
+           }}
+        )
 
-          :drop ->
-            :ok
-        end
+        answer(name, test, %{state | held: nil})
 
-        answer(name, test)
+      :drop ->
+        answer(name, test, %{state | held: nil})
+
+      {:"$gen_call", {caller, _} = from, {:service_watch, _connection, _id, _scope, request}} ->
+        ref = request.params["watch_ref"]
+        send(test, {:watching, ref, from})
+        answer(name, test, %{state | callers: Map.put(state.callers, ref, caller)})
+
+      # Each unwatch also says whether the worker that asked for the watch
+      # still lived when the unwatch was handled: a live worker could still
+      # register the watch after it. A fact read once here, not a wait.
+      {:service_unwatch, _connection, ref} ->
+        send(test, {:unwatched, ref, worker_alive?(state.callers[ref])})
+        answer(name, test, state)
 
       {:"$gen_call", from, {:service_request, _id, _scope, request}} ->
         GenServer.reply(
@@ -60,14 +75,59 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
            }}
         )
 
-        answer(name, test)
+        answer(name, test, state)
 
       :stop ->
         :ok
 
       _other ->
-        answer(name, test)
+        answer(name, test, state)
     end
+  end
+
+  defp worker_alive?(nil), do: false
+  defp worker_alive?(pid), do: Process.alive?(pid)
+
+  # An admit function over a fixed table of bindings. It runs in the
+  # connection's process, so it tells the test which connection it admitted.
+  defp admitting(bindings) do
+    test = self()
+
+    fn nonce ->
+      case Map.fetch(bindings, nonce) do
+        {:ok, binding} ->
+          send(test, {:admitted, nonce, self()})
+          {:ok, binding}
+
+        :error ->
+          :error
+      end
+    end
+  end
+
+  defp lobby_binding(c, capabilities \\ [:session]),
+    do: %{
+      nonce: @lobby,
+      backend: c.lobby,
+      capabilities: capabilities,
+      source_epoch: c.lobby_epoch
+    }
+
+  defp service_opts(c, name, extra),
+    do:
+      [
+        socket_path: Path.join(c.dir, name),
+        nonce: @lobby,
+        source_epoch: c.lobby_epoch,
+        backend: c.lobby,
+        capabilities: [:session]
+      ] ++ extra
+
+  # A second Service beside the setup's, named `name`; answers its pid and path.
+  defp start_service(c, name, extra) do
+    opts = service_opts(c, name, extra)
+    pid = start_supervised!(Supervisor.child_spec({Service, opts}, id: {:service, name}))
+    {pid, opts[:socket_path]}
   end
 
   setup do
@@ -80,37 +140,37 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     lobby_epoch = Ecto.UUID.generate()
     session_epoch = Ecto.UUID.generate()
 
-    admit = fn
-      @lobby ->
-        {:ok,
-         %{nonce: @lobby, backend: lobby, capabilities: [:session], source_epoch: lobby_epoch}}
-
-      @session ->
-        {:ok,
-         %{
-           nonce: @session,
-           backend: session,
-           capabilities: Service.default_capabilities(),
-           source_epoch: session_epoch
-         }}
-
-      _other ->
-        :error
-    end
+    admit =
+      admitting(%{
+        @lobby => %{
+          nonce: @lobby,
+          backend: lobby,
+          capabilities: [:session],
+          source_epoch: lobby_epoch
+        },
+        @session => %{
+          nonce: @session,
+          backend: session,
+          capabilities: Service.default_capabilities(),
+          source_epoch: session_epoch
+        }
+      })
 
     path = Path.join(dir, "s")
 
-    start_supervised!(
-      {Service,
-       socket_path: path,
-       nonce: @lobby,
-       source_epoch: lobby_epoch,
-       backend: lobby,
-       capabilities: [:session],
-       admit: admit}
-    )
+    service =
+      start_supervised!(
+        {Service,
+         socket_path: path,
+         nonce: @lobby,
+         source_epoch: lobby_epoch,
+         backend: lobby,
+         capabilities: [:session],
+         admit: admit}
+      )
 
     %{
+      service: service,
       path: path,
       dir: dir,
       lobby: lobby,
@@ -124,7 +184,12 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     {:ok, socket} =
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
 
-    hello = %Message{
+    :ok = :gen_tcp.send(socket, Frame.encode!(hello(nonce)))
+    {socket, next(socket)}
+  end
+
+  defp hello(nonce),
+    do: %Message{
       version: 1,
       type: :hello,
       request_id: Ecto.UUID.generate(),
@@ -135,10 +200,6 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       body: ServiceHandshake.hello()
     }
 
-    :ok = :gen_tcp.send(socket, Frame.encode!(hello))
-    {socket, next(socket)}
-  end
-
   defp next(socket) do
     with {:ok, <<length::32>>} <- :gen_tcp.recv(socket, 4, 5000),
          {:ok, bytes} <- :gen_tcp.recv(socket, length, 5000) do
@@ -146,7 +207,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     end
   end
 
-  defp request(socket, nonce, %ServiceRequest{} = request) do
+  defp send_request(socket, nonce, %ServiceRequest{} = request) do
     {:ok, body} = ServiceRequest.encode(request, @global)
 
     message = %Message{
@@ -160,7 +221,11 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       body: body
     }
 
-    :ok = :gen_tcp.send(socket, Frame.encode!(message))
+    :gen_tcp.send(socket, Frame.encode!(message))
+  end
+
+  defp request(socket, nonce, %ServiceRequest{} = request) do
+    :ok = send_request(socket, nonce, request)
     next(socket)
   end
 
@@ -221,16 +286,41 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert {:ok, %Message{type: :response}} = request(lobby, @lobby, pending())
   end
 
-  test "admit must be a function of one argument", c do
-    assert {:error, :service_unavailable} =
-             Service.start_link(
-               socket_path: Path.join(c.dir, "t"),
-               nonce: @lobby,
-               source_epoch: c.lobby_epoch,
-               backend: c.lobby,
-               capabilities: [:session],
-               admit: :nope
-             )
+  test "admit, when given, must be a function of one argument; nil is refused", c do
+    for admit <- [:nope, nil, fn -> :error end, fn _, _ -> :error end] do
+      assert {:error, :service_unavailable} =
+               Service.start_link(service_opts(c, "t", admit: admit))
+
+      assert {:error, :service_unavailable} =
+               Service.start_link(service_opts(c, "t", admit: admit, max_connections: 4))
+    end
+
+    refute File.exists?(Path.join(c.dir, "t"))
+  end
+
+  test "max_connections is an integer in 1..1_024, and 32 only when it is absent", c do
+    admit = admitting(%{@lobby => lobby_binding(c)})
+
+    for limit <- [0, 1_025, nil, -1, 1.0, "32"] do
+      assert {:error, :service_unavailable} =
+               Service.start_link(service_opts(c, "r", admit: admit, max_connections: limit))
+    end
+
+    refute File.exists?(Path.join(c.dir, "r"))
+
+    {one, _path} = start_service(c, "one", admit: admit, max_connections: 1)
+    {most, _path} = start_service(c, "most", admit: admit, max_connections: 1_024)
+    {absent, _path} = start_service(c, "absent", admit: admit)
+
+    assert max_children(one) == 1
+    assert max_children(most) == 1_024
+    assert max_children(absent) == 32
+    assert max_children(c.service) == 32
+  end
+
+  defp max_children(service) do
+    %{clients: clients} = :sys.get_state(service)
+    :sys.get_state(clients).max_children
   end
 
   defp held_pending(timeout_ms),
@@ -240,22 +330,15 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       timeout_ms: timeout_ms
     }
 
-  defp send_request(socket, nonce, %ServiceRequest{} = request) do
-    {:ok, body} = ServiceRequest.encode(request, @global)
-
-    message = %Message{
-      version: 1,
-      type: :request,
-      request_id: Ecto.UUID.generate(),
-      nonce: nonce,
-      scope: @global,
-      sequence: nil,
-      occurred_at: nil,
-      body: body
+  defp watch(ref),
+    do: %ServiceRequest{
+      operation: :watch,
+      params: %{"watch_ref" => ref, "slot" => "shell", "page_size" => 20, "byte_limit" => 65_536},
+      timeout_ms: 10_000
     }
 
-    :ok = :gen_tcp.send(socket, Frame.encode!(message))
-  end
+  defp unwatch(ref),
+    do: %ServiceRequest{operation: :unwatch, params: %{"watch_ref" => ref}, timeout_ms: 1_000}
 
   test "a run.pending past its deadline is an error frame; the connection stays", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
@@ -288,36 +371,12 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
         :error
     end
 
-    path = Path.join(c.dir, "d")
-
-    start_supervised!(
-      Supervisor.child_spec(
-        {Service,
-         socket_path: path,
-         nonce: @lobby,
-         source_epoch: c.lobby_epoch,
-         backend: c.lobby,
-         capabilities: [:session],
-         admit: admit},
-        id: :delayed
-      )
-    )
+    {_service, path} = start_service(c, "d", admit: admit)
 
     {:ok, socket} =
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
 
-    hello = %Message{
-      version: 1,
-      type: :hello,
-      request_id: Ecto.UUID.generate(),
-      nonce: slow,
-      scope: nil,
-      sequence: nil,
-      occurred_at: nil,
-      body: ServiceHandshake.hello()
-    }
-
-    :ok = :gen_tcp.send(socket, Frame.encode!(hello))
+    :ok = :gen_tcp.send(socket, Frame.encode!(hello(slow)))
     assert_receive {:admitting, connection}, 2_000
     # The handshake timer has fired while the admit was held.
     wait_for_message(connection, &match?({:handshake_timeout, _}, &1), 50)
@@ -336,14 +395,104 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     end
   end
 
+  # Polls `check` (every 20 ms, for at most 2 s) until it holds.
+  defp wait_until(check, tries \\ 100) do
+    cond do
+      check.() ->
+        :ok
+
+      tries > 0 ->
+        receive do
+        after
+          20 -> wait_until(check, tries - 1)
+        end
+
+      true ->
+        flunk("the condition never held")
+    end
+  end
+
+  # The connection's own flag. One that has already stopped never drained.
+  defp draining?(connection) do
+    :sys.get_state(connection).draining
+  catch
+    :exit, _ -> flunk("the connection stopped instead of draining")
+  end
+
   test "after the peer's EOF the request in flight is still answered, then the connection closes",
        c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
+    assert_receive {:admitted, @lobby, connection}
     :ok = send_request(socket, @lobby, held_pending(5_000))
     assert_receive {:held, backend}
     :ok = :gen_tcp.shutdown(socket, :write)
+    # The connection has handled the EOF before the answer exists.
+    wait_until(fn -> draining?(connection) end)
     send(backend, :release)
 
+    assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
+    assert {:error, :closed} = next(socket)
+  end
+
+  test "a frame left unfinished before the EOF does not cut the drain short", c do
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
+    assert_receive {:admitted, @lobby, connection}
+    :ok = send_request(socket, @lobby, held_pending(10_000))
+    assert_receive {:held, backend}
+    # A header that names 64 bytes, then 8 of them: the partial-frame timer runs.
+    :ok = :gen_tcp.send(socket, <<64::32, "01234567">>)
+    wait_until(fn -> :sys.get_state(connection).partial_timer != nil end)
+    :ok = :gen_tcp.shutdown(socket, :write)
+    wait_until(fn -> draining?(connection) end)
+    monitor = Process.monitor(connection)
+    # The partial-frame timer (2 s from the partial bytes) would have closed
+    # the connection inside this window.
+    refute_receive {:DOWN, ^monitor, :process, _, _}, 2_500
+    send(backend, :release)
+
+    assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
+    assert {:error, :closed} = next(socket)
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}
+  end
+
+  test "EOF ends every watch, ready or pending, and still answers the request in flight", c do
+    binding = lobby_binding(c, [:session, :watch])
+    {_service, path} = start_service(c, "w", admit: admitting(%{@lobby => binding}))
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+
+    # A watch that became ready.
+    :ok = send_request(socket, @lobby, watch("ready"))
+    assert_receive {:watching, "ready", from}
+    GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
+    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    # Two watches whose snapshots never come; the client unwatches the second.
+    :ok = send_request(socket, @lobby, watch("pending"))
+    assert_receive {:watching, "pending", {pending, _}}
+    :ok = send_request(socket, @lobby, watch("dropped"))
+    assert_receive {:watching, "dropped", {dropped, _}}
+    assert {:ok, %Message{type: :response}} = request(socket, @lobby, unwatch("dropped"))
+    # The client's own unwatch reaches the backend while that watch's worker
+    # still waits: its registration could follow this unwatch.
+    assert_receive {:unwatched, "dropped", true}
+    workers = for pid <- [pending, dropped], do: {Process.monitor(pid), pid}
+
+    # A request in flight.
+    :ok = send_request(socket, @lobby, held_pending(10_000))
+    assert_receive {:held, backend}
+
+    :ok = :gen_tcp.shutdown(socket, :write)
+
+    for {monitor, pid} <- workers, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _})
+    # Every watch is unwatched, the one the client had already dropped too
+    # (its registration may have reached the backend after the first
+    # unwatch), and each only once its worker is gone: nothing can register
+    # after these.
+    assert_receive {:unwatched, "ready", false}
+    assert_receive {:unwatched, "pending", false}
+    assert_receive {:unwatched, "dropped", false}
+
+    send(backend, :release)
     assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
     assert {:error, :closed} = next(socket)
   end
@@ -355,39 +504,19 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   end
 
   test "max_connections bounds the clients", c do
-    path = Path.join(c.dir, "m")
+    admit = admitting(%{@lobby => lobby_binding(c)})
+    {_service, path} = start_service(c, "m", admit: admit, max_connections: 1)
+    {first, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
 
-    start_supervised!(
-      Supervisor.child_spec(
-        {Service,
-         socket_path: path,
-         nonce: @lobby,
-         source_epoch: c.lobby_epoch,
-         backend: c.lobby,
-         capabilities: [:session],
-         admit: fn
-           @lobby ->
-             {:ok,
-              %{
-                nonce: @lobby,
-                backend: c.lobby,
-                capabilities: [:session],
-                source_epoch: c.lobby_epoch
-              }}
-
-           _ ->
-             :error
-         end,
-         max_connections: 1},
-        id: :bounded
-      )
-    )
-
-    {_first, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
-    # The second is accepted by the kernel and closed at once by the Service.
+    # The second is accepted by the kernel and closed by the Service before
+    # its hello is read: no hello_ok, and a close rather than a wait.
     {:ok, second} =
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
 
-    assert {:error, _closed} = :gen_tcp.recv(second, 0, 5_000)
+    _ = :gen_tcp.send(second, Frame.encode!(hello(@lobby)))
+    assert {:error, :closed} = next(second)
+
+    assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
+             request(first, @lobby, pending())
   end
 end

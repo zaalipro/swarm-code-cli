@@ -8,7 +8,12 @@ defmodule SwarmCode.Daemon.Service do
 
   pass 89a: an optional `:admit` function binds each connection, at its hello,
   to the backend, nonce, source epoch and capabilities its nonce names
-  (`ncode serve`'s lobby or one of its sessions).
+  (`ncode serve`'s lobby or one of its sessions). When the key is given it
+  must be a function of one argument (`nil` is refused). With `:admit`, an
+  optional `:max_connections`, an integer in `1..1_024`, bounds the clients'
+  supervisor; it is 32 only when the key is absent (`nil` is refused). A
+  refused option makes `start_link/1` answer `{:error, :service_unavailable}`
+  before the socket is opened.
   """
   use GenServer
   import Bitwise
@@ -70,7 +75,7 @@ defmodule SwarmCode.Daemon.Service do
          {:ok, clients} <-
            DynamicSupervisor.start_link(
              strategy: :one_for_one,
-             max_children: Keyword.get(opts, :max_connections) || 32
+             max_children: Keyword.get(opts, :max_connections, 32)
            ) do
       config =
         Map.new(opts)
@@ -229,9 +234,11 @@ defmodule SwarmCode.Daemon.Service do
          {:ok, %{type: :directory, mode: mode}} <- File.lstat(Path.dirname(path)),
          true <- band(mode, 0o7777) == 0o700,
          true <- is_pid(opts[:backend]) and node(opts[:backend]) == node(),
-         true <- is_nil(opts[:admit]) or is_function(opts[:admit], 1),
+         # pass 89a: a key that is given must hold a valid value; nil is not
+         # "absent" (it would select the configured nonce without saying so).
+         true <- not Keyword.has_key?(opts, :admit) or is_function(opts[:admit], 1),
          true <-
-           is_nil(opts[:max_connections]) or
+           not Keyword.has_key?(opts, :max_connections) or
              (is_integer(opts[:max_connections]) and opts[:max_connections] in 1..1_024),
          {:ok, _} <-
            Frame.encode(%Message{

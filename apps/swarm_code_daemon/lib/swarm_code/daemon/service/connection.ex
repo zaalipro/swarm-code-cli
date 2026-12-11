@@ -427,11 +427,17 @@ defmodule SwarmCode.Daemon.Service.Connection do
     do: Enum.count(state.requests, fn {_, %{operation: operation}} -> operation != :watch end)
 
   # pass 89a: the peer's EOF ends its watches (pending ones too) but not the
-  # requests it is waiting for.
+  # requests it is waiting for. A frame left unfinished can no longer be
+  # completed, so its timer goes too: it would close the drain early.
+  #
+  # The pending watch workers are stopped before any unwatch is sent. A
+  # worker's registration and this connection's unwatch reach the backend from
+  # two processes; once the worker is gone, nothing can register after the
+  # unwatch. The unwatches cover every watch still listed and every pending
+  # watch request, also one the client already unwatched (its registration may
+  # have landed after that first unwatch).
   defp start_drain(state) do
-    Enum.each(state.watches, fn {ref, _} ->
-      send(state.config.backend, {:service_unwatch, self(), ref})
-    end)
+    if state.partial_timer, do: Process.cancel_timer(elem(state.partial_timer, 0))
 
     {watching, requests} =
       Enum.split_with(state.requests, fn {_ref, request} -> request.operation == :watch end)
@@ -442,7 +448,19 @@ defmodule SwarmCode.Daemon.Service.Connection do
       Task.Supervisor.terminate_child(state.workers, request.task.pid)
     end)
 
-    %{state | watches: %{}, requests: Map.new(requests), draining: true}
+    pending = Enum.map(watching, fn {_ref, request} -> request.message.body["watch_ref"] end)
+
+    (Map.keys(state.watches) ++ pending)
+    |> Enum.uniq()
+    |> Enum.each(&send(state.config.backend, {:service_unwatch, self(), &1}))
+
+    %{
+      state
+      | watches: %{},
+        requests: Map.new(requests),
+        partial_timer: nil,
+        draining: true
+    }
   end
 
   # pass 89a: once draining, the connection stops when nothing is in flight.
