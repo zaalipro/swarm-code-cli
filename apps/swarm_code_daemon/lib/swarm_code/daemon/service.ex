@@ -5,6 +5,10 @@ defmodule SwarmCode.Daemon.Service do
   Starting this component does not open canonical storage or grant foundation
   admission. The caller supplies a private runtime directory and a fresh secret
   nonce, and starts it below the same owner as the admitted backend.
+
+  pass 89a: an optional `:admit` function binds each connection, at its hello,
+  to the backend, nonce, source epoch and capabilities its nonce names
+  (`ncode serve`'s lobby or one of its sessions).
   """
   use GenServer
   import Bitwise
@@ -63,7 +67,11 @@ defmodule SwarmCode.Daemon.Service do
     with :ok <- File.chmod(opts[:socket_path], 0o600),
          {:ok, stat} <- File.lstat(opts[:socket_path]),
          true <- same_endpoint?(stat, expected) and band(stat.mode, 0o7777) == 0o600,
-         {:ok, clients} <- DynamicSupervisor.start_link(strategy: :one_for_one, max_children: 32) do
+         {:ok, clients} <-
+           DynamicSupervisor.start_link(
+             strategy: :one_for_one,
+             max_children: Keyword.get(opts, :max_connections) || 32
+           ) do
       config =
         Map.new(opts)
         |> Map.put_new(:capabilities, default_capabilities())
@@ -202,7 +210,18 @@ defmodule SwarmCode.Daemon.Service do
          true <-
            Enum.sort(Keyword.keys(opts)) in [
              Enum.sort([:socket_path, :nonce, :source_epoch, :backend]),
-             Enum.sort([:socket_path, :nonce, :source_epoch, :backend, :capabilities])
+             Enum.sort([:socket_path, :nonce, :source_epoch, :backend, :capabilities]),
+             # pass 89a: `ncode serve` admits each hello through its sessions.
+             Enum.sort([:socket_path, :nonce, :source_epoch, :backend, :capabilities, :admit]),
+             Enum.sort([
+               :socket_path,
+               :nonce,
+               :source_epoch,
+               :backend,
+               :capabilities,
+               :admit,
+               :max_connections
+             ])
            ],
          path when is_binary(path) <- opts[:socket_path],
          true <- Path.type(path) == :absolute and byte_size(path) < 104,
@@ -210,6 +229,10 @@ defmodule SwarmCode.Daemon.Service do
          {:ok, %{type: :directory, mode: mode}} <- File.lstat(Path.dirname(path)),
          true <- band(mode, 0o7777) == 0o700,
          true <- is_pid(opts[:backend]) and node(opts[:backend]) == node(),
+         true <- is_nil(opts[:admit]) or is_function(opts[:admit], 1),
+         true <-
+           is_nil(opts[:max_connections]) or
+             (is_integer(opts[:max_connections]) and opts[:max_connections] in 1..1_024),
          {:ok, _} <-
            Frame.encode(%Message{
              version: 1,

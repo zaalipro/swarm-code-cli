@@ -20,6 +20,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   # A client that leaves a frame half written is given this long. Our client
   # writes each frame in one send, so only a broken peer trips it.
   @partial_ms 2_000
+  @handshake_ms 2_000
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
@@ -27,7 +28,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   def init(config) do
     {:ok, workers} = Task.Supervisor.start_link(max_children: @limit + @watches)
     token = make_ref()
-    timer = Process.send_after(self(), {:handshake_timeout, token}, 2_000)
+    timer = Process.send_after(self(), {:handshake_timeout, token}, @handshake_ms)
 
     {:ok,
      %{
@@ -43,13 +44,17 @@ defmodule SwarmCode.Daemon.Service.Connection do
        partial_timer: nil,
        timer: timer,
        token: token,
+       handshake_deadline: now() + @handshake_ms,
+       draining: false,
        backend_monitor: Process.monitor(config.backend)
      }}
   end
 
   @impl true
   def handle_info({:socket, socket}, %{socket: nil} = state) do
-    :ok = :inet.setopts(socket, active: :once)
+    # pass 89a: a peer that half-closes (a bridge whose input ended) still
+    # reads the answers to what it asked; see the drain below.
+    :ok = :inet.setopts(socket, active: :once, exit_on_close: false)
     {:noreply, %{state | socket: socket}}
   end
 
@@ -93,36 +98,38 @@ defmodule SwarmCode.Daemon.Service.Connection do
   end
 
   def handle_info({ref, result}, state) when is_reference(ref) do
-    case Map.pop(state.requests, ref) do
-      {nil, _} ->
-        {:noreply, state}
+    settle_drain(
+      case Map.pop(state.requests, ref) do
+        {nil, _} ->
+          {:noreply, state}
 
-      {%{message: message, operation: operation, timer: timer, deadline: deadline}, requests} ->
-        Process.demonitor(ref, [:flush])
-        Process.cancel_timer(timer)
-        state = %{state | requests: requests}
+        {%{message: message, operation: operation, timer: timer, deadline: deadline}, requests} ->
+          Process.demonitor(ref, [:flush])
+          Process.cancel_timer(timer)
+          state = %{state | requests: requests}
 
-        case if(now() >= deadline, do: {:indeterminate, :deadline}, else: result) do
-          {:watch, sequence, revision, kind, body} ->
-            finish_watch(state, message, sequence, revision, kind, body)
+          case if(now() >= deadline, do: {:indeterminate, :deadline}, else: result) do
+            {:watch, sequence, revision, kind, body} ->
+              finish_watch(state, message, sequence, revision, kind, body)
 
-          {:ok, body} when is_map(body) ->
-            reply(state, message, operation, :response, body)
+            {:ok, body} when is_map(body) ->
+              reply(state, message, operation, :response, body)
 
-          {:error, %{"op" => "error"} = body} ->
-            reply(state, message, operation, :error, body)
+            {:error, %{"op" => "error"} = body} ->
+              reply(state, message, operation, :error, body)
 
-          {:indeterminate, reason} ->
-            # pass70 C4: the backend call may have reached a mutation before
-            # its caller failed. The request settles as unknown (a command) or
-            # failed (a read); the connection and its watches stay.
-            fail_request(state, message, operation, reason)
+            {:indeterminate, reason} ->
+              # pass70 C4: the backend call may have reached a mutation before
+              # its caller failed. The request settles as unknown (a command) or
+              # failed (a read); the connection and its watches stay.
+              fail_request(state, message, operation, reason)
 
-          _ ->
-            # An untyped backend failure proves no particular mutation outcome.
-            fail_request(state, message, operation, :untyped)
-        end
-    end
+            _ ->
+              # An untyped backend failure proves no particular mutation outcome.
+              fail_request(state, message, operation, :untyped)
+          end
+      end
+    )
   end
 
   def handle_info({:service_delta, backend, ref, delta}, %{config: %{backend: backend}} = state) do
@@ -184,18 +191,20 @@ defmodule SwarmCode.Daemon.Service.Connection do
   end
 
   def handle_info({:request_timeout, ref}, state) do
-    case Map.pop(state.requests, ref) do
-      {nil, _} ->
-        {:noreply, state}
+    settle_drain(
+      case Map.pop(state.requests, ref) do
+        {nil, _} ->
+          {:noreply, state}
 
-      {%{task: task, message: message, operation: operation}, requests} ->
-        # pass70 C4 (rel F4): one slow request fails alone; the connection
-        # and every other request and watch carry on.
-        Task.Supervisor.terminate_child(state.workers, task.pid)
-        Process.demonitor(ref, [:flush])
-        Logger.warning("SwarmCode daemon: a request timed out (#{describe(message)})")
-        fail_request(%{state | requests: requests}, message, operation, :deadline)
-    end
+        {%{task: task, message: message, operation: operation}, requests} ->
+          # pass70 C4 (rel F4): one slow request fails alone; the connection
+          # and every other request and watch carry on.
+          Task.Supervisor.terminate_child(state.workers, task.pid)
+          Process.demonitor(ref, [:flush])
+          Logger.warning("SwarmCode daemon: a request timed out (#{describe(message)})")
+          fail_request(%{state | requests: requests}, message, operation, :deadline)
+      end
+    )
   end
 
   def handle_info({:handshake_timeout, token}, %{phase: :hello, token: token} = state) do
@@ -225,17 +234,20 @@ defmodule SwarmCode.Daemon.Service.Connection do
         inspect(reason, limit: 40, printable_limit: 300)
     )
 
-    fail_request(%{state | requests: requests}, message, operation, :worker_down)
+    settle_drain(fail_request(%{state | requests: requests}, message, operation, :worker_down))
   end
 
   # pass73 T11: the client's own close is noted too (info: a quit does it), so
-  # a log that ends a session always says which side closed.
+  # a log that ends a session always says which side closed. pass 89a: a
+  # peer that only half-closed still gets the answers in flight; watches end.
   def handle_info({:tcp_closed, _socket}, state) do
     client_gone(
       "#{map_size(state.watches)} watches, #{map_size(state.requests)} requests in flight"
     )
 
-    {:stop, :normal, state}
+    if state.phase == :ready and in_flight(state) > 0,
+      do: {:noreply, start_drain(state)},
+      else: {:stop, :normal, state}
   end
 
   def handle_info({:tcp_error, _socket, reason}, state) do
@@ -307,8 +319,9 @@ defmodule SwarmCode.Daemon.Service.Connection do
          %Message{type: :hello, scope: nil, sequence: nil, occurred_at: nil} = message,
          %{phase: :hello} = state
        ) do
-    with {:nonce, true} <- {:nonce, secure_equal?(message.nonce, state.config.nonce)},
-         {:ok, :hello} <- ServiceHandshake.decode_hello(message.body),
+    with {:ok, :hello} <- ServiceHandshake.decode_hello(message.body),
+         {:nonce, {:ok, state}} <- {:nonce, admit(message.nonce, state)},
+         {:deadline, true} <- {:deadline, now() <= state.handshake_deadline},
          {:ok, body} <-
            ServiceHandshake.encode_hello_ok(%ServiceHandshake.HelloOk{
              source_epoch: state.config.source_epoch,
@@ -320,7 +333,8 @@ defmodule SwarmCode.Daemon.Service.Connection do
       Process.cancel_timer(state.timer)
       {:ok, %{state | phase: :ready}}
     else
-      {:nonce, false} -> {:close, "the hello carried the wrong nonce"}
+      {:nonce, :error} -> {:close, "the hello carried the wrong nonce"}
+      {:deadline, false} -> {:close, "the client did not complete the handshake in time"}
       _ -> {:close, "the handshake failed"}
     end
   end
@@ -370,6 +384,40 @@ defmodule SwarmCode.Daemon.Service.Connection do
   defp receive_message(%Message{type: type}, %{phase: phase}),
     do: {:close, "an unexpected #{type} frame in phase #{phase}"}
 
+  # pass 89a: `ncode serve` admits each hello through its sessions table
+  # (`config.admit`, called here so that the table can monitor this
+  # connection). The nonce names the lobby or one session, and the
+  # connection binds to that backend, nonce, epoch and capabilities for its
+  # whole life. Without `admit` the configured nonce is the only one.
+  defp admit(nonce, %{config: %{admit: admit} = config} = state) when is_function(admit, 1) do
+    case admit.(nonce) do
+      {:ok, %{nonce: ^nonce, backend: backend, capabilities: capabilities, source_epoch: epoch}}
+      when is_pid(backend) and is_list(capabilities) and is_binary(epoch) ->
+        Process.demonitor(state.backend_monitor, [:flush])
+
+        {:ok,
+         %{
+           state
+           | config: %{
+               config
+               | backend: backend,
+                 nonce: nonce,
+                 capabilities: capabilities,
+                 source_epoch: epoch
+             },
+             backend_monitor: Process.monitor(backend)
+         }}
+
+      _ ->
+        :error
+    end
+  catch
+    :exit, _ -> :error
+  end
+
+  defp admit(nonce, state),
+    do: if(secure_equal?(nonce, state.config.nonce), do: {:ok, state}, else: :error)
+
   defp op_name(%{"op" => op}) when is_binary(op) and byte_size(op) <= 32,
     do: String.replace(op, ~r/[^a-z_.]/, "")
 
@@ -377,6 +425,32 @@ defmodule SwarmCode.Daemon.Service.Connection do
 
   defp in_flight(state),
     do: Enum.count(state.requests, fn {_, %{operation: operation}} -> operation != :watch end)
+
+  # pass 89a: the peer's EOF ends its watches (pending ones too) but not the
+  # requests it is waiting for.
+  defp start_drain(state) do
+    Enum.each(state.watches, fn {ref, _} ->
+      send(state.config.backend, {:service_unwatch, self(), ref})
+    end)
+
+    {watching, requests} =
+      Enum.split_with(state.requests, fn {_ref, request} -> request.operation == :watch end)
+
+    Enum.each(watching, fn {ref, request} ->
+      Process.cancel_timer(request.timer)
+      Process.demonitor(ref, [:flush])
+      Task.Supervisor.terminate_child(state.workers, request.task.pid)
+    end)
+
+    %{state | watches: %{}, requests: Map.new(requests), draining: true}
+  end
+
+  # pass 89a: once draining, the connection stops when nothing is in flight.
+  defp settle_drain({:noreply, %{draining: true} = state}) do
+    if in_flight(state) == 0, do: {:stop, :normal, state}, else: {:noreply, state}
+  end
+
+  defp settle_drain(result), do: result
 
   # A bounded window of recent ids (pass73 T11): membership refuses a replay
   # while the id is recent; the oldest id leaves as a new one comes in.
@@ -613,6 +687,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
         :settings_query,
         :home_overview,
         :conversation_search,
+        :run_pending,
         nil
       ] ->
         {:noreply, error_reply(state, message, code)}
