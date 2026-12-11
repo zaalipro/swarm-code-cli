@@ -1,0 +1,686 @@
+defmodule SwarmCode.Daemon.Serve.StackTest do
+  @moduledoc """
+  pass 89a: the serve tree end to end on the fixture database. The lobby
+  opens a real session (`SessionSelection` + `SessionConfiguration` +
+  `PersistedBackend`), the session's own connection talks to its backend,
+  one conversation has one backend, and a run outlives every client.
+  """
+  use ExUnit.Case, async: false
+  @moduletag :capture_log
+  @moduletag timeout: 180_000
+
+  import Bitwise
+  import ExUnit.CaptureLog
+  import SwarmCode.Test.C020Backend, only: [setup_world: 1, provider!: 3, eventually: 1]
+  alias SwarmCode.Daemon.Serve.{Claim, Manifest, Sessions, Stack}
+  alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects}
+  alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
+
+  @global %Scope{kind: :global, id: nil, generation: 0}
+  # A frame's body is 1..1_048_576 bytes (`SwarmCode.Protocol.Frame`).
+  @max_frame 1_048_576
+  @hello_ms 10_000
+  # Long enough for a client's connect and hello after its open (B11).
+  @grace_ms 1_000
+
+  setup do
+    world = setup_world("serve-stack")
+    # `SessionSelection.open/2` matches the project by its real path, and
+    # `System.tmp_dir!()` is a symlink on macOS (`/var` → `/private/var`).
+    {:ok, real} = SwarmCode.Domain.Tools.Path.real_path(world.root)
+    {:ok, project} = Projects.update(world.project, %{root_path: real})
+    world = %{world | root: real, project: project}
+    {:ok, conversation} = Conversations.create(world.project.id)
+    on_exit(fn -> Engine.stop_all(conversation.id) end)
+    # Random, not VM-local (B13): a folder a killed run left behind must not
+    # collide with the next run's. Short, for the 104-byte socket path limit.
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
+    dir = Path.join("/tmp", "p89s-#{:os.getpid()}-#{suffix}")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{world: world, conversation: conversation, dir: dir, socket: Path.join(dir, "daemon.sock")}
+  end
+
+  # B10: the stack's owner is a process of the test supervisor, started after
+  # the fixture Repo, so the stack is stopped (and joined) before the Repo.
+  defp start_stack(c, extra \\ []) do
+    test = self()
+    opts = [socket_path: c.socket, version: "1.0.0", env: %{}] ++ extra
+
+    start_supervised!(
+      Supervisor.child_spec({Task, fn -> own_stack(test, opts) end},
+        id: :stack_owner,
+        shutdown: Stack.stop_budget_ms() + 1_000
+      )
+    )
+
+    assert_receive {:stack, {:ok, stack, info}}, 10_000
+    {stack, info}
+  end
+
+  defp own_stack(test, opts) do
+    Process.flag(:trap_exit, true)
+    result = Stack.start(opts)
+    send(test, {:stack, result})
+
+    with {:ok, stack, _info} <- result do
+      receive do
+        {:EXIT, _supervisor, _reason} -> Stack.stop(stack)
+      end
+    end
+  end
+
+  # A retirement predicate that is the real one and tells the test what it
+  # answered (B11: the barrier that the table saw every client leave).
+  defp watched(test) do
+    fn backend ->
+      retirable = PersistedBackend.retirable?(backend, 5_000)
+      send(test, {:retirable, backend, retirable})
+      retirable
+    end
+  end
+
+  defp child(stack, id) do
+    %{supervisor: supervisor} = :sys.get_state(stack)
+    {^id, pid, _type, _modules} = List.keyfind(Supervisor.which_children(supervisor), id, 0)
+    pid
+  end
+
+  defp deadline(ms), do: System.monotonic_time(:millisecond) + ms
+  defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  # One frame, its length checked before its body is read (B14).
+  defp next(socket, deadline) do
+    with {:ok, <<length::32>>} <- :gen_tcp.recv(socket, 4, left(deadline)),
+         :ok <- frame_length(length),
+         {:ok, bytes} <- :gen_tcp.recv(socket, length, left(deadline)) do
+      Envelope.decode(bytes)
+    end
+  end
+
+  defp frame_length(length) when length in 1..@max_frame, do: :ok
+  defp frame_length(length), do: {:error, {:frame_length, length}}
+
+  defp connect(path),
+    do: :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
+
+  defp hello_frame(nonce) do
+    Frame.encode!(%Message{
+      version: 1,
+      type: :hello,
+      request_id: Ecto.UUID.generate(),
+      nonce: nonce,
+      scope: nil,
+      sequence: nil,
+      occurred_at: nil,
+      body: ServiceHandshake.hello()
+    })
+  end
+
+  defp hello!(path, nonce, epoch) do
+    {:ok, socket} = connect(path)
+    :ok = :gen_tcp.send(socket, hello_frame(nonce))
+    assert {:ok, %Message{type: :hello_ok, body: body}} = next(socket, deadline(@hello_ms))
+    assert {:ok, %{source_epoch: ^epoch}} = ServiceHandshake.decode_hello_ok(body)
+    socket
+  end
+
+  defp call(socket, nonce, operation, params, scope \\ @global, timeout \\ 60_000) do
+    {:ok, body} =
+      ServiceRequest.encode(
+        %ServiceRequest{operation: operation, params: params, timeout_ms: timeout},
+        scope
+      )
+
+    :ok =
+      :gen_tcp.send(
+        socket,
+        Frame.encode!(%Message{
+          version: 1,
+          type: :request,
+          request_id: Ecto.UUID.generate(),
+          nonce: nonce,
+          scope: scope,
+          sequence: nil,
+          occurred_at: nil,
+          body: body
+        })
+      )
+
+    # The answer is due by the request's own deadline; a little more for
+    # the transport.
+    next(socket, deadline(timeout + 5_000))
+  end
+
+  defp open!(c, info, conversation, extra \\ %{}) do
+    lobby = hello!(c.socket, info.nonce, info.source_epoch)
+
+    params =
+      Map.merge(
+        %{
+          "project_root" => c.world.root,
+          "conversation" => conversation,
+          "approval_mode" => nil,
+          "extra_read_roots" => [],
+          "interactive" => false,
+          "effort" => nil
+        },
+        extra
+      )
+
+    assert {:ok, %Message{type: :response, body: %{"value" => value}}} =
+             call(lobby, info.nonce, :session_open, params)
+
+    {lobby, value}
+  end
+
+  # The backend holding a conversation, looked up without being admitted as
+  # one of its clients (B1: `Sessions.admit/2` belongs to the connections).
+  defp holder!(conversation_id) do
+    backend = Claim.holder(conversation_id)
+    assert is_pid(backend)
+    backend
+  end
+
+  defp list_params, do: %{"cursor" => nil, "page_size" => 50, "byte_limit" => 262_144}
+
+  test "start writes a private manifest and clears a stale socket; stop removes both", c do
+    # A socket file left behind by a hard exit.
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+    assert File.exists?(c.socket)
+
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    manifest = Path.join(Path.dirname(c.socket), "daemon.json")
+    assert info.manifest == manifest
+    assert info.socket == c.socket
+    assert band(File.stat!(manifest).mode, 0o777) == 0o600
+    json = manifest |> File.read!() |> Jason.decode!()
+    assert Enum.sort(Map.keys(json)) == ~w(body_version nonce pid source_epoch started_at version)
+    assert json["nonce"] == info.nonce
+    assert json["source_epoch"] == info.source_epoch
+    assert json["body_version"] == Manifest.body_version()
+    assert json["pid"] == String.to_integer(System.pid())
+    assert json["version"] == "1.0.0"
+
+    assert :ok = Stack.stop(stack)
+    refute File.exists?(manifest)
+    refute File.exists?(c.socket)
+    assert :ok = Stack.stop(stack)
+  end
+
+  test "a path that is not a socket is refused and left alone", c do
+    File.write!(c.socket, "not a socket")
+    assert {:error, :socket_path_taken} = Stack.start(socket_path: c.socket, version: "1.0.0")
+    assert File.read!(c.socket) == "not a socket"
+  end
+
+  test "a start that fails logs its stage, never the nonce", c do
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    # The Service refuses a socket path of 104 bytes or more.
+    deep = Path.join(c.dir, String.duplicate("d", 60))
+    File.mkdir!(deep)
+    File.chmod!(deep, 0o700)
+    long = Path.join(deep, String.duplicate("s", 120 - byte_size(deep)))
+    assert byte_size(long) >= 104
+
+    log =
+      capture_log(fn ->
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: long, version: "1.0.0", env: %{}, nonce: nonce)
+      end)
+
+    assert log =~ "ncode serve could not start (stage: service)"
+    refute log =~ nonce
+    refute File.exists?(Manifest.path(long))
+  end
+
+  test "max_sessions outside 1..504, or not an integer, is refused before anything is touched",
+       c do
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+    manifest = Manifest.path(c.socket)
+    File.write!(manifest, "stale")
+
+    for max <- [0, -1, 505, nil, "3", 1.5] do
+      log =
+        capture_log(fn ->
+          assert {:error, :serve_unavailable} =
+                   Stack.start(
+                     socket_path: c.socket,
+                     version: "1.0.0",
+                     env: %{},
+                     max_sessions: max
+                   )
+        end)
+
+      assert log =~ "ncode serve could not start (stage: options)"
+      assert File.exists?(c.socket)
+      assert File.read!(manifest) == "stale"
+    end
+
+    assert Sessions.max_connections(504) == 1_024
+  end
+
+  test "max_sessions 504 starts; max_sessions 1 bounds the listener", c do
+    {:ok, stack, _info} =
+      Stack.start(socket_path: c.socket, version: "1.0.0", env: %{}, max_sessions: 504)
+
+    assert :ok = Stack.stop(stack)
+
+    {_stack, info} = start_stack(c, max_sessions: 1)
+    bound = Sessions.max_connections(1)
+    _held = for _ <- 1..bound, do: hello!(c.socket, info.nonce, info.source_epoch)
+
+    # One more is closed at once, never greeted.
+    {:ok, extra} = connect(c.socket)
+    _ = :gen_tcp.send(extra, hello_frame(info.nonce))
+    assert {:error, reason} = next(extra, deadline(@hello_ms))
+    assert reason in [:closed, :econnreset]
+  end
+
+  test "a socket folder that is not private is refused before anything in it is touched", c do
+    open = Path.join(c.dir, "open")
+    File.mkdir!(open)
+    File.chmod!(open, 0o755)
+    socket = Path.join(open, "daemon.sock")
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, socket}}])
+    :gen_tcp.close(stale)
+    File.write!(Manifest.path(socket), "stale")
+
+    log =
+      capture_log(fn ->
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: socket, version: "1.0.0", env: %{})
+      end)
+
+    assert log =~ "ncode serve could not start (stage: options)"
+    assert File.exists?(socket)
+    assert File.read!(Manifest.path(socket)) == "stale"
+  end
+
+  test "a relative socket path, or the manifest's own path, is refused untouched", c do
+    same = Path.join(c.dir, "daemon.json")
+    File.write!(same, "keep")
+
+    log =
+      capture_log(fn ->
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: same, version: "1.0.0", env: %{})
+
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: "daemon.sock", version: "1.0.0", env: %{})
+      end)
+
+    assert log =~ "ncode serve could not start (stage: options)"
+    assert File.read!(same) == "keep"
+  end
+
+  test "a stale manifest that cannot be removed fails the start and leaves the socket", c do
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+    File.mkdir!(Manifest.path(c.socket))
+
+    log =
+      capture_log(fn ->
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+      end)
+
+    assert log =~ "ncode serve could not start (stage: cleanup)"
+    assert File.exists?(c.socket)
+    assert File.dir?(Manifest.path(c.socket))
+  end
+
+  # B8: every child, the task supervisor among them (the Service watches only
+  # the sessions table), takes the tree down, with the owner's exact reason.
+  for id <- [:tasks, :backends, :sessions, :service] do
+    test "a child that ends (#{id}) takes the tree down; the owner removes its manifest and ends",
+         c do
+      {stack, info} = start_stack(c)
+      ref = Process.monitor(stack)
+      Process.exit(child(stack, unquote(id)), :kill)
+      assert_receive {:DOWN, ^ref, :process, ^stack, {:shutdown, :serve_failed}}, 10_000
+      refute File.exists?(info.manifest)
+      assert eventually(fn -> not File.exists?(c.socket) end)
+    end
+  end
+
+  test "the owner's caller ending stops the tree", c do
+    test = self()
+
+    caller =
+      start_supervised!(
+        {Task,
+         fn ->
+           {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+           send(test, {:started, stack, info})
+           receive(do: (:never -> :ok))
+         end},
+        id: :caller
+      )
+
+    assert_receive {:started, stack, info}, 10_000
+    ref = Process.monitor(stack)
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^stack, _}, 40_000
+    refute File.exists?(info.manifest)
+    refute File.exists?(c.socket)
+  end
+
+  test "a manifest that is no longer this serve's is left alone", c do
+    {stack, info} = start_stack(c)
+    other = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    {:ok, current} = Manifest.read(info.manifest)
+    :ok = Manifest.write(info.manifest, %{current | nonce: other})
+    assert :ok = Stack.stop(stack)
+    assert {:ok, %{nonce: ^other}} = Manifest.read(info.manifest)
+  end
+
+  test "stop_accepting closes the listener and its clients only; stop ends the rest", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {stack, info} = start_stack(c)
+    {lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    supervisor = :sys.get_state(stack).supervisor
+    refs = Map.new([backend, info.sessions, supervisor], &{Process.monitor(&1), &1})
+
+    assert :ok = Stack.stop_accepting(stack)
+    refute File.exists?(info.manifest)
+    refute File.exists?(c.socket)
+    # Its clients are closed and nobody new connects.
+    assert {:error, :closed} = :gen_tcp.recv(session, 0, 5_000)
+    assert {:error, :closed} = :gen_tcp.recv(lobby, 0, 5_000)
+    assert {:error, _} = connect(c.socket)
+    # The sessions table and the same backend still answer.
+    assert Sessions.count(info.sessions) == 1
+    assert %{} = :sys.get_state(backend)
+    assert Claim.holder(conversation.id) == backend
+    assert :ok = Stack.stop_accepting(stack)
+
+    assert :ok = Stack.stop(stack)
+
+    for {ref, pid} <- refs do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 15_000
+    end
+
+    # An ended stack: both calls answer :ok.
+    assert :ok = Stack.stop_accepting(stack)
+    assert :ok = Stack.stop(stack)
+    assert is_integer(Stack.stop_budget_ms()) and Stack.stop_budget_ms() > 0
+  end
+
+  test "stop_accepting on a live owner that does not answer in time is a timeout, not :ok", c do
+    {stack, info} = start_stack(c)
+    :ok = :sys.suspend(stack)
+
+    try do
+      assert {:error, :timeout} = Stack.stop_accepting(stack)
+    after
+      :sys.resume(stack)
+    end
+
+    # The request it took late is still carried out.
+    assert eventually(fn -> not File.exists?(info.manifest) end)
+  end
+
+  test "each session's connection talks to its own backend", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, second} = Conversations.create(c.world.project.id)
+    {_stack, info} = start_stack(c)
+    {_lobby, first} = open!(c, info, conversation.id)
+    assert first["status"] == "opened"
+    assert first["conversation_id"] == conversation.id
+    assert first["project_root"] == c.world.root
+    assert Map.has_key?(first, "settings_mode")
+    {_lobby2, other} = open!(c, info, second.id)
+    assert other["status"] == "opened"
+    assert other["conversation_id"] == second.id
+    refute other["nonce"] == first["nonce"]
+
+    sessions = [
+      {hello!(c.socket, first["nonce"], first["source_epoch"]), first, conversation.id},
+      {hello!(c.socket, other["nonce"], other["source_epoch"]), other, second.id}
+    ]
+
+    for {socket, value, id} <- sessions do
+      assert {:ok,
+              %Message{
+                type: :response,
+                body: %{
+                  "op" => "result",
+                  "response_kind" => "conversation_list",
+                  "value" => %{"current_id" => ^id}
+                }
+              }} = call(socket, value["nonce"], :conversation_list, list_params())
+    end
+  end
+
+  test "a stored title of 120 CJK graphemes opens by its title", c do
+    title = String.duplicate("会", 120)
+    {:ok, titled} = Conversations.update(c.conversation, %{title: title})
+    {conversation, _provider, _server} = provider!(c.world, titled, fn _ -> {:text, "ok"} end)
+    {_stack, info} = start_stack(c)
+    {_lobby, value} = open!(c, info, title)
+    assert %{"status" => "opened", "conversation_id" => id} = value
+    assert id == conversation.id
+  end
+
+  test "a title that matches nothing is refused", c do
+    {_stack, info} = start_stack(c)
+    {_lobby, value} = open!(c, info, "no such title anywhere")
+    assert %{"status" => "refused", "reason" => "conversation_not_found"} = value
+  end
+
+  test "--approval auto in an untrusted project is refused before a backend starts", c do
+    {_conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {_stack, info} = start_stack(c)
+    {_lobby, value} = open!(c, info, c.conversation.id, %{"approval_mode" => "auto"})
+    assert %{"status" => "refused", "reason" => "untrusted_approval"} = value
+    assert Sessions.count(info.sessions) == 0
+  end
+
+  test "with every session taken the lobby still answers, with capacity_exceeded", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, second} = Conversations.create(c.world.project.id)
+    {_stack, info} = start_stack(c, max_sessions: 1)
+    {_lobby, value} = open!(c, info, conversation.id)
+    _session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    {_lobby2, refused} = open!(c, info, second.id)
+    assert %{"status" => "refused", "reason" => "capacity_exceeded"} = refused
+  end
+
+  test "one conversation has one backend: a second open and a switch into it are refused", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, other} = Conversations.create(c.world.project.id)
+    {_stack, info} = start_stack(c)
+    {_lobby, first} = open!(c, info, conversation.id)
+    assert first["status"] == "opened"
+    # A holder with a connected client is busy (one nobody is connected to
+    # is reattached, `Sessions`).
+    _first_session = hello!(c.socket, first["nonce"], first["source_epoch"])
+
+    {_lobby2, again} = open!(c, info, conversation.id)
+
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "open"}
+           } = again
+
+    {_lobby3, elsewhere} = open!(c, info, other.id)
+    assert elsewhere["status"] == "opened"
+    session = hello!(c.socket, elsewhere["nonce"], elsewhere["source_epoch"])
+
+    assert {:ok, %Message{type: :response, body: %{"value" => outcome}}} =
+             call(session, elsewhere["nonce"], :conversation_open, %{
+               "conversation_id" => conversation.id
+             })
+
+    assert %{"status" => "rejected", "reason" => %{"code" => "busy"}} = outcome
+  end
+
+  test "a session with its own approval mode is refused a conversation with queued prompts", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, _} = Conversations.append_queued(conversation.id, "later, please")
+    {_stack, info} = start_stack(c)
+    {_lobby, value} = open!(c, info, conversation.id, %{"approval_mode" => "read_only"})
+
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "queued"}
+           } = value
+  end
+
+  test "a running !cmd keeps a client-less backend until it ends", c do
+    test = self()
+
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {_stack, info} =
+      start_stack(c, grace_ms: @grace_ms, idle_check_ms: 20, retirable?: watched(test))
+
+    {lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+    # The command runs until the test lets it end.
+    release = Path.join(c.dir, "release")
+    command = "while [ ! -e #{release} ]; do sleep 0.05; done"
+
+    assert {:ok, %Message{type: :response, body: %{"value" => %{"status" => "accepted"}}}} =
+             call(session, value["nonce"], :shell_run, %{"command" => command}, scope)
+
+    ref = Process.monitor(backend)
+    :gen_tcp.close(session)
+    :gen_tcp.close(lobby)
+    # Every client gone, the grace passed: the table asks, and the command
+    # keeps the backend.
+    assert_receive {:retirable, ^backend, false}, 15_000
+    refute_received {:DOWN, ^ref, _, _, _}
+    File.write!(release, "")
+    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 15_000
+    assert eventually(fn -> Sessions.count(info.sessions) == 0 end)
+  end
+
+  test "a live run of a conversation switched to keeps its backend", c do
+    test = self()
+
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, other} = Conversations.create(c.world.project.id)
+    {other, _provider2, _server2} = provider!(c.world, other, fn _ -> :hang end)
+
+    {_stack, info} =
+      start_stack(c, grace_ms: @grace_ms, idle_check_ms: 20, retirable?: watched(test))
+
+    {lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+
+    assert {:ok, %Message{type: :response, body: %{"value" => %{"status" => "accepted"}}}} =
+             call(session, value["nonce"], :conversation_open, %{"conversation_id" => other.id})
+
+    try do
+      {:ok, run_id} = Engine.start_chat_turn(other, "hold on")
+      assert eventually(fn -> run_id in Enum.map(LiveRuns.all(), & &1.run_id) end)
+      ref = Process.monitor(backend)
+      :gen_tcp.close(session)
+      :gen_tcp.close(lobby)
+      assert_receive {:retirable, ^backend, false}, 15_000
+      refute_received {:DOWN, ^ref, _, _, _}
+      Engine.stop_all(other.id)
+      assert_receive {:DOWN, ^ref, :process, ^backend, _}, 15_000
+    after
+      Engine.stop_all(other.id)
+    end
+  end
+
+  test "a run started through a session finishes after every client has left", c do
+    test = self()
+
+    # The first model call waits for the test; any later one answers at once.
+    reply = fn
+      1 ->
+        send(test, {:held, self()})
+
+        receive do
+          :release -> {:text, "late-ok"}
+        end
+
+      _turn ->
+        {:text, "ok"}
+    end
+
+    {conversation, _provider, _server} = provider!(c.world, c.conversation, reply)
+
+    {_stack, info} =
+      start_stack(c, grace_ms: @grace_ms, idle_check_ms: 20, retirable?: watched(test))
+
+    {lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+
+    send_params = %{
+      "action" => "send",
+      "text" => "answer later",
+      "target" => %{"kind" => "main", "id" => nil},
+      "attachment_refs" => []
+    }
+
+    assert {:ok,
+            %Message{
+              type: :response,
+              body: %{
+                "value" => %{
+                  "status" => "accepted",
+                  "disposition" => "started",
+                  "identifiers" => [run_id]
+                }
+              }
+            }} = call(session, value["nonce"], :dispatch_send, send_params, scope)
+
+    assert_receive {:held, handler}, 30_000
+    ref = Process.monitor(backend)
+    :gen_tcp.close(session)
+    :gen_tcp.close(lobby)
+    # The table has seen every client leave and found the run still live.
+    assert_receive {:retirable, ^backend, false}, 15_000
+    send(handler, :release)
+
+    assert eventually(fn ->
+             Enum.any?(
+               Conversations.list_runs(conversation.id),
+               &(&1.id == run_id and &1.status == "done")
+             )
+           end)
+
+    assert Enum.any?(
+             Conversations.list_messages(conversation.id),
+             &(&1.role == "assistant" and &1.content == "late-ok")
+           )
+
+    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 15_000
+    assert eventually(fn -> Sessions.count(info.sessions) == 0 end)
+  end
+end
