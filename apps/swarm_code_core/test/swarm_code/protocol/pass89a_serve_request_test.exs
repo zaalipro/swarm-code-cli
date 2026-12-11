@@ -1,0 +1,114 @@
+defmodule SwarmCode.Protocol.Pass89aServeRequestTest do
+  use ExUnit.Case, async: true
+  alias SwarmCode.Protocol.{Scope, ServiceHandshake, ServiceRequest}
+
+  @global %Scope{kind: :global, id: nil, generation: 0}
+  @conversation %Scope{
+    kind: :conversation,
+    id: "7d01acff-1111-4111-8111-111111111111",
+    generation: 1
+  }
+  @run "7d01acff-2222-4222-8222-222222222222"
+  @open %{
+    "op" => "session.open",
+    "timeout_ms" => 60_000,
+    "project_root" => "/home/me/app",
+    "conversation" => "latest",
+    "approval_mode" => nil,
+    "extra_read_roots" => [],
+    "interactive" => true,
+    "effort" => nil
+  }
+
+  test "session.open decodes in the global scope and needs the session capability" do
+    assert {:ok, %ServiceRequest{operation: :session_open, params: params}} =
+             ServiceRequest.decode(@open, @global)
+
+    assert params["conversation"] == "latest"
+    assert ServiceRequest.capability(:session_open, params) == :session
+    assert ServiceRequest.capability_for_wire(@open) == :session
+  end
+
+  test "session.open is refused outside the global scope and with bad params" do
+    assert {:error, _} = ServiceRequest.decode(@open, @conversation)
+    assert {:error, _} = ServiceRequest.decode(Map.delete(@open, "interactive"), @global)
+
+    for {key, bad} <- [
+          {"project_root", "relative/path"},
+          {"project_root", "/a\nb"},
+          {"project_root", "/" <> String.duplicate("a", 4_096)},
+          {"conversation", ""},
+          {"conversation", "   "},
+          {"conversation", String.duplicate("t", 121)},
+          {"conversation", String.duplicate("会", 121)},
+          {"conversation", "a\u0007b"},
+          {"effort", ""},
+          {"effort", "HIGH"},
+          {"effort", String.duplicate("x", 25)},
+          {"effort", 3},
+          {"approval_mode", "yolo"},
+          {"extra_read_roots", ["relative"]},
+          {"extra_read_roots", ["/a", "/a"]},
+          {"extra_read_roots", Enum.map(1..9, &"/r#{&1}")},
+          {"interactive", "yes"}
+        ] do
+      assert {:error, _} = ServiceRequest.decode(Map.put(@open, key, bad), @global),
+             inspect({key, bad})
+    end
+  end
+
+  test "a stored title of 120 CJK graphemes and an effort key are accepted" do
+    title = String.duplicate("会", 120)
+    assert byte_size(title) == 360
+
+    assert {:ok, %ServiceRequest{params: params}} =
+             ServiceRequest.decode(
+               %{@open | "conversation" => title, "effort" => "xhigh"},
+               @global
+             )
+
+    assert params["conversation"] == title
+    assert params["effort"] == "xhigh"
+  end
+
+  test "run.pending takes one run id in the global scope" do
+    body = %{"op" => "run.pending", "timeout_ms" => 5_000, "run_id" => @run}
+    assert {:ok, %ServiceRequest{operation: :run_pending}} = ServiceRequest.decode(body, @global)
+    assert ServiceRequest.capability(:run_pending, %{}) == :session
+    assert {:error, _} = ServiceRequest.decode(%{body | "run_id" => "nope"}, @global)
+    assert {:error, _} = ServiceRequest.decode(body, @conversation)
+  end
+
+  test "encode round-trips both operations" do
+    pending = %ServiceRequest{
+      operation: :run_pending,
+      params: %{"run_id" => @run},
+      timeout_ms: 5_000
+    }
+
+    assert {:ok, %{"op" => "run.pending"}} = ServiceRequest.encode(pending, @global)
+
+    open = %ServiceRequest{
+      operation: :session_open,
+      params: Map.drop(@open, ["op", "timeout_ms"]),
+      timeout_ms: 60_000
+    }
+
+    assert {:ok, %{"op" => "session.open"}} = ServiceRequest.encode(open, @global)
+  end
+
+  test "the handshake knows the session capability" do
+    assert {:ok, body} =
+             ServiceHandshake.encode_hello_ok(%ServiceHandshake.HelloOk{
+               source_epoch: "7d01acff-3333-4333-8333-333333333333",
+               connection_id: "7d01acff-4444-4444-8444-444444444444",
+               capabilities: [:session],
+               max_frame_bytes: 1_048_576
+             })
+
+    assert body["capabilities"] == ["session"]
+
+    assert {:ok, %ServiceHandshake.HelloOk{capabilities: [:session]}} =
+             ServiceHandshake.decode_hello_ok(body)
+  end
+end

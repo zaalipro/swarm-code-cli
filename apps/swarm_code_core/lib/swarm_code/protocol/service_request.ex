@@ -49,6 +49,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
           | :attachment_slot
           | :home_overview
           | :conversation_search
+          # pass 89a: `ncode serve`'s lobby.
+          | :session_open
+          | :run_pending
 
   @type t :: %__MODULE__{
           operation: operation(),
@@ -90,6 +93,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     # orbit S4: Home's overview and the conversation search.
     home_overview: :home,
     conversation_search: :home,
+    # pass 89a: `ncode serve`'s lobby (the only capability a lobby has).
+    session_open: :session,
+    run_pending: :session,
     rewind_apply: :rewind,
     rewind_turns: :rewind,
     shell_stop: :shell,
@@ -224,6 +230,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   # conversation search (both reads, capability `home`).
   defp decode_operation("home.overview"), do: :home_overview
   defp decode_operation("conversation.search"), do: :conversation_search
+  # pass 89a: `ncode serve`'s lobby (capability `session`).
+  defp decode_operation("session.open"), do: :session_open
+  defp decode_operation("run.pending"), do: :run_pending
   defp decode_operation(_operation), do: nil
 
   defp encode_operation(:query), do: "query"
@@ -260,6 +269,8 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp encode_operation(:history_search), do: "history.search"
   defp encode_operation(:home_overview), do: "home.overview"
   defp encode_operation(:conversation_search), do: "conversation.search"
+  defp encode_operation(:session_open), do: "session.open"
+  defp encode_operation(:run_pending), do: "run.pending"
   defp encode_operation(_operation), do: nil
 
   defp param_keys(:query), do: ~w(slot cursor direction page_size byte_limit)
@@ -309,6 +320,11 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp param_keys(:history_search), do: ~w(query)
   defp param_keys(:home_overview), do: ~w(projects per_project byte_limit)
   defp param_keys(:conversation_search), do: ~w(query limit byte_limit)
+
+  defp param_keys(:session_open),
+    do: ~w(project_root conversation approval_mode extra_read_roots interactive effort)
+
+  defp param_keys(:run_pending), do: ~w(run_id)
   defp param_keys(_operation), do: []
 
   defp valid_params?(:query, params, scope) do
@@ -484,6 +500,23 @@ defmodule SwarmCode.Protocol.ServiceRequest do
       bounded_integer?(params["byte_limit"], 1, 1_048_576)
   end
 
+  # pass 89a: `session.open` names the project folder (absolute), the
+  # conversation (`latest`, `new`, an id, a title or an id prefix; a title is
+  # at most 120 graphemes, any number of bytes up to 4 KiB), the approval mode
+  # of the runs it starts (nil = the project's), at most 8 read-only folders,
+  # whether a person is at a terminal, and the client's effort env (nil = none).
+  defp valid_params?(:session_open, params, scope) do
+    scope.kind == :global and absolute_path?(params["project_root"]) and
+      text?(params["conversation"], 4_096) and String.length(params["conversation"]) <= 120 and
+      control_free?(params["conversation"]) and
+      params["approval_mode"] in [nil, "read_only", "auto", "full_access"] and
+      read_roots?(params["extra_read_roots"]) and is_boolean(params["interactive"]) and
+      effort_key?(params["effort"])
+  end
+
+  defp valid_params?(:run_pending, params, scope),
+    do: scope.kind == :global and uuid?(params["run_id"])
+
   defp valid_params?(:queue_resume, _params, scope), do: scope.kind == :conversation
 
   defp valid_params?(:queue_edit, params, scope) do
@@ -598,6 +631,25 @@ defmodule SwarmCode.Protocol.ServiceRequest do
        do: false
 
   defp control_free?(<<_point::utf8, rest::binary>>), do: control_free?(rest)
+
+  defp absolute_path?(path),
+    do:
+      is_binary(path) and byte_size(path) in 1..4_096 and String.valid?(path) and
+        String.starts_with?(path, "/") and control_free?(path)
+
+  defp read_roots?(roots) when is_list(roots) and length(roots) <= 8,
+    do: Enum.uniq(roots) == roots and Enum.all?(roots, &absolute_path?/1)
+
+  defp read_roots?(_roots), do: false
+
+  # pass 89a: the shape of `SwarmCode.Domain.Efforts.key_format/0` (core cannot
+  # call the daemon); nil means the client has no effort env.
+  defp effort_key?(nil), do: true
+
+  defp effort_key?(key) when is_binary(key),
+    do: Regex.match?(~r/\A[a-z0-9][a-z0-9_-]{0,23}\z/, key)
+
+  defp effort_key?(_key), do: false
 
   defp invalid, do: {:error, Error.new(:invalid_envelope)}
 

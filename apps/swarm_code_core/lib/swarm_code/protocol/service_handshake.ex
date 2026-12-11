@@ -40,7 +40,9 @@ defmodule SwarmCode.Protocol.ServiceHandshake do
     # cli020 C6.
     "run.retry" => :run_retry,
     # orbit S1: home.overview and conversation.search.
-    "home" => :home
+    "home" => :home,
+    # pass 89a: `ncode serve`'s lobby (`session.open`, `run.pending`).
+    "session" => :session
   }
   @max_frame_bytes 1_048_576
 
@@ -73,6 +75,7 @@ defmodule SwarmCode.Protocol.ServiceHandshake do
             | :attachment
             | :run_retry
             | :home
+            | :session
 
     @type t :: %__MODULE__{
             source_epoch: binary(),
