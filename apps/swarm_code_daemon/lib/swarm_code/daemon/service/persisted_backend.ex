@@ -217,6 +217,46 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :exit, _ -> false
   end
 
+  @doc false
+  # pass 89a (F103): whether `ncode serve` may bind a new session of
+  # `conversation_id` to this backend (no client connected) instead of
+  # stopping it, so that nothing it owns ends: it holds that conversation's
+  # claim and shows it, and it was opened with the session's approval mode and
+  # extra read folders (`params`, a `session.open`'s; the folders compared as
+  # real paths, read here in the caller, never in the backend's callback).
+  # `false` on any exit.
+  @spec reusable?(pid(), String.t(), map(), timeout()) :: boolean()
+  def reusable?(backend, conversation_id, params, timeout)
+      when is_binary(conversation_id) and is_map(params) do
+    case GenServer.call(backend, {:handoff_facts, conversation_id}, timeout) do
+      %{holds?: true, shows?: true, approval_mode: approval_mode, extra_read_roots: roots} = facts ->
+        case asked_roots(params["extra_read_roots"], facts.root) do
+          asked when is_list(asked) ->
+            approval_mode == params["approval_mode"] and MapSet.new(roots) == MapSet.new(asked)
+
+          :unknown ->
+            false
+        end
+
+      _other ->
+        false
+    end
+  catch
+    :exit, _ -> false
+  end
+
+  def reusable?(_backend, _conversation_id, _params, _timeout), do: false
+
+  defp asked_roots(paths, root) when is_list(paths) and is_binary(root) do
+    case SwarmCode.Domain.Tools.Path.real_path(root) do
+      {:ok, real} -> validate_roots(paths, real)
+      _ -> :unknown
+    end
+  end
+
+  defp asked_roots(nil, _root), do: []
+  defp asked_roots(_paths, _root), do: :unknown
+
   # pass 89a: only a backend of `ncode serve` claims (`claim_conversation: true`).
   # Journaled prompts are stored first, so the own-policy check sees them
   # (`Claim.check/2` also refuses one still journaled).
@@ -540,7 +580,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def handle_call({:handoff_facts, conversation_id}, _from, state)
       when is_binary(conversation_id) do
     holds? = claims?(state) and Claim.holder(conversation_id) == self()
-    {:reply, Map.put(retire_facts(state), :holds?, holds?), state}
+
+    facts =
+      Map.merge(retire_facts(state), %{
+        holds?: holds?,
+        shows?: state.opts[:conversation_id] == conversation_id,
+        approval_mode: state.opts[:approval_mode],
+        extra_read_roots: state.extra_read_roots,
+        root: state.opts[:project_root]
+      })
+
+    {:reply, facts, state}
   end
 
   def handle_call({:service_request, id, scope, request}, from, state) do
@@ -2703,11 +2753,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         %{state | queues: QueueState.put_timer(queues, conversation_id, timer)}
 
       {_, :exhausted} ->
-        if QueueState.held(QueueState.entry(state.queues, conversation_id)) == [],
-          do: exhausted_queue(state, conversation_id),
-          else: keep_held_queue(state, conversation_id, generation)
+        if QueueState.held(QueueState.entry(state.queues, conversation_id)) == [] and
+             not journal_waits?(state, conversation_id),
+           do: exhausted_queue(state, conversation_id),
+           else: keep_held_queue(state, conversation_id, generation)
     end
   end
+
+  # pass 89a (F115): a serve backend's journaled head (`journal_first/2`) is
+  # the only copy of an accepted prompt, like a held one: past the retry
+  # budget its queue stays and tries again slowly, until the journal is stored
+  # and the queue drains in order.
+  defp journal_waits?(state, conversation_id),
+    do: claims?(state) and QueueRecovery.pending?(conversation_id)
 
   defp exhausted_queue(state, conversation_id) do
     state

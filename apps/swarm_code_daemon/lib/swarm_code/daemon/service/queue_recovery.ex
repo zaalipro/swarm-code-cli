@@ -12,6 +12,13 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   backend starts and finishes what a stopped one could not: it hands the journal
   of every conversation over again, so a prompt is stored once the database is
   free and a crash between the two steps loses nothing.
+
+  pass 89a (F116): a journal whose prompts were stored but that could not be
+  removed is marked stored in this VM's memory (by the digest of its bytes, or
+  how many of its first prompts still wait after a partial store whose rewrite
+  failed), so no later hand-over in this VM stores them again; the next
+  hand-over removes it. Across a restart the journal is at-least-once, as
+  before.
   """
   require Logger
 
@@ -64,16 +71,31 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   end
 
   defp locked_hand_over(conversation_id, texts) do
-    pending = read(conversation_id) ++ texts
+    {journaled, on_disk} = read(conversation_id)
+    pending = journaled ++ texts
 
-    if pending != [] do
-      # Write-ahead: the journal exists before the database is touched.
-      _ = write(conversation_id, pending)
+    if pending == [] do
+      # Nothing left to store: a journal whose prompts are all stored goes now.
+      if on_disk, do: remove(conversation_id, on_disk)
+    else
+      # Write-ahead: the journal exists before the database is touched. A
+      # failed write leaves the file as it was: `journaled` at its head.
+      {file, unstored_on_disk} =
+        case write(conversation_id, pending) do
+          {:ok, written} -> {written, &length/1}
+          {:error, _} -> {on_disk, &min(length(&1), length(journaled))}
+        end
 
       case store(conversation_id, pending) do
-        [] -> remove(conversation_id)
-        ^pending -> :ok
-        rest -> write(conversation_id, rest)
+        [] ->
+          if file, do: remove(conversation_id, file)
+
+        ^pending ->
+          :ok
+
+        rest ->
+          with {:error, _} <- write(conversation_id, rest),
+               do: if(file, do: mark(conversation_id, file, unstored_on_disk.(rest)))
       end
     end
 
@@ -83,12 +105,22 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   @doc """
   pass 89a: whether a journal of `conversation_id` still waits to be stored (a
   `restore/0` that met a busy database leaves it). Its prompts count as queued.
+  A journal whose prompts were all stored but which could not be removed is not
+  waiting (F116); an unreadable one is, until a hand-over sets it aside.
   """
   @spec pending?(String.t()) :: boolean()
   def pending?(conversation_id) when is_binary(conversation_id) do
     case Ecto.UUID.cast(conversation_id) do
-      {:ok, ^conversation_id} -> File.regular?(path(conversation_id))
-      _ -> false
+      {:ok, ^conversation_id} ->
+        case peek(conversation_id) do
+          {:ok, [_ | _], _file} -> true
+          {:ok, [], _file} -> false
+          :none -> false
+          :unreadable -> true
+        end
+
+      _ ->
+        false
     end
   end
 
@@ -118,22 +150,25 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
 
   defp path(conversation_id), do: Path.join(dir(), conversation_id <> ".json")
 
+  # The journal's file is named by the digest of its bytes (`{:ok, digest}`);
+  # every write carries a fresh token, so two writes of the same prompts differ.
   defp write(conversation_id, texts) do
     directory = dir()
 
+    body =
+      Jason.encode!(%{
+        "version" => 1,
+        "conversation_id" => conversation_id,
+        "texts" => texts,
+        "token" => Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+      })
+
     with :ok <- File.mkdir_p(directory),
          :ok <- File.chmod(directory, 0o700),
-         :ok <-
-           AtomicReplace.write(
-             path(conversation_id),
-             Jason.encode!(%{
-               "version" => 1,
-               "conversation_id" => conversation_id,
-               "texts" => texts
-             }),
-             mode: 0o600
-           ) do
-      :ok
+         :ok <- AtomicReplace.write(path(conversation_id), body, mode: 0o600) do
+      # What the file holds now is what this write says; no earlier mark applies.
+      unmark(conversation_id)
+      {:ok, digest(body)}
     else
       {:error, reason} ->
         # The log line names the failure, never a prompt.
@@ -142,34 +177,81 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
   end
 
-  defp remove(conversation_id) do
-    case File.rm(path(conversation_id)) do
+  # F116: a journal whose prompts are all stored but that stays on disk (its
+  # removal failed) is marked stored in memory by the digest of its bytes, so
+  # neither a later hand-over nor `pending?/1` takes its prompts for unstored
+  # ones and stores them again. The next hand-over removes it.
+  defp remove(conversation_id, file) do
+    case rm(path(conversation_id)) do
       {:error, reason} when reason != :enoent ->
         Logger.error("queue recovery: the journal could not be removed: " <> inspect(reason))
+        mark(conversation_id, file, 0)
 
       _ ->
-        :ok
+        unmark(conversation_id)
     end
   end
 
-  # An unreadable or malformed journal is set aside under another name (nothing is deleted)
-  # and counts as empty.
+  # The test seam (like `Repo`'s `:busy_write_seam`): an arity-1 function called
+  # with `:remove` before a journal is removed; `{:error, reason}` fails it.
+  defp rm(file) do
+    case Application.get_env(:swarm_code_daemon, :queue_recovery_seam) do
+      seam when is_function(seam, 1) -> with :ok <- seam.(:remove), do: File.rm(file)
+      _none -> File.rm(file)
+    end
+  end
+
+  # Only the first `unstored` prompts of the journal whose bytes have digest
+  # `file` still wait to be stored (0: none).
+  defp mark(conversation_id, file, unstored),
+    do: :persistent_term.put({__MODULE__, :stored, conversation_id}, {file, unstored})
+
+  defp unmark(conversation_id) do
+    key = {__MODULE__, :stored, conversation_id}
+    if :persistent_term.get(key, nil) != nil, do: :persistent_term.erase(key)
+    :ok
+  end
+
+  defp digest(body), do: :crypto.hash(:sha256, body)
+
+  # The prompts of the journal that still wait to be stored, and the digest of
+  # its bytes (`nil` with no file). An unreadable or malformed journal is set
+  # aside under another name (nothing is deleted) and counts as empty.
   defp read(conversation_id) do
+    case peek(conversation_id) do
+      {:ok, texts, file} ->
+        {texts, file}
+
+      :none ->
+        unmark(conversation_id)
+        {[], nil}
+
+      :unreadable ->
+        Logger.warning("queue recovery: a journal could not be read and was set aside")
+        file = path(conversation_id)
+        _ = File.rename(file, file <> ".unreadable")
+        unmark(conversation_id)
+        {[], nil}
+    end
+  end
+
+  # `read/1` without a side effect.
+  defp peek(conversation_id) do
     file = path(conversation_id)
 
     with {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_bytes <- File.stat(file),
          {:ok, body} <- File.read(file),
          {:ok, %{"conversation_id" => ^conversation_id, "texts" => texts}} <- Jason.decode(body),
          true <- is_list(texts) and length(texts) <= @max_texts and Enum.all?(texts, &is_binary/1) do
-      texts
-    else
-      {:error, :enoent} ->
-        []
+      digest = digest(body)
 
-      _ ->
-        Logger.warning("queue recovery: a journal could not be read and was set aside")
-        _ = File.rename(file, file <> ".unreadable")
-        []
+      case :persistent_term.get({__MODULE__, :stored, conversation_id}, nil) do
+        {^digest, unstored} -> {:ok, Enum.take(texts, unstored), digest}
+        _other -> {:ok, texts, digest}
+      end
+    else
+      {:error, :enoent} -> :none
+      _ -> :unreadable
     end
   end
 end

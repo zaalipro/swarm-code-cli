@@ -28,6 +28,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     end
   end
 
+  # A slow backend that says which conversation it holds (fix round 4, F114).
+  def start_slow_holder(holders, test, conversation) do
+    {:ok, pid} = SlowBackend.start_link(test)
+    Agent.update(holders, &Map.put(&1, conversation, pid))
+    {:ok, pid}
+  end
+
   # A backend that says which conversation it holds (fix round 1, F5 and C1).
   def start_holder(holders, conversation),
     do:
@@ -84,7 +91,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
              discard: fn session -> send(test, {:discarded, session}) end,
              env: %{},
              retirable?: fn _backend -> true end,
-             handoff?: fn _backend, _conversation -> true end
+             handoff?: fn _backend, _conversation -> true end,
+             reuse?: fn _backend, _conversation, _params -> false end
            ],
            extra
          )}
@@ -106,13 +114,17 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     value
   end
 
-  # An open from a supervised caller (the connection's worker in real life).
+  # An open from a supervised caller (the connection's worker in real life),
+  # through the real request path: the call's own timeout is the request's
+  # `timeout_ms`, as `RequestRouter.call/5` gives it (fix round 4, F6).
   defp open_async(callers, sessions, params, timeout_ms \\ 5_000) do
     Task.Supervisor.async_nolink(callers, fn ->
-      GenServer.call(
+      RequestRouter.call(
         sessions,
-        {:service_request, Ecto.UUID.generate(), @global, request(params, timeout_ms)},
-        10_000
+        self(),
+        Ecto.UUID.generate(),
+        @global,
+        request(params, timeout_ms)
       )
     end)
   end
@@ -980,6 +992,239 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
               type: :response,
               body: %{"value" => %{"status" => "refused", "reason" => "conversation_not_found"}}
             }} = next(first)
+  end
+
+  # -- fix round 4 ------------------------------------------------------------
+
+  test "F114: a handoff whose stop is interrupted never admits the dying holder again" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    slow_first = start_supervised!({Agent, fn -> true end}, id: :slow_first)
+    test = self()
+    {opener, plain} = holder_fakes(holders, test)
+
+    # The first backend of x stops slowly (its terminate/2 waits for `:go`).
+    spec = fn session, params, epoch, words ->
+      if Agent.get_and_update(slow_first, &{&1, false}),
+        do: %{
+          id: make_ref(),
+          start: {__MODULE__, :start_slow_holder, [holders, test, session.conversation.name]},
+          restart: :temporary,
+          shutdown: :infinity
+        },
+        else: plain.(session, params, epoch, words)
+    end
+
+    {sessions, backends} =
+      start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
+
+    tasks = :sys.get_state(sessions).tasks
+    first = open(sessions, %{@params | "conversation" => "x"})
+    assert_receive {:opening, "x", _}
+    [holder] = backends_of(sessions)
+
+    log =
+      capture_log(fn ->
+        second = open_async(callers, sessions, %{@params | "conversation" => "x"})
+        assert_receive {:opening, "x", _}, 2_000
+        # The handoff is decided; its stop has the holder inside terminate/2.
+        assert_receive {:terminating, ^holder}, 2_000
+        stop = only_task(tasks)
+        Process.exit(stop, :kill)
+
+        # The supervisor goes on stopping it; the table never admits it again.
+        assert eventually(fn ->
+                 match?([pid] when pid != stop, Task.Supervisor.children(tasks))
+               end)
+
+        assert Sessions.admit(sessions, first["nonce"]) == :error
+        assert Process.alive?(holder)
+
+        ref = Process.monitor(holder)
+        send(holder, :go)
+        assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
+
+        # The open behind the stop opens x again, in a new backend.
+        assert_receive {:opening, "x", _}, 2_000
+
+        assert {:ok, {:ok, %{"value" => %{"status" => "opened"} = value}}} =
+                 Task.yield(second, 5_000)
+
+        assert {:ok, %{backend: new}} = Sessions.admit(sessions, value["nonce"])
+        refute new == holder
+        assert Sessions.admit(sessions, first["nonce"]) == :error
+      end)
+
+    assert log =~ "a session stop failed; it runs again"
+    refute log =~ "handoff failed"
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "F114: a handoff decision that fails stops nothing and admits the holder again" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {opener, spec} = holder_fakes(holders, test)
+    # The open's first look says yes; the decision fails before it answers;
+    # the open run again hears no.
+    looks = start_supervised!({Agent, fn -> 0 end}, id: :looks)
+
+    {sessions, _backends} =
+      start(
+        opener: opener,
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn _backend, _conversation ->
+          case Agent.get_and_update(looks, &{&1, &1 + 1}) do
+            0 -> true
+            1 -> exit(:failed_before_answering)
+            _ -> false
+          end
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+
+    log =
+      capture_log(fn ->
+        assert %{"status" => "refused", "reason" => "conversation_busy"} =
+                 open(sessions, %{@params | "conversation" => "x"})
+      end)
+
+    assert log =~ "handoff failed; its backend stays"
+    assert Process.alive?(holder)
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+  end
+
+  # An opener that configures a held conversation too (the default opener's
+  # shape since fix round 4): `{:held, holder, id, session}`.
+  defp reusing_opener(holders, test) do
+    fn params, _env ->
+      conversation = params["conversation"]
+      send(test, {:opening, conversation, self()})
+
+      case Agent.get(holders, &Map.get(&1, conversation)) do
+        pid when is_pid(pid) ->
+          if Process.alive?(pid),
+            do: {:held, pid, conversation, held_session(conversation)},
+            else: {:ok, held_session(conversation)}
+
+        nil ->
+          {:ok, held_session(conversation)}
+      end
+    end
+  end
+
+  test "F103: an idle holder opened like the open is reused and keeps all it owns" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, backends} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn _backend, _conversation ->
+          send(test, :handoff_asked)
+          true
+        end,
+        reuse?: fn backend, conversation, params ->
+          send(test, {:reuse?, backend, conversation, params["approval_mode"]})
+          true
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+    second = open(sessions, %{@params | "conversation" => "x"})
+
+    # The same backend, nothing stopped, a nonce and an epoch of its own.
+    assert second["status"] == "opened"
+    refute second["nonce"] == first["nonce"]
+    refute second["source_epoch"] == first["source_epoch"]
+    assert_received {:reuse?, ^holder, "x", nil}
+    refute_received :handoff_asked
+    assert Process.alive?(holder)
+    assert backends_of(sessions) == [holder]
+    assert DynamicSupervisor.count_children(backends).active == 1
+
+    epoch = second["source_epoch"]
+
+    assert {:ok, %{backend: ^holder, source_epoch: ^epoch}} =
+             Sessions.admit(sessions, second["nonce"])
+
+    epoch = first["source_epoch"]
+
+    assert {:ok, %{backend: ^holder, source_epoch: ^epoch}} =
+             Sessions.admit(sessions, first["nonce"])
+  end
+
+  test "F103: a reused backend admits its 8 newest nonces; a client makes the open busy" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        reuse?: fn _backend, _conversation, _params -> true end
+      )
+
+    nonces = for _ <- 1..9, do: open(sessions, %{@params | "conversation" => "x"})["nonce"]
+    [holder] = backends_of(sessions)
+    [oldest | kept] = nonces
+    assert Sessions.admit(sessions, oldest) == :error
+    assert map_size(:sys.get_state(sessions).digests) == 8
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, List.last(kept))})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    assert_receive {:admitted, {:ok, %{backend: ^holder}}}
+
+    assert %{"status" => "refused", "reason" => "conversation_busy"} =
+             open(sessions, %{@params | "conversation" => "x"})
+
+    # The client leaves: the next open is reused again.
+    ref = Process.monitor(client)
+    send(client, :leave)
+    assert_receive {:DOWN, ^ref, :process, ^client, _}
+    assert eventually(fn -> :sys.get_state(sessions).sessions[holder].clients == 0 end)
+    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened"
+    assert backends_of(sessions) == [holder]
+  end
+
+  test "F103: a holder that is not reusable is handed over (no work) as before" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        reuse?: fn _backend, _conversation, _params -> false end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [old] = backends_of(sessions)
+    ref = Process.monitor(old)
+    second = open(sessions, %{@params | "conversation" => "x"})
+    assert second["status"] == "opened"
+    assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
+    assert Sessions.admit(sessions, first["nonce"]) == :error
+    assert {:ok, %{backend: new}} = Sessions.admit(sessions, second["nonce"])
+    refute new == old
   end
 
   test "max_connections leaves room for a lobby and a session connection each" do

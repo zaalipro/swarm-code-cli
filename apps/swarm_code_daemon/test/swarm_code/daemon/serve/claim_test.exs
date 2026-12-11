@@ -110,15 +110,19 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     )
   end
 
-  defp open(sessions, c, conversation) do
-    params = %{
-      "project_root" => c.world.root,
-      "conversation" => conversation,
-      "approval_mode" => nil,
-      "extra_read_roots" => [],
-      "interactive" => true,
-      "effort" => nil
-    }
+  defp open(sessions, c, conversation, extra \\ %{}) do
+    params =
+      Map.merge(
+        %{
+          "project_root" => c.world.root,
+          "conversation" => conversation,
+          "approval_mode" => nil,
+          "extra_read_roots" => [],
+          "interactive" => true,
+          "effort" => nil
+        },
+        extra
+      )
 
     assert {:ok, %{"response_kind" => "session", "value" => value}} =
              GenServer.call(
@@ -419,7 +423,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     old = Claim.holder(c.x.id)
     ref = Process.monitor(old)
 
-    second = open(sessions, c, c.x.id)
+    # Opened otherwise than its holder (an own approval mode): not reused,
+    # retired (fix round 4, F103).
+    second = open(sessions, c, c.x.id, %{"approval_mode" => "read_only"})
     assert second["status"] == "opened"
     refute second["nonce"] == first["nonce"]
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
@@ -566,6 +572,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     sessions = sessions(c, retirable?: fn _ -> false end)
     assert open(sessions, c, c.x.id)["status"] == "opened"
     holder = Claim.holder(c.x.id)
+    # Opened otherwise than the holder: it cannot be reused (fix round 4).
+    other = %{"approval_mode" => "read_only"}
 
     # A settings task would stop with the backend.
     :sys.replace_state(holder, fn state ->
@@ -573,7 +581,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end)
 
     refute Backend.handoff?(holder, c.x.id, 5_000)
-    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id, other)
     assert Claim.holder(c.x.id) == holder
 
     # Queue work of another conversation would be lost with it.
@@ -585,7 +593,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end)
 
     refute Backend.handoff?(holder, c.x.id, 5_000)
-    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id, other)
     assert Claim.holder(c.x.id) == holder
 
     # Queue work of the conversation itself passes to the next backend.
@@ -596,9 +604,64 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert Backend.handoff?(holder, c.x.id, 5_000)
     ref = Process.monitor(holder)
-    assert open(sessions, c, c.x.id)["status"] == "opened"
+    assert open(sessions, c, c.x.id, other)["status"] == "opened"
     assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
     assert is_pid(Claim.holder(c.x.id)) and Claim.holder(c.x.id) != holder
+  end
+
+  test "F103: a reopen like the first reuses its idle backend; its settings task and drains go on",
+       c do
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    first = open(sessions, c, c.x.id)
+    holder = Claim.holder(c.x.id)
+    w = conversation!(c)
+
+    # Work a stop would end: a settings task, and the drain of another conversation.
+    :sys.replace_state(holder, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, w.id)
+
+      %{
+        state
+        | queues: queues,
+          settings_tasks: %{state.settings_tasks | running: %{"fake" => :task}}
+      }
+    end)
+
+    params = %{
+      "approval_mode" => nil,
+      "extra_read_roots" => [],
+      "project_root" => c.world.root
+    }
+
+    assert Backend.reusable?(holder, c.x.id, params, 5_000)
+    refute Backend.reusable?(holder, w.id, params, 5_000)
+    refute Backend.reusable?(holder, c.x.id, %{params | "approval_mode" => "read_only"}, 5_000)
+
+    refute Backend.reusable?(
+             holder,
+             c.x.id,
+             %{params | "extra_read_roots" => [c.world.root <> "/.."]},
+             5_000
+           )
+
+    second = open(sessions, c, c.x.id)
+    assert second["status"] == "opened"
+    assert second["conversation_id"] == c.x.id
+    refute second["source_epoch"] == first["source_epoch"]
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, second["nonce"])
+    assert Claim.holder(c.x.id) == holder
+
+    state = :sys.get_state(holder)
+    assert state.settings_tasks.running == %{"fake" => :task}
+    assert Map.has_key?(state.queues.entries, w.id)
+
+    :sys.replace_state(holder, fn state ->
+      %{
+        state
+        | queues: QueueState.remove(state.queues, w.id),
+          settings_tasks: %{state.settings_tasks | running: %{}}
+      }
+    end)
   end
 
   # -- fix round 3 ------------------------------------------------------------
@@ -713,6 +776,110 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
     :ok = QueueRecovery.restore()
     assert Conversations.get(c.x.id).queued == ["head", "tail"]
+  end
+
+  # -- fix round 4 ------------------------------------------------------------
+
+  defp user_texts(conversation_id),
+    do:
+      Repo.all(
+        from(m in Message,
+          where: m.conversation_id == ^conversation_id and m.role == "user",
+          order_by: [asc: m.position, asc: m.inserted_at],
+          select: m.content
+        )
+      )
+
+  test "F115/F101: past its retry budget a journaled head waits; then head and tail drain in order",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    {:ok, _} = Conversations.append_queued(x.id, "tail")
+    # A switch away from X whose put-back met a busy database left the head here.
+    journal!(x.id, ["head"])
+    busy_requeue!()
+
+    {:ok, b} = start_backend(c, x)
+    # The drain waits on the journal; its retry budget is spent at once.
+    assert eventually(fn -> match?(%{timer: timer} when is_reference(timer), entry(b, x.id)) end)
+
+    :sys.replace_state(b, fn state ->
+      %{
+        state
+        | queues: %{
+            state.queues
+            | entries: Map.update!(state.queues.entries, x.id, &%{&1 | retries: 8})
+          }
+      }
+    end)
+
+    # Exhausted, the same backend keeps the queue and tries again slowly
+    # (warned once); nothing was popped behind the head.
+    assert eventually(fn ->
+             match?(%{warned: true, timer: timer} when is_reference(timer), entry(b, x.id))
+           end)
+
+    assert Process.alive?(b)
+    assert Conversations.get(x.id).queued == ["tail"]
+    assert QueueRecovery.pending?(x.id)
+
+    # The database is free again: the head is stored and both drain, in order.
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    assert eventually(fn -> user_texts(x.id) == ["head", "tail"] end, 600)
+    assert Conversations.get(x.id).queued == []
+    refute QueueRecovery.pending?(x.id)
+
+    assert eventually(
+             fn -> x.id not in SwarmCode.Daemon.Service.LiveRuns.conversation_ids() end,
+             600
+           )
+  end
+
+  test "F116: a journal stored but not removed is not stored again by a retry", c do
+    on_exit(fn ->
+      Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+      Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    end)
+
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    journal!(c.x.id, ["head"])
+    file = Path.join(QueueRecovery.dir(), c.x.id <> ".json")
+
+    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn :remove ->
+      {:error, :eacces}
+    end)
+
+    # Stored at the head; the removal fails and the journal stays on disk.
+    :ok = QueueRecovery.hand_over(c.x.id, [])
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+    assert File.exists?(file)
+    refute QueueRecovery.pending?(c.x.id)
+
+    # A retry (a restore at a backend start, a serve drain's journal_first
+    # while the pop is busy) stores nothing again.
+    :ok = QueueRecovery.restore()
+
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :pop_queued -> raise DBConnection.ConnectionError, "connection not available"
+      _other -> :ok
+    end)
+
+    {:ok, b} = start_backend(c, c.x)
+    assert eventually(fn -> match?(%{retries: n} when n >= 2, entry(b, c.x.id)) end)
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+    :ok = DynamicSupervisor.terminate_child(c.backends, b)
+
+    # Once the removal works, the journal goes and the queue is unchanged.
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    :ok = QueueRecovery.restore()
+    refute File.exists?(file)
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+
+    # A new journal of the same prompt is a new one: it is stored.
+    journal!(c.x.id, ["head"])
+    :ok = QueueRecovery.restore()
+    assert Conversations.get(c.x.id).queued == ["head", "head", "tail"]
   end
 
   test "prepare_shared keeps the override and sets the effort env once", c do
