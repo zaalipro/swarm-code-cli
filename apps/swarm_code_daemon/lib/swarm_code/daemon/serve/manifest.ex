@@ -19,7 +19,7 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   import Bitwise
   alias SwarmCode.Daemon.Files.AtomicReplace
   alias SwarmCode.Daemon.Platform.ProcessIdentity
-  alias SwarmCode.Protocol.JsonLimits
+  alias SwarmCode.Protocol.{Envelope, JsonLimits}
 
   @max_bytes 4_096
   # The OS pid range the platform helpers accept (`Platform.MacOS`); anything
@@ -165,7 +165,7 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
        )
        when map_size(manifest) == 6 do
     if text?(version) and is_integer(body_version) and body_version in 1..1_000 and
-         is_binary(epoch) and epoch =~ @uuid and nonce?(nonce) and is_integer(pid) and
+         is_binary(epoch) and epoch =~ @uuid and Envelope.nonce?(nonce) and is_integer(pid) and
          pid in 1..@maximum_pid and
          utc?(started_at),
        do: {:ok, manifest},
@@ -184,11 +184,6 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
     text?(value) and String.ends_with?(value, "Z") and
       match?({:ok, _datetime, 0}, DateTime.from_iso8601(value))
   end
-
-  defp nonce?(value) when is_binary(value) and byte_size(value) == 43,
-    do: match?({:ok, <<_::binary-size(32)>>}, Base.url_decode64(value, padding: false))
-
-  defp nonce?(_value), do: false
 
   defp private_dir(dir, uid) do
     case File.lstat(dir) do

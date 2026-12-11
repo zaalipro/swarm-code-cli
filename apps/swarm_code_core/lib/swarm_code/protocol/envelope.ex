@@ -81,6 +81,14 @@ defmodule SwarmCode.Protocol.Envelope do
 
   def decode(_binary), do: {:error, Error.new(:invalid_json)}
 
+  @doc """
+  pass 89a: whether `value` is a wire nonce (43 base64url characters that
+  decode to 32 bytes), the one check of the envelope, the serve's manifest and
+  its admission.
+  """
+  @spec nonce?(term()) :: boolean()
+  def nonce?(value), do: validate_nonce(value) == :ok
+
   defp decode_document(document) when is_map(document) do
     with :ok <- exact_keys(document, @outer_keys),
          {:ok, type} <- decode_type(document["type"]),

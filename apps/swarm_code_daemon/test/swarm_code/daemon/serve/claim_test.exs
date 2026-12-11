@@ -1,0 +1,516 @@
+defmodule SwarmCode.Daemon.Serve.ClaimTest do
+  # pass 89a fix round 1 (F18): the conversation claim of `ncode serve` on the
+  # real paths: `Serve.Claim` in `SwarmCode.Domain.Registry`, the persisted
+  # backend's claim at init and at a switch, its queue drains, `retirable?/2`,
+  # `SessionConfiguration.prepare_shared/2` and the sessions table with the
+  # real opener and backend. A fixture database under the tmp dir; nothing
+  # reaches a provider.
+  use ExUnit.Case, async: false
+
+  alias SwarmCode.Daemon.Serve.{Claim, Sessions}
+  alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
+  alias SwarmCode.Daemon.Service.{QueueRecovery, QueueState, SessionConfiguration}
+  alias SwarmCode.Daemon.Service.SessionSelection
+  alias SwarmCode.Domain.{Cache, Conversations, Providers, Repo}
+  alias SwarmCode.Domain.Conversations.{Conversation, Message}
+  alias SwarmCode.Protocol.{Scope, ServiceRequest}
+  alias SwarmCode.Test.C020Backend
+
+  import Ecto.Query, only: [from: 2]
+
+  @global %Scope{kind: :global, id: nil, generation: 0}
+  @lobby String.duplicate("L", 43)
+
+  setup do
+    world = C020Backend.setup_world("claim89a", mode: "read_only")
+    # The project as `SessionSelection` (and so the serve's opener) keys it: its real root.
+    {:ok, opened} = SessionSelection.open(world.root, conversation: :new)
+    SessionConfiguration.clear_override()
+    SessionConfiguration.clear_env_effort()
+
+    on_exit(fn ->
+      SessionConfiguration.clear_override()
+      SessionConfiguration.clear_env_effort()
+    end)
+
+    backends = start_supervised!({DynamicSupervisor, strategy: :one_for_one}, id: :backends)
+    %{world: world, project: opened.project, x: opened.conversation, backends: backends}
+  end
+
+  defp conversation!(c) do
+    {:ok, conversation} = Conversations.create(c.project.id)
+    conversation
+  end
+
+  defp backend_spec(c, conversation, extra) do
+    opts =
+      Keyword.merge(
+        [
+          mode: :persisted,
+          repo: Repo,
+          project_root: c.world.root,
+          project_id: c.project.id,
+          conversation_id: conversation.id,
+          source_epoch: Ecto.UUID.generate(),
+          claim_conversation: true
+        ],
+        extra
+      )
+
+    %{id: make_ref(), start: {Backend, :start_link, [opts]}, restart: :temporary}
+  end
+
+  defp start_backend(c, conversation, extra \\ []) do
+    case DynamicSupervisor.start_child(c.backends, backend_spec(c, conversation, extra)) do
+      {:ok, pid} -> {:ok, C020Backend.settle_slash_extras(pid)}
+      other -> other
+    end
+  end
+
+  defp call(backend, operation, params, scope \\ @global),
+    do:
+      GenServer.call(
+        backend,
+        {:service_request, "claim-#{System.unique_integer([:positive])}", scope,
+         %ServiceRequest{operation: operation, params: params, timeout_ms: 5_000}},
+        10_000
+      )
+
+  defp journal!(conversation_id, texts) do
+    dir = QueueRecovery.dir()
+    File.mkdir_p!(dir)
+    File.chmod!(dir, 0o700)
+
+    File.write!(
+      Path.join(dir, conversation_id <> ".json"),
+      Jason.encode!(%{"version" => 1, "conversation_id" => conversation_id, "texts" => texts})
+    )
+  end
+
+  defp eventually(fun, n \\ 200) do
+    cond do
+      fun.() -> true
+      n == 0 -> false
+      true -> receive(after: (20 -> eventually(fun, n - 1)))
+    end
+  end
+
+  defp sessions(c, extra) do
+    tasks = start_supervised!({Task.Supervisor, []}, id: :tasks)
+
+    start_supervised!(
+      {Sessions,
+       [
+         tasks: tasks,
+         backends: c.backends,
+         nonce: @lobby,
+         source_epoch: Ecto.UUID.generate(),
+         env: %{}
+       ] ++ extra}
+    )
+  end
+
+  defp open(sessions, c, conversation) do
+    params = %{
+      "project_root" => c.world.root,
+      "conversation" => conversation,
+      "approval_mode" => nil,
+      "extra_read_roots" => [],
+      "interactive" => true,
+      "effort" => nil
+    }
+
+    assert {:ok, %{"response_kind" => "session", "value" => value}} =
+             GenServer.call(
+               sessions,
+               {:service_request, Ecto.UUID.generate(), @global,
+                %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}},
+               10_000
+             )
+
+    value
+  end
+
+  test "Claim: take, check, holder and release; a dead holder holds nothing", c do
+    test = self()
+
+    holder =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:took, Claim.take(c.x.id)})
+
+           receive do
+             :release -> send(test, {:released, Claim.release(c.x.id)})
+           end
+
+           receive(do: (:never -> :ok))
+         end},
+        id: :holder
+      )
+
+    assert_receive {:took, :ok}
+    assert Claim.holder(c.x.id) == holder
+    assert Claim.check(c.x.id) == {:error, :busy}
+    assert Claim.take(c.x.id) == {:error, :busy}
+    refute Claim.available?(c.x.id)
+    send(holder, :release)
+    assert_receive {:released, :ok}
+    assert Claim.holder(c.x.id) == nil
+
+    assert Claim.take(c.x.id) == :ok
+    assert Claim.holder(c.x.id) == self()
+    assert Claim.check(c.x.id) == :ok
+    assert Claim.take(c.x.id) == :ok
+    assert Claim.release(c.x.id) == :ok
+    assert Claim.holder(c.x.id) == nil
+  end
+
+  test "Claim: an own policy is refused a stored queue and a journal-only queue", c do
+    {:ok, _} = Conversations.append_queued(c.x.id, "stored")
+    assert Claim.check(c.x.id, own_policy?: true) == {:error, :queued}
+    assert Claim.check(c.x.id) == :ok
+
+    # F3: an empty stored queue with a journal still waiting is queued too.
+    y = conversation!(c)
+    journal!(y.id, ["journaled"])
+    refute Conversations.queued?(y.id)
+    assert QueueRecovery.pending?(y.id)
+    assert Claim.check(y.id, own_policy?: true) == {:error, :queued}
+
+    # The backend stores the journal first, then refuses its own policy.
+    assert {:error, {:conversation_busy, :queued}} =
+             start_backend(c, y, approval_mode: "read_only")
+
+    assert Conversations.queued?(y.id)
+    refute QueueRecovery.pending?(y.id)
+    assert Claim.holder(y.id) == nil
+
+    # The serve's preflight does the same for a journal-only conversation.
+    z = conversation!(c)
+    journal!(z.id, ["journaled"])
+
+    params = %{
+      "project_root" => c.world.root,
+      "conversation" => z.id,
+      "approval_mode" => "read_only",
+      "interactive" => true,
+      "effort" => nil
+    }
+
+    assert {:error, :conversation_busy, %{"why" => "queued"}} = Sessions.open_session(params, %{})
+    assert Conversations.queued?(z.id)
+  end
+
+  test "a second serve backend of a conversation is conversation_busy; others do not claim", c do
+    assert {:ok, a} = start_backend(c, c.x)
+    assert Claim.holder(c.x.id) == a
+    assert {:error, {:conversation_busy, :busy}} = start_backend(c, c.x)
+
+    # A backend outside serve neither claims nor is refused.
+    assert {:ok, plain} = start_backend(c, c.x, claim_conversation: false)
+    assert Claim.holder(c.x.id) == a
+    assert :ok = DynamicSupervisor.terminate_child(c.backends, plain)
+  end
+
+  test "a switch into a held conversation is refused; a switch away lets the old one go", c do
+    y = conversation!(c)
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, b} = start_backend(c, y)
+
+    refused = call(b, :conversation_open, %{"conversation_id" => c.x.id})
+    assert inspect(refused) =~ "That conversation is open in another ncode session"
+    assert :sys.get_state(b).opts[:conversation_id] == y.id
+
+    assert {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [z]}}} =
+             call(a, :conversation_new, %{})
+
+    assert Claim.holder(z) == a
+    assert Claim.holder(c.x.id) == nil
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(b, :conversation_open, %{"conversation_id" => c.x.id})
+
+    assert Claim.holder(c.x.id) == b
+    assert Claim.holder(y.id) == nil
+  end
+
+  test "F2: a switch keeps the claim while the old queue drains; a drain is fenced", c do
+    {:ok, a} = start_backend(c, c.x)
+
+    :sys.replace_state(a, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, c.x.id)
+      %{state | queues: queues}
+    end)
+
+    assert {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [z]}}} =
+             call(a, :conversation_new, %{})
+
+    # X's queue is still A's work: A keeps its claim and is not retirable.
+    assert Claim.holder(c.x.id) == a
+    assert Claim.holder(z) == a
+    refute Backend.retirable?(a, 5_000)
+
+    # The drain finds nothing more: the entry goes and the claim with it.
+    generation = :sys.get_state(a).queues.entries[c.x.id].generation
+    send(a, {:drain_queue, c.x.id, generation})
+    assert eventually(fn -> Claim.holder(c.x.id) == nil end)
+    assert Backend.retirable?(a, 5_000)
+
+    # A drain of a conversation A does not hold pops nothing.
+    w = conversation!(c)
+    {:ok, _} = Conversations.append_queued(w.id, "not yours")
+
+    :sys.replace_state(a, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, w.id)
+      %{state | queues: queues}
+    end)
+
+    generation = :sys.get_state(a).queues.entries[w.id].generation
+    send(a, {:drain_queue, w.id, generation})
+    assert eventually(fn -> :sys.get_state(a).queues.entries == %{} end)
+    assert Conversations.queued?(w.id)
+  end
+
+  test "retirable?/2 reads settings tasks, queue entries and stored prompts", c do
+    {:ok, a} = start_backend(c, c.x)
+    assert Backend.retirable?(a, 5_000)
+
+    # F4: a running settings task (non-cancellable ones too) keeps the backend.
+    :sys.replace_state(a, fn state ->
+      %{state | settings_tasks: %{state.settings_tasks | running: %{"fake" => :task}}}
+    end)
+
+    refute Backend.retirable?(a, 5_000)
+
+    :sys.replace_state(a, fn state ->
+      %{state | settings_tasks: %{state.settings_tasks | running: %{}}}
+    end)
+
+    assert Backend.retirable?(a, 5_000)
+
+    # A held prompt is a queue entry.
+    :sys.replace_state(a, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, c.x.id)
+      %{state | queues: QueueState.hold(queues, c.x.id, "held")}
+    end)
+
+    refute Backend.retirable?(a, 5_000)
+
+    :sys.replace_state(a, fn state ->
+      %{state | queues: QueueState.remove(state.queues, c.x.id)}
+    end)
+
+    {:ok, _} = Conversations.append_queued(c.x.id, "stored")
+    refute Backend.retirable?(a, 5_000)
+    refute Backend.retirable?(spawn_dead(), 100)
+  end
+
+  defp spawn_dead do
+    pid = start_supervised!({Task, fn -> receive(do: (:never -> :ok)) end}, id: :dead)
+    ref = Process.monitor(pid)
+    :ok = stop_supervised!(:dead)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    pid
+  end
+
+  test "F4: a running settings task keeps a backend past its grace; it retires after", c do
+    sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
+    assert open(sessions, c, c.x.id)["status"] == "opened"
+    [backend] = Map.keys(:sys.get_state(sessions).sessions)
+
+    :sys.replace_state(backend, fn state ->
+      %{state | settings_tasks: %{state.settings_tasks | running: %{"fake" => :task}}}
+    end)
+
+    ref = Process.monitor(backend)
+    # Several grace and retire checks pass; the backend stays.
+    refute_receive {:DOWN, ^ref, :process, ^backend, _}, 300
+    assert Sessions.count(sessions) == 1
+
+    :sys.replace_state(backend, fn state ->
+      %{state | settings_tasks: %{state.settings_tasks | running: %{}}}
+    end)
+
+    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
+    assert eventually(fn -> Claim.holder(c.x.id) == nil end)
+  end
+
+  test "F1: a created conversation another session adopted survives the losing open", c do
+    y = conversation!(c)
+    {:ok, b} = start_backend(c, y)
+
+    # The new conversation is adopted by B (a switch) and written to, after its
+    # open committed it and before the open's backend could claim it.
+    opener = fn params, env ->
+      {:ok, session} = Sessions.open_session(params, env)
+      id = session.conversation.id
+
+      {:ok, %{"value" => %{"status" => "accepted"}}} =
+        call(b, :conversation_open, %{"conversation_id" => id})
+
+      {:ok, _} =
+        Conversations.create_message(%{conversation_id: id, role: "user", content: "mine"})
+
+      {:ok, session}
+    end
+
+    sessions = sessions(c, opener: opener)
+
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "open"}
+           } =
+             open(sessions, c, "new")
+
+    # The winning session keeps the conversation, its claim and its message.
+    adopted = :sys.get_state(b).opts[:conversation_id]
+    refute adopted == y.id
+    assert Conversations.get(adopted)
+    assert Claim.holder(adopted) == b
+    assert Repo.aggregate(from(m in Message, where: m.conversation_id == ^adopted), :count) == 1
+  end
+
+  test "F1: discard_unadopted deletes only an unheld conversation without messages", c do
+    {:ok, fresh} = SessionSelection.open(c.world.root, conversation: :new)
+    assert :ok = Sessions.discard_unadopted(fresh)
+    assert Conversations.get(fresh.conversation.id) == nil
+
+    {:ok, used} = SessionSelection.open(c.world.root, conversation: :new)
+
+    {:ok, _} =
+      Conversations.create_message(%{
+        conversation_id: used.conversation.id,
+        role: "user",
+        content: "kept"
+      })
+
+    assert :kept = Sessions.discard_unadopted(used)
+    assert Conversations.get(used.conversation.id)
+
+    {:ok, held} = SessionSelection.open(c.world.root, conversation: :new)
+    {:ok, holder} = start_backend(c, held.conversation)
+    assert :kept = Sessions.discard_unadopted(held)
+    assert Conversations.get(held.conversation.id)
+    assert Claim.holder(held.conversation.id) == holder
+  end
+
+  test "F7: a backend spec that raises after a real creation leaves no row", c do
+    count = fn -> Repo.aggregate(Conversation, :count) end
+    before = count.()
+    spec = fn _session, _params, _epoch, _words -> raise "spec failed" end
+    sessions = sessions(c, backend_spec: spec)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{"status" => "refused", "reason" => "session_unavailable"} =
+                 open(sessions, c, "new")
+      end)
+
+    refute log =~ "spec failed"
+    assert count.() == before
+  end
+
+  test "C1: a held conversation with no client is retired and opened again", c do
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    first = open(sessions, c, c.x.id)
+    assert first["status"] == "opened"
+    old = Claim.holder(c.x.id)
+    ref = Process.monitor(old)
+
+    second = open(sessions, c, c.x.id)
+    assert second["status"] == "opened"
+    refute second["nonce"] == first["nonce"]
+    assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
+    new = Claim.holder(c.x.id)
+    assert is_pid(new) and new != old
+    assert {:ok, %{backend: ^new}} = Sessions.admit(sessions, second["nonce"])
+
+    # This test process is now the session's client: the holder stays and
+    # the open is busy.
+    assert %{"status" => "refused", "reason" => "conversation_busy"} =
+             open(sessions, c, c.x.id)
+
+    assert Claim.holder(c.x.id) == new
+  end
+
+  test "prepare_shared keeps the override and sets the effort env once", c do
+    alpha =
+      provider!(%{name: "Alpha", models: ["a-model"], default_model: "a-model"})
+
+    beta =
+      provider!(%{
+        name: "Beta",
+        base_url: "https://beta.invalid/v1",
+        models: ["b-model"],
+        default_model: "b-model"
+      })
+
+    a = conversation!(c)
+    b = conversation!(c)
+    session = %{project: c.project, conversation: a}
+
+    # An override in force (the serve's first run made one).
+    assert {:ok, _} =
+             SessionConfiguration.prepare(session, %{"SWARM_MODEL_OVERRIDE" => "beta/b-model"})
+
+    SessionConfiguration.clear_env_effort()
+
+    assert {:ok, _} =
+             SessionConfiguration.prepare_shared(session, %{"NCODE_EFFORT" => "high"})
+
+    assert %{provider_id: beta_id, model: "b-model", shared: true} =
+             SessionConfiguration.override()
+
+    assert beta_id == beta.id
+    assert SessionConfiguration.env_effort().value == "high"
+
+    assert {:ok, _} =
+             SessionConfiguration.prepare_shared(%{session | conversation: b}, %{
+               "NCODE_EFFORT" => "low"
+             })
+
+    assert SessionConfiguration.env_effort().value == "high"
+    assert SessionConfiguration.override().model == "b-model"
+
+    # F10: A's /model (through its serve backend) ends the override for A only.
+    {:ok, backend} = start_backend(c, a)
+
+    assert {:ok, _} =
+             call(
+               backend,
+               :dispatch_send,
+               %{
+                 "action" => "send",
+                 "text" => "/model #{alpha.id}|a-model",
+                 "target" => %{"kind" => "main", "id" => nil},
+                 "attachment_refs" => []
+               },
+               %Scope{kind: :conversation, id: a.id, generation: 3}
+             )
+
+    assert Conversations.get!(a.id).chat_model == "a-model"
+    assert SessionConfiguration.overlay(Conversations.get!(a.id)).chat_model == "a-model"
+    assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+    assert SessionConfiguration.override().model == "b-model"
+    assert SessionConfiguration.override_for(a.id) == nil
+
+    # Without a conversation named, a release under a serve changes nothing.
+    :ok = SessionConfiguration.release(:chat)
+    assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+  end
+
+  defp provider!(attrs) do
+    {:ok, provider} =
+      Providers.create(
+        Map.merge(
+          %{kind: "openai_compatible", base_url: "https://saved.invalid/v1", api_key: "saved"},
+          attrs
+        )
+      )
+
+    Cache.clear()
+    provider
+  end
+end

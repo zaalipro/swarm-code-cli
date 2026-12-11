@@ -512,4 +512,22 @@ defmodule SwarmCode.Protocol.EnvelopeTest do
     assert is_binary(message)
     assert message != ""
   end
+
+  # pass 89a fix round 1 (F12): the one nonce predicate of the envelope, the
+  # serve's manifest and its admission.
+  test "nonce?/1 accepts exactly the wire nonce" do
+    assert Envelope.nonce?(@nonce)
+    assert Envelope.nonce?(String.duplicate("L", 43))
+
+    for value <- [
+          nil,
+          42,
+          "short",
+          @nonce <> "A",
+          String.duplicate("*", 43),
+          String.duplicate("+", 43)
+        ] do
+      refute Envelope.nonce?(value)
+    end
+  end
 end

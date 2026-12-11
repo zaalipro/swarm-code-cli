@@ -833,7 +833,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
     case tx do
       {:ok, %{rows: rows, written: written}} ->
-        after_commit(written, db, dry_run?)
+        after_commit(written, db, dry_run?, ctx)
         file_rows = write_file(file, expected, dry_run?)
         rows = rows ++ file_rows
         {:ok, %Result{status: Result.worst(rows), results: rows, message: first_message(rows)}}
@@ -1104,9 +1104,9 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
   # §3.3.4 step 5 (M2), outside the transaction: a reader that cached the old
   # row between the domain's own invalidation and the commit is corrected here.
-  defp after_commit(_written, _changes, true), do: :ok
+  defp after_commit(_written, _changes, true, _ctx), do: :ok
 
-  defp after_commit(written, changes, false) do
+  defp after_commit(written, changes, false, ctx) do
     if :settings in written do
       Cache.delete(:settings)
       Providers.broadcast()
@@ -1117,11 +1117,12 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
     # As `/model` and `/swarm_model` do: an explicit choice ends the --model override.
     # cli021 qa: the worker row ends only the worker half.
     cond do
+      # pass 89a: under a serve, for this conversation only.
       Enum.any?(changes, &(&1.key == "session.model")) ->
-        SessionConfiguration.release(:chat)
+        SessionConfiguration.release(:chat, conversation_id(ctx))
 
       Enum.any?(changes, &(&1.key == "session.sub_agent_model")) ->
-        SessionConfiguration.release(:swarm)
+        SessionConfiguration.release(:swarm, conversation_id(ctx))
 
       true ->
         :ok
@@ -1129,6 +1130,9 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
     :ok
   end
+
+  defp conversation_id(%{conversation: %{id: id}}) when is_binary(id), do: id
+  defp conversation_id(_ctx), do: nil
 
   defp test_seam do
     case Application.get_env(:swarm_code_daemon, :settings_values_seam) do

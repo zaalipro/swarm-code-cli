@@ -197,16 +197,22 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # pass 89a: only a backend of `ncode serve` claims (`claim_conversation: true`).
+  # Journaled prompts are stored first, so the own-policy check sees them
+  # (`Claim.check/2` also refuses one still journaled).
   defp claim(opts) do
-    if opts[:claim_conversation] == true,
-      do: Claim.take(opts[:conversation_id], own_policy?: opts[:approval_mode] != nil),
-      else: :ok
+    if opts[:claim_conversation] == true do
+      :ok = QueueRecovery.restore()
+      Claim.take(opts[:conversation_id], own_policy?: opts[:approval_mode] != nil)
+    else
+      :ok
+    end
   end
 
-  # pass 89a: a switch takes the new conversation first, then lets the old go.
+  # pass 89a: a switch takes the new conversation first; the old one is let go
+  # by `settle_claim/2` once the switch is done.
   defp claim_switch(state, target) do
     cond do
-      state.opts[:claim_conversation] != true ->
+      not claims?(state) ->
         :ok
 
       target == state.opts[:conversation_id] ->
@@ -214,15 +220,39 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       true ->
         case Claim.take(target, own_policy?: state.opts[:approval_mode] != nil) do
-          :ok ->
-            Claim.release(state.opts[:conversation_id])
-            :ok
-
-          {:error, why} ->
-            {:busy, Map.fetch!(@claim_words, why)}
+          :ok -> :ok
+          {:error, why} -> {:busy, Map.fetch!(@claim_words, why)}
         end
     end
   end
+
+  defp claims?(state), do: state.opts[:claim_conversation] == true
+
+  # pass 89a: a conversation this backend switched away from keeps its claim
+  # while its queue still has work here (a queue entry: a turn watched, a retry
+  # timer, a held prompt), so no other session drains it meanwhile; the claim
+  # goes with the entry (`remove_queue/2`). A paused queue has nothing left to
+  # do here once its conversation is not shown, so it goes now.
+  defp settle_claim(state, conversation_id) do
+    cond do
+      not claims?(state) or conversation_id == state.opts[:conversation_id] ->
+        state
+
+      QueueState.entry(state.queues, conversation_id) == nil ->
+        Claim.release(conversation_id)
+        state
+
+      MapSet.member?(state.queue_paused, conversation_id) ->
+        remove_queue(state, conversation_id)
+
+      true ->
+        state
+    end
+  end
+
+  # pass 89a: a serve backend drains only a conversation it holds.
+  defp drains?(state, conversation_id),
+    do: not claims?(state) or Claim.holder(conversation_id) == self()
 
   @impl true
   def init(opts) do
@@ -446,9 +476,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   @impl true
   # pass 89a: what `retirable?/2` needs from this process's memory.
+  # Any queue entry (a drain of this or a conversation switched away from, a
+  # held prompt among them), a running `!cmd`, a settings job, or a settings
+  # task (which `terminate/2` would stop, non-cancellable ones too) keeps it.
   def handle_call(:retire_facts, _from, state) do
-    held? = Enum.any?(state.queues.entries, fn {_id, entry} -> QueueState.held(entry) != [] end)
-    busy? = held? or state.shell != nil or map_size(state.settings_jobs) > 0
+    busy? =
+      map_size(state.queues.entries) > 0 or state.shell != nil or
+        map_size(state.settings_jobs) > 0 or
+        SettingsTasks.running_count(state.settings_tasks) > 0
+
     {:reply, %{conversation_id: state.opts[:conversation_id], busy?: busy?}, state}
   end
 
@@ -1413,7 +1449,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       %{project_id: ^project} ->
         case claim_switch(state, target) do
           :ok ->
-            {accepted(id, [target]), state |> switch_conversation(target) |> arm_home_stale()}
+            {accepted(id, [target]),
+             state
+             |> switch_conversation(target)
+             |> settle_claim(state.opts[:conversation_id])
+             |> arm_home_stale()}
 
           {:busy, words} ->
             {refuse(id, {:busy, words}, "", "conversation.open"), state}
@@ -1431,7 +1471,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         case claim_switch(state, conversation.id) do
           :ok ->
             {accepted(id, [conversation.id]),
-             state |> switch_conversation(conversation.id) |> arm_home_stale()}
+             state
+             |> switch_conversation(conversation.id)
+             |> settle_claim(state.opts[:conversation_id])
+             |> arm_home_stale()}
 
           {:busy, words} ->
             {refuse(id, {:busy, words}, "", "conversation.new"), state}
@@ -2013,12 +2056,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     answer =
       with {:ok, attachments} <-
              attachment_payloads(Enum.uniq(state.attachment_ids ++ params["attachment_refs"])) do
-        CommandDispatcher.dispatch(
-          state.opts[:conversation_id],
-          text,
-          [research_ids: state.research_ids, attachments: attachments] ++
-            approval_opts(state) ++ extra_roots_opts(state)
-        )
+        # pass 89a: a `/model` here ends a serve's override for this conversation only.
+        SessionConfiguration.on_behalf(state.opts[:conversation_id], fn ->
+          CommandDispatcher.dispatch(
+            state.opts[:conversation_id],
+            text,
+            [research_ids: state.research_ids, attachments: attachments] ++
+              approval_opts(state) ++ extra_roots_opts(state)
+          )
+        end)
       end
 
     settle_send(answer, id, text, state)
@@ -2120,7 +2166,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         case claim_switch(state, target) do
           :ok ->
             {accepted(id, [target], navigation_feedback(:conversations)),
-             switch_conversation(state, target)}
+             state
+             |> switch_conversation(target)
+             |> settle_claim(state.opts[:conversation_id])}
 
           {:busy, words} ->
             {refuse(id, {:busy, words}), state}
@@ -2295,7 +2343,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
+  # pass 89a: a serve backend that does not hold the conversation (a claim it
+  # could not keep) leaves its queue to the session that does.
   defp drain_queue(state, conversation_id, generation) do
+    if drains?(state, conversation_id),
+      do: drain_held_queue(state, conversation_id, generation),
+      else: remove_queue(state, conversation_id)
+  end
+
+  defp drain_held_queue(state, conversation_id, generation) do
     project_id = state.opts[:project_id]
 
     with %{generation: ^generation, timer: nil} <-
@@ -2510,11 +2566,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp start_queued(conversation, text, state) do
     safe_start(fn ->
       if command_name(text) != nil do
-        CommandDispatcher.dispatch(
-          conversation.id,
-          text,
-          [research_ids: [], attachments: []] ++ approval_opts(state) ++ extra_roots_opts(state)
-        )
+        SessionConfiguration.on_behalf(conversation.id, fn ->
+          CommandDispatcher.dispatch(
+            conversation.id,
+            text,
+            [research_ids: [], attachments: []] ++ approval_opts(state) ++ extra_roots_opts(state)
+          )
+        end)
       else
         # A prompt is never dropped: any failure puts it back to be retried.
         case Engine.start_chat_turn(
@@ -2609,7 +2667,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     with entry when not is_nil(entry) <- QueueState.entry(state.queues, conversation_id),
          do: cancel_queue_effects(entry)
 
-    %{state | queues: QueueState.remove(state.queues, conversation_id)}
+    state = %{state | queues: QueueState.remove(state.queues, conversation_id)}
+    # pass 89a: the last work for a conversation switched away from: its claim goes.
+    if claims?(state) and conversation_id != state.opts[:conversation_id],
+      do: Claim.release(conversation_id)
+
+    state
   end
 
   # Review 1019 RC-3: a held prompt is the only copy of an accepted message, so a stopping

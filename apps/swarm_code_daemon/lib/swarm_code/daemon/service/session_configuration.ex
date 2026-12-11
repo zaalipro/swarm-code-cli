@@ -27,6 +27,9 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   alias SwarmCode.Domain.{Providers, Settings}
 
   @override_key :session_model_override
+  # pass 89a: the conversation a `release/1` of this process is on behalf of
+  # (a session of `ncode serve`, `on_behalf/2`).
+  @behalf_key {__MODULE__, :on_behalf}
   @notice_key :session_provider_notice
   @effort_key :session_effort_env
   @follow_fields %{
@@ -43,7 +46,9 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
           required(:provider_id) => String.t(),
           required(:model) => String.t(),
           optional(:source) => :flag | :first_run_env,
-          optional(:roles) => [:chat | :swarm]
+          optional(:roles) => [:chat | :swarm],
+          optional(:shared) => true,
+          optional(:released) => %{optional(String.t()) => [:chat | :swarm]}
         }
 
   @doc """
@@ -79,6 +84,10 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   It sets the effort env only while none is set, so the first session fixes
   the serve's effort from the serve's own environment. `SWARM_MODEL_OVERRIDE`
   in the serve's environment is not read.
+
+  The override it keeps is marked shared: an explicit model choice of one
+  conversation (`release/1` under `on_behalf/2`, `release/2`) ends it for that
+  conversation only, never for the serve.
   """
   @spec prepare_shared(map(), map()) :: {:ok, map()} | {:error, atom()}
   def prepare_shared(%{conversation: conversation, project: project} = session, env)
@@ -92,8 +101,10 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
         %{} -> {:ok, session}
       end
 
-    with {:ok, session} <- result,
-         do: {:ok, %{session | conversation: overlay(session.conversation)}}
+    with {:ok, session} <- result do
+      share_override()
+      {:ok, %{session | conversation: overlay(session.conversation)}}
+    end
   rescue
     _ -> {:error, :provider_configuration_failed}
   end
@@ -108,7 +119,34 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   """
   @spec overlay(struct() | map()) :: struct() | map()
   def overlay(%{} = conversation),
-    do: conversation |> overlay(override()) |> overlay_effort(env_effort())
+    do: conversation |> overlay(override_for(conversation)) |> overlay_effort(env_effort())
+
+  @doc """
+  pass 89a: the override as `conversation` (a struct or map with an `:id`, or
+  an id) sees it: the serve-wide override without the slots that conversation
+  released (`release/2`), nil when it released both. Outside a serve this is
+  `override/0`.
+  """
+  @spec override_for(map() | String.t() | nil) :: override() | nil
+  def override_for(conversation) do
+    id =
+      case conversation do
+        %{id: id} -> id
+        id when is_binary(id) -> id
+        _ -> nil
+      end
+
+    case override() do
+      %{shared: true, released: %{} = released} = override when is_map_key(released, id) ->
+        case roles(override) -- Map.fetch!(released, id) do
+          [] -> nil
+          left -> Map.put(override, :roles, left)
+        end
+
+      override ->
+        override
+    end
+  end
 
   # cli022 F4: the session's NCODE_EFFORT fills only an unset chat effort.
   defp overlay_effort(%{effort: nil} = conversation, %{value: value}),
@@ -260,11 +298,93 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   conversation stores no chat model of its own (a first run from `NCODE_*`)
   then had no chat model at all. `release(:chat)` ends everything, as
   `/model` always did.
+
+  pass 89a: under a serve (a shared override, `prepare_shared/2`) the choice
+  ends the override only for the conversation it is made on behalf of
+  (`on_behalf/2`); with none named it changes nothing.
   """
   @spec release(:chat | :swarm) :: :ok
-  def release(:chat), do: clear_override()
+  def release(slot) when slot in [:chat, :swarm] do
+    case override() do
+      %{shared: true} -> release(slot, Process.get(@behalf_key))
+      _ -> release_all(slot)
+    end
+  end
 
-  def release(:swarm) do
+  @doc """
+  pass 89a: `release/1` for the conversation `conversation_id` (the settings
+  rows name theirs). Under a serve it records that conversation's release and
+  leaves the serve's override alone; outside one it is `release/1`.
+  """
+  @spec release(:chat | :swarm, String.t() | nil) :: :ok
+  def release(slot, conversation_id) when slot in [:chat, :swarm] do
+    case override() do
+      %{shared: true} when is_binary(conversation_id) ->
+        released = if slot == :chat, do: [:chat, :swarm], else: [:swarm]
+        update_override(&release_for(&1, conversation_id, released))
+
+      %{shared: true} ->
+        :ok
+
+      _ ->
+        release_all(slot)
+    end
+  end
+
+  @doc """
+  pass 89a: runs `fun` with `conversation_id` named as the conversation a
+  `release/1` inside it is for (the dispatcher's `/model` and `/profile` end
+  the override with `release/1`, and know no session).
+  """
+  @spec on_behalf(String.t(), (-> result)) :: result when result: term()
+  def on_behalf(conversation_id, fun) when is_function(fun, 0) do
+    previous = Process.put(@behalf_key, conversation_id)
+
+    try do
+      fun.()
+    after
+      if previous == nil,
+        do: Process.delete(@behalf_key),
+        else: Process.put(@behalf_key, previous)
+    end
+  end
+
+  defp release_for(%{shared: true} = override, conversation_id, slots) do
+    released = Map.get(override, :released, %{})
+    slots = Enum.uniq(Map.get(released, conversation_id, []) ++ slots)
+    Map.put(override, :released, Map.put(released, conversation_id, slots))
+  end
+
+  defp release_for(override, _conversation_id, _slots), do: override
+
+  # The override is one application env value every session of a serve reads;
+  # its read-modify-writes are serialized so two releases never lose one.
+  defp update_override(fun) do
+    :global.trans(
+      {{__MODULE__, :override}, self()},
+      fn ->
+        case override() do
+          %{} = override -> Application.put_env(:swarm_code_daemon, @override_key, fun.(override))
+          nil -> :ok
+        end
+      end,
+      [node()]
+    )
+
+    :ok
+  end
+
+  defp share_override do
+    case override() do
+      %{shared: true} -> :ok
+      %{} -> update_override(&Map.merge(%{released: %{}}, Map.put(&1, :shared, true)))
+      nil -> :ok
+    end
+  end
+
+  defp release_all(:chat), do: clear_override()
+
+  defp release_all(:swarm) do
     case override() do
       %{} = override ->
         case roles(override) -- [:swarm] do

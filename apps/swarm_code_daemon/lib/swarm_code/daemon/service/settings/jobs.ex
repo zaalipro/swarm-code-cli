@@ -141,7 +141,8 @@ defmodule SwarmCode.Daemon.Service.Settings.Jobs do
     Context.new(
       project: project,
       conversation: conversation,
-      override: SessionConfiguration.override(),
+      # pass 89a: under a serve, the override as this conversation sees it.
+      override: SessionConfiguration.override_for(conversation),
       task_results: inputs[:task_results] || %{},
       sessions_store: inputs[:sessions_store],
       seen: inputs[:seen] || %Context{}.seen,

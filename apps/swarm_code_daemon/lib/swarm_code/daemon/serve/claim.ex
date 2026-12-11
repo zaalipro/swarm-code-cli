@@ -9,9 +9,16 @@ defmodule SwarmCode.Daemon.Serve.Claim do
   so a crashed or stopped backend frees its conversation.
 
   A session with its own approval mode (`-p --approval`) is also refused a
-  conversation with stored queued prompts: its drain would start them under
-  that mode.
+  conversation with stored queued prompts, or with prompts a stopped backend
+  journaled and could not store yet (`QueueRecovery.pending?/1`): its drain
+  would start them under that mode. Callers run `QueueRecovery.restore/0`
+  first, so a journal the database can take is stored and counted as queued.
+
+  A backend keeps the claim of a conversation it switched away from while it
+  still drains that conversation's queue (`PersistedBackend`), so one backend
+  can hold several claims for a while.
   """
+  alias SwarmCode.Daemon.Service.QueueRecovery
   alias SwarmCode.Domain.Conversations
 
   @registry SwarmCode.Domain.Registry
@@ -28,7 +35,8 @@ defmodule SwarmCode.Daemon.Serve.Claim do
       is_pid(holder) ->
         {:error, :busy}
 
-      Keyword.get(opts, :own_policy?, false) and Conversations.queued?(conversation_id) ->
+      Keyword.get(opts, :own_policy?, false) and
+          (Conversations.queued?(conversation_id) or QueueRecovery.pending?(conversation_id)) ->
         {:error, :queued}
 
       true ->
@@ -60,11 +68,16 @@ defmodule SwarmCode.Daemon.Serve.Claim do
   def release(conversation_id) when is_binary(conversation_id),
     do: Registry.unregister(@registry, {:serve_conversation, conversation_id})
 
-  @doc "The process holding `conversation_id`, or nil."
+  @doc """
+  The live process holding `conversation_id`, or nil. The registry forgets a
+  dead holder a moment after it ends (its partition hears the exit), so a
+  holder that is gone already counts as none: a stop that has returned frees
+  the conversation for the next open at once.
+  """
   @spec holder(String.t()) :: pid() | nil
   def holder(conversation_id) when is_binary(conversation_id) do
     case Registry.lookup(@registry, {:serve_conversation, conversation_id}) do
-      [{pid, _value}] -> pid
+      [{pid, _value}] -> if Process.alive?(pid), do: pid
       [] -> nil
     end
   end

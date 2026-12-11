@@ -16,10 +16,20 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   Opens, the rollback of an open nobody waits for any more, and the stop of a
   retiring backend run one at a time, in order, in one lane of owned tasks:
-  an open never meets a half-stopped backend of its conversation. An open
-  whose caller left, or whose deadline (the request's `timeout_ms`) passed,
-  is rolled back when its result arrives (backend stopped, a conversation or
-  project it created discarded).
+  an open never meets a half-stopped backend of its conversation. Each open
+  has a deadline a little before its request's `timeout_ms` (the Service's
+  call gives up then): a caller still waiting at it hears
+  `session_unavailable` once, and an open whose caller left or whose deadline
+  passed is rolled back when its result arrives (backend stopped, a
+  conversation or project it created discarded while nobody else uses it),
+  before the lane takes its next job. A stop or rollback that fails is tried
+  once more, then the table stops the backend itself.
+
+  An open of a conversation held by a backend of this table that no client is
+  connected to (a client that left while its runs go on, an `ncode -p` run
+  again within the grace) first retires that backend, then opens again: the
+  claim passes, and the new backend drains the conversation's queue. A holder
+  with a connected client, or one outside this table, is `conversation_busy`.
 
   The table admits each hello (`admit/2`, called from the connection's
   process). It monitors the connections of each session. A session whose last
@@ -38,15 +48,20 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   alias SwarmCode.Daemon.Serve.Claim
   alias SwarmCode.Daemon.Service
-  alias SwarmCode.Daemon.Service.{PersistedBackend, RunProcesses}
+  alias SwarmCode.Daemon.Service.{PersistedBackend, QueueRecovery, RunProcesses}
   alias SwarmCode.Daemon.Service.{SessionConfiguration, SessionSelection}
-  alias SwarmCode.Protocol.ServiceRequest
+  alias SwarmCode.Domain.Conversations.Message
+  alias SwarmCode.Protocol.{Envelope, ServiceRequest}
+
+  import Ecto.Query, only: [from: 2]
 
   @max_sessions 32
   @grace_ms 30_000
   @idle_check_ms 5_000
   @retire_call_ms 5_000
   @admit_call_ms 1_000
+  # An open answers this long before its request's own timeout at most.
+  @deadline_margin_ms 250
   @env_prefixes ~w(SWARM_ NCODE_ OPENAI_ ANTHROPIC_)
   @setup_reasons [:provider_required, :model_required, :endpoint_required]
   @refusals [
@@ -76,7 +91,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   """
   @spec admit(pid(), term()) :: {:ok, map()} | :error
   def admit(server, nonce) when is_pid(server) do
-    if nonce?(nonce), do: GenServer.call(server, {:admit, nonce}, @admit_call_ms), else: :error
+    if Envelope.nonce?(nonce),
+      do: GenServer.call(server, {:admit, nonce}, @admit_call_ms),
+      else: :error
   catch
     :exit, _reason -> :error
   end
@@ -106,7 +123,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        lobby: %{digest: digest(nonce), source_epoch: Keyword.fetch!(opts, :source_epoch)},
        opener: Keyword.get(opts, :opener, &open_session/2),
        backend_spec: Keyword.get(opts, :backend_spec, &backend_spec/4),
-       discard: Keyword.get(opts, :discard, &SessionSelection.discard/1),
+       discard: Keyword.get(opts, :discard, &discard_unadopted/1),
        env: opts |> Keyword.get_lazy(:env, &System.get_env/0) |> session_env(),
        setup_words: Keyword.get(opts, :setup_words, fn _reason -> nil end),
        retirable?:
@@ -201,13 +218,19 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     else
       id = make_ref()
       monitor = Process.monitor(caller)
+      within = answer_within(timeout_ms)
 
       job = %{
         kind: :open,
         from: from,
         caller: monitor,
         gone: false,
-        deadline: now() + timeout_ms,
+        # answered `session_unavailable` at the deadline, before the job ended
+        settled: false,
+        # already retired an idle holder once (`reattach/4`)
+        reattached: false,
+        deadline: now() + within,
+        timer: Process.send_after(self(), {:open_deadline, id}, within),
         epoch: Ecto.UUID.generate(),
         nonce: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
         params: params
@@ -232,9 +255,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # The lane's job finished.
   def handle_info({ref, outcome}, %{lane: %{ref: ref, id: id}} = state) do
     Process.demonitor(ref, [:flush])
-    {job, table} = Map.pop(state.job_table, id)
-    state = %{state | lane: nil, job_table: table}
-    {:noreply, state |> finish(job, outcome) |> run_lane()}
+    {:noreply, %{state | lane: nil} |> finish(id, outcome) |> run_lane()}
   end
 
   # A retire check answered.
@@ -245,10 +266,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{lane: %{ref: ref, id: id}} = state) do
-    {job, table} = Map.pop(state.job_table, id)
-    Logger.error("ncode serve: a session job ended (#{job.kind}, #{category(reason)})")
-    state = %{state | lane: nil, job_table: table}
-    {:noreply, state |> finish(job, {:refused, :session_unavailable, nil}) |> run_lane()}
+    kind = with %{kind: kind} <- state.job_table[id], do: kind
+    Logger.error("ncode serve: a session job ended (#{kind}, #{category(reason)})")
+    state = %{state | lane: nil}
+    {:noreply, state |> finish(id, {:refused, :session_unavailable, nil}) |> run_lane()}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
@@ -281,6 +302,23 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         {:noreply, drop(%{state | watchers: watchers}, backend)}
 
       {nil, _watchers} ->
+        {:noreply, state}
+    end
+  end
+
+  # An open's deadline: a caller still waiting hears `session_unavailable`
+  # once; an open still queued leaves the lane, one running is rolled back
+  # when its result arrives.
+  def handle_info({:open_deadline, id}, state) do
+    case state.job_table[id] do
+      %{kind: :open} = job ->
+        state = settle(state, id, job)
+
+        if match?(%{id: ^id}, state.lane),
+          do: {:noreply, state},
+          else: {:noreply, forget(state, id, job)}
+
+      _gone ->
         {:noreply, state}
     end
   end
@@ -332,12 +370,11 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         case Map.fetch(state.job_table, id) do
           {:ok, %{kind: :open} = job} ->
             cond do
-              job.gone ->
+              job.gone or job.settled ->
                 run_lane(forget(state, id, job))
 
               now() >= job.deadline ->
-                GenServer.reply(job.from, {:ok, refused(:session_unavailable, nil)})
-                run_lane(forget(state, id, job))
+                state |> settle(id, job) |> forget(id, job) |> run_lane()
 
               true ->
                 start_job(state, id, job)
@@ -354,15 +391,45 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp run_lane(state), do: state
 
-  defp forget(state, id, job) do
-    if job[:caller], do: Process.demonitor(job.caller, [:flush])
+  defp forget(state, id, job),
+    do: %{release_caller(state, job) | job_table: Map.delete(state.job_table, id)}
 
-    %{
-      state
-      | job_table: Map.delete(state.job_table, id),
-        callers: Map.delete(state.callers, job[:caller])
-    }
+  # An open's caller monitor and deadline timer end with the open.
+  defp release_caller(state, %{kind: :open} = job) do
+    Process.demonitor(job.caller, [:flush])
+    Process.cancel_timer(job.timer)
+    %{state | callers: Map.delete(state.callers, job.caller)}
   end
+
+  defp release_caller(state, _job), do: state
+
+  # The one answer of an open: none to a caller that left or already heard
+  # `session_unavailable` at its deadline.
+  defp answer(job, reply) do
+    unless job.gone or job.settled, do: GenServer.reply(job.from, {:ok, reply})
+    :ok
+  end
+
+  defp settle(state, id, job) do
+    answer(job, refused(:session_unavailable, nil))
+    %{state | job_table: Map.put(state.job_table, id, %{job | settled: true})}
+  end
+
+  # A job that must run next: a late open's rollback (before the lane's next
+  # open of the same conversation), a reattach's stop, a retried cleanup.
+  defp push_front(state, id, job),
+    do: %{
+      state
+      | jobs: :queue.in_r(id, state.jobs),
+        job_table: Map.put(state.job_table, id, job)
+    }
+
+  # The request's own timeout, less a margin (a quarter of it, at most
+  # #{@deadline_margin_ms} ms) so the answer reaches the Service's call first.
+  defp answer_within(timeout_ms) when is_integer(timeout_ms) and timeout_ms > 0,
+    do: max(timeout_ms - min(@deadline_margin_ms, div(timeout_ms, 4)), 0)
+
+  defp answer_within(_timeout_ms), do: 0
 
   defp start_job(state, id, job) do
     work = guarded(job.kind, job_work(state, job))
@@ -405,94 +472,184 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp job_work(state, %{kind: :stop, backend: backend}) do
     backends = state.backends
-    fn -> DynamicSupervisor.terminate_child(backends, backend) end
+    fn -> stopped(DynamicSupervisor.terminate_child(backends, backend)) end
   end
 
   defp job_work(state, %{kind: :rollback, backend: backend, session: session}) do
     %{backends: backends, discard: discard} = state
 
     fn ->
-      _ = DynamicSupervisor.terminate_child(backends, backend)
-      discard.(session)
+      :ok = stopped(DynamicSupervisor.terminate_child(backends, backend))
+      _ = discard.(session)
+      :ok
     end
   end
 
-  defp finish(state, %{kind: :open} = job, outcome) do
-    state = %{state | callers: Map.delete(state.callers, job.caller)}
-    Process.demonitor(job.caller, [:flush])
-    late? = job.gone or now() >= job.deadline
+  # A backend already gone is stopped.
+  defp stopped(:ok), do: :ok
+  defp stopped({:error, :not_found}), do: :ok
+  defp stopped(_other), do: {:error, :stop}
+
+  defp finish(state, id, outcome) do
+    case Map.pop(state.job_table, id) do
+      {nil, _table} -> state
+      {job, table} -> finished(%{state | job_table: table}, id, job, outcome)
+    end
+  end
+
+  defp finished(state, id, %{kind: :open} = job, outcome) do
+    late? = job.gone or job.settled or now() >= job.deadline
 
     case outcome do
-      {:ok, backend, _info, session} when late? ->
-        # Nobody will connect with this nonce: stop the backend, then discard
-        # what the open created. A caller still waiting hears a refusal.
-        unless job.gone, do: GenServer.reply(job.from, {:ok, refused(:session_unavailable, nil)})
-        enqueue(state, make_ref(), %{kind: :rollback, backend: backend, session: session})
+      {:held, holder} when not late? and not job.reattached ->
+        if match?(%{clients: 0}, state.sessions[holder]),
+          do: reattach(state, id, job, holder),
+          else: state |> release_caller(job) |> opened(job, outcome, late?)
 
-      {:ok, backend, info, _session} ->
-        monitor = Process.monitor(backend)
+      _ ->
+        state |> release_caller(job) |> opened(job, outcome, late?)
+    end
+  end
 
-        session = %{
-          monitor: monitor,
-          digest: digest(job.nonce),
-          source_epoch: job.epoch,
-          conversation_id: info["conversation_id"],
-          clients: 0,
-          timer: nil
-        }
+  # A stop or rollback that failed (raised, ended abnormally, or could not
+  # stop its backend) runs once more, before anything else; failing again, the
+  # table stops the backend itself. Its log names the stage only.
+  defp finished(state, _id, %{kind: kind}, :ok) when kind in [:stop, :rollback], do: state
 
-        state = %{
-          state
-          | sessions: Map.put(state.sessions, backend, session),
-            digests: Map.put(state.digests, session.digest, backend),
-            watchers: Map.put(state.watchers, monitor, {:backend, backend})
-        }
+  defp finished(state, _id, %{kind: kind, attempt: 1} = job, _failed)
+       when kind in [:stop, :rollback] do
+    Logger.warning("ncode serve: a session #{kind} failed; it runs again")
+    push_front(state, make_ref(), %{job | attempt: 2})
+  end
 
-        value =
-          Map.merge(info, %{
-            "status" => "opened",
-            "nonce" => job.nonce,
-            "source_epoch" => job.epoch
-          })
+  defp finished(state, _id, %{kind: kind, backend: backend} = job, _failed)
+       when kind in [:stop, :rollback] do
+    Logger.error("ncode serve: a session #{kind} failed twice; its backend is stopped")
 
-        GenServer.reply(job.from, {:ok, result("session", value)})
-        # A caller that gave up after this never connects; the grace retires it.
-        arm(state, backend, state.grace_ms)
+    result =
+      try do
+        stopped(DynamicSupervisor.terminate_child(state.backends, backend))
+      catch
+        :exit, _reason -> {:error, :stop}
+      end
 
-      {:refused, reason, detail} ->
-        unless job.gone, do: GenServer.reply(job.from, {:ok, refused(reason, detail)})
+    cond do
+      result == :ok and kind == :rollback ->
+        # What the late open created goes too, as owned work.
+        discard = state.discard
+
+        {:ok, _task} =
+          Task.Supervisor.start_child(state.tasks, fn -> discard_once(discard, job.session) end)
+
+        state
+
+      result == :ok ->
+        state
+
+      is_map_key(state.sessions, backend) ->
+        # Still running: its retirement is asked again later.
+        arm(state, backend, state.idle_check_ms)
+
+      true ->
         state
     end
   end
 
-  defp finish(state, _job, _outcome), do: state
+  defp finished(state, _id, _job, _outcome), do: state
+
+  defp opened(state, job, {:ok, backend, _info, session}, true = _late?) do
+    # Nobody will connect with this nonce: stop the backend, then discard
+    # what the open created, before the lane's next job (an open of the same
+    # conversation must not meet this claim). A caller still waiting hears a
+    # refusal.
+    answer(job, refused(:session_unavailable, nil))
+
+    push_front(state, make_ref(), %{
+      kind: :rollback,
+      backend: backend,
+      session: session,
+      attempt: 1
+    })
+  end
+
+  defp opened(state, job, {:ok, backend, info, _session}, false) do
+    monitor = Process.monitor(backend)
+
+    session = %{
+      monitor: monitor,
+      digest: digest(job.nonce),
+      source_epoch: job.epoch,
+      conversation_id: info["conversation_id"],
+      clients: 0,
+      timer: nil
+    }
+
+    state = %{
+      state
+      | sessions: Map.put(state.sessions, backend, session),
+        digests: Map.put(state.digests, session.digest, backend),
+        watchers: Map.put(state.watchers, monitor, {:backend, backend})
+    }
+
+    value =
+      Map.merge(info, %{
+        "status" => "opened",
+        "nonce" => job.nonce,
+        "source_epoch" => job.epoch
+      })
+
+    answer(job, result("session", value))
+    # A caller that gave up after this never connects; the grace retires it.
+    arm(state, backend, state.grace_ms)
+  end
+
+  defp opened(state, job, _outcome, true) do
+    answer(job, refused(:session_unavailable, nil))
+    state
+  end
+
+  defp opened(state, job, {:held, _holder}, false) do
+    answer(job, refused(:conversation_busy, %{"why" => "open"}))
+    state
+  end
+
+  defp opened(state, job, {:refused, reason, detail}, false) do
+    answer(job, refused(reason, detail))
+    state
+  end
+
+  # The conversation is held by a backend of this table no client is
+  # connected to: it retires now (it admits nobody from here on), and the open
+  # runs again right after its stop, once.
+  defp reattach(state, id, job, holder) do
+    session = state.sessions |> Map.fetch!(holder) |> cancel()
+
+    %{
+      state
+      | digests: Map.delete(state.digests, session.digest),
+        sessions: Map.put(state.sessions, holder, session)
+    }
+    |> push_front(id, %{job | reattached: true})
+    |> push_front(make_ref(), %{kind: :stop, backend: holder, attempt: 1})
+  end
 
   # -- the work of one session.open (in an owned task) -------------------------
 
   defp start_session({opener, spec, discard}, words, backends, env, params, epoch) do
     case opener.(params, env) do
       {:ok, session} ->
-        # Everything that could raise runs before the backend starts: a
-        # backend started is always answered, so it is never left unowned.
-        info = info(session)
-        child = spec.(session, params, epoch, words)
-
-        case DynamicSupervisor.start_child(backends, child) do
-          {:ok, backend} ->
+        case hand_over(session, spec, backends, params, epoch, words) do
+          {:ok, backend, info} ->
             {:ok, backend, info, session}
 
-          {:ok, backend, _extra} ->
-            {:ok, backend, info, session}
-
-          {:error, {:conversation_busy, why}} ->
-            _ = discard.(session)
-            {:refused, :conversation_busy, %{"why" => busy_word(why)}}
-
-          other ->
-            Logger.error("ncode serve: a session's backend did not start (#{category(other)})")
-            _ = discard.(session)
-            {:refused, :session_unavailable, nil}
+          {:failed, outcome} ->
+            # The open is not handed on: what it created goes, exactly once.
+            discard_once(discard, session)
+            outcome
         end
+
+      {:held, holder} when is_pid(holder) ->
+        {:held, holder}
 
       {:error, reason, detail} when reason in @refusals ->
         {:refused, reason, detail}
@@ -502,22 +659,130 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
+  # Everything after the opener's success. A backend started is always
+  # answered, so it is never left unowned; a raise or exit before that answers
+  # a refusal (its category logged) and the caller discards the open.
+  defp hand_over(session, spec, backends, params, epoch, words) do
+    info = info(session)
+    child = spec.(session, params, epoch, words)
+
+    case DynamicSupervisor.start_child(backends, child) do
+      {:ok, backend} ->
+        {:ok, backend, info}
+
+      {:ok, backend, _extra} ->
+        {:ok, backend, info}
+
+      {:error, {:conversation_busy, :queued}} ->
+        {:failed, {:refused, :conversation_busy, %{"why" => "queued"}}}
+
+      {:error, {:conversation_busy, _busy}} ->
+        case Claim.holder(session.conversation.id) do
+          holder when is_pid(holder) -> {:failed, {:held, holder}}
+          nil -> {:failed, {:refused, :conversation_busy, %{"why" => "open"}}}
+        end
+
+      other ->
+        Logger.error("ncode serve: a session's backend did not start (#{category(other)})")
+        {:failed, {:refused, :session_unavailable, nil}}
+    end
+  rescue
+    error -> {:failed, failed(:open, error)}
+  catch
+    _class, reason -> {:failed, failed(:open, reason)}
+  end
+
+  defp discard_once(discard, session) do
+    _ = discard.(session)
+    :ok
+  rescue
+    error ->
+      Logger.error("ncode serve: a session discard failed (#{category(error)})")
+      :ok
+  catch
+    _class, reason ->
+      Logger.error("ncode serve: a session discard failed (#{category(reason)})")
+      :ok
+  end
+
+  @doc false
+  # F1: what an open created goes only while nobody else uses it. The
+  # conversation is held for the discard (a backend switching into it meanwhile
+  # is refused), and kept when another process holds it or it has messages: a
+  # session that adopted it keeps it and its data. A project goes only when no
+  # conversation is left in it (`SessionSelection.discard/1`).
+  @spec discard_unadopted(map()) :: :ok | :kept
+  def discard_unadopted(%{created: %{conversation: true}, conversation: %{id: id}} = session)
+      when is_binary(id) do
+    case Claim.take(id) do
+      :ok ->
+        try do
+          if messages?(id), do: :kept, else: SessionSelection.discard(session)
+        after
+          Claim.release(id)
+        end
+
+      {:error, _held} ->
+        :kept
+    end
+  rescue
+    _error -> :kept
+  catch
+    :exit, _reason -> :kept
+  end
+
+  def discard_unadopted(session), do: SessionSelection.discard(session)
+
+  defp messages?(conversation_id),
+    do:
+      SwarmCode.Domain.Repo.exists?(
+        from(m in Message, where: m.conversation_id == ^conversation_id, select: 1)
+      )
+
   @doc false
   # The default opener: the desktop's session selection and configuration,
   # as `ncode` does in its own process (`PersistedSession.open_session/3`),
   # with the shared configuration of a serve (`prepare_shared/2`).
-  @spec open_session(map(), map()) :: {:ok, map()} | {:error, atom(), map() | nil}
+  @spec open_session(map(), map()) ::
+          {:ok, map()} | {:held, pid()} | {:error, atom(), map() | nil}
   def open_session(params, env) do
     root = params["project_root"]
 
     with {:ok, selection} <- selection(root, params["conversation"]),
-         {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)),
-         :ok <- approval_allowed(opened, params["approval_mode"]),
+         {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)) do
+      configured(opened, fn -> configure(opened, params, env) end)
+    end
+  end
+
+  defp configure(opened, params, env) do
+    with :ok <- approval_allowed(opened, params["approval_mode"]),
          :ok <- claim_available(opened, params["approval_mode"]),
          {:ok, session} <- prepared(opened, env, params["interactive"] == true),
-         :ok <- same_effort(session, params["effort"]) do
+         :ok <- same_effort(params["effort"]) do
       {:ok, Map.put(session, :settings_mode, settings_mode())}
     end
+  end
+
+  # F7: what `SessionSelection.open/2` created goes exactly once when the open
+  # does not hand it on: a refusal, a holder elsewhere, or a raise (raised
+  # again, so the lane's guard logs its category and answers a refusal).
+  defp configured(opened, configure) do
+    case configure.() do
+      {:ok, _session} = ok ->
+        ok
+
+      refusal ->
+        _ = discard_unadopted(opened)
+        refusal
+    end
+  rescue
+    error ->
+      _ = discard_unadopted(opened)
+      reraise error, __STACKTRACE__
+  catch
+    kind, reason ->
+      _ = discard_unadopted(opened)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp selection(_root, "latest"), do: {:ok, :latest}
@@ -549,15 +814,25 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     do: {:error, if(reason in @refusals, do: reason, else: :session_unavailable), nil}
 
   # Checked before the provider, so a busy conversation is said first; the
-  # backend's own claim at its start is the one that decides.
+  # backend's own claim at its start is the one that decides. Journaled
+  # prompts are stored first, so an own-policy open sees them as queued. A
+  # holder is named, so the table can retire it when nobody is connected.
   defp claim_available(opened, approval) do
-    case Claim.check(opened.conversation.id, own_policy?: approval != nil) do
+    id = opened.conversation.id
+    :ok = QueueRecovery.restore()
+
+    case Claim.check(id, own_policy?: approval != nil) do
       :ok ->
         :ok
 
-      {:error, why} ->
-        _ = SessionSelection.discard(opened)
-        {:error, :conversation_busy, %{"why" => busy_word(why)}}
+      {:error, :queued} ->
+        {:error, :conversation_busy, %{"why" => "queued"}}
+
+      {:error, :busy} ->
+        case Claim.holder(id) do
+          holder when is_pid(holder) -> {:held, holder}
+          nil -> {:error, :conversation_busy, %{"why" => "open"}}
+        end
     end
   end
 
@@ -571,35 +846,27 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         {:ok, opened |> Map.put(:open_settings, "providers") |> Map.put(:setup, reason)}
 
       {:error, reason} ->
-        _ = SessionSelection.discard(opened)
         {:error, if(reason in @refusals, do: reason, else: :session_unavailable), nil}
     end
   end
 
   # Open question 1: one effort env per serve; a client asking for another
   # one is refused (the serve's is named, so the sentence can say it).
-  defp same_effort(_session, nil), do: :ok
+  defp same_effort(nil), do: :ok
 
-  defp same_effort(session, asked) do
+  defp same_effort(asked) do
     case SessionConfiguration.env_effort() do
-      %{value: ^asked} ->
-        :ok
-
-      other ->
-        _ = SessionSelection.discard(session)
-        {:error, :effort_conflict, %{"effort" => if(is_map(other), do: other.value)}}
+      %{value: ^asked} -> :ok
+      other -> {:error, :effort_conflict, %{"effort" => if(is_map(other), do: other.value)}}
     end
   end
 
   # cli020 B23 + F8: `auto` and `full_access` for one session need trust;
   # checked before the provider, so an untrusted project hears that first.
   defp approval_allowed(opened, approval) when approval in ["auto", "full_access"] do
-    if match?(%DateTime{}, opened.project.trusted_at) do
-      :ok
-    else
-      _ = SessionSelection.discard(opened)
-      {:error, :untrusted_approval, nil}
-    end
+    if match?(%DateTime{}, opened.project.trusted_at),
+      do: :ok,
+      else: {:error, :untrusted_approval, nil}
   end
 
   defp approval_allowed(_opened, _approval), do: :ok
@@ -673,7 +940,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
             sessions: Map.put(state.sessions, backend, %{session | timer: nil})
         }
 
-        state |> enqueue(make_ref(), %{kind: :stop, backend: backend}) |> run_lane()
+        state |> enqueue(make_ref(), %{kind: :stop, backend: backend, attempt: 1}) |> run_lane()
 
       %{timer: {_timer, ^token}, clients: 0} ->
         arm(state, backend, state.idle_check_ms)
@@ -731,9 +998,6 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         is_binary(key) and String.starts_with?(key, @env_prefixes)
       end)
 
-  defp busy_word(:queued), do: "queued"
-  defp busy_word(_busy), do: "open"
-
   # A log line names a category, never a reason's text (it may carry a path,
   # a prompt or an environment value).
   defp category(reason) when is_atom(reason), do: Atom.to_string(reason)
@@ -746,12 +1010,6 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp now, do: System.monotonic_time(:millisecond)
 
   defp digest(nonce), do: :crypto.hash(:sha256, nonce)
-
-  # A wire nonce (the envelope's and the manifest's check).
-  defp nonce?(value) when is_binary(value) and byte_size(value) == 43,
-    do: match?({:ok, <<_::binary-size(32)>>}, Base.url_decode64(value, padding: false))
-
-  defp nonce?(_value), do: false
 
   defp result(kind, value), do: %{"op" => "result", "response_kind" => kind, "value" => value}
 

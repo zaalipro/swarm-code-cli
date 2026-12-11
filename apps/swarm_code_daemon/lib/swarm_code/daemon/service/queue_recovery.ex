@@ -66,6 +66,18 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     :ok
   end
 
+  @doc """
+  pass 89a: whether a journal of `conversation_id` still waits to be stored (a
+  `restore/0` that met a busy database leaves it). Its prompts count as queued.
+  """
+  @spec pending?(String.t()) :: boolean()
+  def pending?(conversation_id) when is_binary(conversation_id) do
+    case Ecto.UUID.cast(conversation_id) do
+      {:ok, ^conversation_id} -> File.regular?(path(conversation_id))
+      _ -> false
+    end
+  end
+
   @doc "Hands every journal in the directory over again (a backend start)."
   @spec restore() :: :ok
   def restore do
