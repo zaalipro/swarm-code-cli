@@ -19,8 +19,12 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   import Bitwise
   alias SwarmCode.Daemon.Files.AtomicReplace
   alias SwarmCode.Daemon.Platform.ProcessIdentity
+  alias SwarmCode.Protocol.JsonLimits
 
   @max_bytes 4_096
+  # The OS pid range the platform helpers accept (`Platform.MacOS`); anything
+  # larger (or negative) could not be read back by a bounded decoder.
+  @maximum_pid 2_147_483_647
   @body_version SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
   @keys ~w(body_version nonce pid source_epoch started_at version)
   @uuid ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
@@ -161,7 +165,8 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
        )
        when map_size(manifest) == 6 do
     if text?(version) and is_integer(body_version) and body_version in 1..1_000 and
-         is_binary(epoch) and epoch =~ @uuid and nonce?(nonce) and is_integer(pid) and pid > 0 and
+         is_binary(epoch) and epoch =~ @uuid and nonce?(nonce) and is_integer(pid) and
+         pid in 1..@maximum_pid and
          utc?(started_at),
        do: {:ok, manifest},
        else: {:error, :invalid}
@@ -220,8 +225,16 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
     end
   end
 
+  # Bounded decode, not a plain Jason decode to a map: Jason would drop a
+  # repeated key before the exact-key check (so a document with conflicting
+  # `nonce`/`pid` values could pass as the six-field manifest), and there
+  # would be no entry or nesting ceiling before decoding. `JsonLimits`
+  # rejects duplicate keys and enforces both ceilings; the limits fit this
+  # flat six-field object (a valid document counts 12 lexical entries: one
+  # opener, six colons, five commas) with margin, and the byte ceiling is
+  # the file's own 4 KiB.
   defp decode(bytes) do
-    case Jason.decode(bytes) do
+    case JsonLimits.decode(bytes, max_bytes: @max_bytes, max_depth: 1, max_entries: 32) do
       {:ok, json} -> {:ok, json}
       _ -> {:error, :invalid}
     end

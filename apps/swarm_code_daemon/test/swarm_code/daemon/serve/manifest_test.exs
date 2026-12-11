@@ -14,7 +14,13 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
   }
 
   setup do
-    dir = Path.join("/tmp", "p89m-#{System.unique_integer([:positive])}")
+    # Random, not VM-local: `System.unique_integer/1` restarts small in every
+    # VM, so a folder a killed run left behind (`on_exit` does not run then)
+    # collides on the next run and `mkdir!` raises :eexist — and `rm_rf!`
+    # could delete another VM's folder of the same name.
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
+    dir = Path.join("/tmp", "p89m-#{:os.getpid()}-#{suffix}")
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
@@ -119,5 +125,65 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:error, :invalid} = Manifest.read(path)
     File.write!(path, "")
     assert {:error, :invalid} = Manifest.read(path)
+  end
+
+  test "a repeated key, a nested value or many entries are :invalid, not silently kept", %{
+    path: path
+  } do
+    # A plain Jason decode to a map would keep only the last `nonce`/`pid`
+    # and so pass as a six-field document; the bounded decoder must refuse.
+    # (An encoded map cannot hold a duplicate, so the duplicated documents
+    # are built by string surgery on the encoded base.)
+    good = @good |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+    base = Jason.encode!(good)
+    File.write!(path, String.replace(base, "\"pid\":4242", "\"pid\":4242,\"pid\":9999"))
+    File.chmod!(path, 0o600)
+    assert {:error, :invalid} = Manifest.read(path)
+
+    File.write!(
+      path,
+      String.replace(
+        base,
+        "\"nonce\":\"#{String.duplicate("A", 43)}\"",
+        "\"nonce\":\"#{String.duplicate("A", 43)}\",\"nonce\":\"#{String.duplicate("B", 43)}\""
+      )
+    )
+
+    File.chmod!(path, 0o600)
+    assert {:error, :invalid} = Manifest.read(path)
+
+    # Too many entries for a flat six-field manifest.
+    File.write!(
+      path,
+      String.replace(
+        base,
+        "\"version\":\"1.0.0\"",
+        "\"version\":\"1.0.0\",\"padding\":#{Jason.encode!(List.duplicate(1, 200))}"
+      )
+    )
+
+    File.chmod!(path, 0o600)
+    assert {:error, :invalid} = Manifest.read(path)
+
+    # A nested value where a flat field belongs.
+    File.write!(path, String.replace(base, "\"version\":\"1.0.0\"", "\"version\":{\"a\":1}"))
+    File.chmod!(path, 0o600)
+    assert {:error, :invalid} = Manifest.read(path)
+  end
+
+  test "an out-of-range pid cannot be written, and the prior manifest survives", %{path: path} do
+    assert :ok = Manifest.write(path, @good)
+    before = File.read!(path)
+
+    for bad_pid <- [0, -1, 2_147_483_648, Integer.pow(10, 2_000)] do
+      assert {:error, :invalid} = Manifest.write(path, Map.put(@good, :pid, bad_pid))
+      # A refused write must never replace the valid manifest on disk.
+      assert File.read!(path) == before
+      assert {:ok, @good} = Manifest.read(path)
+    end
+
+    # The top of the OS pid range is still a manifest we can read back.
+    assert :ok = Manifest.write(path, Map.put(@good, :pid, 2_147_483_647))
+    assert {:ok, %{pid: 2_147_483_647}} = Manifest.read(path)
   end
 end
