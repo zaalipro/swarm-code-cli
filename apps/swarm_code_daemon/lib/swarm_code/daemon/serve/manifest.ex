@@ -1,0 +1,245 @@
+defmodule SwarmCode.Daemon.Serve.Manifest do
+  @moduledoc """
+  pass 89a: `<runtime>/daemon.json`, what a client of `ncode serve` reads to
+  find and greet it. Its fields are:
+
+  - `version`: the app version;
+  - `body_version`: the protocol body version (`ServiceHandshake.hello/0`'s);
+  - `source_epoch` and `nonce`: the lobby's, new on every start;
+  - `pid`: the OS pid;
+  - `started_at`: ISO 8601, UTC, ending in `Z`.
+
+  It is written with a same-directory atomic replace, mode 0600, in the 0700
+  runtime folder. It is read only from a 0600 regular file of this process's
+  uid in such a folder, at most 4 KiB, with exactly these keys; the checks are
+  made again on the opened handle, so a file swapped after the first check is
+  refused. It is removed on a clean stop. The nonce is a secret: it never goes
+  to a log.
+  """
+  import Bitwise
+  alias SwarmCode.Daemon.Files.AtomicReplace
+  alias SwarmCode.Daemon.Platform.ProcessIdentity
+
+  @max_bytes 4_096
+  @body_version SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
+  @keys ~w(body_version nonce pid source_epoch started_at version)
+  @uuid ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+
+  @type t :: %{
+          version: String.t(),
+          body_version: pos_integer(),
+          source_epoch: String.t(),
+          nonce: String.t(),
+          pid: pos_integer(),
+          started_at: String.t()
+        }
+
+  @doc "The protocol body version this build speaks."
+  @spec body_version() :: pos_integer()
+  def body_version, do: @body_version
+
+  @doc "The manifest beside `socket_path`."
+  @spec path(Path.t()) :: Path.t()
+  def path(socket_path), do: Path.join(Path.dirname(socket_path), "daemon.json")
+
+  @doc "Writes `manifest` at `path` (0600, atomic) inside a private folder. `opts`: `uid:` (tests)."
+  @spec write(Path.t(), t(), keyword()) :: :ok | {:error, term()}
+  def write(path, manifest, opts \\ []) do
+    with {:ok, manifest} <- validate(manifest),
+         {:ok, uid} <- own_uid(opts),
+         :ok <- private_dir(Path.dirname(path), uid) do
+      AtomicReplace.write(path, Jason.encode!(to_json(manifest)), mode: 0o600)
+    end
+  end
+
+  @doc "Reads and validates the manifest at `path`. `opts`: `uid:` (tests)."
+  @spec read(Path.t(), keyword()) :: {:ok, t()} | {:error, :absent | :unsafe | :invalid}
+  def read(path, opts \\ []) do
+    with {:ok, uid} <- own_uid(opts),
+         :ok <- private_dir(Path.dirname(path), uid),
+         {:ok, before} <- lstat(path),
+         :ok <- private_file(before, uid) do
+      read_checked(path, before, uid)
+    end
+  end
+
+  @doc false
+  # Opens `path` and checks the opened handle against `before` (the `lstat`
+  # made before the open): same inode and device, still private and small.
+  # Public only so the replacement case can be tested without a race.
+  @spec read_checked(Path.t(), File.Stat.t(), non_neg_integer()) ::
+          {:ok, t()} | {:error, :absent | :unsafe | :invalid}
+  def read_checked(path, %File.Stat{} = before, uid) do
+    case :file.open(path, [:read, :binary, :raw]) do
+      {:ok, io} ->
+        try do
+          read_open(io, before, uid)
+        after
+          :file.close(io)
+        end
+
+      {:error, :enoent} ->
+        {:error, :absent}
+
+      {:error, _reason} ->
+        {:error, :unsafe}
+    end
+  end
+
+  @doc "Removes the manifest at `path` when it is a regular file; `:ok` when it is absent."
+  @spec remove(Path.t()) :: :ok | {:error, term()}
+  def remove(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular}} ->
+        case File.rm(path) do
+          :ok -> :ok
+          {:error, :enoent} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:ok, _other} ->
+        {:error, :unsafe}
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp read_open(io, before, uid) do
+    case :file.read_file_info(io, time: :posix) do
+      {:ok, info} ->
+        opened = File.Stat.from_record(info)
+
+        with :ok <- same_file(before, opened),
+             :ok <- private_file(opened, uid),
+             {:ok, bytes} <- bounded_read(io),
+             {:ok, json} <- decode(bytes) do
+          from_json(json)
+        end
+
+      {:error, _reason} ->
+        {:error, :unsafe}
+    end
+  end
+
+  defp same_file(before, opened) do
+    if before.inode == opened.inode and before.major_device == opened.major_device and
+         before.minor_device == opened.minor_device,
+       do: :ok,
+       else: {:error, :unsafe}
+  end
+
+  defp from_json(json) when is_map(json) do
+    if json |> Map.keys() |> Enum.sort() == @keys do
+      validate(%{
+        version: json["version"],
+        body_version: json["body_version"],
+        source_epoch: json["source_epoch"],
+        nonce: json["nonce"],
+        pid: json["pid"],
+        started_at: json["started_at"]
+      })
+    else
+      {:error, :invalid}
+    end
+  end
+
+  defp from_json(_json), do: {:error, :invalid}
+
+  defp validate(
+         %{
+           version: version,
+           body_version: body_version,
+           source_epoch: epoch,
+           nonce: nonce,
+           pid: pid,
+           started_at: started_at
+         } = manifest
+       )
+       when map_size(manifest) == 6 do
+    if text?(version) and is_integer(body_version) and body_version in 1..1_000 and
+         is_binary(epoch) and epoch =~ @uuid and nonce?(nonce) and is_integer(pid) and pid > 0 and
+         utc?(started_at),
+       do: {:ok, manifest},
+       else: {:error, :invalid}
+  end
+
+  defp validate(_manifest), do: {:error, :invalid}
+
+  defp to_json(manifest),
+    do: Map.new(manifest, fn {key, value} -> {Atom.to_string(key), value} end)
+
+  defp text?(value),
+    do: is_binary(value) and byte_size(value) in 1..64 and String.printable?(value)
+
+  defp utc?(value) do
+    text?(value) and String.ends_with?(value, "Z") and
+      match?({:ok, _datetime, 0}, DateTime.from_iso8601(value))
+  end
+
+  defp nonce?(value) when is_binary(value) and byte_size(value) == 43,
+    do: match?({:ok, <<_::binary-size(32)>>}, Base.url_decode64(value, padding: false))
+
+  defp nonce?(_value), do: false
+
+  defp private_dir(dir, uid) do
+    case File.lstat(dir) do
+      {:ok, %{type: :directory, mode: mode, uid: ^uid}} ->
+        if band(mode, 0o7777) == 0o700, do: :ok, else: {:error, :unsafe}
+
+      {:error, :enoent} ->
+        {:error, :absent}
+
+      _ ->
+        {:error, :unsafe}
+    end
+  end
+
+  defp lstat(path) do
+    case File.lstat(path) do
+      {:ok, stat} -> {:ok, stat}
+      {:error, :enoent} -> {:error, :absent}
+      _ -> {:error, :unsafe}
+    end
+  end
+
+  defp private_file(%{type: :regular, mode: mode, uid: owner, size: size}, uid)
+       when size <= @max_bytes and owner == uid do
+    if band(mode, 0o7777) == 0o600, do: :ok, else: {:error, :unsafe}
+  end
+
+  defp private_file(_stat, _uid), do: {:error, :unsafe}
+
+  defp bounded_read(io) do
+    case :file.read(io, @max_bytes + 1) do
+      {:ok, bytes} when byte_size(bytes) <= @max_bytes -> {:ok, bytes}
+      _ -> {:error, :invalid}
+    end
+  end
+
+  defp decode(bytes) do
+    case Jason.decode(bytes) do
+      {:ok, json} -> {:ok, json}
+      _ -> {:error, :invalid}
+    end
+  end
+
+  # This process's uid (`ProcessIdentity`, the same source the foundation
+  # gate trusts). Not the home folder's owner: a `HOME` of another user must
+  # not make that user's files trusted.
+  defp own_uid(opts) do
+    case Keyword.fetch(opts, :uid) do
+      {:ok, uid} when is_integer(uid) and uid >= 0 ->
+        {:ok, uid}
+
+      :error ->
+        case ProcessIdentity.current() do
+          {:ok, %{uid: uid}} -> {:ok, uid}
+          _ -> {:error, :unsafe}
+        end
+    end
+  end
+end

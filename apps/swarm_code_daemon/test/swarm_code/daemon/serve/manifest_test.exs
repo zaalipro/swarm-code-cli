@@ -1,0 +1,123 @@
+defmodule SwarmCode.Daemon.Serve.ManifestTest do
+  use ExUnit.Case, async: true
+  import Bitwise
+  alias SwarmCode.Daemon.Platform.ProcessIdentity
+  alias SwarmCode.Daemon.Serve.Manifest
+
+  @good %{
+    version: "1.0.0",
+    body_version: 1,
+    source_epoch: "7d01acff-1111-4111-8111-111111111111",
+    nonce: String.duplicate("A", 43),
+    pid: 4242,
+    started_at: "2026-12-11T10:00:00Z"
+  }
+
+  setup do
+    dir = Path.join("/tmp", "p89m-#{System.unique_integer([:positive])}")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    %{dir: dir, path: Path.join(dir, "daemon.json")}
+  end
+
+  test "path/1 is daemon.json beside the socket; the body version is the handshake's" do
+    assert Manifest.path("/run/x/daemon.sock") == "/run/x/daemon.json"
+    assert Manifest.body_version() == SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
+  end
+
+  test "write then read round-trips, mode 0600", %{path: path} do
+    assert :ok = Manifest.write(path, @good)
+    assert band(File.stat!(path).mode, 0o7777) == 0o600
+    assert {:ok, @good} = Manifest.read(path)
+
+    assert path |> File.read!() |> Jason.decode!() |> Map.keys() |> Enum.sort() ==
+             ~w(body_version nonce pid source_epoch started_at version)
+  end
+
+  test "an absent file is :absent; remove is idempotent and refuses a link", %{
+    dir: dir,
+    path: path
+  } do
+    assert {:error, :absent} = Manifest.read(path)
+    assert :ok = Manifest.write(path, @good)
+    assert :ok = Manifest.remove(path)
+    refute File.exists?(path)
+    assert :ok = Manifest.remove(path)
+
+    other = Path.join(dir, "other.json")
+    File.write!(other, "{}")
+    File.ln_s!(other, path)
+    assert {:error, :unsafe} = Manifest.remove(path)
+    assert File.exists?(other)
+  end
+
+  test "a readable file, an open folder, a link or a big file is :unsafe", c do
+    :ok = Manifest.write(c.path, @good)
+    File.chmod!(c.path, 0o644)
+    assert {:error, :unsafe} = Manifest.read(c.path)
+    File.chmod!(c.path, 0o600)
+    File.chmod!(c.dir, 0o755)
+    assert {:error, :unsafe} = Manifest.read(c.path)
+    File.chmod!(c.dir, 0o700)
+
+    link = Path.join(c.dir, "link.json")
+    File.ln_s!(c.path, link)
+    assert {:error, :unsafe} = Manifest.read(link)
+
+    big = Path.join(c.dir, "big.json")
+    File.write!(big, String.duplicate(" ", 5_000))
+    File.chmod!(big, 0o600)
+    assert {:error, :unsafe} = Manifest.read(big)
+  end
+
+  test "a file or folder of another uid is :unsafe", %{path: path} do
+    :ok = Manifest.write(path, @good)
+    {:ok, %{uid: uid}} = ProcessIdentity.current()
+    assert {:ok, @good} = Manifest.read(path, uid: uid)
+    assert {:error, :unsafe} = Manifest.read(path, uid: uid + 1)
+    assert {:error, :unsafe} = Manifest.write(path, @good, uid: uid + 1)
+  end
+
+  test "a file replaced between the check and the open is :unsafe", c do
+    :ok = Manifest.write(c.path, @good)
+    {:ok, %{uid: uid}} = ProcessIdentity.current()
+    other = Path.join(c.dir, "other.json")
+    :ok = Manifest.write(other, @good)
+    {:ok, before} = File.lstat(other)
+    # `before` describes another inode than the file that is opened.
+    assert {:error, :unsafe} = Manifest.read_checked(c.path, before, uid)
+    {:ok, same} = File.lstat(c.path)
+    assert {:ok, @good} = Manifest.read_checked(c.path, same, uid)
+  end
+
+  test "started_at must be UTC ISO 8601 ending in Z", %{path: path} do
+    for bad <- ["2026-12-11T10:00:00+01:00", "2026-12-11 10:00:00", "yesterday"] do
+      assert {:error, :invalid} = Manifest.write(path, Map.put(@good, :started_at, bad))
+    end
+
+    assert :ok = Manifest.write(path, Map.put(@good, :started_at, "2026-12-11T10:00:00.123Z"))
+  end
+
+  test "missing, extra or malformed fields are :invalid", %{path: path} do
+    for broken <- [
+          Map.delete(@good, :pid),
+          Map.put(@good, :nonce, "short"),
+          Map.put(@good, :source_epoch, "not-a-uuid"),
+          Map.put(@good, :pid, 0),
+          Map.put(@good, :body_version, "1")
+        ] do
+      assert {:error, :invalid} = Manifest.write(path, broken)
+    end
+
+    refute File.exists?(path)
+    json = @good |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end) |> Map.put("extra", 1)
+    File.write!(path, Jason.encode!(json))
+    File.chmod!(path, 0o600)
+    assert {:error, :invalid} = Manifest.read(path)
+    File.write!(path, "{not json")
+    assert {:error, :invalid} = Manifest.read(path)
+    File.write!(path, "")
+    assert {:error, :invalid} = Manifest.read(path)
+  end
+end
