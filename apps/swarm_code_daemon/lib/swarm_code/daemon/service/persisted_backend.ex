@@ -198,15 +198,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   @doc false
   # pass 89a: whether `ncode serve` may stop this backend (no client connected)
-  # so that a new session of `conversation_id` takes its place. Nothing it
-  # owns may end with it: no `!cmd`, no settings job or task, and no queue
-  # work but that conversation's (stored again and journaled by `terminate/2`,
-  # drained by the next backend's start). `false` on any exit.
+  # so that a new session of `conversation_id` takes its place. It must hold
+  # that conversation's claim when it answers (F112: a claim a switch took for
+  # a moment and let go again is not one), and nothing it owns may end with
+  # it: no `!cmd`, no settings job or task, and no queue work but that
+  # conversation's (stored again and journaled by `terminate/2`, drained by
+  # the next backend's start). `false` on any exit.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
-  def handoff?(backend, conversation_id, timeout) do
-    case GenServer.call(backend, :retire_facts, timeout) do
-      %{owned?: false, queues: queues} -> Enum.all?(queues, &(&1 == conversation_id))
-      _owned -> false
+  def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
+    case GenServer.call(backend, {:handoff_facts, conversation_id}, timeout) do
+      %{holds?: true, owned?: false, queues: queues} ->
+        Enum.all?(queues, &(&1 == conversation_id))
+
+      _owned ->
+        false
     end
   catch
     :exit, _ -> false
@@ -270,6 +275,36 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass 89a: a serve backend drains only a conversation it holds.
   defp drains?(state, conversation_id),
     do: not claims?(state) or Claim.holder(conversation_id) == self()
+
+  # pass 89a: what `retirable?/2` and `handoff?/3` read from this process's
+  # memory (`:retire_facts`, `{:handoff_facts, id}`).
+  defp retire_facts(state) do
+    owned? =
+      state.shell != nil or map_size(state.settings_jobs) > 0 or
+        SettingsTasks.running_count(state.settings_tasks) > 0
+
+    queues = Map.keys(state.queues.entries)
+
+    %{
+      conversation_id: state.opts[:conversation_id],
+      busy?: owned? or queues != [],
+      owned?: owned?,
+      queues: queues
+    }
+  end
+
+  # pass 89a: a serve backend pops nothing of a conversation while a journal
+  # of it waits to be stored (a switch away whose put-back met a busy
+  # database): those prompts were ahead of the stored ones (F101). It hands
+  # the journal over first and tries again later if it is still there.
+  defp journal_first(state, conversation_id) do
+    if claims?(state) and QueueRecovery.pending?(conversation_id) do
+      :ok = QueueRecovery.hand_over(conversation_id, [])
+      if QueueRecovery.pending?(conversation_id), do: {:retry, state}, else: {:ok, state}
+    else
+      {:ok, state}
+    end
+  end
 
   @impl true
   def init(opts) do
@@ -496,21 +531,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # Any queue entry (a drain of this or a conversation switched away from, a
   # held prompt among them), a running `!cmd`, a settings job, or a settings
   # task (which `terminate/2` would stop, non-cancellable ones too) keeps it.
-  # `owned?` and `queues` are what `handoff?/3` reads.
-  def handle_call(:retire_facts, _from, state) do
-    owned? =
-      state.shell != nil or map_size(state.settings_jobs) > 0 or
-        SettingsTasks.running_count(state.settings_tasks) > 0
+  def handle_call(:retire_facts, _from, state), do: {:reply, retire_facts(state), state}
 
-    queues = Map.keys(state.queues.entries)
-
-    {:reply,
-     %{
-       conversation_id: state.opts[:conversation_id],
-       busy?: owned? or queues != [],
-       owned?: owned?,
-       queues: queues
-     }, state}
+  # pass 89a: `handoff?/3`'s facts, with whether this process holds the
+  # conversation's claim now, read inside this callback: a switch that took
+  # the claim and let it go again (an own policy's queued refusal) has
+  # finished by the time this runs.
+  def handle_call({:handoff_facts, conversation_id}, _from, state)
+      when is_binary(conversation_id) do
+    holds? = claims?(state) and Claim.holder(conversation_id) == self()
+    {:reply, Map.put(retire_facts(state), :holds?, holds?), state}
   end
 
   def handle_call({:service_request, id, scope, request}, from, state) do
@@ -1856,12 +1886,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, conversation} ->
         Events.broadcast(conversation_id, {:conversation_updated, conversation})
 
-        # pass 89a: an emptied queue lifts the pause and its entry goes (a held
-        # prompt keeps it, and drains): no idle entry keeps the backend alive.
+        # An emptied queue lifts the pause. pass 89a (serve backends only, F113):
+        # its entry goes too (a held prompt keeps it, and drains), so no idle
+        # entry keeps the backend from retiring; other backends are as before.
         state =
-          if conversation.queued in [nil, []],
-            do: state |> resume_pause() |> activate_queue(conversation_id),
-            else: state
+          cond do
+            conversation.queued not in [nil, []] ->
+              state
+
+            claims?(state) ->
+              state |> resume_pause() |> activate_queue(conversation_id)
+
+            true ->
+              resume_pause(state)
+          end
 
         {accepted(id, [conversation_id]), refresh(state)}
 
@@ -2391,10 +2429,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       turns = live_turns(conversation_id)
 
       cond do
-        # pass 89a: a paused queue that has nothing left (emptied meanwhile)
-        # has no work here: its entry goes, so it keeps no backend alive.
-        MapSet.member?(state.queue_paused, conversation_id) and queued in [nil, []] and
-            QueueState.held(entry) == [] ->
+        # pass 89a (serve backends only, F113): a paused queue that has nothing
+        # left (emptied meanwhile) has no work here: its entry goes, so it
+        # keeps no backend from retiring.
+        claims?(state) and MapSet.member?(state.queue_paused, conversation_id) and
+          queued in [nil, []] and QueueState.held(entry) == [] ->
           remove_queue(state, conversation_id)
 
         MapSet.member?(state.queue_paused, conversation_id) ->
@@ -2413,8 +2452,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp pop_and_start(state, conversation_id, generation) do
-    case put_back_held(state, conversation_id) do
-      {:ok, state} -> pop_head(state, conversation_id, generation)
+    with {:ok, state} <- put_back_held(state, conversation_id),
+         {:ok, state} <- journal_first(state, conversation_id) do
+      pop_head(state, conversation_id, generation)
+    else
       {:retry, state} -> retry_queue(state, conversation_id, generation)
     end
   end
@@ -2705,16 +2746,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     if conversation_id == state.opts[:conversation_id], do: refresh(state), else: state
   end
 
-  # pass 89a: an entry that goes while it holds prompts (their start and
-  # put-back failed: the only copies) hands them over first, journaled and
-  # stored again at the head of the queue (`QueueRecovery.hand_over/2`), as a
+  # pass 89a (serve backends only, F113): an entry that goes while it holds
+  # prompts (their start and put-back failed: the only copies) hands them over
+  # first, journaled and stored again at the head of the queue
+  # (`QueueRecovery.hand_over/2`, serialized per conversation, F111), as a
   # stopping backend does: a switch away from a paused queue, or a drain this
   # backend may not run, never drops an accepted prompt.
   defp remove_queue(state, conversation_id) do
     with entry when not is_nil(entry) <- QueueState.entry(state.queues, conversation_id) do
       cancel_queue_effects(entry)
 
-      with [_ | _] = texts <- QueueState.held(entry),
+      with true <- claims?(state),
+           [_ | _] = texts <- QueueState.held(entry),
            do: QueueRecovery.hand_over(conversation_id, texts)
     end
 

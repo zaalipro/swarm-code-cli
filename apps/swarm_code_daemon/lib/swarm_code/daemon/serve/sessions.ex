@@ -24,16 +24,23 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   conversation or project it created discarded while nobody else uses it),
   before the lane takes its next job. A stop or rollback that fails is tried
   once more, then the table stops the backend itself (a lane job too, so no
-  callback of the table waits for a backend's shutdown).
+  callback of the table waits for a backend's shutdown), and again every
+  `idle_check_ms` while that fails: a backend the table decided to stop stays
+  in its care until it is gone, and a rollback's discard runs once it is.
 
   An open of a conversation held by a backend of this table that no client is
   connected to (a client that left while its runs go on, an `ncode -p` run
   again within the grace) first retires that backend, then opens that same
   conversation again: the claim passes, and the new backend drains the
-  conversation's queue. Only a holder that owns nothing a stop would end or
-  lose hands over (`PersistedBackend.handoff?/3`: no `!cmd`, no settings job
-  or task, no queue work of another conversation). A holder with a connected
-  client or such work, or one outside this table, is `conversation_busy`.
+  conversation's queue. Only a holder that still holds that conversation and
+  owns nothing a stop would end or lose hands over
+  (`PersistedBackend.handoff?/3`: no `!cmd`, no settings job or task, no
+  queue work of another conversation). The open's task asks first; the
+  handoff is then committed by a lane job that asks again, once the holder
+  admits nobody, and stops it only on a yes. A holder that says no there
+  keeps its nonce and its grace, and the open runs again. A holder with a
+  connected client or such work, or one outside this table, is
+  `conversation_busy`.
 
   The table admits each hello (`admit/2`, called from the connection's
   process). It monitors the connections of each session. A session whose last
@@ -332,6 +339,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
+  # A forced stop that failed joins the lane again (F8).
+  def handle_info({:lane_again, id}, state) do
+    if is_map_key(state.job_table, id),
+      do: {:noreply, run_lane(%{state | jobs: :queue.in(id, state.jobs)})},
+      else: {:noreply, state}
+  end
+
   def handle_info({:retire, backend, token}, state) do
     case state.sessions[backend] do
       %{timer: {_timer, ^token}, clients: 0} ->
@@ -492,6 +506,19 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     fn -> stopped(DynamicSupervisor.terminate_child(backends, backend)) end
   end
 
+  # F112/F103: a reattach's commit. The holder admits nobody by now; it is
+  # asked again whether it still holds the conversation and owns nothing a
+  # stop would end, and stopped only on a yes (`:declined` otherwise).
+  defp job_work(state, %{kind: :handoff, backend: backend, conversation_id: conversation_id}) do
+    %{backends: backends, handoff?: handoff?} = state
+
+    fn ->
+      if handoff?.(backend, conversation_id) == true,
+        do: stopped(DynamicSupervisor.terminate_child(backends, backend)),
+        else: :declined
+    end
+  end
+
   defp job_work(state, %{kind: :rollback, backend: backend, session: session}) do
     %{backends: backends, discard: discard} = state
 
@@ -551,10 +578,25 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # A stop or rollback that failed (raised, ended abnormally, or could not
   # stop its backend) runs once more, before anything else; failing again, the
-  # table stops the backend itself, as the next lane job. Its log names the
-  # stage only.
-  defp finished(state, _id, %{kind: kind}, :ok) when kind in [:stop, :rollback, :force],
+  # table stops the backend itself, as the next lane job, and again later for
+  # as long as that fails. Its log names the stage only.
+  defp finished(state, _id, %{kind: kind}, :ok) when kind in [:stop, :rollback, :force, :handoff],
     do: state
+
+  # The handoff was committed but its stop failed: the stop's second try.
+  defp finished(state, _id, %{kind: :handoff, backend: backend}, {:error, :stop}) do
+    Logger.warning("ncode serve: a session stop failed; it runs again")
+    push_front(state, make_ref(), %{kind: :stop, backend: backend, attempt: 2})
+  end
+
+  # Declined, or not known to be committed (its task raised or was killed):
+  # the holder is not stopped; it admits again and its grace runs again.
+  defp finished(state, _id, %{kind: :handoff} = job, outcome) do
+    unless outcome == :declined,
+      do: Logger.warning("ncode serve: a session handoff failed; its backend stays")
+
+    keep(state, job)
+  end
 
   defp finished(state, _id, %{kind: kind, attempt: 1} = job, _failed)
        when kind in [:stop, :rollback] do
@@ -567,13 +609,18 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     push_front(state, make_ref(), job |> Map.put(:of, kind) |> Map.put(:kind, :force))
   end
 
-  defp finished(state, _id, %{kind: :force, backend: backend}, _failed) do
-    Logger.error("ncode serve: a session's backend could not be stopped")
+  # F8: the table's own stop failed too. The backend admits nobody and was
+  # decided to stop, so the table keeps trying, every `idle_check_ms`, until
+  # the stop answers (a backend already gone counts as stopped); a rollback's
+  # discard follows that stop.
+  defp finished(state, _id, %{kind: :force} = job, _failed) do
+    Logger.error(
+      "ncode serve: a session's backend could not be stopped; it is stopped again later"
+    )
 
-    # Still in the table: its retirement is asked again later.
-    if is_map_key(state.sessions, backend),
-      do: arm(state, backend, state.idle_check_ms),
-      else: state
+    id = make_ref()
+    Process.send_after(self(), {:lane_again, id}, state.idle_check_ms)
+    %{state | job_table: Map.put(state.job_table, id, job)}
   end
 
   defp finished(state, _id, _job, _outcome), do: state
@@ -640,9 +687,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   # The conversation is held by a backend of this table no client is
-  # connected to and that owns nothing a stop would end (`handoff?`): it
-  # retires now (it admits nobody from here on), and the open runs again for
-  # that conversation right after its stop, once.
+  # connected to and that owned nothing a stop would end when the open asked
+  # (`handoff?`): it admits nobody from here on, the handoff is committed by
+  # the next lane job (asked again, then stopped), and the open runs again
+  # for that conversation right after, once.
   defp reattach(state, id, job, holder) do
     session = state.sessions |> Map.fetch!(holder) |> cancel()
 
@@ -652,7 +700,28 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         sessions: Map.put(state.sessions, holder, session)
     }
     |> push_front(id, %{job | reattached: true})
-    |> push_front(make_ref(), %{kind: :stop, backend: holder, attempt: 1})
+    |> push_front(make_ref(), %{
+      kind: :handoff,
+      backend: holder,
+      conversation_id: job.params["conversation"],
+      # A holder already retiring (its stop decided) is not admitted again.
+      admitting: is_map_key(state.digests, session.digest)
+    })
+  end
+
+  # A holder that did not hand over and was admitting: it admits its clients
+  # again, and its grace starts again (nobody is connected to it).
+  defp keep(state, %{admitting: false}), do: state
+
+  defp keep(state, %{backend: backend}) do
+    case state.sessions[backend] do
+      nil ->
+        state
+
+      session ->
+        state = %{state | digests: Map.put(state.digests, session.digest, backend)}
+        if session.clients == 0, do: arm(state, backend, state.grace_ms), else: state
+    end
   end
 
   # -- the work of one session.open (in an owned task) -------------------------
@@ -688,10 +757,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   # F103: a holder hands its conversation over only when it is a session of
-  # this table nobody is connected to and it owns nothing a stop would end or
-  # lose (a `!cmd`, a settings job or task, another conversation's queue work);
-  # its queue work for this conversation passes to the next backend (stored
-  # again at its stop, drained at the next start). Otherwise it stays, busy.
+  # this table nobody is connected to, it still holds that conversation (F112:
+  # not a claim it took for a moment and let go), and it owns nothing a stop
+  # would end or lose (a `!cmd`, a settings job or task, another
+  # conversation's queue work); its queue work for this conversation passes to
+  # the next backend (stored again at its stop, drained at the next start).
+  # Otherwise it stays, busy. The `:handoff` lane job asks again before the
+  # stop: this answer is only the first look.
   defp held(context, {:held, holder, conversation_id} = outcome) do
     if MapSet.member?(context.idle, holder) and
          context.handoff?.(holder, conversation_id) == true,

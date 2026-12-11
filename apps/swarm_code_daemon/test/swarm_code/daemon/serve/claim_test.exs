@@ -601,6 +601,120 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert is_pid(Claim.holder(c.x.id)) and Claim.holder(c.x.id) != holder
   end
 
+  # -- fix round 3 ------------------------------------------------------------
+
+  defp entry(backend, conversation_id),
+    do: :sys.get_state(backend).queues.entries[conversation_id]
+
+  test "F112: a claim a switch took for a moment and let go is not handed over", c do
+    {:ok, a} = start_backend(c, c.x, approval_mode: "read_only")
+    y = conversation!(c)
+    {:ok, _} = Conversations.append_queued(y.id, "queued")
+
+    # An own policy's switch into a queued conversation registers its claim,
+    # finds the queue, and lets the claim go again: A never held Y.
+    refused = call(a, :conversation_open, %{"conversation_id" => y.id})
+    assert inspect(refused) =~ "queued prompts"
+    assert :sys.get_state(a).opts[:conversation_id] == c.x.id
+    assert Claim.holder(y.id) == nil
+
+    # Nothing owned and no queue work: only the claim it holds now decides.
+    refute Backend.handoff?(a, y.id, 5_000)
+    assert Backend.handoff?(a, c.x.id, 5_000)
+  end
+
+  test "F111: a switch's hand-over and a concurrent restore store the held head once", c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(a, c.x.id, ["head"])
+    test = self()
+
+    # A barrier in A's hand-over: the journal is written, the head not yet stored.
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :requeue_head ->
+        if self() == a and Process.get(:f111_barrier) == nil do
+          Process.put(:f111_barrier, :passed)
+          send(test, {:journaled, self()})
+          receive(do: (:go -> :ok))
+        end
+
+        :ok
+
+      _other ->
+        :ok
+    end)
+
+    switch = Task.Supervisor.async_nolink(callers, fn -> call(a, :conversation_new, %{}) end)
+    assert_receive {:journaled, ^a}, 5_000
+    assert QueueRecovery.pending?(c.x.id)
+
+    # An unrelated restore (a lobby open, another backend's start) meanwhile:
+    # it waits for A's hand-over instead of storing the journal's head too.
+    restore = Task.Supervisor.async_nolink(callers, fn -> QueueRecovery.restore() end)
+    assert Task.yield(restore, 300) == nil
+    send(a, :go)
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "accepted"}}}} = Task.yield(switch, 10_000)
+    assert {:ok, :ok} = Task.yield(restore, 15_000)
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+    refute QueueRecovery.pending?(c.x.id)
+  end
+
+  test "F113: outside serve, clearing a paused queue only lifts the pause; a held prompt waits",
+       c do
+    {:ok, plain} = start_backend(c, c.x, claim_conversation: false)
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(plain, c.x.id, ["head"])
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(
+               plain,
+               :queue_edit,
+               %{
+                 "revision" => Backend.queue_revision(["tail"]),
+                 "action" => "clear",
+                 "position" => nil
+               },
+               %Scope{kind: :conversation, id: c.x.id, generation: 3}
+             )
+
+    # As before pass 89a: the pause is lifted, nothing is drained or stored.
+    state = :sys.get_state(plain)
+    refute MapSet.member?(state.queue_paused, c.x.id)
+    assert QueueState.held(state.queues.entries[c.x.id]) == ["head"]
+    assert Conversations.get(c.x.id).queued == []
+  end
+
+  test "F101: a serve backend pops no stored prompt while a journaled one waits ahead of it", c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(a, c.x.id, ["head"])
+    busy_requeue!()
+
+    # The switch away journals the head (the database refuses it) and lets X go.
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = call(a, :conversation_new, %{})
+    assert QueueRecovery.pending?(c.x.id)
+    assert Claim.holder(c.x.id) == nil
+
+    # The next session of X drains at its start: the tail stays behind the head.
+    {:ok, b} = start_backend(c, c.x)
+
+    assert eventually(fn ->
+             match?(%{timer: timer} when is_reference(timer), entry(b, c.x.id))
+           end)
+
+    assert Conversations.get(c.x.id).queued == ["tail"]
+    assert QueueRecovery.pending?(c.x.id)
+
+    :ok = DynamicSupervisor.terminate_child(c.backends, b)
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    :ok = QueueRecovery.restore()
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+  end
+
   test "prepare_shared keeps the override and sets the effort env once", c do
     alpha =
       provider!(%{name: "Alpha", models: ["a-model"], default_model: "a-model"})

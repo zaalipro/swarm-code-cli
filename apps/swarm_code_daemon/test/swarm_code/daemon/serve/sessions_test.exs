@@ -4,7 +4,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
   alias SwarmCode.Daemon.Serve.Sessions
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.RequestRouter
-  alias SwarmCode.Protocol.{Scope, ServiceRequest}
+  alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
 
   # A backend whose stop waits for the test's `:go` (fix round 1, F8).
   defmodule SlowBackend do
@@ -534,7 +534,17 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
       }
     end
 
-    {sessions, backends} = start(backend_spec: slow, grace_ms: 10)
+    # Retirable once: after that only the table's own decision stops it.
+    once = start_supervised!({Agent, fn -> true end}, id: :once)
+
+    {sessions, backends} =
+      start(
+        backend_spec: slow,
+        grace_ms: 10,
+        idle_check_ms: 10,
+        retirable?: fn _backend -> Agent.get_and_update(once, &{&1, false}) end
+      )
+
     tasks = :sys.get_state(sessions).tasks
 
     log =
@@ -560,17 +570,99 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
         assert {:ok, %{capabilities: [:session]}} = Sessions.admit(sessions, @lobby)
         assert Sessions.count(sessions) == 1
+
+        # Round 3 (F8): the table's own stop fails too; it is run again later
+        # as a lane job, whatever `retirable?` says now, until the backend is gone.
+        third = only_task(tasks)
+        Process.exit(third, :kill)
+
+        assert eventually(fn ->
+                 match?(
+                   [pid] when pid not in [first, second, third],
+                   Task.Supervisor.children(tasks)
+                 )
+               end)
+
+        assert %{ref: _} = :sys.get_state(sessions).lane
+
+        assert Sessions.count(sessions) == 1
         ref = Process.monitor(backend)
         send(backend, :go)
         assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
         assert eventually(fn -> Task.Supervisor.children(tasks) == [] end)
         assert eventually(fn -> Sessions.count(sessions) == 0 end)
-        assert :sys.get_state(sessions).lane == nil
+        assert %{lane: nil, job_table: job_table} = :sys.get_state(sessions)
+        assert job_table == %{}
       end)
 
     assert log =~ "a session stop failed; it runs again"
     assert log =~ "a session stop failed twice; its backend is stopped"
+    assert log =~ "could not be stopped; it is stopped again later"
     assert DynamicSupervisor.count_children(backends).active == 0
+  end
+
+  test "F8: a rollback whose stops all fail is stopped later, then discarded once" do
+    test = self()
+
+    slow = fn _session, _params, _epoch, _words ->
+      %{
+        id: make_ref(),
+        start: {SlowBackend, :start_link, [test]},
+        restart: :temporary,
+        shutdown: :infinity
+      }
+    end
+
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+
+    {sessions, backends} =
+      start(backend_spec: slow, opener: gated_opener(test), idle_check_ms: 10)
+
+    tasks = :sys.get_state(sessions).tasks
+
+    capture_log(fn ->
+      late = open_async(callers, sessions, @params, 100)
+      assert_receive {:opening, "latest", opener}, 2_000
+
+      assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
+               Task.yield(late, 2_000)
+
+      send(opener, :go)
+      # The rollback's stop, its second try and the table's own stop are killed.
+      assert_receive {:terminating, backend}, 2_000
+      first = only_task(tasks)
+      Process.exit(first, :kill)
+
+      assert eventually(fn ->
+               match?([pid] when pid != first, Task.Supervisor.children(tasks))
+             end)
+
+      second = only_task(tasks)
+      Process.exit(second, :kill)
+
+      assert eventually(fn ->
+               match?([pid] when pid not in [first, second], Task.Supervisor.children(tasks))
+             end)
+
+      third = only_task(tasks)
+      Process.exit(third, :kill)
+
+      assert eventually(fn ->
+               match?(
+                 [pid] when pid not in [first, second, third],
+                 Task.Supervisor.children(tasks)
+               )
+             end)
+
+      refute_received {:discarded, _}
+      send(backend, :go)
+      assert_receive {:discarded, _}, 2_000
+      assert eventually(fn -> Task.Supervisor.children(tasks) == [] end)
+      refute_receive {:discarded, _}, 100
+    end)
+
+    assert DynamicSupervisor.count_children(backends).active == 0
+    assert :sys.get_state(sessions).job_table == %{}
   end
 
   defp only_task(tasks) do
@@ -740,6 +832,154 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     # It keeps its work and its nonce; nobody stopped it.
     assert Process.alive?(holder)
     assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+  end
+
+  # -- fix round 3 ------------------------------------------------------------
+
+  test "F112: a reattach stops the holder only if it still hands over at the stop" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    # The open's first look says yes; the commit's look, once the holder
+    # admits nobody, says no (it no longer holds the conversation, or owns work).
+    answers = start_supervised!({Agent, fn -> [true, false, false] end}, id: :answers)
+    test = self()
+    {opener, spec} = holder_fakes(holders, test)
+
+    {sessions, backends} =
+      start(
+        opener: opener,
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn backend, conversation ->
+          send(test, {:handoff?, backend, conversation})
+          Agent.get_and_update(answers, fn [answer | rest] -> {answer, rest} end)
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+
+    assert %{"status" => "refused", "reason" => "conversation_busy"} =
+             open(sessions, %{@params | "conversation" => "x"})
+
+    assert_received {:handoff?, ^holder, "x"}
+    assert_received {:handoff?, ^holder, "x"}
+    # Not stopped: it admits its client again, and its grace runs again.
+    assert Process.alive?(holder)
+    assert %{timer: {_timer, _token}, clients: 0} = :sys.get_state(sessions).sessions[holder]
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  # A real Service in front of the table (the lobby's own connections).
+  defp service!(sessions) do
+    dir = Path.join("/tmp", "p89s-#{System.unique_integer([:positive])}")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    path = Path.join(dir, "s")
+
+    start_supervised!(
+      {Service,
+       socket_path: path,
+       nonce: @lobby,
+       source_epoch: :sys.get_state(sessions).lobby.source_epoch,
+       backend: sessions,
+       capabilities: [:session],
+       admit: &Sessions.admit(sessions, &1)}
+    )
+
+    path
+  end
+
+  defp connect(path, nonce) do
+    {:ok, socket} =
+      :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
+
+    hello = %Message{
+      version: 1,
+      type: :hello,
+      request_id: Ecto.UUID.generate(),
+      nonce: nonce,
+      scope: nil,
+      sequence: nil,
+      occurred_at: nil,
+      body: ServiceHandshake.hello()
+    }
+
+    :ok = :gen_tcp.send(socket, Frame.encode!(hello))
+    {socket, next(socket)}
+  end
+
+  defp next(socket) do
+    with {:ok, <<length::32>>} <- :gen_tcp.recv(socket, 4, 5000),
+         {:ok, bytes} <- :gen_tcp.recv(socket, length, 5000) do
+      Envelope.decode(bytes)
+    end
+  end
+
+  defp send_request(socket, nonce, %ServiceRequest{} = request) do
+    {:ok, body} = ServiceRequest.encode(request, @global)
+
+    message = %Message{
+      version: 1,
+      type: :request,
+      request_id: Ecto.UUID.generate(),
+      nonce: nonce,
+      scope: @global,
+      sequence: nil,
+      occurred_at: nil,
+      body: body
+    }
+
+    :gen_tcp.send(socket, Frame.encode!(message))
+  end
+
+  @tag :capture_log
+  test "F6: through the socket, a blocked open and the one behind it are typed refusals" do
+    test = self()
+
+    # Blocked until the test's go, then refused: the refusal comes late.
+    opener = fn params, _env ->
+      send(test, {:opening, params["conversation"], self()})
+      receive(do: (:go -> {:error, :conversation_not_found, nil}))
+    end
+
+    {sessions, _} = start(opener: opener)
+    path = service!(sessions)
+    {first, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+    {second, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+
+    :ok = send_request(first, @lobby, request(%{@params | "conversation" => "a"}, 300))
+    assert_receive {:opening, "a", a}, 2_000
+    :ok = send_request(second, @lobby, request(%{@params | "conversation" => "b"}, 300))
+
+    # Both answers are the table's `session_unavailable`, before the
+    # connection's own deadline would answer `deadline_expired`.
+    for socket <- [first, second] do
+      assert {:ok,
+              %Message{
+                type: :response,
+                body: %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}
+              }} = next(socket)
+    end
+
+    # The late refusal is answered once (nothing more on the wire), and the
+    # open behind it never ran.
+    send(a, :go)
+    assert eventually(fn -> :sys.get_state(sessions).lane == nil end)
+    assert :gen_tcp.recv(first, 0, 200) == {:error, :timeout}
+    refute_received {:opening, "b", _}
+
+    # The lobby keeps answering on the same connection.
+    :ok = send_request(first, @lobby, request(%{@params | "conversation" => "c"}, 2_000))
+    assert_receive {:opening, "c", c}, 2_000
+    send(c, :go)
+
+    assert {:ok,
+            %Message{
+              type: :response,
+              body: %{"value" => %{"status" => "refused", "reason" => "conversation_not_found"}}
+            }} = next(first)
   end
 
   test "max_connections leaves room for a lobby and a session connection each" do

@@ -47,9 +47,23 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   @doc """
   Journals `texts` behind whatever the journal of `conversation_id` still holds, stores
   them, and leaves the journal with what could not be stored (no file when all were).
+
+  pass 89a (F111): one hand-over of a conversation at a time. Under `ncode serve`
+  several backends and the lobby's opens restore journals at once; without the lock
+  a restore could read a journal another hand-over had just written and not yet
+  stored, and both would store its prompts (`requeue_head/2` keeps no identity).
+  The lock is local, per conversation, and its holder's end frees it.
   """
   @spec hand_over(String.t(), [String.t()]) :: :ok
   def hand_over(conversation_id, texts) when is_binary(conversation_id) and is_list(texts) do
+    :global.trans(
+      {{__MODULE__, conversation_id}, self()},
+      fn -> locked_hand_over(conversation_id, texts) end,
+      [node()]
+    )
+  end
+
+  defp locked_hand_over(conversation_id, texts) do
     pending = read(conversation_id) ++ texts
 
     if pending != [] do
