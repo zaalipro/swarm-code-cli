@@ -9,7 +9,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   alias SwarmCode.Daemon.Serve.{Claim, Sessions}
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
-  alias SwarmCode.Daemon.Service.{QueueRecovery, QueueState, SessionConfiguration}
+  alias SwarmCode.Daemon.Service.{LiveRuns, QueueRecovery, QueueState, RequestRouter}
+  alias SwarmCode.Daemon.Service.SessionConfiguration
   alias SwarmCode.Daemon.Service.SessionSelection
   alias SwarmCode.Domain.{Cache, Conversations, Providers, Repo}
   alias SwarmCode.Domain.Conversations.{Conversation, Message}
@@ -124,12 +125,14 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         extra
       )
 
+    # The real request path: the call's own timeout is the request's (F6).
     assert {:ok, %{"response_kind" => "session", "value" => value}} =
-             GenServer.call(
+             RequestRouter.call(
                sessions,
-               {:service_request, Ecto.UUID.generate(), @global,
-                %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}},
-               10_000
+               self(),
+               Ecto.UUID.generate(),
+               @global,
+               %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
              )
 
     value
@@ -830,7 +833,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     refute QueueRecovery.pending?(x.id)
 
     assert eventually(
-             fn -> x.id not in SwarmCode.Daemon.Service.LiveRuns.conversation_ids() end,
+             fn -> x.id not in LiveRuns.conversation_ids() end,
              600
            )
   end
@@ -880,6 +883,93 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     journal!(c.x.id, ["head"])
     :ok = QueueRecovery.restore()
     assert Conversations.get(c.x.id).queued == ["head", "head", "tail"]
+  end
+
+  # -- fix round 5 ------------------------------------------------------------
+
+  test "F119: an own policy's reopen of a queued conversation is refused, not reused", c do
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    own = %{"approval_mode" => "read_only"}
+    first = open(sessions, c, c.x.id, own)
+    assert first["status"] == "opened"
+    holder = Claim.holder(c.x.id)
+
+    # Its client left a stored prompt behind a paused queue.
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(holder, c.x.id, [])
+
+    params = %{
+      "approval_mode" => "read_only",
+      "extra_read_roots" => [],
+      "project_root" => c.world.root
+    }
+
+    # The holder was opened like this open and could be reused, but its
+    # drain would start the stored prompt under this session's own mode.
+    assert Backend.reusable?(holder, c.x.id, params, 5_000)
+
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "queued"}
+           } = open(sessions, c, c.x.id, own)
+
+    # Nothing was rebound or stopped.
+    assert Claim.holder(c.x.id) == holder
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+    assert Conversations.get(c.x.id).queued == ["tail"]
+  end
+
+  test "F120: a held conversation with a connected client is busy before its configuration is checked",
+       c do
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    first = open(sessions, c, c.x.id)
+    holder = Claim.holder(c.x.id)
+    # This test process is the session's client.
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+
+    # An effort other than the serve's: busy, not effort_conflict.
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "open"}
+           } = open(sessions, c, c.x.id, %{"effort" => "high"})
+
+    # A conversation another backend holds (outside the table) is busy too.
+    y = conversation!(c)
+    {:ok, other} = start_backend(c, y)
+
+    assert %{"reason" => "conversation_busy", "detail" => %{"why" => "open"}} =
+             open(sessions, c, y.id, %{"effort" => "high"})
+
+    # A free conversation with that effort is refused for the effort.
+    :ok = DynamicSupervisor.terminate_child(c.backends, other)
+    assert eventually(fn -> Claim.holder(y.id) == nil end)
+    assert %{"reason" => "effort_conflict"} = open(sessions, c, y.id, %{"effort" => "high"})
+    assert Claim.holder(c.x.id) == holder
+  end
+
+  test "F115: a journaled head with nothing stored behind it waits on its backend, then runs",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    # A switch away whose put-back met a busy database left only the journal.
+    journal!(x.id, ["head"])
+    busy_requeue!()
+
+    {:ok, b} = start_backend(c, x)
+    # The journal alone keeps the queue: its drain waits on a retry timer and
+    # the backend is not retirable.
+    assert eventually(fn -> match?(%{timer: timer} when is_reference(timer), entry(b, x.id)) end)
+    assert Conversations.get(x.id).queued in [nil, []]
+    refute Backend.retirable?(b, 5_000)
+
+    # The database is free again: the same backend stores the head and runs it.
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    assert eventually(fn -> user_texts(x.id) == ["head"] end, 600)
+    refute QueueRecovery.pending?(x.id)
+    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    assert eventually(fn -> entry(b, x.id) == nil end)
   end
 
   test "prepare_shared keeps the override and sets the effort env once", c do

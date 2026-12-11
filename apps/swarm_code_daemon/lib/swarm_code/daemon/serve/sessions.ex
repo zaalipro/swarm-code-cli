@@ -34,9 +34,15 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   - When that backend shows the conversation and was opened with the same
     approval mode and extra read folders (`PersistedBackend.reusable?/4`), it
-    is reused: the open answers a fresh nonce and source epoch bound to it
-    (a backend admits up to 8 such nonces, the newest), and nothing it owns
-    stops (a `!cmd`, a settings job or task, a drain of any conversation).
+    is reused: the open answers a fresh nonce and source epoch bound to it,
+    and nothing it owns stops (a `!cmd`, a settings job or task, a drain of
+    any conversation). The new nonce replaces the one the backend admitted
+    (F117): one session at a time drives a backend, so two opens of a
+    conversation never share its conversation switches. A reuse is decided
+    on what the backend said while nobody was admitted to it; an admission
+    in between (a client that came, maybe switched, and left) voids it, and
+    the open looks again (F118). A session with its own approval mode is
+    refused a queued conversation here too (F119).
   - Otherwise it is retired and the same conversation opened again: the
     claim passes, and the new backend drains the conversation's queue. Only
     a holder that still holds that conversation and owns nothing a stop
@@ -49,7 +55,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     open runs again.
 
   A holder with a connected client, or one outside this table, is
-  `conversation_busy`.
+  `conversation_busy`, before the open's configuration is checked (F120:
+  the default opener is told which holders could be reattached).
 
   The table admits each hello (`admit/2`, called from the connection's
   process). It monitors the connections of each session. A session whose last
@@ -82,8 +89,6 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   @admit_call_ms 1_000
   # An open answers this long before its request's own timeout at most.
   @deadline_margin_ms 250
-  # The nonces one backend admits at most (its first open and its reuses).
-  @max_keys 8
   @env_prefixes ~w(SWARM_ NCODE_ OPENAI_ ANTHROPIC_)
   @setup_reasons [:provider_required, :model_required, :endpoint_required]
   @refusals [
@@ -143,7 +148,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        tasks: Keyword.fetch!(opts, :tasks),
        backends: Keyword.fetch!(opts, :backends),
        lobby: %{digest: digest(nonce), source_epoch: Keyword.fetch!(opts, :source_epoch)},
-       opener: Keyword.get(opts, :opener, &open_session/2),
+       opener: Keyword.get(opts, :opener, &open_session/3),
        backend_spec: Keyword.get(opts, :backend_spec, &backend_spec/4),
        discard: Keyword.get(opts, :discard, &discard_unadopted/1),
        env: opts |> Keyword.get_lazy(:env, &System.get_env/0) |> session_env(),
@@ -158,8 +163,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        grace_ms: Keyword.get(opts, :grace_ms, @grace_ms),
        idle_check_ms: Keyword.get(opts, :idle_check_ms, @idle_check_ms),
        max: Keyword.get(opts, :max_sessions, @max_sessions),
-       # backend pid => %{monitor, keys, conversation_id, clients, timer}, where
-       # `keys` are the `{sha256(nonce), source_epoch}` it admits, newest first
+       # backend pid => %{monitor, key, conversation_id, clients, admitted,
+       # timer}, where `key` is the `{sha256(nonce), source_epoch}` it admits
+       # (the newest open's, F117) and `admitted` counts its admissions (F118)
        sessions: %{},
        # sha256(nonce) => backend pid (a retiring backend has none)
        digests: %{},
@@ -201,15 +207,15 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       is_pid(backend) ->
         session = state.sessions |> Map.fetch!(backend) |> cancel()
         ref = Process.monitor(client)
+        {_key, epoch} = session.key
 
-        epoch =
-          Enum.find_value(session.keys, fn {known, epoch} ->
-            if :crypto.hash_equals(known, digest), do: epoch
-          end)
+        # F118: every admission is counted, so a reuse decided while nobody
+        # was admitted is not committed after one came (and maybe left).
+        session = %{session | clients: session.clients + 1, admitted: session.admitted + 1}
 
         state = %{
           state
-          | sessions: Map.put(state.sessions, backend, %{session | clients: session.clients + 1}),
+          | sessions: Map.put(state.sessions, backend, session),
             watchers: Map.put(state.watchers, ref, {:client, backend})
         }
 
@@ -477,7 +483,22 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp answer_within(_timeout_ms), do: 0
 
-  defp start_job(state, id, job) do
+  # An open notes the sessions nobody is connected to as it starts, with
+  # their admission counts: only those may be reused or handed over, and a
+  # reuse is committed only if no admission came since (F118).
+  defp start_job(state, id, %{kind: :open} = job) do
+    idle =
+      for {backend, %{clients: 0} = session} <- state.sessions,
+          into: %{},
+          do: {backend, session.admitted}
+
+    job = Map.put(job, :idle, idle)
+    run_job(%{state | job_table: Map.put(state.job_table, id, job)}, id, job)
+  end
+
+  defp start_job(state, id, job), do: run_job(state, id, job)
+
+  defp run_job(state, id, job) do
     work = guarded(job.kind, job_work(state, job))
     task = Task.Supervisor.async_nolink(state.tasks, work)
     %{state | lane: %{ref: task.ref, id: id}}
@@ -514,8 +535,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       handoff?: state.handoff?,
       reuse?: state.reuse?,
       # The sessions nobody is connected to now (the table checks again when
-      # the open ends): only one of them may hand its conversation over.
-      idle: for({backend, %{clients: 0}} <- state.sessions, into: MapSet.new(), do: backend)
+      # the open ends): only one of them may be reused or hand its
+      # conversation over.
+      idle: job.idle
     }
 
     fn -> start_session(context, job.params, job.epoch) end
@@ -667,9 +689,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
     session = %{
       monitor: monitor,
-      keys: [{key, job.epoch}],
+      key: {key, job.epoch},
       conversation_id: info["conversation_id"],
       clients: 0,
+      admitted: 0,
       timer: nil
     }
 
@@ -732,15 +755,23 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # F103: the conversation is held by a backend of this table nobody is
   # connected to that shows it and was opened like this open: it is reused,
-  # with this open's nonce and epoch beside the ones it had, and keeps all it
-  # owns. A holder that began retiring meanwhile (its stop queued) is waited
-  # for once: the open runs again behind that stop.
+  # with this open's nonce and epoch in place of the one it had (F117), and
+  # keeps all it owns. The decision rests on what the holder said while it
+  # had as many admissions as when the open started (F118): one more (a
+  # client that came, maybe switched it, and left) voids it, and the open
+  # looks again, once. A holder that began retiring meanwhile (its stop
+  # queued) is waited for once too: the open runs again behind that stop.
   defp reused(state, id, job, holder, info) do
+    stamp = Map.get(job.idle, holder)
+
     case state.sessions[holder] do
-      %{clients: 0} = session ->
+      %{clients: 0, admitted: ^stamp} = session ->
         if admitting?(state, session),
           do: state |> release_caller(job) |> attach(job, holder, session, info),
           else: again(state, id, job, info)
+
+      %{clients: 0} ->
+        again(state, id, job, info)
 
       %{} ->
         state |> release_caller(job) |> opened(job, {:held, holder, nil}, false)
@@ -758,19 +789,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp again(state, _id, job, _info),
     do: state |> release_caller(job) |> opened(job, {:held, nil, nil}, false)
 
+  # F117: one session drives a backend. The nonce it admitted goes and this
+  # open's takes its place, so two opens of a conversation made before either
+  # client connected never both reach it (a switch by one would move the
+  # other's conversation and watches). Nobody is connected at this point.
   defp attach(state, job, holder, session, info) do
     key = digest(job.nonce)
-    {keys, evicted} = Enum.split([{key, job.epoch} | session.keys], @max_keys)
-
-    digests =
-      state.digests
-      |> Map.drop(Enum.map(evicted, &elem(&1, 0)))
-      |> Map.put(key, holder)
 
     state = %{
       state
-      | sessions: Map.put(state.sessions, holder, %{session | keys: keys}),
-        digests: digests
+      | sessions: Map.put(state.sessions, holder, %{session | key: {key, job.epoch}}),
+        digests: state.digests |> unadmit(session) |> Map.put(key, holder)
     }
 
     value =
@@ -781,12 +810,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     arm(state, holder, state.grace_ms)
   end
 
-  # Whether a session admits its nonces (not retiring, not being handed over).
-  defp admitting?(state, session),
-    do: Enum.any?(session.keys, fn {key, _epoch} -> is_map_key(state.digests, key) end)
+  # Whether a session admits its nonce (not retiring, not being handed over).
+  defp admitting?(state, %{key: {key, _epoch}}), do: is_map_key(state.digests, key)
 
-  defp unadmit(digests, session),
-    do: Map.drop(digests, Enum.map(session.keys, &elem(&1, 0)))
+  defp unadmit(digests, %{key: {key, _epoch}}), do: Map.delete(digests, key)
 
   # A holder that did not hand over and was admitting: it admits its clients
   # again, and its grace starts again (nobody is connected to it).
@@ -797,13 +824,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       nil ->
         state
 
-      session ->
-        digests =
-          Enum.reduce(session.keys, state.digests, fn {key, _epoch}, digests ->
-            Map.put(digests, key, backend)
-          end)
-
-        state = %{state | digests: digests}
+      %{key: {key, _epoch}} = session ->
+        state = %{state | digests: Map.put(state.digests, key, backend)}
         if session.clients == 0, do: arm(state, backend, state.grace_ms), else: state
     end
   end
@@ -813,7 +835,15 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp start_session(context, params, epoch) do
     %{opener: opener, spec: spec, backends: backends, words: words} = context
 
-    case opener.(params, context.env) do
+    # F120: an opener that takes them is told which holders could be
+    # reattached (the default opener answers busy for any other holder
+    # before it checks the open's configuration).
+    opening =
+      if is_function(opener, 3),
+        do: opener.(params, context.env, context.idle |> Map.keys() |> MapSet.new()),
+        else: opener.(params, context.env)
+
+    case opening do
       {:ok, session} ->
         case hand_over(session, spec, backends, params, epoch, words) do
           {:ok, backend, info} ->
@@ -853,7 +883,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # Otherwise it stays, busy. The `:handoff` lane job asks again before the
   # stop: this answer is only the first look.
   defp held(context, {:held, holder, conversation_id} = outcome) do
-    if MapSet.member?(context.idle, holder) and
+    if is_map_key(context.idle, holder) and
          context.handoff?.(holder, conversation_id) == true,
        do: outcome,
        else: {:refused, :conversation_busy, %{"why" => "open"}}
@@ -866,7 +896,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # is reused (`reuse?`, asked of the holder); else the handoff or busy, as
   # `held/2` says.
   defp reuse_or_held(context, holder, conversation_id, session, params) do
-    if MapSet.member?(context.idle, holder) and
+    if is_map_key(context.idle, holder) and
          context.reuse?.(holder, conversation_id, params) == true,
        do: {:reuse, holder, info(session)},
        else: held(context, {:held, holder, conversation_id})
@@ -958,22 +988,25 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # The default opener: the desktop's session selection and configuration,
   # as `ncode` does in its own process (`PersistedSession.open_session/3`),
   # with the shared configuration of a serve (`prepare_shared/2`).
-  @spec open_session(map(), map()) ::
+  # `reattachable` are the holders the table could reuse or retire for this
+  # open (its sessions nobody is connected to); any other holder is busy.
+  @spec open_session(map(), map(), MapSet.t()) ::
           {:ok, map()} | {:held, pid(), String.t(), map()} | {:error, atom(), map() | nil}
-  def open_session(params, env) do
+  def open_session(params, env, reattachable \\ MapSet.new()) do
     root = params["project_root"]
 
     with {:ok, selection} <- selection(root, params["conversation"]),
          {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)) do
-      configured(opened, fn -> configure(opened, params, env) end)
+      configured(opened, fn -> configure(opened, params, env, reattachable) end)
     end
   end
 
-  # A conversation another process holds is configured too (F103): the
-  # table may reuse that holder for this open, and answers with this session.
-  defp configure(opened, params, env) do
+  # A conversation held by a backend the table could reattach is configured
+  # too (F103): the table may reuse that holder for this open, and answers
+  # with this session. One held by anyone else is busy first (F120).
+  defp configure(opened, params, env, reattachable) do
     with :ok <- approval_allowed(opened, params["approval_mode"]),
-         {:ok, holder} <- claim_available(opened, params["approval_mode"]),
+         {:ok, holder} <- claim_available(opened, params["approval_mode"], reattachable),
          {:ok, session} <- prepared(opened, env, params["interactive"] == true),
          :ok <- same_effort(params["effort"]) do
       session = Map.put(session, :settings_mode, settings_mode())
@@ -1038,13 +1071,19 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # Checked before the provider, so a queued conversation is said first; the
   # backend's own claim at its start is the one that decides. Journaled
   # prompts are stored first, so an own-policy open sees them as queued. A
-  # holder is named (`{:ok, {pid, id}}`) and the open is configured on, so the
-  # table can reuse or retire that holder when nobody is connected to it.
-  defp claim_available(opened, approval) do
+  # holder the table could reattach is named (`{:ok, {pid, id}}`) and the
+  # open is configured on, so the table can reuse or retire it; any other
+  # holder (a connected client, outside the table) is busy before the
+  # provider and effort are looked at (F120). An own policy is refused a
+  # queued conversation even when its holder could be reused (F119): the
+  # reused drain would start those prompts under this session's mode, as a
+  # replacement's claim (`Claim.take/2`) refuses.
+  defp claim_available(opened, approval, reattachable) do
     id = opened.conversation.id
+    own_policy? = approval != nil
     :ok = QueueRecovery.restore()
 
-    case Claim.check(id, own_policy?: approval != nil) do
+    case Claim.check(id, own_policy?: own_policy?) do
       :ok ->
         {:ok, nil}
 
@@ -1052,9 +1091,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         {:error, :conversation_busy, %{"why" => "queued"}}
 
       {:error, :busy} ->
-        case Claim.holder(id) do
-          holder when is_pid(holder) -> {:ok, {holder, id}}
-          nil -> {:error, :conversation_busy, %{"why" => "open"}}
+        holder = Claim.holder(id)
+
+        cond do
+          not (is_pid(holder) and MapSet.member?(reattachable, holder)) ->
+            {:error, :conversation_busy, %{"why" => "open"}}
+
+          own_policy? and Claim.queued?(id) ->
+            {:error, :conversation_busy, %{"why" => "queued"}}
+
+          true ->
+            {:ok, {holder, id}}
         end
     end
   end

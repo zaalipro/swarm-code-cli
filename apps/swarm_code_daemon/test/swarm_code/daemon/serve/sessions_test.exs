@@ -1098,19 +1098,22 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
   # An opener that configures a held conversation too (the default opener's
   # shape since fix round 4): `{:held, holder, id, session}`.
+  # Its sessions' conversation id is the conversation's name, so an open that
+  # runs again (for the id it resolved) finds the same holder (fix round 5).
   defp reusing_opener(holders, test) do
     fn params, _env ->
       conversation = params["conversation"]
       send(test, {:opening, conversation, self()})
+      session = put_in(held_session(conversation), [:conversation, :id], conversation)
 
       case Agent.get(holders, &Map.get(&1, conversation)) do
         pid when is_pid(pid) ->
           if Process.alive?(pid),
-            do: {:held, pid, conversation, held_session(conversation)},
-            else: {:ok, held_session(conversation)}
+            do: {:held, pid, conversation, session},
+            else: {:ok, session}
 
         nil ->
-          {:ok, held_session(conversation)}
+          {:ok, session}
       end
     end
   end
@@ -1154,13 +1157,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert {:ok, %{backend: ^holder, source_epoch: ^epoch}} =
              Sessions.admit(sessions, second["nonce"])
 
-    epoch = first["source_epoch"]
-
-    assert {:ok, %{backend: ^holder, source_epoch: ^epoch}} =
-             Sessions.admit(sessions, first["nonce"])
+    # F117: the reuse took the first open's place; its nonce admits nobody.
+    assert Sessions.admit(sessions, first["nonce"]) == :error
   end
 
-  test "F103: a reused backend admits its 8 newest nonces; a client makes the open busy" do
+  # -- fix round 5 ------------------------------------------------------------
+
+  test "F117: opens made before any client connects never share a backend; a client makes it busy" do
     holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
     test = self()
     {_opener, spec} = holder_fakes(holders, test)
@@ -1173,34 +1176,96 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         reuse?: fn _backend, _conversation, _params -> true end
       )
 
-    nonces = for _ <- 1..9, do: open(sessions, %{@params | "conversation" => "x"})["nonce"]
+    # Three opens of X before anyone connects: one backend, and only the
+    # newest open's nonce reaches it.
+    [first, second, third] = for _ <- 1..3, do: open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
-    [oldest | kept] = nonces
-    assert Sessions.admit(sessions, oldest) == :error
-    assert map_size(:sys.get_state(sessions).digests) == 8
+    assert Sessions.admit(sessions, first["nonce"]) == :error
+    assert Sessions.admit(sessions, second["nonce"]) == :error
+    assert map_size(:sys.get_state(sessions).digests) == 1
 
     client =
       start_supervised!(
         {Task,
          fn ->
-           send(test, {:admitted, Sessions.admit(sessions, List.last(kept))})
+           send(test, {:admitted, Sessions.admit(sessions, third["nonce"])})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    epoch = third["source_epoch"]
+    assert_receive {:admitted, {:ok, %{backend: ^holder, source_epoch: ^epoch}}}
+
+    assert %{"status" => "refused", "reason" => "conversation_busy"} =
+             open(sessions, %{@params | "conversation" => "x"})
+
+    # The client leaves: the next open is reused, and the client's nonce is
+    # no longer one that reaches the backend.
+    ref = Process.monitor(client)
+    send(client, :leave)
+    assert_receive {:DOWN, ^ref, :process, ^client, _}
+    assert eventually(fn -> :sys.get_state(sessions).sessions[holder].clients == 0 end)
+    fourth = open(sessions, %{@params | "conversation" => "x"})
+    assert fourth["status"] == "opened"
+    assert backends_of(sessions) == [holder]
+    assert Sessions.admit(sessions, third["nonce"]) == :error
+  end
+
+  test "F118: a reuse decided before an admission came and went is not committed; the open looks again" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn _backend, _conversation -> false end,
+        # The barrier: the open's task has read the holder's facts and waits
+        # for the test before it answers.
+        reuse?: fn backend, _conversation, _params ->
+          send(test, {:reuse_read, self(), backend})
+          receive(do: ({:answer, answer} -> answer))
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+    second = open_async(callers, sessions, %{@params | "conversation" => "x"})
+    assert_receive {:reuse_read, worker, ^holder}, 2_000
+
+    # Meanwhile the first open's client connects (it could switch the holder
+    # to another conversation here) and leaves.
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
            receive(do: (:leave -> :ok))
          end},
         id: :client
       )
 
     assert_receive {:admitted, {:ok, %{backend: ^holder}}}
-
-    assert %{"status" => "refused", "reason" => "conversation_busy"} =
-             open(sessions, %{@params | "conversation" => "x"})
-
-    # The client leaves: the next open is reused again.
     ref = Process.monitor(client)
     send(client, :leave)
     assert_receive {:DOWN, ^ref, :process, ^client, _}
     assert eventually(fn -> :sys.get_state(sessions).sessions[holder].clients == 0 end)
-    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened"
-    assert backends_of(sessions) == [holder]
+
+    # The stale yes is not committed: the open asks the holder again, which
+    # now says no (it shows another conversation), and nothing hands over.
+    send(worker, {:answer, true})
+    assert_receive {:reuse_read, again, ^holder}, 2_000
+    send(again, {:answer, false})
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "conversation_busy"}}}} =
+             Task.yield(second, 5_000)
+
+    # The first open's nonce still reaches the holder: nothing was rebound.
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
   end
 
   test "F103: a holder that is not reusable is handed over (no work) as before" do

@@ -77,12 +77,18 @@ defmodule SwarmCode.Daemon.Serve.Claim do
     end
   end
 
-  # The journal first, then the database: `QueueRecovery.hand_over/2` stores a
-  # journal's prompts before it removes the journal.
   defp queued?(conversation_id, opts),
-    do:
-      Keyword.get(opts, :own_policy?, false) and
-        (QueueRecovery.pending?(conversation_id) or Conversations.queued?(conversation_id))
+    do: Keyword.get(opts, :own_policy?, false) and queued?(conversation_id)
+
+  @doc """
+  Whether `conversation_id` has prompts waiting: stored, or journaled and not
+  stored yet. The journal is read first, then the database:
+  `QueueRecovery.hand_over/2` stores a journal's prompts before it removes
+  the journal.
+  """
+  @spec queued?(String.t()) :: boolean()
+  def queued?(conversation_id) when is_binary(conversation_id),
+    do: QueueRecovery.pending?(conversation_id) or Conversations.queued?(conversation_id)
 
   @doc "Lets `conversation_id` go (the calling process's claim only)."
   @spec release(String.t()) :: :ok

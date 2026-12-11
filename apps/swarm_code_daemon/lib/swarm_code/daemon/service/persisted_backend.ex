@@ -2443,10 +2443,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp activate_queue(state, conversation_id) do
     project_id = state.opts[:project_id]
-    held? = QueueState.held(QueueState.entry(state.queues, conversation_id)) != []
+
+    # A held prompt (popped, not yet stored again) keeps the queue alive, and
+    # so does, in a serve backend, a journaled one the database refused at
+    # this backend's start (pass 89a, F115): the drain stores it first
+    # (`journal_first/2`) and keeps trying until it can.
+    held? =
+      QueueState.held(QueueState.entry(state.queues, conversation_id)) != [] or
+        journal_waits?(state, conversation_id)
 
     case Conversations.get(conversation_id) do
-      # A held prompt (popped, not yet stored again) keeps the queue alive.
       %{project_id: ^project_id, queued: queued} when held? or queued not in [nil, []] ->
         {queues, generation} = QueueState.activate(state.queues, conversation_id)
 
