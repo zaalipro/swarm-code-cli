@@ -83,7 +83,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
              backend_spec: &fake_spec/4,
              discard: fn session -> send(test, {:discarded, session}) end,
              env: %{},
-             retirable?: fn _backend -> true end
+             retirable?: fn _backend -> true end,
+             handoff?: fn _backend, _conversation -> true end
            ],
            extra
          )}
@@ -409,7 +410,9 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
       case Agent.get(holders, &Map.get(&1, conversation)) do
         pid when is_pid(pid) ->
-          if Process.alive?(pid), do: {:held, pid}, else: {:ok, held_session(conversation)}
+          if Process.alive?(pid),
+            do: {:held, pid, conversation},
+            else: {:ok, held_session(conversation)}
 
         nil ->
           {:ok, held_session(conversation)}
@@ -546,13 +549,23 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
                  match?([pid] when pid != first, Task.Supervisor.children(tasks))
                end)
 
-        Process.exit(only_task(tasks), :kill)
-        # The table now stops it itself; it waits for the backend's terminate.
-        assert eventually(fn -> Task.Supervisor.children(tasks) == [] end)
+        second = only_task(tasks)
+        Process.exit(second, :kill)
+
+        # F106: the table's own stop is a lane task too; the table answers
+        # admissions and counts while the backend is still shutting down.
+        assert eventually(fn ->
+                 match?([pid] when pid not in [first, second], Task.Supervisor.children(tasks))
+               end)
+
+        assert {:ok, %{capabilities: [:session]}} = Sessions.admit(sessions, @lobby)
+        assert Sessions.count(sessions) == 1
         ref = Process.monitor(backend)
         send(backend, :go)
         assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
+        assert eventually(fn -> Task.Supervisor.children(tasks) == [] end)
         assert eventually(fn -> Sessions.count(sessions) == 0 end)
+        assert :sys.get_state(sessions).lane == nil
       end)
 
     assert log =~ "a session stop failed; it runs again"
@@ -614,6 +627,119 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
              open(sessions, %{@params | "conversation" => "x"})
 
     assert Process.alive?(backend)
+  end
+
+  # -- fix round 2 ------------------------------------------------------------
+
+  test "F104: queued opens that expire or whose caller left leave the lane's queue" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {sessions, _} = start(opener: gated_opener(self()))
+    _a = open_async(callers, sessions, %{@params | "conversation" => "a"})
+    assert_receive {:opening, "a", a}, 2_000
+
+    # Waves of opens expire behind the blocked one; none stays queued.
+    for _wave <- 1..3 do
+      tasks =
+        for _ <- 1..5, do: open_async(callers, sessions, %{@params | "conversation" => "b"}, 60)
+
+      for task <- tasks do
+        assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
+                 Task.yield(task, 2_000)
+      end
+
+      state = :sys.get_state(sessions)
+      assert :queue.len(state.jobs) == 0
+      assert map_size(state.job_table) == 1
+    end
+
+    # A caller that leaves while queued leaves the queue too.
+    gone = open_async(callers, sessions, %{@params | "conversation" => "c"})
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
+    :ok = Task.Supervisor.terminate_child(callers, gone.pid)
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 0 end)
+    assert map_size(:sys.get_state(sessions).job_table) == 1
+
+    send(a, :go)
+    assert eventually(fn -> Sessions.count(sessions) == 1 end)
+    refute_receive {:opening, _, _}, 200
+  end
+
+  test "F107: a reattach opens the conversation whose holder it stopped, not what latest names then" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    latest = start_supervised!({Agent, fn -> "x" end}, id: :latest)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    # `latest` resolves to x; another session then makes y the latest one.
+    opener = fn params, _env ->
+      conversation =
+        case params["conversation"] do
+          "latest" -> Agent.get_and_update(latest, &{&1, "y"})
+          named -> named
+        end
+
+      send(test, {:resolved, params["conversation"], conversation})
+
+      case Agent.get(holders, &Map.get(&1, conversation)) do
+        pid when is_pid(pid) ->
+          if Process.alive?(pid),
+            do: {:held, pid, conversation},
+            else: {:ok, held_session(conversation)}
+
+        nil ->
+          {:ok, held_session(conversation)}
+      end
+    end
+
+    {sessions, backends} =
+      start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
+
+    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened"
+    assert_receive {:resolved, "x", "x"}
+    old = Agent.get(holders, & &1["x"])
+    ref = Process.monitor(old)
+
+    assert open(sessions, %{@params | "conversation" => "latest"})["status"] == "opened"
+    assert_receive {:resolved, "latest", "x"}
+    assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
+    # The open ran again for x, by its name: y was never opened.
+    assert_receive {:resolved, "x", "x"}
+    refute_received {:resolved, _, "y"}
+    assert Map.keys(Agent.get(holders, & &1)) == ["x"]
+    assert Agent.get(holders, & &1["x"]) != old
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "F103: a holder that owns work is not stopped by an open of its conversation" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: opener,
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn backend, conversation ->
+          send(test, {:handoff?, backend, conversation})
+          false
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+
+    assert %{
+             "status" => "refused",
+             "reason" => "conversation_busy",
+             "detail" => %{"why" => "open"}
+           } =
+             open(sessions, %{@params | "conversation" => "x"})
+
+    assert_received {:handoff?, ^holder, "x"}
+    # It keeps its work and its nonce; nobody stopped it.
+    assert Process.alive?(holder)
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
   end
 
   test "max_connections leaves room for a lobby and a session connection each" do

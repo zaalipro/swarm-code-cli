@@ -435,6 +435,172 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Claim.holder(c.x.id) == new
   end
 
+  # -- fix round 2 ------------------------------------------------------------
+
+  defp busy_requeue! do
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :requeue_head -> raise DBConnection.ConnectionError, "connection not available"
+      _other -> :ok
+    end)
+  end
+
+  defp hold_paused!(backend, conversation_id, held) do
+    :sys.replace_state(backend, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, conversation_id)
+      queues = Enum.reduce(held, queues, &QueueState.hold(&2, conversation_id, &1))
+      %{state | queues: queues, queue_paused: MapSet.put(state.queue_paused, conversation_id)}
+    end)
+  end
+
+  test "F101/F108: a switch away from a paused queue keeps its held head and stored tail", c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(a, c.x.id, ["head"])
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = call(a, :conversation_new, %{})
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+    refute QueueRecovery.pending?(c.x.id)
+    assert Claim.holder(c.x.id) == nil
+    refute Map.has_key?(:sys.get_state(a).queues.entries, c.x.id)
+
+    # The database refuses the put-back: the journal keeps the only copy, and
+    # the next restore puts it back ahead of the tail.
+    y = conversation!(c)
+    {:ok, b} = start_backend(c, y)
+    {:ok, _} = Conversations.append_queued(y.id, "tail")
+    hold_paused!(b, y.id, ["head"])
+    busy_requeue!()
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = call(b, :conversation_new, %{})
+    assert Conversations.get(y.id).queued == ["tail"]
+    assert QueueRecovery.pending?(y.id)
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    :ok = QueueRecovery.restore()
+    assert Conversations.get(y.id).queued == ["head", "tail"]
+    refute QueueRecovery.pending?(y.id)
+  end
+
+  test "F108: a drain a serve backend may not run hands its held prompts over", c do
+    {:ok, a} = start_backend(c, c.x)
+    w = conversation!(c)
+    {:ok, _} = Conversations.append_queued(w.id, "not yours")
+
+    :sys.replace_state(a, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, w.id)
+      %{state | queues: QueueState.hold(queues, w.id, "held")}
+    end)
+
+    generation = :sys.get_state(a).queues.entries[w.id].generation
+    send(a, {:drain_queue, w.id, generation})
+    assert eventually(fn -> :sys.get_state(a).queues.entries == %{} end)
+    assert Conversations.get(w.id).queued == ["held", "not yours"]
+    refute QueueRecovery.pending?(w.id)
+  end
+
+  test "F105: a paused queue that is emptied leaves no entry to keep its backend", c do
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, _} = Conversations.append_queued(c.x.id, "one")
+    hold_paused!(a, c.x.id, [])
+
+    # Paused with a prompt waiting: the drain keeps the entry.
+    generation = :sys.get_state(a).queues.entries[c.x.id].generation
+    send(a, {:drain_queue, c.x.id, generation})
+    assert :sys.get_state(a).queues.entries[c.x.id]
+    refute Backend.retirable?(a, 5_000)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(
+               a,
+               :queue_edit,
+               %{
+                 "revision" => Backend.queue_revision(["one"]),
+                 "action" => "clear",
+                 "position" => nil
+               },
+               %Scope{kind: :conversation, id: c.x.id, generation: 3}
+             )
+
+    state = :sys.get_state(a)
+    assert state.queues.entries == %{}
+    refute MapSet.member?(state.queue_paused, c.x.id)
+    assert Backend.retirable?(a, 5_000)
+
+    # Emptied elsewhere while paused: the entry goes at its next drain.
+    {:ok, _} = Conversations.append_queued(c.x.id, "two")
+    hold_paused!(a, c.x.id, [])
+    {:ok, _} = Conversations.set_queued(Conversations.get!(c.x.id), [])
+    generation = :sys.get_state(a).queues.entries[c.x.id].generation
+    send(a, {:drain_queue, c.x.id, generation})
+    assert eventually(fn -> :sys.get_state(a).queues.entries == %{} end)
+    assert Backend.retirable?(a, 5_000)
+  end
+
+  test "F102: an own-policy take never misses a prompt a concurrent restore moves", c do
+    y = conversation!(c)
+    test = self()
+
+    for n <- 1..30 do
+      journal!(y.id, ["journaled"])
+
+      start_supervised!(
+        {Task, fn -> send(test, {:restored, n, QueueRecovery.restore()}) end},
+        id: {:restore, n}
+      )
+
+      # The prompt is in the journal, the database or both at every moment.
+      assert Claim.take(y.id, own_policy?: true) == {:error, :queued}
+      assert Claim.holder(y.id) == nil
+      assert_receive {:restored, ^n, :ok}, 5_000
+      assert Conversations.get(y.id).queued == ["journaled"]
+      {:ok, _} = Conversations.set_queued(Conversations.get!(y.id), [])
+    end
+
+    # Unqueued, the take holds it.
+    assert Claim.take(y.id, own_policy?: true) == :ok
+    assert Claim.holder(y.id) == self()
+    assert Claim.release(y.id) == :ok
+  end
+
+  test "F103: a held conversation whose backend owns work stays busy, its work untouched", c do
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    assert open(sessions, c, c.x.id)["status"] == "opened"
+    holder = Claim.holder(c.x.id)
+
+    # A settings task would stop with the backend.
+    :sys.replace_state(holder, fn state ->
+      %{state | settings_tasks: %{state.settings_tasks | running: %{"fake" => :task}}}
+    end)
+
+    refute Backend.handoff?(holder, c.x.id, 5_000)
+    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    assert Claim.holder(c.x.id) == holder
+
+    # Queue work of another conversation would be lost with it.
+    w = conversation!(c)
+
+    :sys.replace_state(holder, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, w.id)
+      %{state | queues: queues, settings_tasks: %{state.settings_tasks | running: %{}}}
+    end)
+
+    refute Backend.handoff?(holder, c.x.id, 5_000)
+    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    assert Claim.holder(c.x.id) == holder
+
+    # Queue work of the conversation itself passes to the next backend.
+    :sys.replace_state(holder, fn state ->
+      {queues, _generation} = QueueState.activate(state.queues, c.x.id)
+      %{state | queues: QueueState.remove(queues, w.id)}
+    end)
+
+    assert Backend.handoff?(holder, c.x.id, 5_000)
+    ref = Process.monitor(holder)
+    assert open(sessions, c, c.x.id)["status"] == "opened"
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
+    assert is_pid(Claim.holder(c.x.id)) and Claim.holder(c.x.id) != holder
+  end
+
   test "prepare_shared keeps the override and sets the effort env once", c do
     alpha =
       provider!(%{name: "Alpha", models: ["a-model"], default_model: "a-model"})

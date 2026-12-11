@@ -196,6 +196,22 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :exit, _ -> false
   end
 
+  @doc false
+  # pass 89a: whether `ncode serve` may stop this backend (no client connected)
+  # so that a new session of `conversation_id` takes its place. Nothing it
+  # owns may end with it: no `!cmd`, no settings job or task, and no queue
+  # work but that conversation's (stored again and journaled by `terminate/2`,
+  # drained by the next backend's start). `false` on any exit.
+  @spec handoff?(pid(), String.t(), timeout()) :: boolean()
+  def handoff?(backend, conversation_id, timeout) do
+    case GenServer.call(backend, :retire_facts, timeout) do
+      %{owned?: false, queues: queues} -> Enum.all?(queues, &(&1 == conversation_id))
+      _owned -> false
+    end
+  catch
+    :exit, _ -> false
+  end
+
   # pass 89a: only a backend of `ncode serve` claims (`claim_conversation: true`).
   # Journaled prompts are stored first, so the own-policy check sees them
   # (`Claim.check/2` also refuses one still journaled).
@@ -232,7 +248,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # while its queue still has work here (a queue entry: a turn watched, a retry
   # timer, a held prompt), so no other session drains it meanwhile; the claim
   # goes with the entry (`remove_queue/2`). A paused queue has nothing left to
-  # do here once its conversation is not shown, so it goes now.
+  # do here once its conversation is not shown, so it goes now; the prompts it
+  # still holds (the only copies) are stored again first (`remove_queue/2`).
   defp settle_claim(state, conversation_id) do
     cond do
       not claims?(state) or conversation_id == state.opts[:conversation_id] ->
@@ -479,13 +496,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # Any queue entry (a drain of this or a conversation switched away from, a
   # held prompt among them), a running `!cmd`, a settings job, or a settings
   # task (which `terminate/2` would stop, non-cancellable ones too) keeps it.
+  # `owned?` and `queues` are what `handoff?/3` reads.
   def handle_call(:retire_facts, _from, state) do
-    busy? =
-      map_size(state.queues.entries) > 0 or state.shell != nil or
-        map_size(state.settings_jobs) > 0 or
+    owned? =
+      state.shell != nil or map_size(state.settings_jobs) > 0 or
         SettingsTasks.running_count(state.settings_tasks) > 0
 
-    {:reply, %{conversation_id: state.opts[:conversation_id], busy?: busy?}, state}
+    queues = Map.keys(state.queues.entries)
+
+    {:reply,
+     %{
+       conversation_id: state.opts[:conversation_id],
+       busy?: owned? or queues != [],
+       owned?: owned?,
+       queues: queues
+     }, state}
   end
 
   def handle_call({:service_request, id, scope, request}, from, state) do
@@ -1831,7 +1856,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, conversation} ->
         Events.broadcast(conversation_id, {:conversation_updated, conversation})
 
-        state = if conversation.queued in [nil, []], do: resume_pause(state), else: state
+        # pass 89a: an emptied queue lifts the pause and its entry goes (a held
+        # prompt keeps it, and drains): no idle entry keeps the backend alive.
+        state =
+          if conversation.queued in [nil, []],
+            do: state |> resume_pause() |> activate_queue(conversation_id),
+            else: state
+
         {accepted(id, [conversation_id]), refresh(state)}
 
       {:error, reason} ->
@@ -2354,15 +2385,26 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp drain_held_queue(state, conversation_id, generation) do
     project_id = state.opts[:project_id]
 
-    with %{generation: ^generation, timer: nil} <-
+    with %{generation: ^generation, timer: nil} = entry <-
            QueueState.entry(state.queues, conversation_id),
-         %{project_id: ^project_id} <- Conversations.get(conversation_id) do
+         %{project_id: ^project_id, queued: queued} <- Conversations.get(conversation_id) do
       turns = live_turns(conversation_id)
 
       cond do
-        MapSet.member?(state.queue_paused, conversation_id) -> state
-        turns != [] -> watch_queue(state, conversation_id, generation, turns)
-        true -> pop_and_start(state, conversation_id, generation)
+        # pass 89a: a paused queue that has nothing left (emptied meanwhile)
+        # has no work here: its entry goes, so it keeps no backend alive.
+        MapSet.member?(state.queue_paused, conversation_id) and queued in [nil, []] and
+            QueueState.held(entry) == [] ->
+          remove_queue(state, conversation_id)
+
+        MapSet.member?(state.queue_paused, conversation_id) ->
+          state
+
+        turns != [] ->
+          watch_queue(state, conversation_id, generation, turns)
+
+        true ->
+          pop_and_start(state, conversation_id, generation)
       end
     else
       _ ->
@@ -2663,9 +2705,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     if conversation_id == state.opts[:conversation_id], do: refresh(state), else: state
   end
 
+  # pass 89a: an entry that goes while it holds prompts (their start and
+  # put-back failed: the only copies) hands them over first, journaled and
+  # stored again at the head of the queue (`QueueRecovery.hand_over/2`), as a
+  # stopping backend does: a switch away from a paused queue, or a drain this
+  # backend may not run, never drops an accepted prompt.
   defp remove_queue(state, conversation_id) do
-    with entry when not is_nil(entry) <- QueueState.entry(state.queues, conversation_id),
-         do: cancel_queue_effects(entry)
+    with entry when not is_nil(entry) <- QueueState.entry(state.queues, conversation_id) do
+      cancel_queue_effects(entry)
+
+      with [_ | _] = texts <- QueueState.held(entry),
+           do: QueueRecovery.hand_over(conversation_id, texts)
+    end
 
     state = %{state | queues: QueueState.remove(state.queues, conversation_id)}
     # pass 89a: the last work for a conversation switched away from: its claim goes.
