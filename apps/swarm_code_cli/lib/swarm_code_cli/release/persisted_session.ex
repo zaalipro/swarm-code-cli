@@ -264,9 +264,13 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # pass 89a (T8-F2): `ncode serve`'s boot recovery. `fun` runs in an
   # unlinked task of a supervisor this call owns (GB1a-T8-OOS-link), dead
   # whenever this returns: past `timeout` it is killed and the answer is
-  # `{:error, :recovery_timeout}`. A raise or exit inside `fun` ended the
-  # worker, so it is logged and the start goes on, as in `boot_runtime/0`;
-  # the caller never ends with it. (`ncode` itself keeps `boot_runtime/0`.)
+  # `{:error, :recovery_timeout}`. A raise or exit inside `fun` is caught in
+  # the worker, logged, and the start goes on, as in `boot_runtime/0`. A
+  # worker ended from outside (a linked exit, a kill) left the recovery in an
+  # unknown state: logged with a fixed category, never its reason, and
+  # answered with the same refusal as the timeout (GB1a-T8-OOS-link, round
+  # 2). The caller never ends with it. (`ncode` itself keeps
+  # `boot_runtime/0`.)
   @spec recover_strictly((-> term()), timeout()) :: :ok | {:error, :recovery_timeout}
   def recover_strictly(fun, timeout) when is_function(fun, 0) do
     worker = fn ->
@@ -288,7 +292,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
       :exit ->
         Logger.error("boot recovery failed: its worker ended")
-        :ok
+        {:error, :recovery_timeout}
 
       :timeout ->
         {:error, :recovery_timeout}

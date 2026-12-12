@@ -230,13 +230,23 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert PersistedSession.stop_live_runs(fn -> :no_runs end, 1_000) == []
   end
 
-  test "recover_strictly/2 with a worker ended by a linked exit goes on; its caller lives on" do
+  test "recover_strictly/2 with a worker ended by a linked exit refuses; its caller lives on" do
+    test = self()
+
     linked_exit = fn ->
+      send(test, {:worker, self()})
       _ = spawn_link(fn -> exit(:recovery_broke) end)
       receive(do: (:ncode_test_never -> :ok))
     end
 
-    assert PersistedSession.recover_strictly(linked_exit, 5_000) == :ok
+    caller = Task.async(fn -> PersistedSession.recover_strictly(linked_exit, 5_000) end)
+    caller_ref = Process.monitor(caller.pid)
+    assert_receive {:worker, worker}, 2_000
+    worker_ref = Process.monitor(worker)
+    assert Task.await(caller, 5_000) == {:error, :recovery_timeout}
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, _}, 1_000
+    # The caller ended by returning, not through the worker's link.
+    assert_receive {:DOWN, ^caller_ref, :process, _, :normal}, 1_000
   end
 
   test "a shutdown worker that raises: the serve's close goes on and keeps its code" do
