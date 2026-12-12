@@ -72,11 +72,18 @@ defmodule SwarmCodeCLI.Release.Words do
        "Quit the ncode app, then run ncode again."}
 
   defp startup_words(:data_lease_held, _error, boot) do
-    if PersistedSession.settings_only?(),
-      do: {PersistedSession.lease_words(boot, :settings), ""},
-      else:
-        {PersistedSession.lease_holder(boot),
-         "Close it first (Ctrl-C twice, and once more if it asks), then run ncode again."}
+    case PersistedSession.lease_holder(boot) do
+      {:serve, pid} ->
+        {"ncode serve (process #{pid}) is using your conversations; it is starting or stopping.",
+         "Wait a moment, then run ncode again."}
+
+      message ->
+        if PersistedSession.settings_only?(),
+          do: {PersistedSession.lease_words(boot, :settings), ""},
+          else:
+            {message,
+             "Close it first (Ctrl-C twice, and once more if it asks), then run ncode again."}
+    end
   end
 
   # The allowlist's two refusals (pass70 D2: an upgrade only the app makes, a

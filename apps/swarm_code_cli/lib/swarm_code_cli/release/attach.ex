@@ -1,8 +1,8 @@
 defmodule SwarmCodeCLI.Release.Attach do
   @moduledoc """
-  pass 89a: a local `ncode` (full screen, `-p`, `--plain`) attaches to an
+  pass 89a: a local `ncode` (full screen or `-p`) attaches to an
   `ncode serve` that runs on this machine, instead of being refused by the
-  lease it holds.
+  lease it holds. `--plain` never attaches; a running serve gets `plain_refusal/0`.
 
   `detect/2` reads `<runtime>/daemon.json` (the canonical runtime folder, as
   serve's own boot resolves it) and answers:
@@ -111,10 +111,18 @@ defmodule SwarmCodeCLI.Release.Attach do
   @spec live(%{socket: Path.t(), manifest: Path.t()}, keyword()) ::
           {:ok, probe()} | {:busy, probe()} | {:mismatch, probe() | foreign_probe()} | :none
   def live(%{socket: socket, manifest: manifest}, opts \\ []) do
+    case File.lstat(manifest) do
+      {:error, :enoent} -> :none
+      _ -> live_manifest(socket, manifest, opts)
+    end
+  end
+
+  defp live_manifest(socket, manifest, opts) do
+    read = Keyword.get(opts, :read_manifest, &SwarmCode.Daemon.Serve.Manifest.read/1)
     timeout = Keyword.get(opts, :timeout, 2_000)
     dial = Keyword.get(opts, :dial, &bare_connect/1)
 
-    case SwarmCode.Daemon.Serve.Manifest.read(manifest) do
+    case read.(manifest) do
       {:ok, fields} ->
         probe = Map.put(fields, :socket, socket)
 

@@ -422,6 +422,30 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
 
   ## The data source
 
+  def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
+  def start_link(opts), do: {:error, {:failed, opts}}
+
+  test "an own child start failure logs no options" do
+    sup =
+      start_supervised!(%{
+        id: :own_sup,
+        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+        type: :supervisor
+      })
+
+    canary = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    log =
+      capture_log(fn ->
+        result = catch_throw(PersistedSession.child!(sup, __MODULE__, nonce: canary))
+        failed? = match?({PersistedSession, %{status: 1}}, result)
+        assert failed?
+      end)
+
+    if :binary.match(log, canary) != :nomatch, do: flunk("child start logged its options")
+    assert log =~ "#{inspect(__MODULE__)} did not start (exit)"
+  end
+
   test "a data source that does not start logs no nonce" do
     sup =
       start_supervised!(%{

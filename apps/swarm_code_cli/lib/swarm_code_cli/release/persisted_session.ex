@@ -2032,38 +2032,71 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       "A ncode session is open (#{lease_process(boot)}); change it there with /settings, or close it first."
 
   defp lease_process(boot) do
-    with {:ok, paths} <- paths_for(boot),
-         {:ok, %File.Stat{type: :regular, size: size}} when size <= 32_768 <-
-           File.lstat(paths.owner_record),
-         {:ok, body} <- File.read(paths.owner_record),
-         {:ok, %{"pid" => pid}} when is_integer(pid) <- Jason.decode(body) do
-      "process #{pid}"
-    else
+    case lease_record(boot) do
+      %{"pid" => pid} -> "process #{pid}"
       _ -> "another process"
     end
-  rescue
-    _ -> "another process"
   end
 
-  @doc false
-  # B7: the lease owner record names the process that holds the data lease.
-  @spec lease_holder(term()) :: String.t()
-  def lease_holder(boot) do
+  defp lease_record(boot) do
     with {:ok, paths} <- paths_for(boot),
          {:ok, %File.Stat{type: :regular, size: size}} when size <= 32_768 <-
            File.lstat(paths.owner_record),
          {:ok, body} <- File.read(paths.owner_record),
          {:ok, %{"pid" => pid} = record} when is_integer(pid) <- Jason.decode(body) do
-      since =
-        case DateTime.from_iso8601(to_string(record["acquired_at"])) do
-          {:ok, at, _} -> ", since " <> local_clock(at)
-          _ -> ""
-        end
-
-      "Another ncode (process #{pid}#{since}) is already using your conversations."
+      record
     else
-      _ -> "Another ncode is already using your conversations."
+      _ -> nil
     end
+  rescue
+    _ -> nil
+  end
+
+  @doc false
+  @spec lease_holder(term()) :: {:serve, pos_integer()} | String.t()
+  def lease_holder(boot) do
+    case lease_record(boot) do
+      %{"pid" => pid} = record ->
+        if pid > 0 and foreground_serve?(pid),
+          do: {:serve, pid},
+          else: session_holder(pid, record)
+
+      nil ->
+        "Another ncode is already using your conversations."
+    end
+  end
+
+  defp foreground_serve?(pid) do
+    lookup =
+      Application.get_env(:swarm_code_cli, :lease_command, fn pid ->
+        System.cmd("ps", ["-p", Integer.to_string(pid), "-o", "command="], stderr_to_stdout: true)
+      end)
+
+    task =
+      Task.async(fn ->
+        try do
+          case lookup.(pid) do
+            {command, 0} -> String.ends_with?(String.trim(command), " serve --foreground")
+            _ -> false
+          end
+        rescue
+          _ -> false
+        catch
+          _, _ -> false
+        end
+      end)
+
+    (Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)) == {:ok, true}
+  end
+
+  defp session_holder(pid, record) do
+    since =
+      case DateTime.from_iso8601(to_string(record["acquired_at"])) do
+        {:ok, at, _} -> ", since " <> local_clock(at)
+        _ -> ""
+      end
+
+    "Another ncode (process #{pid}#{since}) is already using your conversations."
   rescue
     _ -> "Another ncode is already using your conversations."
   end
@@ -2194,18 +2227,26 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     end
   end
 
-  defp child!(supervisor, module, options) do
-    case Supervisor.start_child(
-           supervisor,
-           Supervisor.child_spec({module, options}, restart: :temporary, shutdown: 10_000)
-         ) do
-      {:ok, pid} ->
-        pid
-
-      {:error, reason} ->
-        Logger.error("#{inspect(module)} did not start: #{inspect(reason)}")
-        fail!(@exit_failure, "ncode could not start its session.", "Run it again.")
+  @doc false
+  def child!(supervisor, module, options) do
+    try do
+      Supervisor.start_child(
+        supervisor,
+        Supervisor.child_spec({module, options}, restart: :temporary, shutdown: 10_000)
+      )
+    rescue
+      exception -> child_failed!(module, exception.__struct__)
+    catch
+      kind, _ -> child_failed!(module, kind)
+    else
+      {:ok, pid} -> pid
+      {:error, _} -> child_failed!(module, :exit)
     end
+  end
+
+  defp child_failed!(module, category) do
+    Logger.error("#{inspect(module)} did not start (#{category})")
+    fail!(@exit_failure, "ncode could not start its session.", "Run it again.")
   end
 
   defp private_directory! do

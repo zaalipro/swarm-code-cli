@@ -41,6 +41,15 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
              ~w(body_version nonce pid source_epoch started_at version)
   end
 
+  test "an identity exception or exit is a read refusal", %{path: path} do
+    assert :ok = Manifest.write(path, @good)
+
+    for identity <- [fn -> raise "missing id" end, fn -> exit(:unavailable) end] do
+      refused? = Manifest.read(path, identity: identity) == {:error, :identity_unavailable}
+      assert refused?
+    end
+  end
+
   test "an absent file is :absent; remove is idempotent and refuses a link", %{
     dir: dir,
     path: path

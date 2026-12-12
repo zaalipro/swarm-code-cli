@@ -74,9 +74,11 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
     end
   end
 
-  @doc "Reads and validates the manifest at `path`. `opts`: `uid:` (tests)."
+  @doc "Reads and validates the manifest at `path`. Test options: `uid:` or `identity:`."
   @spec read(Path.t(), keyword()) ::
-          {:ok, t()} | {:error, :absent | :unsafe | :invalid | {:other_version, other()}}
+          {:ok, t()}
+          | {:error,
+             :absent | :unsafe | :identity_unavailable | :invalid | {:other_version, other()}}
   def read(path, opts \\ []) do
     with {:ok, uid} <- own_uid(opts),
          :ok <- private_dir(Path.dirname(path), uid),
@@ -286,7 +288,15 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
         {:ok, uid}
 
       :error ->
-        case ProcessIdentity.current() do
+        identity = Keyword.get(opts, :identity, &ProcessIdentity.current/0)
+
+        try do
+          identity.()
+        rescue
+          _ -> {:error, :identity_unavailable}
+        catch
+          :exit, _ -> {:error, :identity_unavailable}
+        else
           {:ok, %{uid: uid}} -> {:ok, uid}
           _ -> {:error, :unsafe}
         end

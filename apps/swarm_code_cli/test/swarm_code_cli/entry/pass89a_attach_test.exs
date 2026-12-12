@@ -69,6 +69,22 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     assert Application.get_env(:swarm_code_cli, :serve_attach) == false
   end
 
+  test "an absent manifest skips the identity-bearing read and dial" do
+    serve = FakeServe.start(fn _ -> :close end)
+    paths = %{socket: serve.socket, manifest: Path.join(serve.dir, "daemon.json")}
+    unexpected = fn _ -> flunk("read or dial without a manifest") end
+    assert :none = Attach.live(paths, read_manifest: unexpected, dial: unexpected)
+    File.write!(paths.manifest, "{}")
+
+    reader = fn _ ->
+      send(self(), :read_manifest)
+      {:error, :identity_unavailable}
+    end
+
+    assert :none = Attach.live(paths, read_manifest: reader, dial: unexpected)
+    assert_received :read_manifest
+  end
+
   test "no manifest is :own" do
     serve = FakeServe.start(fn _ -> :close end)
 

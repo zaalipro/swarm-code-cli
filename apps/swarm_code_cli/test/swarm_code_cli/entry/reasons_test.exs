@@ -5,7 +5,7 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
   from the `StartupError` code and typed cause (or a session failure's atom),
   never from the sentence; exit codes and sentences are unchanged.
   """
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog, only: [with_log: 1]
 
@@ -89,6 +89,76 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
         ~r/^\| `([a-z_]+)` \|/m |> Regex.scan(table, capture: :all_but_first) |> List.flatten()
 
       assert Enum.sort(documented) == Reasons.all()
+    end
+  end
+
+  describe "a recorded lease holder" do
+    setup %{boot: boot} do
+      {:ok, paths} = SwarmCode.Daemon.Platform.Paths.resolve(boot)
+      File.mkdir_p!(Path.dirname(paths.owner_record))
+      File.write!(paths.owner_record, Jason.encode!(%{pid: 4242}))
+      previous = Application.fetch_env(:swarm_code_cli, :lease_command)
+      settings = System.get_env("SWARM_SETTINGS_ONLY")
+      System.delete_env("SWARM_SETTINGS_ONLY")
+
+      on_exit(fn ->
+        case previous do
+          :error -> Application.delete_env(:swarm_code_cli, :lease_command)
+          {:ok, fun} -> Application.put_env(:swarm_code_cli, :lease_command, fun)
+        end
+
+        if settings,
+          do: System.put_env("SWARM_SETTINGS_ONLY", settings),
+          else: System.delete_env("SWARM_SETTINGS_ONLY")
+      end)
+
+      %{error: StartupError.new(:data_lease_held, false, "held", "wait")}
+    end
+
+    test "a foreground serve asks both modes to wait", %{boot: boot, error: error} do
+      Application.put_env(:swarm_code_cli, :lease_command, fn 4242 ->
+        {" beam serve --foreground\n", 0}
+      end)
+
+      for mode <- ["0", "1"] do
+        System.put_env("SWARM_SETTINGS_ONLY", mode)
+        failure = startup(error, boot)
+
+        assert failure.message ==
+                 "ncode serve (process 4242) is using your conversations; it is starting or stopping."
+
+        assert failure.action == "Wait a moment, then run ncode again."
+        assert failure.status == 3
+        assert Reasons.for_failure(failure) == "data_lease_held"
+      end
+    end
+
+    test "other commands and failed lookups keep the session advice", %{boot: boot, error: error} do
+      for lookup <- [
+            fn _ -> {"beam serve --foreground more", 0} end,
+            fn _ -> raise "no ps" end,
+            fn _ -> exit(:gone) end,
+            fn _ -> {"beam serve --foreground", 1} end
+          ] do
+        Application.put_env(:swarm_code_cli, :lease_command, lookup)
+        System.put_env("SWARM_SETTINGS_ONLY", "0")
+        failure = startup(error, boot)
+
+        assert failure.message ==
+                 "Another ncode (process 4242) is already using your conversations."
+
+        assert failure.action ==
+                 "Close it first (Ctrl-C twice, and once more if it asks), then run ncode again."
+
+        assert Reasons.for_failure(failure) == "data_lease_held"
+        System.put_env("SWARM_SETTINGS_ONLY", "1")
+        settings = startup(error, boot)
+
+        assert settings.message ==
+                 "A ncode session is open (process 4242); change settings there with /settings, or close it first."
+
+        assert settings.action == ""
+      end
     end
   end
 
