@@ -9,7 +9,7 @@ defmodule SwarmCodeCLI.Plain.OneShotFollowTest do
 
   import SwarmCodeCLI.Test.OneShotHarness
   alias SwarmCodeCLI.Test.OneShotHarness, as: H
-  alias SwarmCodeCLI.UI.DataSource.{Delta, DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
 
   @swarm "66666666-6666-4666-8666-666666666666"
   @workflow "77777777-7777-4777-8777-777777777777"
@@ -19,34 +19,6 @@ defmodule SwarmCodeCLI.Plain.OneShotFollowTest do
     {:ok, output} = StringIO.open("")
     {:ok, error} = StringIO.open("")
     %{source: source, output: output, error: error}
-  end
-
-  defp child(id, kind, state, parent, extra \\ []) do
-    struct!(
-      %DTO.RunSummary{
-        id: id,
-        conversation_id: H.conversation(),
-        kind: kind,
-        state: state,
-        title: "use 4 agents to review",
-        parent_run_id: parent,
-        created_sequence: 2,
-        allowed_actions: [:stop]
-      },
-      extra
-    )
-  end
-
-  defp child_update(session, %DTO.RunSummary{} = run) do
-    body = %{run | revision: session.sequence + 1}
-
-    delta(session, %Delta{
-      kind: :run_update,
-      entity_id: run.id,
-      run_id: run.id,
-      conversation_id: H.conversation(),
-      body: body
-    })
   end
 
   defp json(context), do: context.output |> text() |> String.trim() |> Jason.decode!()

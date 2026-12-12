@@ -191,13 +191,17 @@ defmodule SwarmCodeCLI.Release.Headless do
     if notice = opened.notice, do: IO.puts(:stderr, "ncode: " <> notice)
     warn_full_access(session, mode, approval)
     {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
-    Process.unlink(supervisor)
     # C19: the attached client tree ends with its caller, even when a :kill
     # skips the `after` below. Serve-owned runs are untouched: the source
     # closes, the one-shot finishes as :session_closed and its check job
     # ends with it. The guard ends with the supervisor.
     caller = self()
     spawn(fn -> guard_client(caller, supervisor) end)
+    # T11-F3: unlinked only once the guard exists, so no moment leaves the
+    # supervisor both unlinked and unguarded (a caller that dies before this
+    # line takes the linked supervisor with it; the guard's stop then meets a
+    # dead supervisor, which it tolerates).
+    Process.unlink(supervisor)
 
     try do
       case child(supervisor, Daemon,

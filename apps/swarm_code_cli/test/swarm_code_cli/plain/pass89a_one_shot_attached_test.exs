@@ -10,7 +10,7 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
 
   import SwarmCodeCLI.Test.OneShotHarness
   alias SwarmCodeCLI.Test.OneShotHarness, as: H
-  alias SwarmCodeCLI.UI.DataSource.{Delta, DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
 
   @workflow "77777777-7777-4777-8777-777777777777"
   @workflow2 "88888888-8888-4888-8888-888888888888"
@@ -23,35 +23,6 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     {:ok, output} = StringIO.open("")
     {:ok, error} = StringIO.open("")
     %{source: source, output: output, error: error}
-  end
-
-  # copied from one_shot_follow_test.exs:24-49
-  defp child(id, kind, state, parent, extra) do
-    struct!(
-      %DTO.RunSummary{
-        id: id,
-        conversation_id: H.conversation(),
-        kind: kind,
-        state: state,
-        title: "use 4 agents to review",
-        parent_run_id: parent,
-        created_sequence: 2,
-        allowed_actions: [:stop]
-      },
-      extra
-    )
-  end
-
-  defp child_update(session, %DTO.RunSummary{} = run) do
-    body = %{run | revision: session.sequence + 1}
-
-    delta(session, %Delta{
-      kind: :run_update,
-      entity_id: run.id,
-      run_id: run.id,
-      conversation_id: H.conversation(),
-      body: body
-    })
   end
 
   defp json(context), do: context.output |> text() |> String.trim() |> Jason.decode!()
@@ -320,5 +291,57 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     answer_check(@workflow, false)
     assert code(session) == 0
     assert %{"runs" => [_, _, %{"id" => @continuation}]} = json(context)
+  end
+
+  # (13) T11-F2: a descendant and its approval that both arrive while the
+  # completion check is out are answered right after the stale answer, with
+  # no further delivery (an approval never expires, so the run would send
+  # nothing more); the one-shot then finishes once the descendant ends.
+  test "an approval that arrives during the completion check is answered at once", context do
+    session =
+      attached(context, launch_pending?: held(self()))
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    answer_check(@workflow, false)
+    complete(session, [run(:done), flow()], [])
+    assert_receive {:checking, checker, @workflow}, 5_000
+    waiting = child(@continuation, :chat, :waiting_approval, @workflow, created_sequence: 3)
+
+    approval = %DTO.PendingInteraction{
+      id: @interaction,
+      run_id: @continuation,
+      node_id: H.root(),
+      conversation_id: H.conversation(),
+      kind: :approval,
+      expected_revision: 4,
+      allowed_actions: [:approve, :deny],
+      approval: %DTO.Approval{
+        tool: "run_command",
+        command: "touch marker",
+        arguments_preview: "{}"
+      }
+    }
+
+    session = session |> child_update(waiting) |> interaction(approval)
+    _ = :sys.get_state(session.owner)
+    refute_received {:source, {:request, :command, _}}
+    send(checker, {:answer, false})
+
+    assert_receive {:source, {:request, :command, %Request{} = deny}}, 5_000
+
+    assert deny.kind ==
+             {:resolve_approval, @continuation, H.root(), @interaction, 4, :deny}
+
+    session = respond(session, deny, %DTO.Outcome{status: :accepted})
+    done = %{waiting | state: :done}
+    session = child_update(session, done)
+    answer_check(@workflow, false)
+    complete(session, [run(:done), flow(), done], [])
+    answer_check(@workflow, false)
+    assert code(session) == 0
+    assert %{"exit_code" => 0, "runs" => [_, _, %{"id" => @continuation}]} = json(context)
+    assert text(context.error) =~ "run_command touch marker"
   end
 end

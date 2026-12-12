@@ -1218,12 +1218,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # U32: during a completion job the phase is `:settling`, so `check/1` does
   # not follow deliveries; follow them here. If they show a new descendant or
   # a changed tracked run, the saved snapshot is stale: it is dropped and the
-  # turn settles again from the read model (never `read_answers/3` on it).
+  # turn is checked again from the read model as a running one (never
+  # `read_answers/3` on it). The full `check/1` (T11-F2), not only the
+  # settlement: an approval or a limit that arrived while the job was out is
+  # answered now, since a run blocked on an approval sends nothing more.
   defp completion_answered(state, job, verdict) do
     state = follow(state, Map.values(state.ui.read_model.runs))
 
     if watched(state) != job.watched,
-      do: maybe_settle(%{state | phase: :running}),
+      do: check(%{state | phase: :running}),
       else: resume_launch(state, job.site, verdict)
   end
 

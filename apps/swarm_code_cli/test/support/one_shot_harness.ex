@@ -185,6 +185,36 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
     })
   end
 
+  @doc "A run another run of the conversation launched (`parent_run_id`)."
+  def child(id, kind, state, parent, extra \\ []) do
+    struct!(
+      %DTO.RunSummary{
+        id: id,
+        conversation_id: @conversation,
+        kind: kind,
+        state: state,
+        title: "use 4 agents to review",
+        parent_run_id: parent,
+        created_sequence: 2,
+        allowed_actions: [:stop]
+      },
+      extra
+    )
+  end
+
+  @doc "Delivers `run` (a `child/5`) as a run update."
+  def child_update(session, %DTO.RunSummary{} = run) do
+    body = %{run | revision: session.sequence + 1}
+
+    delta(session, %Delta{
+      kind: :run_update,
+      entity_id: run.id,
+      run_id: run.id,
+      conversation_id: @conversation,
+      body: body
+    })
+  end
+
   def message(text, extra \\ []),
     do:
       struct!(

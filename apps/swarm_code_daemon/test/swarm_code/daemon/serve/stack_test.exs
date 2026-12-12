@@ -20,6 +20,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend}
   alias SwarmCode.Domain.{Conversations, Engine, Projects}
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
+  alias SwarmCode.Test.ServeStackOwner
 
   @global %Scope{kind: :global, id: nil, generation: 0}
   # A frame's body is 1..1_048_576 bytes (`SwarmCode.Protocol.Frame`).
@@ -59,7 +60,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     opts = [socket_path: c.socket, version: "1.0.0", env: %{}] ++ extra
 
     start_supervised!(
-      Supervisor.child_spec({Task, fn -> own_stack(test, opts) end},
+      Supervisor.child_spec({Task, fn -> ServeStackOwner.own(test, opts) end},
         id: :stack_owner,
         shutdown: Stack.stop_budget_ms() + 1_000
       )
@@ -67,18 +68,6 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     assert_receive {:stack, {:ok, stack, info}}, 10_000
     {stack, info}
-  end
-
-  defp own_stack(test, opts) do
-    Process.flag(:trap_exit, true)
-    result = Stack.start(opts)
-    send(test, {:stack, result})
-
-    with {:ok, stack, _info} <- result do
-      receive do
-        {:EXIT, _supervisor, _reason} -> Stack.stop(stack)
-      end
-    end
   end
 
   # A retirement predicate that is the real one and tells the test what it

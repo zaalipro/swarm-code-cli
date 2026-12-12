@@ -15,7 +15,8 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   alias SwarmCode.Domain.{Conversations, Engine, Projects}
   alias SwarmCode.Domain.Engine.RunServer
   alias SwarmCode.Test.C020Backend, as: Fixture
-  alias SwarmCodeCLI.Release.{Acp, Headless}
+  alias SwarmCode.Test.ServeStackOwner
+  alias SwarmCodeCLI.Release.{Acp, Headless, ServeClient}
   alias SwarmCodeCLI.Test.{AcpPipe, FakeServe}
 
   # What an attached -p reads from this process's env (C25, C54).
@@ -75,7 +76,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       )
 
     start_supervised!(
-      Supervisor.child_spec({Task, fn -> own_stack(test, opts) end},
+      Supervisor.child_spec({Task, fn -> ServeStackOwner.own(test, opts) end},
         id: :stack_owner,
         shutdown: Stack.stop_budget_ms() + 1_000
       )
@@ -94,18 +95,6 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     }
 
     Map.merge(c, %{info: info, probe: probe})
-  end
-
-  defp own_stack(test, opts) do
-    Process.flag(:trap_exit, true)
-    result = Stack.start(opts)
-    send(test, {:stack, result})
-
-    with {:ok, stack, _info} <- result do
-      receive do
-        {:EXIT, _supervisor, _reason} -> Stack.stop(stack)
-      end
-    end
   end
 
   defp attach(c), do: fn nil -> {:attach, c.probe} end
@@ -173,6 +162,12 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert summary["text"] =~ "attached-ok"
     assert summary["conversation_id"] == c.conversation.id
     assert Fixture.eventually(fn -> Sessions.count(c.info.sessions) == 0 end)
+    # T11-F10: the serve still answers after the one-shot (a stopped stack
+    # would also show no session). The nonce is never part of a message.
+    assert {:ok, client, _hello} =
+             ServeClient.connect(c.probe.socket, c.probe.nonce, timeout: 2_000)
+
+    assert :ok = ServeClient.close(client)
   end
 
   # C28 (U39): the lobby client of the open is gone while the session's own
