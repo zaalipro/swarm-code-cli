@@ -653,13 +653,10 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       assert_receive {:DOWN, ^service_ref, :process, ^service, _}, 1_000
       send(clients, :release)
       # Join the holder: its start_child result is the child's :ignore hold
-      # released, and the holder task ends normally.
+      # released (the clients supervisor answers the start before it handles
+      # any exit), and the holder task ends normally.
       assert_receive {:hold_returned, :ignore}, 5_000
-      assert_receive {:holder_done, result}, 5_000
-
-      assert result in [:ok, :ignore] or match?({:ok, _}, result) or match?({:exit, _}, result),
-             "holder result: #{inspect(result)}"
-
+      assert_receive {:holder_done, :ignore}, 5_000
       assert_receive {:DOWN, ^hold_ref, :process, ^holder, :normal}, 5_000
     after
       send(clients, :release)

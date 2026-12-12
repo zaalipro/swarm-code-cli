@@ -397,6 +397,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     # GA2 (GA-18d): a compaction chain pending for this conversation (no live
     # run, nothing busy) keeps the backend until the chain ends.
+    test = self()
+
     _chain =
       start_supervised!(
         {Task,
@@ -408,11 +410,15 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
                nil
              )
 
+           send(test, :chain_registered)
            receive(do: (:never -> :ok))
          end},
         id: :chain_owner
       )
 
+    # The chain is registered before the backend is asked (the task may not
+    # have run yet when start_supervised! returns).
+    assert_receive :chain_registered, 5_000
     refute Backend.retirable?(a, 5_000)
     :ok = stop_supervised!(:chain_owner)
     assert eventually(fn -> LiveRuns.chains(c.x.id) == [] end)
@@ -458,9 +464,22 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
   end
 
   test "F4: a running settings task keeps a backend past its grace; it retires after", c do
-    # GA2 (GA-17): a 1_000 ms grace leaves room for the replace_state below
-    # to land before the retirement check, instead of racing 10 ms.
-    sessions = sessions(c, grace_ms: 1_000, idle_check_ms: 10)
+    # GA3b (GA-17): the real `retirable?` is watched, so the test sees the
+    # checks made past the grace refuse while the settings task runs, rather
+    # than clearing the task before the first check could happen.
+    test = self()
+
+    sessions =
+      sessions(c,
+        grace_ms: 200,
+        idle_check_ms: 10,
+        retirable?: fn b ->
+          r = Backend.retirable?(b, 5_000)
+          send(test, {:retire_checked, r})
+          r
+        end
+      )
+
     assert open(sessions, c, c.x.id)["status"] == "opened"
     [backend] = Map.keys(:sys.get_state(sessions).sessions)
 
@@ -469,14 +488,18 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end)
 
     ref = Process.monitor(backend)
-    # Several grace and retire checks pass; the backend stays.
-    refute_receive {:DOWN, ^ref, :process, ^backend, _}, 300
+    # Two retirement checks past the grace refuse; the backend stays.
+    assert_receive {:retire_checked, false}, 3_000
+    assert_receive {:retire_checked, false}, 3_000
+    refute_received {:retire_checked, true}
+    refute_received {:DOWN, ^ref, :process, ^backend, _}
     assert Sessions.count(sessions) == 1
 
     :sys.replace_state(backend, fn state ->
       %{state | settings_tasks: %{state.settings_tasks | running: %{}}}
     end)
 
+    assert_receive {:retire_checked, true}, 3_000
     assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
     assert eventually(fn -> Claim.holder(c.x.id) == nil end)
   end
@@ -1359,10 +1382,36 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       _other -> :ok
     end)
 
-    sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
-    assert open(sessions, c, x.id)["status"] == "opened"
+    # GA3b (GA3-Q1): the real retirement check, asked only once the test
+    # has set the scene; a client is connected while the queue exhausts.
+    gate = start_supervised!({Agent, fn -> false end}, id: :gate)
+    test = self()
+
+    sessions =
+      sessions(c,
+        grace_ms: 10,
+        idle_check_ms: 10,
+        retirable?: fn backend ->
+          Agent.get(gate, & &1) and Backend.retirable?(backend, 5_000)
+        end
+      )
+
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened"
     [backend] = Map.keys(:sys.get_state(sessions).sessions)
     ref = Process.monitor(backend)
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    assert_receive {:admitted, {:ok, %{backend: ^backend}}}, 2_000
 
     # The drain at its start cannot pop; its retry budget is spent at once.
     assert eventually(fn ->
@@ -1379,8 +1428,21 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       }
     end)
 
-    # Exhausted, its entry goes and the backend retires; the prompt stays stored.
-    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 5_000
+    # Exhausted, its entry goes and the queue is marked exhausted.
+    assert eventually(fn ->
+             entry(backend, x.id) == nil and
+               MapSet.member?(:sys.get_state(backend).queue_exhausted, x.id)
+           end)
+
+    # The client is still connected: nothing retires the backend.
+    Agent.update(gate, fn _ -> true end)
+    refute_receive {:DOWN, ^ref, :process, ^backend, _}, 200
+
+    # The last client leaves; after the grace the table stops the backend
+    # (terminate_child's :shutdown, so a crash does not pass). The prompt
+    # stays stored.
+    send(client, :leave)
+    assert_receive {:DOWN, ^ref, :process, ^backend, :shutdown}, 5_000
     assert Conversations.get(x.id).queued == ["queued"]
 
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
@@ -1464,10 +1526,20 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       ExUnit.CaptureLog.capture_log(fn ->
         refute QueueRecovery.pending?(c.x.id)
         refute Claim.queued?(c.x.id)
-        sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
+        # GA3b (GA3-Q6): retirement is gated until the test holds a monitor.
+        gate = start_supervised!({Agent, fn -> false end}, id: :gate)
+
+        sessions =
+          sessions(c,
+            grace_ms: 10,
+            idle_check_ms: 10,
+            retirable?: fn b -> Agent.get(gate, & &1) and Backend.retirable?(b, 5_000) end
+          )
+
         assert open(sessions, c, c.x.id)["status"] == "opened"
         [backend] = Map.keys(:sys.get_state(sessions).sessions)
         ref = Process.monitor(backend)
+        Agent.update(gate, fn _ -> true end)
         assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
         :ok = QueueRecovery.restore()
       end)

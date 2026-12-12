@@ -547,8 +547,13 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
     {:ok, client, _} = ServeClient.connect(serve.socket, serve.nonce)
     callers = start_supervised!({Task.Supervisor, []})
 
+    # A 1_000 ms budget: the call, the fake's decode and wait notice, the
+    # suspend and the release write all land well before the timer even
+    # under full-gate load, so the reply is queued ahead of it.
     task =
-      Task.Supervisor.async_nolink(callers, fn -> ServeClient.run_pending?(client, @run, 350) end)
+      Task.Supervisor.async_nolink(callers, fn ->
+        ServeClient.run_pending?(client, @run, 1_000)
+      end)
 
     assert_receive {:fake_serve_waiting, pid, ref}, 1_000
     :sys.suspend(client)

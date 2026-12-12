@@ -71,6 +71,10 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
         send(test, {:credit_from, name, ref, sequence})
         answer(name, test, state)
 
+      {:service_ready, _connection, ref} ->
+        send(test, {:ready_from, name, ref})
+        answer(name, test, state)
+
       {:"$gen_call", from, {:service_request, _id, _scope, request}} ->
         GenServer.reply(
           from,
@@ -538,6 +542,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert_receive {:watching, "ready", from}
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
     assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+    assert_receive {:ready_from, "session", "ready"}
 
     send(connection, {:service_delta, c.session, "ready", %{"vitals" => nil}})
     assert {:ok, %Message{type: :event, body: event}} = next(socket)
@@ -557,9 +562,18 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     # A pending watch and the client's unwatch of it.
     :ok = send_request(socket, @session, watch("pending"))
     assert_receive {:watching_from, "session", "pending"}
-    assert_receive {:watching, "pending", _from}
+    assert_receive {:watching, "pending", pending_from}
     assert {:ok, %Message{type: :response}} = request(socket, @session, unwatch("pending"))
     assert_receive {:unwatched_from, "session", "pending"}
+
+    # Its snapshot arrives after the unwatch: the connection unwatches it once
+    # more (`finish_watch`), to the session backend, and publishes nothing.
+    GenServer.reply(pending_from, {:watch, 1, 1, "shell_snapshot", %{}})
+    assert_receive {:unwatched_from, "session", "pending"}
+    refute_received {:ready_from, _, "pending"}
+    refute_received {:watching_from, "lobby", _}
+    refute_received {:unwatched_from, "lobby", _}
+    refute_received {:ready_from, "lobby", _}
 
     :gen_tcp.close(socket)
   end
@@ -570,6 +584,9 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     {_service, path} = start_service(c, "se", admit: admitting(%{@session => binding}))
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @session)
     assert_receive {:admitted, @session, connection}
+    # Monitor before the half-close: with nothing in flight the connection
+    # stops at once on EOF, so a later monitor could see :noproc.
+    monitor = Process.monitor(connection)
 
     :ok = send_request(socket, @session, watch("ready"))
     assert_receive {:watching_from, "session", "ready"}
@@ -580,7 +597,6 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     :gen_tcp.shutdown(socket, :write)
     assert_receive {:unwatched_from, "session", "ready"}
     assert_receive {:unwatched, "ready", false}
-    monitor = Process.monitor(connection)
     assert_receive {:DOWN, ^monitor, :process, ^connection, :normal}
   end
 

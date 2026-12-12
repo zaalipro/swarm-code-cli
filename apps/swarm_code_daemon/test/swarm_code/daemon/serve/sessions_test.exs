@@ -204,7 +204,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     assert Sessions.admit(sessions, String.duplicate("X", 43)) == :error
     other = open(sessions)
-    refute other["nonce"] == value["nonce"]
+    same_nonce? = other["nonce"] == value["nonce"]
+    refute same_nonce?, "a second open answered the same nonce"
     refute other["source_epoch"] == value["source_epoch"]
   end
 
@@ -274,9 +275,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
       inspect(items, limit: :infinity, printable_limit: :infinity)
     end
 
+    # Booleans first, constant messages: a failing assertion must not print
+    # the status text (it would hold the leaked nonce) or the nonce itself.
     no_nonce = fn text ->
-      refute Regex.match?(~r/[A-Za-z0-9_-]{43}/, text)
-      refute text =~ @lobby
+      token_shaped? = Regex.match?(~r/[A-Za-z0-9_-]{43}/, text)
+      lobby? = String.contains?(text, @lobby)
+      refute token_shaped?, "the status text holds a nonce-shaped token"
+      refute lobby?, "the status text holds the lobby nonce"
       :ok
     end
 
@@ -285,14 +290,20 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     no_nonce.(status_text.())
     send(a_opener, :go)
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => nonce}}}} =
-             Task.yield(first, 5_000)
+    first_result = Task.yield(first, 5_000)
+
+    nonce =
+      case first_result do
+        {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => nonce}}}} -> nonce
+        _other -> flunk("the first open did not answer opened with a nonce")
+      end
 
     second = open_async(callers, sessions, %{@params | "conversation" => "b"})
     assert_receive {:opening, "b", b_opener}, 2_000
     text = status_text.()
     no_nonce.(text)
-    refute String.contains?(text, nonce)
+    answered? = String.contains?(text, nonce)
+    refute answered?, "the status text holds the answered session nonce"
     send(b_opener, :go)
     assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(second, 5_000)
   end
@@ -301,12 +312,19 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     state = :sys.get_state(start(grace_ms: 200) |> elem(0))
     status = %{state: state, message: {:admit, @lobby}, log: [{:info, "x"}]}
 
+    # Booleans first, constant messages: an unredacted field must not be
+    # printed by the failure (the message holds the lobby nonce).
     formatted = Sessions.format_status(status)
-    assert formatted.message == :redacted
-    assert formatted.log == :redacted
-    assert formatted.state.env == :redacted
-    assert formatted.state.jobs == :redacted
-    assert formatted.state.job_table == :redacted
+    message_redacted? = formatted.message == :redacted
+    log_redacted? = formatted.log == :redacted
+    env_redacted? = formatted.state.env == :redacted
+    jobs_redacted? = formatted.state.jobs == :redacted
+    job_table_redacted? = formatted.state.job_table == :redacted
+    assert message_redacted?, "format_status kept the last message"
+    assert log_redacted?, "format_status kept the log"
+    assert env_redacted?, "format_status kept the env"
+    assert jobs_redacted?, "format_status kept the jobs"
+    assert job_table_redacted?, "format_status kept the job table"
   end
 
   test "opens run one at a time, in order" do
