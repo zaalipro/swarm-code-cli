@@ -15,7 +15,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Providers, Repo}
   alias SwarmCode.Domain.Conversations.{Conversation, Message}
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
-  alias SwarmCode.Test.C020Backend
+  alias SwarmCode.Test.{C020Backend, RunReaper}
 
   import Ecto.Query, only: [from: 2]
 
@@ -24,13 +24,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   setup do
     world = C020Backend.setup_world("claim89a", mode: "read_only")
-
-    on_exit(fn ->
-      LiveRuns.conversation_ids() |> Enum.uniq() |> Enum.each(&Engine.stop_all/1)
-
-      unless C020Backend.eventually(fn -> LiveRuns.all() == [] end, 500),
-        do: raise("serve test runs did not stop")
-    end)
+    # GA5-T1: stopped before the fixture Repo (reverse start order), so the
+    # test's runs end while their Repo is up; an on_exit would run after it.
+    start_supervised!(RunReaper)
 
     # The project as `SessionSelection` (and so the serve's opener) keys it: its real root.
     {:ok, opened} = SessionSelection.open(world.root, conversation: :new)
@@ -1642,6 +1638,37 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     refute kept == holder
     assert Claim.holder(x.id) == kept
     assert %{clients: 0} = :sys.get_state(sessions).sessions[kept]
+  end
+
+  test "GA5-T1: RunReaper stops a live run and waits for its end while the Repo is up", c do
+    test = self()
+
+    # The first model call holds until the run is stopped; the test learns it began.
+    reply = fn _turn ->
+      send(test, :model_call_held)
+      receive(do: (:never_sent -> {:text, "never"}))
+    end
+
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, reply)
+    {:ok, run_id} = Engine.start_chat_turn(x, "hold on")
+    assert eventually(fn -> run_id in Enum.map(LiveRuns.all(), & &1.run_id) end)
+    assert_receive :model_call_held, 5_000
+
+    # Temporary: the test supervisor must not start it again after the stop below.
+    reapers =
+      start_supervised!(%{
+        id: :reapers,
+        start: {Supervisor, :start_link, [[RunReaper], [strategy: :one_for_one]]},
+        type: :supervisor,
+        restart: :temporary
+      })
+
+    :ok = Supervisor.stop(reapers)
+
+    assert LiveRuns.all() == []
+    statuses = x.id |> Conversations.list_runs() |> Enum.map(&{&1.id, &1.status})
+    assert {run_id, "running"} not in statuses
+    assert Enum.any?(statuses, fn {id, _status} -> id == run_id end)
   end
 
   defp provider!(attrs) do

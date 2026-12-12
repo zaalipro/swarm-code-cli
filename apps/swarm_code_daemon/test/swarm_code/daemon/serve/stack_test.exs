@@ -13,7 +13,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   import ExUnit.CaptureLog
 
   import SwarmCode.Test.C020Backend,
-    only: [setup_world: 1, provider!: 3, eventually: 1, eventually: 2]
+    only: [setup_world: 1, provider!: 3, eventually: 1]
 
   alias SwarmCode.Daemon.Serve.{Claim, Manifest, Sessions, Stack}
   alias SwarmCode.Daemon.Service
@@ -35,19 +35,15 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, _} = Application.ensure_all_started(:crypto)
     suffix = "#{:os.getpid()}-#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}"
     world = setup_world("serve-stack-#{suffix}")
+    # GA5-T1: stopped before the fixture Repo (reverse start order), so the
+    # test's runs end while their Repo is up; an on_exit would run after it.
+    start_supervised!(SwarmCode.Test.RunReaper)
     # `SessionSelection.open/2` matches the project by its real path, and
     # `System.tmp_dir!()` is a symlink on macOS (`/var` → `/private/var`).
     {:ok, real} = SwarmCode.Domain.Tools.Path.real_path(world.root)
     {:ok, project} = Projects.update(world.project, %{root_path: real})
     world = %{world | root: real, project: project}
     {:ok, conversation} = Conversations.create(world.project.id)
-
-    on_exit(fn ->
-      LiveRuns.conversation_ids() |> Enum.uniq() |> Enum.each(&Engine.stop_all/1)
-
-      unless eventually(fn -> LiveRuns.all() == [] end, 500),
-        do: raise("serve test runs did not stop")
-    end)
 
     dir = Path.join("/tmp", "p89s-#{suffix}")
     File.mkdir!(dir)

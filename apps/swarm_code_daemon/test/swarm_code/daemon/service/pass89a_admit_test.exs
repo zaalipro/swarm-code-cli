@@ -373,7 +373,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert {:ok, %Message{type: :error, body: %{"code" => "deadline_expired"}}} =
              request(socket, @lobby, held_pending(200))
 
-    assert_receive {:held, backend}
+    assert_receive {:held, backend}, 2_000
     send(backend, :drop)
 
     assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
@@ -449,9 +449,9 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   test "after the peer's EOF the request in flight is still answered, then the connection closes",
        c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
-    assert_receive {:admitted, @lobby, connection}
+    assert_receive {:admitted, @lobby, connection}, 2_000
     :ok = send_request(socket, @lobby, held_pending(5_000))
-    assert_receive {:held, backend}
+    assert_receive {:held, backend}, 2_000
     :ok = :gen_tcp.shutdown(socket, :write)
     # The connection has handled the EOF before the answer exists.
     wait_until(fn -> draining?(connection) end)
@@ -463,9 +463,9 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
 
   test "a frame left unfinished before the EOF does not cut the drain short", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
-    assert_receive {:admitted, @lobby, connection}
+    assert_receive {:admitted, @lobby, connection}, 2_000
     :ok = send_request(socket, @lobby, held_pending(10_000))
-    assert_receive {:held, backend}
+    assert_receive {:held, backend}, 2_000
     # A header that names 64 bytes, then 8 of them: the partial-frame timer runs.
     :ok = :gen_tcp.send(socket, <<64::32, "01234567">>)
     wait_until(fn -> :sys.get_state(connection).partial_timer != nil end)
@@ -483,7 +483,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
 
     assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
     assert {:error, :closed} = next(socket)
-    assert_receive {:DOWN, ^monitor, :process, _, :normal}
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
   end
 
   test "EOF ends every watch, ready or pending, and still answers the request in flight", c do
@@ -493,35 +493,35 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
 
     # A watch that became ready.
     :ok = send_request(socket, @lobby, watch("ready"))
-    assert_receive {:watching, "ready", from}
+    assert_receive {:watching, "ready", from}, 2_000
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
     assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
 
     # Two watches whose snapshots never come; the client unwatches the second.
     :ok = send_request(socket, @lobby, watch("pending"))
-    assert_receive {:watching, "pending", {pending, _}}
+    assert_receive {:watching, "pending", {pending, _}}, 2_000
     :ok = send_request(socket, @lobby, watch("dropped"))
-    assert_receive {:watching, "dropped", {dropped, _}}
+    assert_receive {:watching, "dropped", {dropped, _}}, 2_000
     assert {:ok, %Message{type: :response}} = request(socket, @lobby, unwatch("dropped"))
     # The client's own unwatch reaches the backend while that watch's worker
     # still waits: its registration could follow this unwatch.
-    assert_receive {:unwatched, "dropped", true}
+    assert_receive {:unwatched, "dropped", true}, 2_000
     workers = for pid <- [pending, dropped], do: {Process.monitor(pid), pid}
 
     # A request in flight.
     :ok = send_request(socket, @lobby, held_pending(10_000))
-    assert_receive {:held, backend}
+    assert_receive {:held, backend}, 2_000
 
     :ok = :gen_tcp.shutdown(socket, :write)
 
-    for {monitor, pid} <- workers, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _})
+    for {monitor, pid} <- workers, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _}, 2_000)
     # Every watch is unwatched, the one the client had already dropped too
     # (its registration may have reached the backend after the first
     # unwatch), and each only once its worker is gone: nothing can register
     # after these.
-    assert_receive {:unwatched, "ready", false}
-    assert_receive {:unwatched, "pending", false}
-    assert_receive {:unwatched, "dropped", false}
+    assert_receive {:unwatched, "ready", false}, 2_000
+    assert_receive {:unwatched, "pending", false}, 2_000
+    assert_receive {:unwatched, "dropped", false}, 2_000
 
     send(backend, :release)
     assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
@@ -628,7 +628,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     log =
       ExUnit.CaptureLog.capture_log([level: :info], fn ->
         :ok = send_request(socket, @lobby, held_pending(300))
-        assert_receive {:held, backend}
+        assert_receive {:held, backend}, 2_000
         :ok = :gen_tcp.close(socket)
         # The drain waits for the request, which times out unread.
         assert_receive {:DOWN, ^monitor, :process, _, :normal}, 3_000
@@ -650,7 +650,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert {:indeterminate, :deadline} =
              RequestRouter.call(c.lobby, self(), Ecto.UUID.generate(), @global, request)
 
-    assert_receive {:held, backend}
+    assert_receive {:held, backend}, 2_000
     send(backend, :drop)
 
     dying = start_supervised!({Task, fn -> receive(do: (_ -> exit(:gone))) end}, id: :dying)

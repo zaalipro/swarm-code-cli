@@ -380,8 +380,15 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     task = open_async(callers, sessions, @params, 1_000)
     assert_receive {:opening, opener_pid}, 2_000
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}} =
-             Task.yield(task, 5_000)
+    reply = Task.yield(task, 5_000)
+
+    unavailable? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}},
+        reply
+      )
+
+    assert unavailable?, "the open was not refused with session_unavailable"
 
     send(opener_pid, :go)
     assert_receive {:discarded, _}, 2_000
@@ -573,13 +580,17 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:opening, "x", a_opener}, 2_000
     b = open_async(callers, sessions, %{@params | "conversation" => "x"}, 5_000)
     # A's deadline passes while it is blocked; it hears session_unavailable.
-    assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} = Task.yield(a, 2_000)
+    reply = Task.yield(a, 2_000)
+    unavailable? = match?({:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}}, reply)
+    assert unavailable?, "A did not hear session_unavailable"
     send(a_opener, :go)
     # A's backend is stopped and its open discarded before B opens.
     assert_receive {:discarded, _}, 2_000
     assert_receive {:opening, "x", b_opener}, 2_000
     send(b_opener, :go)
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(b, 5_000)
+    reply = Task.yield(b, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "B did not answer opened"
     assert DynamicSupervisor.count_children(backends).active == 1
   end
 
@@ -593,8 +604,15 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     b = router_open(callers, sessions, %{@params | "conversation" => "b"}, 1_000)
 
     # Through the real request path: an answer, not an exit of the call.
-    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}} =
-             Task.yield(b, 2_000)
+    reply = Task.yield(b, 2_000)
+
+    unavailable? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}},
+        reply
+      )
+
+    assert unavailable?, "B was not refused with session_unavailable"
 
     assert System.monotonic_time(:millisecond) - started < 1_000
     send(a, :go)
@@ -615,8 +633,15 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     task = router_open(callers, sessions, @params, 1_000)
     assert_receive {:opening, pid}, 2_000
 
-    assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable", "detail" => nil}}}} =
-             Task.yield(task, 2_000)
+    reply = Task.yield(task, 2_000)
+
+    unavailable? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable", "detail" => nil}}}},
+        reply
+      )
+
+    assert unavailable?, "the open did not hear session_unavailable without a detail"
 
     send(pid, :go)
     # The table settles the late refusal without a second reply and keeps working.
@@ -742,8 +767,12 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
       late = open_async(callers, sessions, @params, 1_000)
       assert_receive {:opening, "latest", opener}, 2_000
 
-      assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
-               Task.yield(late, 2_000)
+      reply = Task.yield(late, 2_000)
+
+      unavailable? =
+        match?({:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}}, reply)
+
+      assert unavailable?, "the late open did not hear session_unavailable"
 
       send(opener, :go)
       # The rollback's stop, its second try and the table's own stop are killed.
@@ -854,8 +883,12 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
             do: open_async(callers, sessions, %{@params | "conversation" => "b"}, 1_000)
 
       for task <- tasks do
-        assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
-                 Task.yield(task, 2_000)
+        reply = Task.yield(task, 2_000)
+
+        unavailable? =
+          match?({:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}}, reply)
+
+        assert unavailable?, "a queued open did not hear session_unavailable"
       end
 
       state = :sys.get_state(sessions)
@@ -1159,8 +1192,11 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         # The open behind the stop opens x again, in a new backend.
         assert_receive {:opening, "x", _}, 2_000
 
-        assert {:ok, {:ok, %{"value" => %{"status" => "opened"} = value}}} =
-                 Task.yield(second, 5_000)
+        value =
+          case Task.yield(second, 5_000) do
+            {:ok, {:ok, %{"value" => %{"status" => "opened"} = value}}} -> value
+            _other -> flunk("the open behind the stop did not answer opened")
+          end
 
         assert {:ok, %{backend: new}} = Sessions.admit(sessions, value["nonce"])
         refute new == holder
@@ -1373,8 +1409,15 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:reuse_read, again, ^holder}, 2_000
     send(again, {:answer, false})
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "conversation_busy"}}}} =
-             Task.yield(second, 5_000)
+    reply = Task.yield(second, 5_000)
+
+    busy? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "conversation_busy"}}}},
+        reply
+      )
+
+    assert busy?, "the second open was not refused with conversation_busy"
 
     # The first open's nonce still reaches the holder: nothing was rebound.
     assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
@@ -1457,8 +1500,11 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     send(worker, {:answer, true})
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => new_nonce}}}} =
-             Task.yield(second, 5_000)
+    new_nonce =
+      case Task.yield(second, 5_000) do
+        {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => nonce}}}} -> nonce
+        _other -> flunk("the second open did not answer opened with a nonce")
+      end
 
     assert Sessions.count(sessions) == 1
     assert Sessions.admit(sessions, first["nonce"]) == :error
@@ -1567,10 +1613,18 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:opening, "b", b_opener}, 2_000
     send(b_opener, :go)
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(a, 5_000)
+    reply = Task.yield(a, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "A did not answer opened"
+    reply = Task.yield(b, 5_000)
 
-    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "capacity_exceeded"}}}} =
-             Task.yield(b, 5_000)
+    refused? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "capacity_exceeded"}}}},
+        reply
+      )
+
+    assert refused?, "B was not refused with capacity_exceeded"
 
     assert Sessions.count(sessions) == 1
     assert DynamicSupervisor.count_children(backends).active == 1
@@ -1586,15 +1640,20 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
 
     # A third is refused at once, before any opener runs.
-    assert %{"status" => "refused", "reason" => "capacity_exceeded"} =
-             open(sessions, %{@params | "conversation" => "c"})
+    third = open(sessions, %{@params | "conversation" => "c"})
+    refused? = match?(%{"status" => "refused", "reason" => "capacity_exceeded"}, third)
+    assert refused?, "the third open was not refused with capacity_exceeded"
 
     refute_received {:opening, "c", _}
     send(a_opener, :go)
     assert_receive {:opening, "b", b_opener}, 2_000
     send(b_opener, :go)
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(a, 5_000)
-    assert {:ok, {:ok, %{"value" => %{"reason" => "capacity_exceeded"}}}} = Task.yield(b, 5_000)
+    reply = Task.yield(a, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "A did not answer opened"
+    reply = Task.yield(b, 5_000)
+    refused? = match?({:ok, {:ok, %{"value" => %{"reason" => "capacity_exceeded"}}}}, reply)
+    assert refused?, "B was not refused with capacity_exceeded"
   end
 
   test "G19: the backends supervisor's own limit is capacity_exceeded" do
