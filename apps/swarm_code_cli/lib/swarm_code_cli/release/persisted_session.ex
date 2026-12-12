@@ -31,7 +31,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   alias SwarmCode.Daemon.FoundationGate.BootConfig
   alias SwarmCode.Daemon.Service.{PersistedBackend, SessionConfiguration, SessionSelection}
   alias SwarmCodeCLI.Companion
-  alias SwarmCodeCLI.Release.{Detach, Signals, Words}
+  alias SwarmCodeCLI.Release.{Attach, Detach, ServeClient, Signals, Words}
   alias SwarmCodeCLI.UI.{Capabilities, Init, SessionRuntime, Size}
   alias SwarmCodeCLI.UI.DataSource.Daemon
   alias SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner
@@ -379,18 +379,36 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         executable = terminal_port!()
         route_logger!(log_path(test_boot))
         start_applications!()
+        opts = Keyword.put(opts, :opening, opening)
 
-        with_storage(
-          test_boot,
-          fn session -> tui(session, executable, Keyword.put(opts, :opening, opening)) end,
-          root,
-          conversation: selection,
-          interactive: true
-        )
+        # pass 89a: an `ncode serve` on this machine holds the data; attach to it.
+        case Attach.detect(test_boot) do
+          {:attach, probe} ->
+            attached(probe, root, selection, executable, opts)
+
+          {:error, failure} ->
+            {:error, failure}
+
+          :own ->
+            with_storage(
+              test_boot,
+              fn session -> tui(session, executable, opts) end,
+              root,
+              conversation: selection,
+              interactive: true
+            )
+        end
       end)
 
     status =
       case result do
+        {:ok, {:ok, outcome, %{attached: true} = summary}} ->
+          attached_close(outcome, summary.root, summary.conversation_id)
+
+        {:ok, {:signal_before_open, signal}} ->
+          clear_starting_line(test_boot)
+          opening_signal_close(signal)
+
         {:ok, {:ok, outcome, summary}} ->
           # C-FEAT-3: after a hang-up that kept runs going the terminal is
           # gone, so there is nothing to print the summary on.
@@ -434,6 +452,207 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
     {:ok, outcome,
      Map.merge(summary, %{stopped: stopped, notice: session[:notice], detached: detached?})}
+  end
+
+  # pass 89a: the full screen on a session of the `ncode serve` running on
+  # this machine. Nothing here opens storage, and quitting stops nothing
+  # there. The lobby client closes as soon as the session is open; the
+  # serve keeps the session for its grace until the screen connects.
+  defp attached(probe, root, selection, executable, opts) do
+    attached_run(probe, root, selection, System.get_env(), fn opened ->
+      run_ui(
+        Attach.session(opened),
+        executable,
+        opts[:opening],
+        {:attached, probe.socket, opened}
+      )
+    end)
+  end
+
+  @doc false
+  # pass 89a: opens the session (attach_session/4 closes the lobby on every
+  # path), settles a signal that arrived during the open, then runs `ui` (the
+  # full screen) on the opened map. `ui` returns `{outcome, conversation_id}`,
+  # like run_ui.
+  @spec attached_run(
+          map(),
+          Path.t(),
+          :latest | :new | String.t(),
+          map(),
+          (ServeClient.opened() -> {term(), String.t()})
+        ) ::
+          {:ok, term(), %{attached: true, root: Path.t(), conversation_id: String.t()}}
+          | {:error, failure()}
+          | {:signal_before_open, :sigterm | :sighup}
+  def attached_run(probe, root, selection, env, ui) do
+    answer = attach_session(probe, root, selection, env)
+
+    receive do
+      {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
+        case answer do
+          {:ok, opened} ->
+            {:ok, {:signal, signal}, attached_summary(opened, opened.conversation_id)}
+
+          {:error, _failure} ->
+            {:signal_before_open, signal}
+        end
+    after
+      0 ->
+        case answer do
+          {:ok, opened} ->
+            {outcome, current} = run_attached_ui(ui, opened)
+            {:ok, outcome, attached_summary(opened, current)}
+
+          {:error, failure} ->
+            {:error, failure}
+        end
+    end
+  end
+
+  defp attached_summary(opened, conversation_id),
+    do: %{attached: true, root: opened.project_root, conversation_id: conversation_id}
+
+  # C9: a local start failure after the serve opened the session keeps the
+  # opened conversation for the reconnect line. The reason is never formatted:
+  # it can hold the opened map with its session nonce.
+  defp run_attached_ui(ui, opened) do
+    ui.(opened)
+  catch
+    :throw, {__MODULE__, failure} ->
+      {{:failed, failure}, opened.conversation_id}
+
+    kind, _reason ->
+      Logger.error("the attached session stopped unexpectedly (#{kind})")
+
+      {{:failed, failure(@exit_failure, "ncode stopped unexpectedly.", "", :unexpected_error)},
+       opened.conversation_id}
+  end
+
+  @doc false
+  # pass 89a: opens a session of the serve for a person at a terminal. The
+  # lobby client is closed on every path.
+  @spec attach_session(map(), Path.t(), :latest | :new | String.t(), map()) ::
+          {:ok, ServeClient.opened()} | {:error, failure()}
+  def attach_session(probe, root, selection, env) do
+    if Map.get(env, "SWARM_MODEL_OVERRIDE") in [nil, ""] do
+      params =
+        Attach.open_params(root, selection,
+          interactive: true,
+          extra_read_roots: SwarmCodeCLI.Release.extra_read_roots(Map.get(env, "SWARM_ADD_DIRS")),
+          effort: Attach.client_effort(env)
+        )
+
+      case ServeClient.connect(probe.socket, probe.nonce) do
+        {:ok, client, hello} ->
+          answer =
+            try do
+              # C12: the lobby that greets must be the one detection saw.
+              if hello.source_epoch == probe.source_epoch,
+                do: ServeClient.open_session(client, params),
+                else: {:error, :unavailable}
+            after
+              ServeClient.close(client)
+            end
+
+          case answer do
+            {:ok, opened} ->
+              {:ok, opened}
+
+            {:error, {:refused, reason, detail}} ->
+              {:error, Attach.refusal(reason, detail, selection)}
+
+            {:error, :invalid_request} ->
+              {:error, Attach.invalid_request()}
+
+            {:error, _} ->
+              {:error, Attach.unavailable()}
+          end
+
+        {:error, _} ->
+          {:error, Attach.unavailable()}
+      end
+    else
+      {:error, Attach.model_refusal()}
+    end
+  end
+
+  @doc false
+  # pass 89a (C8): a signal arrived while the attach was opening, and the open
+  # failed. No session exists, so nothing claims one.
+  @spec opening_signal_close(:sigterm | :sighup) :: 129 | 143
+  def opening_signal_close(signal) do
+    name = if signal == :sigterm, do: "SIGTERM", else: "SIGHUP"
+    say(:stderr, "ncode: closed by #{name} while opening the session.")
+    Signals.exit_code(signal)
+  end
+
+  @doc false
+  # pass 89a: what an attached full screen prints when it closes.
+  @spec attached_summary_text(Path.t(), String.t()) :: String.t()
+  def attached_summary_text(root, conversation_id) do
+    "\r\e[2K" <>
+      "Left ncode serve; its runs keep going there.\n" <>
+      "Resume: " <> resume_command(root, conversation_id)
+  end
+
+  @doc false
+  # pass 89a (C11): an attached session whose ncode serve went away.
+  @spec serve_closed_failure() :: failure()
+  def serve_closed_failure,
+    do: failure(@exit_failure, "The connection to ncode serve closed.", "", :session_unavailable)
+
+  @doc false
+  # pass 89a: the closing words of an attached full screen. The runs keep
+  # going only when the session ended the normal way or on a signal; after a
+  # failure (the serve went away) the words say how to reconnect, never that
+  # the runs go on. `log` is the one report/1 names (tests pass their own).
+  @spec attached_close(
+          :ok | {:signal, :sigterm | :sighup} | {:failed, failure()},
+          Path.t(),
+          String.t(),
+          Path.t()
+        ) :: non_neg_integer()
+  def attached_close(outcome, root, conversation_id, log \\ log_path(nil))
+
+  def attached_close(:ok, root, conversation_id, _log) do
+    say(:stdio, attached_summary_text(root, conversation_id))
+    0
+  end
+
+  def attached_close({:signal, signal}, root, conversation_id, _log) do
+    say(:stdio, attached_summary_text(root, conversation_id))
+    name = if signal == :sigterm, do: "SIGTERM", else: "SIGHUP"
+    say(:stderr, "ncode: closed by #{name}; ncode serve keeps its runs going.")
+    Signals.exit_code(signal)
+  end
+
+  # C11: ncode serve went away. Two lines: no log path, no rerun advice.
+  def attached_close(
+        {:failed, %{reason: :session_unavailable} = failure},
+        root,
+        conversation_id,
+        _log
+      ) do
+    clear_starting_line(nil)
+
+    say(
+      :stderr,
+      "ncode: " <>
+        failure.message <>
+        "\nncode: reconnect with " <> resume_command(root, conversation_id)
+    )
+
+    failure.status
+  end
+
+  # Any other failure: its sentence (and the log path when the log holds
+  # something), never its rerun advice. The reconnect line names the
+  # conversation, so it never suggests running the first command (--new) again.
+  def attached_close({:failed, failure}, root, conversation_id, log) do
+    clear_starting_line(nil)
+    status = report(%{failure | action: ""}, log)
+    say(:stderr, "ncode: reconnect with " <> resume_command(root, conversation_id))
+    status
   end
 
   # C-FEAT-3: a hang-up with runs still progressing lets them finish headless
@@ -686,7 +905,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     ]
   end
 
-  defp run_ui(session, executable, opening) do
+  defp run_ui(session, executable, opening, transport \\ :own) do
     # cli020 B10: folders a hard exit left behind go first.
     _ = SwarmCodeCLI.Release.SocketSweep.sweep()
     {dir, stat} = private_directory!()
@@ -694,40 +913,47 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     Process.unlink(supervisor)
 
     try do
-      source_epoch = Ecto.UUID.generate()
-      nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
       conversation_id = session.conversation.id
 
-      backend =
-        child!(
-          supervisor,
-          PersistedBackend,
-          backend_options(session, conversation_id, source_epoch)
-        )
+      setup =
+        case transport do
+          :own ->
+            source_epoch = Ecto.UUID.generate()
+            nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
 
-      path = Path.join(dir, "s")
+            backend =
+              child!(
+                supervisor,
+                PersistedBackend,
+                backend_options(session, conversation_id, source_epoch)
+              )
 
-      child!(supervisor, SwarmCode.Daemon.Service,
-        socket_path: path,
-        nonce: nonce,
-        source_epoch: source_epoch,
-        backend: backend
-      )
+            path = Path.join(dir, "s")
 
-      source =
-        child!(supervisor, Daemon,
-          socket_path: path,
-          nonce: nonce,
-          source_epoch: source_epoch,
-          timeout: 30_000
-        )
+            child!(supervisor, SwarmCode.Daemon.Service,
+              socket_path: path,
+              nonce: nonce,
+              source_epoch: source_epoch,
+              backend: backend
+            )
+
+            source_setup(path, nonce, source_epoch)
+
+          # pass 89a: a session of `ncode serve`; its backend lives there.
+          {:attached, socket, opened} ->
+            attached_source(socket, opened)
+        end
+
+      source = start_source!(supervisor, setup.options)
 
       # pass73 T1/T2/T9: cli.json (read here, before the session starts) and
       # the environment decide the theme, the wheel and the diffs; pass74
       # S1-13: the launch's terminal comes from one `launch/4` (§3.8.4).
       cli_path = SwarmCodeCLI.Release.preferences_path()
       preferences = SwarmCodeCLI.UI.Init.Preferences.read(cli_path)
-      launch = launch(System.get_env(), cli_path, preferences, settings_mode())
+      # pass 89a: attached, there is no database here; the serve sent its mode.
+      mode = if transport == :own, do: settings_mode(), else: session[:settings_mode]
+      launch = launch(System.get_env(), cli_path, preferences, mode)
       put_accent(launch.accent)
 
       caps = %Capabilities{
@@ -746,7 +972,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         focus: "composer",
         size: caps.size,
         capabilities: caps,
-        source_epoch: source_epoch,
+        source_epoch: setup.init_epoch,
         destination: {:conversation, conversation_id},
         banner: :persisted_banner,
         now: System.system_time(:millisecond),
@@ -769,7 +995,8 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           prefs: launch.prefs,
           launch_facts: launch_facts(launch, session.project.root_path, cli_path),
           resume_picker?: opening == :picker,
-          home?: opening == :home
+          home?: opening == :home,
+          attached?: transport != :own
         )
 
       runtime =
@@ -816,6 +1043,9 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
             # went away, a frame could not be drawn); it is reported now that
             # the terminal is restored.
             receive do
+              {:session_closed, :source_unavailable} ->
+                {:failed, serve_closed_failure()}
+
               {:session_closed, words} when is_binary(words) ->
                 {:failed,
                  failure(
@@ -887,13 +1117,68 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     end
   end
 
-  defp current_conversation(runtime, fallback) do
-    case SessionRuntime.snapshot(runtime) do
-      %{destination: {:conversation, id}} when is_binary(id) -> id
-      _ -> fallback
+  @doc false
+  # pass 89a (C4): the conversation the session ended on. In order: the id the
+  # runtime sent as it stopped; the live runtime's own (a signal closed the
+  # session); the one the session opened with.
+  @spec current_conversation(pid(), String.t()) :: String.t()
+  def current_conversation(runtime, fallback) do
+    receive do
+      {:session_conversation, ^runtime, id} when is_binary(id) -> id
+    after
+      0 ->
+        case SessionRuntime.last_conversation(runtime) do
+          id when is_binary(id) -> id
+          _ -> fallback
+        end
     end
   catch
-    :exit, _ -> fallback
+    :exit, _ ->
+      receive do
+        {:session_conversation, ^runtime, id} when is_binary(id) -> id
+      after
+        0 -> fallback
+      end
+  end
+
+  @doc false
+  # pass 89a: what the screen connects with. `init_epoch` goes to the UI's
+  # Init, `options` to start_source!/2, as they are.
+  @spec source_setup(Path.t(), String.t(), String.t()) ::
+          %{init_epoch: String.t(), options: keyword()}
+  def source_setup(path, nonce, epoch) do
+    %{
+      init_epoch: epoch,
+      options: [socket_path: path, nonce: nonce, source_epoch: epoch, timeout: 30_000]
+    }
+  end
+
+  @doc false
+  # pass 89a: attached, the serve's socket and the opened session's own nonce
+  # and epoch.
+  @spec attached_source(Path.t(), map()) :: %{init_epoch: String.t(), options: keyword()}
+  def attached_source(socket, %{nonce: nonce, source_epoch: epoch}),
+    do: source_setup(socket, nonce, epoch)
+
+  @doc false
+  # pass 89a (C10): starts the screen's data source. Its options carry the
+  # session nonce, so a failure logs only the module and a fixed category,
+  # never the reason, the child specification or the call's arguments.
+  @spec start_source!(pid(), keyword()) :: pid()
+  def start_source!(supervisor, options) do
+    spec = Supervisor.child_spec({Daemon, options}, restart: :temporary, shutdown: 10_000)
+
+    case Supervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> pid
+      {:error, _reason} -> source_start_failed()
+    end
+  catch
+    :exit, _reason -> source_start_failed()
+  end
+
+  defp source_start_failed do
+    Logger.error("#{inspect(Daemon)} did not start (start_failed)")
+    fail!(@exit_failure, "ncode could not start its session.", "Run it again.")
   end
 
   # The visual companion mirrors this session on a loopback port; the palette's

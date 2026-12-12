@@ -76,6 +76,10 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   def activate(server, revision, id), do: GenServer.call(server, {:activate, revision, id})
   def snapshot(server), do: GenServer.call(server, :snapshot)
 
+  @doc "pass 89a: the conversation the screen last showed, or nil."
+  @spec last_conversation(GenServer.server()) :: String.t() | nil
+  def last_conversation(server), do: GenServer.call(server, :last_conversation)
+
   @doc "Names the companion sink (pid or nil) after start; it receives the current state at once."
   def attach_companion(server, companion),
     do: GenServer.call(server, {:attach_companion, companion})
@@ -157,6 +161,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        secret: make_ref(),
        sequence: 0,
        instruction_sink: Keyword.get(opts, :instruction_sink),
+       # pass 89a (C4): the conversation the screen last showed; the launcher's
+       # closing words name it.
+       last_conversation_id: SwarmCodeCLI.UI.Home.current_conversation_id(ui),
        companion: companion,
        final_pending?: false,
        close_kind: nil,
@@ -203,6 +210,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
 
   @impl true
   def handle_call(:snapshot, _, state), do: {:reply, state.ui, state}
+  def handle_call(:last_conversation, _, state), do: {:reply, state.last_conversation_id, state}
 
   def handle_call({:attach_companion, companion}, _, state)
       when is_nil(companion) or is_pid(companion) do
@@ -635,7 +643,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # Every state the terminal will see is also the companion's; the hub
   # coalesces, so this is one message per change and nothing more.
   defp commit(next, previous) do
-    next = tick(next)
+    next = next |> tick() |> remember_conversation()
     push(next.companion, next.ui)
 
     next
@@ -644,6 +652,16 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     |> project_or_defer()
     |> schedule()
     |> clock()
+  end
+
+  # pass 89a (C4): the conversation the screen last showed (a run resolved to
+  # its conversation). Kept while the destination names none (activity, a run
+  # not loaded yet). The launcher's closing words name it.
+  defp remember_conversation(state) do
+    case SwarmCodeCLI.UI.Home.current_conversation_id(state.ui) do
+      id when is_binary(id) -> %{state | last_conversation_id: id}
+      _ -> state
+    end
   end
 
   defp project_or_defer(%{lazy?: true} = state), do: %{state | dirty?: true}
@@ -1443,10 +1461,16 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # an instruction sink (the packaged `ncode`) gets the words and prints
   # them after the terminal is restored, with a failure exit status (pass70
   # B3); the details go to the log. Without a sink they go to stderr.
-  defp report_shutdown(kind, sink) do
+  defp report_shutdown(kind, sink, attached?) do
     case shutdown_kind(kind) do
       nil ->
         :ok
+
+      # pass 89a (C11): attached, a lost connection means ncode serve went away.
+      # The launcher words it, so it gets the kind, never the own session's words.
+      :source_unavailable when is_pid(sink) and attached? == true ->
+        Logger.error("session closed: #{inspect(kind, limit: 40)}")
+        send(sink, {:session_closed, :source_unavailable})
 
       base when is_pid(sink) ->
         Logger.error("session closed: #{inspect(kind, limit: 40)}")
@@ -1651,7 +1675,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp begin_shutdown(%{shutdown_token: token} = state, _) when not is_nil(token), do: state
 
   defp begin_shutdown(state, kind) do
-    report_shutdown(kind, state.instruction_sink)
+    report_shutdown(kind, state.instruction_sink, state.ui.attached?)
     kind = if match?({:draw_failed, _}, kind), do: :draw_failed, else: kind
     cancel(state.binding_timer)
     cancel(state.frame_timer)
@@ -1699,8 +1723,19 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     {:stop, :normal, state}
   end
 
+  # pass 89a (C4): every stop runs terminate/2 (a normal close, the close
+  # timeout, a lost terminal, a supervisor shutdown), so the launcher's sink
+  # learns the last conversation before the runtime is gone. Never send it
+  # to the terminal: the Owner does not know this message.
+  defp report_conversation(%{instruction_sink: sink, last_conversation_id: id})
+       when is_pid(sink) and is_binary(id),
+       do: send(sink, {:session_conversation, self(), id})
+
+  defp report_conversation(_state), do: :ok
+
   @impl true
   def terminate(_, state) do
+    report_conversation(state)
     if state.edit && state.edit.task, do: Task.shutdown(state.edit.task, :brutal_kill)
     if state.prefs.task, do: Task.shutdown(state.prefs.task, 1_000)
     if state.folder, do: Task.shutdown(state.folder.task, :brutal_kill)

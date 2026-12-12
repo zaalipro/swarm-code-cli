@@ -1,0 +1,486 @@
+defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
+  @moduledoc """
+  pass 89a: the full screen attached to the `ncode serve` running on this
+  machine: opening the session (the lobby closed on every path), a signal
+  during the open, the conversation the closing words name, and the words
+  themselves.
+  """
+  use ExUnit.Case, async: false
+  # The runtime logs the closes these tests cause on purpose.
+  @moduletag :capture_log
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
+
+  alias SwarmCodeCLI.Release.{Attach, PersistedSession, ServeClient, Signals, Words}
+  alias SwarmCodeCLI.Test.{Cli020Runtime, FakeServe}
+  alias SwarmCodeCLI.UI.SessionRuntime
+  alias SwarmCodeCLI.UI.DataSource.Fake.Script
+
+  @id "7d01acff-1111-4111-8111-111111111111"
+
+  defp probe(serve),
+    do: %{
+      socket: serve.socket,
+      nonce: serve.nonce,
+      source_epoch: serve.source_epoch,
+      version: "1.0.0",
+      pid: 4242,
+      body_version: 1,
+      started_at: "2026-12-11T10:00:00Z"
+    }
+
+  @opened %{
+    "status" => "opened",
+    "nonce" => Base.url_encode64(:binary.copy(<<9>>, 32), padding: false),
+    "source_epoch" => "7d01acff-7777-4777-8777-777777777777",
+    "project_id" => "7d01acff-8888-4888-8888-888888888888",
+    "project_root" => "/p",
+    "conversation_id" => @id,
+    "trusted" => true,
+    "approval_mode" => "auto",
+    "notice" => nil,
+    "setup" => nil,
+    "open_settings" => nil,
+    "settings_mode" => "light"
+  }
+
+  @busy %{"status" => "refused", "reason" => "conversation_busy", "detail" => %{"why" => "open"}}
+
+  defp reply(value),
+    do: {:ok, %{"op" => "result", "response_kind" => "session", "value" => value}}
+
+  defp opened_serve(opts \\ []), do: FakeServe.start(fn _ -> reply(@opened) end, opts)
+
+  defp close_output(outcome, root, id, log \\ nil) do
+    close =
+      if log,
+        do: fn -> PersistedSession.attached_close(outcome, root, id, log) end,
+        else: fn -> PersistedSession.attached_close(outcome, root, id) end
+
+    {{status, out}, err} = with_io(:stderr, fn -> with_io(close) end)
+    {status, out, err}
+  end
+
+  # An isolated log that is deliberately not empty, so report/1 would add
+  # its Details line if it ran.
+  defp nonempty_log do
+    dir = Path.join(System.tmp_dir!(), "p89a-log-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    log = Path.join(dir, "cli.log")
+    File.write!(log, "an earlier line\n")
+    log
+  end
+
+  # Answers every frame like a terminal until the runtime asks it to shut down.
+  defp close_like_a_terminal(runtime) do
+    receive do
+      {:draw, token, revision} ->
+        send(runtime, {:draw_result, token, revision, :ok})
+        close_like_a_terminal(runtime)
+
+      {:terminal_control, :shutdown, token} ->
+        send(runtime, {:terminal_shutdown, token, :ok})
+    after
+      5_000 -> flunk("the runtime never asked the terminal to shut down")
+    end
+  end
+
+  # Polls the runtime's screen state until `ready?` holds (200 tries, 10 ms apart).
+  defp await_screen(runtime, ready?, what, n \\ 200)
+
+  defp await_screen(runtime, _ready?, what, 0) do
+    ui = SessionRuntime.snapshot(runtime)
+
+    flunk(
+      "#{what} never happened: destination #{inspect(ui.destination)}, runs #{inspect(Map.keys(ui.read_model.runs))}"
+    )
+  end
+
+  defp await_screen(runtime, ready?, what, n) do
+    if ready?.(SessionRuntime.snapshot(runtime)) do
+      :ok
+    else
+      receive do
+      after
+        10 -> await_screen(runtime, ready?, what, n - 1)
+      end
+    end
+  end
+
+  # Opens A attached, runs `steer` on the live runtime, then quits with /quit
+  # and returns what the launcher's helper names.
+  defp a_then(steer) do
+    fn opened ->
+      runtime = Cli020Runtime.start(init: [attached?: true], instruction_sink: self())
+      steer.(runtime)
+      monitor = Process.monitor(runtime)
+      :ok = SessionRuntime.action(runtime, {:slash_local, :quit})
+      close_like_a_terminal(runtime)
+      assert_receive {:DOWN, ^monitor, :process, ^runtime, :normal}, 5_000
+      {:ok, PersistedSession.current_conversation(runtime, opened.conversation_id)}
+    end
+  end
+
+  defp a_serve,
+    do: FakeServe.start(fn _ -> reply(Map.put(@opened, "conversation_id", Script.id(:a))) end)
+
+  defp b_workspace?(ui, b),
+    do:
+      SwarmCodeCLI.UI.Home.current_conversation_id(ui) == b and
+        match?(%{conversation_id: ^b}, ui.read_model.snapshots[:workspace])
+
+  ## The closing words
+
+  test "the attached exit text erases the start line and says how to come back" do
+    text = PersistedSession.attached_summary_text("/nonexistent/project", @id)
+    assert String.starts_with?(text, "\r\e[2K")
+    assert text =~ "Left ncode serve; its runs keep going there."
+    assert text =~ "Resume: ncode /nonexistent/project --resume #{@id}"
+    refute text =~ "Spent"
+  end
+
+  test "attached_close says where the runs are and how to come back" do
+    {0, out, err} = close_output(:ok, "/p", @id)
+    assert out =~ "Left ncode serve; its runs keep going there."
+    assert out =~ "Resume: ncode /p --resume #{@id}"
+    assert err == ""
+
+    for {signal, code, name} <- [{:sigterm, 143, "SIGTERM"}, {:sighup, 129, "SIGHUP"}] do
+      {^code, out, err} = close_output({:signal, signal}, "/p", @id)
+      assert out =~ "Left ncode serve; its runs keep going there."
+      assert out =~ "Resume: ncode /p --resume #{@id}"
+      assert err == "ncode: closed by #{name}; ncode serve keeps its runs going.\n"
+    end
+
+    log = nonempty_log()
+
+    {1, out, err} =
+      close_output({:failed, PersistedSession.serve_closed_failure()}, "/p", @id, log)
+
+    assert out == ""
+
+    assert err ==
+             "ncode: The connection to ncode serve closed.\nncode: reconnect with ncode /p --resume #{@id}\n"
+
+    refute err =~ log
+
+    assert PersistedSession.serve_closed_failure().message ==
+             "The connection to ncode serve closed."
+
+    refute err =~ "daemon"
+    refute out <> err =~ "keep going"
+    refute out <> err =~ "keeps its runs going"
+
+    log = nonempty_log()
+
+    failure =
+      Words.failure(3, "the screen failed.", "Run ncode again; your conversation is saved.")
+
+    {3, out, err} = close_output({:failed, failure}, "/p", @id, log)
+    assert out == ""
+    assert err =~ "ncode: the screen failed."
+    assert err =~ "  Details: " <> log
+    assert err =~ "ncode: reconnect with ncode /p --resume #{@id}"
+    refute err =~ "Run ncode again"
+    refute out <> err =~ "keep going"
+    refute out <> err =~ "keeps its runs going"
+  end
+
+  ## Opening the session
+
+  test "attach_session sends the add-dir folders and the effort, and closes the lobby" do
+    test = self()
+
+    serve =
+      FakeServe.start(
+        fn request ->
+          send(test, {:params, request.params})
+          reply(@opened)
+        end,
+        events: self()
+      )
+
+    env = %{"SWARM_ADD_DIRS" => "/p89a/one\n/p89a/two", "NCODE_EFFORT" => "high"}
+    assert {:ok, opened} = PersistedSession.attach_session(probe(serve), "/p", :latest, env)
+    assert opened.settings_mode == "light"
+    assert_receive {:params, params}
+    assert params["interactive"] == true
+    assert params["effort"] == "high"
+    assert params["extra_read_roots"] == ["/p89a/one", "/p89a/two"]
+    assert_receive {:fake_serve, :closed}, 1_000
+  end
+
+  test "attach_session refuses --model, maps refusals and a dead serve" do
+    serve = FakeServe.start(fn _ -> :close end, events: self())
+
+    assert PersistedSession.attach_session(probe(serve), "/p", :latest, %{
+             "SWARM_MODEL_OVERRIDE" => "gpt-x"
+           }) == {:error, Attach.model_refusal()}
+
+    refute_receive {:fake_serve, :accepted}, 200
+
+    # Positive control: without --model the same fake is dialled.
+    _ = PersistedSession.attach_session(probe(serve), "/p", :latest, %{})
+    assert_receive {:fake_serve, :accepted}, 1_000
+    # That fake closes at the request; its event is taken here so the busy
+    # fake's close below is the busy fake's own.
+    assert_receive {:fake_serve, :closed}, 1_000
+
+    busy = FakeServe.start(fn _ -> reply(@busy) end, events: self())
+    assert {:error, refused} = PersistedSession.attach_session(probe(busy), "/p", :latest, %{})
+    assert refused == Attach.refusal(:conversation_busy, %{why: :open}, :latest)
+    assert_receive {:fake_serve, :closed}, 1_000
+
+    gone = %{probe(serve) | socket: Path.join(Path.dirname(serve.socket), "gone.sock")}
+    assert {:error, unavailable} = PersistedSession.attach_session(gone, "/p", :latest, %{})
+    assert unavailable == Attach.unavailable()
+  end
+
+  test "a title the wire refuses is a usage failure and opens nothing" do
+    serve = opened_serve(events: self())
+
+    assert {:error, failure} =
+             PersistedSession.attach_session(probe(serve), "/p", String.duplicate("a", 121), %{})
+
+    assert failure == Attach.invalid_request()
+    assert %{status: 2, reason: :usage} = failure
+    refute failure.action =~ "serve stop"
+    assert_receive {:fake_serve, :closed}, 1_000
+    refute_received {:fake_serve, {:request, _}}
+  end
+
+  test "a folder over the wire's path bound is a usage failure and opens nothing" do
+    serve = opened_serve(events: self())
+    env = %{"SWARM_ADD_DIRS" => "/" <> String.duplicate("a", 4096)}
+
+    assert {:error, failure} = PersistedSession.attach_session(probe(serve), "/p", :latest, env)
+    assert failure == Attach.invalid_request()
+    assert %{status: 2, reason: :usage} = failure
+    refute failure.action =~ "serve stop"
+    assert_receive {:fake_serve, :closed}, 1_000
+    refute_received {:fake_serve, {:request, _}}
+  end
+
+  test "a lobby that greets with another epoch gets no session.open" do
+    serve = opened_serve(events: self())
+    probe = %{probe(serve) | source_epoch: "7d01acff-9999-4999-8999-999999999999"}
+
+    assert PersistedSession.attach_session(probe, "/p", :latest, %{}) ==
+             {:error, Attach.unavailable()}
+
+    assert_receive {:fake_serve, :hello}
+    assert_receive {:fake_serve, :closed}, 1_000
+    refute_received {:fake_serve, {:request, _}}
+
+    assert {:ok, again, _} = ServeClient.connect(serve.socket, serve.nonce, timeout: 1_000)
+    ServeClient.close(again)
+  end
+
+  ## A signal during the open, a failure after it
+
+  test "a signal during the open is settled before the screen starts" do
+    test = self()
+    sup = start_supervised!(Task.Supervisor)
+
+    for {signal, code, name} <- [{:sigterm, 143, "SIGTERM"}, {:sighup, 129, "SIGHUP"}],
+        body <- [@opened, @busy] do
+      serve = FakeServe.start(fn _ -> {:wait_for, test, reply(body)} end)
+
+      task =
+        Task.Supervisor.async(sup, fn ->
+          PersistedSession.attached_run(probe(serve), "/p", :new, %{}, fn _ ->
+            send(test, :screen_started)
+            {:ok, @id}
+          end)
+        end)
+
+      assert_receive {:fake_serve_waiting, fake, ref}, 5_000
+      :ok = Signals.notify(task.pid, signal)
+      send(fake, {:fake_serve_release, ref})
+      result = Task.await(task, 10_000)
+      refute_received :screen_started
+
+      if body == @opened do
+        assert result ==
+                 {:ok, {:signal, signal}, %{attached: true, root: "/p", conversation_id: @id}}
+
+        {^code, out, err} = close_output({:signal, signal}, "/p", @id)
+        assert out =~ "Resume: ncode /p --resume #{@id}"
+        assert err == "ncode: closed by #{name}; ncode serve keeps its runs going.\n"
+      else
+        assert result == {:signal_before_open, signal}
+
+        {{status, out}, err} =
+          with_io(:stderr, fn ->
+            with_io(fn -> PersistedSession.opening_signal_close(signal) end)
+          end)
+
+        assert status == code
+        assert err == "ncode: closed by #{name} while opening the session.\n"
+        assert out == ""
+      end
+    end
+  end
+
+  test "a local start failure after the open keeps the opened conversation" do
+    serve = opened_serve()
+    f = Words.failure(3, "the port could not start.", "Run it again.")
+
+    assert {:ok, {:failed, ^f}, %{attached: true, root: "/p", conversation_id: @id}} =
+             PersistedSession.attached_run(probe(serve), "/p", :new, %{}, fn _ ->
+               throw({PersistedSession, f})
+             end)
+
+    {3, out, err} = close_output({:failed, f}, "/p", @id)
+    assert err =~ "ncode: reconnect with ncode /p --resume #{@id}"
+    refute err =~ "Run it again."
+    assert out == ""
+    refute out <> err =~ "keep going"
+    refute out <> err =~ "keeps its runs going"
+  end
+
+  test "an unexpected crash after the open logs no reason" do
+    serve = opened_serve()
+    canary = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    log =
+      capture_log(fn ->
+        assert {:ok,
+                {:failed,
+                 %{
+                   status: 1,
+                   message: "ncode stopped unexpectedly.",
+                   action: "",
+                   reason: :unexpected_error
+                 }},
+                %{conversation_id: @id}} =
+                 PersistedSession.attached_run(probe(serve), "/p", :latest, %{}, fn _ ->
+                   raise "boom " <> canary
+                 end)
+      end)
+
+    if :binary.match(log, canary) != :nomatch, do: flunk("the crash reason reached the log")
+    assert log =~ "stopped unexpectedly (error)"
+  end
+
+  ## The data source
+
+  test "a data source that does not start logs no nonce" do
+    sup =
+      start_supervised!(%{
+        id: :p89a_sup,
+        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+        type: :supervisor
+      })
+
+    canary = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    log =
+      capture_log(fn ->
+        assert {PersistedSession, %{status: 1, message: "ncode could not start its session."}} =
+                 catch_throw(
+                   PersistedSession.start_source!(sup,
+                     socket_path: "/tmp/p89a-none.sock",
+                     nonce: canary,
+                     source_epoch: "",
+                     timeout: 30_000
+                   )
+                 )
+      end)
+
+    if :binary.match(log, canary) != :nomatch, do: flunk("the source start logged a nonce")
+    assert log =~ "did not start (start_failed)"
+  end
+
+  test "the attached screen connects with the session's credentials, not the lobby's" do
+    serve = FakeServe.start(fn _ -> :close end)
+    probe = probe(serve)
+
+    opened = %{
+      nonce: Base.url_encode64(:binary.copy(<<9>>, 32), padding: false),
+      source_epoch: "7d01acff-7777-4777-8777-777777777777"
+    }
+
+    setup = PersistedSession.attached_source(probe.socket, opened)
+    assert setup.init_epoch == opened.source_epoch
+
+    assert setup.options == [
+             socket_path: probe.socket,
+             nonce: opened.nonce,
+             source_epoch: opened.source_epoch,
+             timeout: 30_000
+           ]
+
+    refute setup.options[:nonce] == probe.nonce
+    refute setup.init_epoch == probe.source_epoch
+  end
+
+  ## The conversation the closing words name
+
+  test "a gone runtime with no message gives the opening id" do
+    pid = spawn(fn -> :ok end)
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
+    assert PersistedSession.current_conversation(pid, @id) == @id
+  end
+
+  test "A, then B's conversation, then /quit names B" do
+    b = Script.id(:b)
+
+    steer = fn runtime ->
+      :ok = SessionRuntime.action(runtime, {:navigate, {:conversation, b}})
+      await_screen(runtime, &b_workspace?(&1, b), "B's workspace")
+    end
+
+    result = PersistedSession.attached_run(probe(a_serve()), "/p", :latest, %{}, a_then(steer))
+    assert {:ok, :ok, %{attached: true, root: "/p", conversation_id: ^b} = summary} = result
+    {0, out, err} = close_output(:ok, summary.root, summary.conversation_id)
+    assert out =~ "Resume: ncode /p --resume " <> b <> "\n"
+    refute out =~ Script.id(:a)
+    assert err == ""
+  end
+
+  test "A, then a run of B, then /quit names B" do
+    b = Script.id(:b)
+
+    steer = fn runtime ->
+      :ok = SessionRuntime.action(runtime, {:navigate, {:run, Script.id(:b1)}})
+
+      await_screen(
+        runtime,
+        fn ui -> SwarmCodeCLI.UI.Home.current_conversation_id(ui) == b end,
+        "b1 resolving to B"
+      )
+    end
+
+    result = PersistedSession.attached_run(probe(a_serve()), "/p", :latest, %{}, a_then(steer))
+    assert {:ok, :ok, %{attached: true, root: "/p", conversation_id: ^b} = summary} = result
+    {0, out, err} = close_output(:ok, summary.root, summary.conversation_id)
+    assert out =~ "Resume: ncode /p --resume " <> b <> "\n"
+    refute out =~ Script.id(:a)
+    assert err == ""
+  end
+
+  test "a signal while the runtime still runs names its live conversation" do
+    b = Script.id(:b)
+
+    ui = fn opened ->
+      runtime = Cli020Runtime.start(init: [attached?: true], instruction_sink: self())
+      :ok = SessionRuntime.action(runtime, {:navigate, {:conversation, b}})
+      await_screen(runtime, &b_workspace?(&1, b), "B's workspace")
+
+      {{:signal, :sigterm},
+       PersistedSession.current_conversation(runtime, opened.conversation_id)}
+    end
+
+    result = PersistedSession.attached_run(probe(a_serve()), "/p", :latest, %{}, ui)
+    assert {:ok, {:signal, :sigterm}, %{conversation_id: ^b} = summary} = result
+    {143, out, err} = close_output({:signal, :sigterm}, summary.root, summary.conversation_id)
+    assert out =~ "Resume: ncode /p --resume " <> b <> "\n"
+    refute out =~ Script.id(:a)
+    assert err == "ncode: closed by SIGTERM; ncode serve keeps its runs going.\n"
+    # The runtime still runs; stopped here, inside the test's captured log.
+    stop_supervised!(SessionRuntime)
+  end
+end
