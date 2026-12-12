@@ -858,6 +858,15 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   # -- fix round 3 ------------------------------------------------------------
 
+  # The admitted backend's pid or a fixed marker, never the admission's own
+  # binding: a failed match would print its nonce in the mailbox dump.
+  defp admitted_backend(sessions, nonce) do
+    case Sessions.admit(sessions, nonce) do
+      {:ok, %{backend: backend}} when is_pid(backend) -> backend
+      _other -> :not_admitted
+    end
+  end
+
   defp entry(backend, conversation_id),
     do: :sys.get_state(backend).queues.entries[conversation_id]
 
@@ -1346,13 +1355,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       start_supervised!(
         {Task,
          fn ->
-           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           send(test, {:admitted, admitted_backend(sessions, first["nonce"])})
            receive(do: (:leave -> :ok))
          end},
         id: :client
       )
 
-    assert_receive {:admitted, {:ok, %{backend: ^backend}}}
+    assert_receive {:admitted, ^backend}
     # A stop paused the queue with a prompt stored behind it, nothing held.
     {:ok, _} = Conversations.append_queued(x.id, "queued")
     hold_paused!(backend, x.id, [])
@@ -1405,13 +1414,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       start_supervised!(
         {Task,
          fn ->
-           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           send(test, {:admitted, admitted_backend(sessions, first["nonce"])})
            receive(do: (:leave -> :ok))
          end},
         id: :client
       )
 
-    assert_receive {:admitted, {:ok, %{backend: ^backend}}}, 2_000
+    assert_receive {:admitted, ^backend}, 2_000
 
     # The drain at its start cannot pop; its retry budget is spent at once.
     assert eventually(fn ->
@@ -1465,13 +1474,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       start_supervised!(
         {Task,
          fn ->
-           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           send(test, {:admitted, admitted_backend(sessions, first["nonce"])})
            receive(do: (:leave -> :ok))
          end},
         id: :client
       )
 
-    assert_receive {:admitted, {:ok, %{backend: a}}}, 2_000
+    assert_receive {:admitted, a} when is_pid(a), 2_000
     {:ok, _} = Conversations.append_queued(c.x.id, "tail")
     hold_paused!(a, c.x.id, ["head"])
     busy_requeue!()
