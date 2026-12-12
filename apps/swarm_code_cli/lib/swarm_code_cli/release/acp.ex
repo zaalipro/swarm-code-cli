@@ -22,6 +22,8 @@ defmodule SwarmCodeCLI.Release.Acp do
   session that never started writes only that). The reply is sent when the
   worker has finished closing, because the next turn reopens the same storage.
   One prompt runs at a time, whatever the session, for the same reason.
+  While an `ncode serve` runs on this machine a prompt is refused (exit 2,
+  `usage`): in 89a `ncode acp` does not attach to it.
 
   Standard input is read in bounded chunks (`collect/3`): a line past
   `@max_line` bytes is skipped as it arrives, never held, and answered with an
@@ -84,6 +86,19 @@ defmodule SwarmCodeCLI.Release.Acp do
 
     serve(state)
   end
+
+  @doc false
+  # pass 89a (r3-contracts R2): `ncode acp` does not attach to `ncode serve`
+  # in 89a; a prompt while one runs ends with this failure (exit 2, `usage`).
+  @spec serve_refusal() :: SwarmCodeCLI.Release.PersistedSession.failure()
+  def serve_refusal,
+    do:
+      SwarmCodeCLI.Release.Words.failure(
+        2,
+        "ncode acp cannot attach to ncode serve yet. Stop ncode serve (ncode serve stop) to use ncode acp.",
+        "",
+        :usage
+      )
 
   # One message at a time: the reader waits for the loop's credit after each one.
   defp read_lines(input, owner, ref) do
@@ -326,7 +341,9 @@ defmodule SwarmCodeCLI.Release.Acp do
       project_root: info.cwd,
       conversation: info.conversation,
       output: io,
-      sink: sink
+      sink: sink,
+      # pass 89a (r3-contracts R2): a running ncode serve is refused, never attached.
+      serve_refusal: serve_refusal()
     ]
 
     {pid, monitor} =

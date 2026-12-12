@@ -25,10 +25,15 @@ defmodule SwarmCodeCLI.Release.Headless do
 
   alias SwarmCode.Daemon.Service.{PersistedBackend, RunProcesses}
   alias SwarmCodeCLI.Plain.{OneShot, Options}
-  alias SwarmCodeCLI.Release.{PersistedSession, Reasons}
+  alias SwarmCodeCLI.Release.{Attach, PersistedSession, Reasons, ServeClient}
   alias SwarmCodeCLI.UI.DataSource.Daemon
 
   @type mode :: {:prompt, binary(), :text | :json} | {:plain, :text | :ndjson}
+
+  # cli020 B23 + F8: `auto`/`full_access` for one run still need the user's
+  # trust in the project (the engine refuses them as `:untrusted_project`).
+  @untrusted_approval "--approval auto and full need a trusted project. " <>
+                        "Run /trust in ncode first, or use --approval read-only."
 
   @doc """
   Opens the saved session and runs `mode` in it.
@@ -39,31 +44,48 @@ defmodule SwarmCodeCLI.Release.Headless do
   exported as `SWARM_MODEL_OVERRIDE` for the provider configuration) and `sink`,
   an arity-1 function that hears the prompt's assistant text and reasoning as
   typed events (`Plain.OneShot`, review 1019 RC-1).
+
+  pass 89a: when an `ncode serve` runs on this machine, the session runs in
+  it (attached) instead of opening its own storage. `attach` (default
+  `&Attach.detect/1`) answers `:own`, `{:attach, probe}` or
+  `{:error, failure}`; attached, `--plain` and `--model` are usage errors.
+  `route_logs` (default true; tests pass false) routes Logger to cli.log on
+  the attached path. `serve_refusal` (a failure map; default nil) turns a
+  detected serve into that failure instead of attaching (`ncode acp`, which
+  does not attach in 89a). `lobby_on_start` (tests only: an arity-1 function
+  given the open's lobby client pid before it connects; default nil) and
+  `tracked_hook` (tests only: given to `Plain.OneShot`; default nil).
   """
   @spec run(mode(), keyword()) :: 0 | 1 | 2 | 3 | 129 | 143
   def run(mode, options \\ []) do
     root = Keyword.get(options, :project_root) || System.get_env("SWARM_PROJECT_ROOT")
     root = if root in [nil, ""], do: File.cwd!(), else: root
     conversation = Keyword.get(options, :conversation) || System.get_env("SWARM_CONVERSATION")
-    if model = Keyword.get(options, :model), do: System.put_env("SWARM_MODEL_OVERRIDE", model)
+    detect = Keyword.get(options, :attach, &Attach.detect/1)
 
-    open = Keyword.get(options, :with_saved_session, &PersistedSession.with_saved_session/2)
+    # pass 89a: an `ncode serve` on this machine holds the data; attach to it.
+    case detect.(nil) do
+      {:attach, probe} ->
+        cond do
+          # pass 89a (r3-contracts R2): `ncode acp` does not attach in 89a.
+          refusal = Keyword.get(options, :serve_refusal) ->
+            failed(mode, refusal)
 
-    with {:ok, selection} <- selection(conversation),
-         {:ok, code} <-
-           open.(
-             [project_root: root, conversation: selection],
-             &run_session(&1, mode, options)
-           ) do
-      code
-    else
+          match?({:plain, _}, mode) ->
+            failed(mode, Attach.plain_refusal())
+
+          Keyword.get(options, :model) || System.get_env("SWARM_MODEL_OVERRIDE") not in [nil, ""] ->
+            failed(mode, Attach.model_refusal())
+
+          true ->
+            run_attached(probe, mode, root, conversation, options)
+        end
+
       {:error, failure} ->
-        json_failure(
-          mode,
-          failure.message,
-          PersistedSession.report(failure),
-          Reasons.for_failure(failure)
-        )
+        failed(mode, failure)
+
+      :own ->
+        run_own(mode, root, conversation, options)
     end
   rescue
     error ->
@@ -75,6 +97,157 @@ defmodule SwarmCodeCLI.Release.Headless do
   catch
     kind, _ ->
       fail_json(mode, "ncode stopped unexpectedly (#{kind}).", Reasons.get(:unexpected_error))
+  end
+
+  defp run_own(mode, root, conversation, options) do
+    if model = Keyword.get(options, :model), do: System.put_env("SWARM_MODEL_OVERRIDE", model)
+    open = Keyword.get(options, :with_saved_session, &PersistedSession.with_saved_session/2)
+
+    with {:ok, selection} <- selection(conversation),
+         {:ok, code} <-
+           open.(
+             [project_root: root, conversation: selection],
+             &run_session(&1, mode, options)
+           ) do
+      code
+    else
+      {:error, failure} -> failed(mode, failure)
+    end
+  end
+
+  defp failed(mode, failure),
+    do:
+      json_failure(
+        mode,
+        failure.message,
+        PersistedSession.report(failure),
+        Reasons.for_failure(failure)
+      )
+
+  # pass 89a: the session runs in the serve. Its own socket carries the
+  # turn; the lobby client is closed as soon as the session is open (the
+  # `run.pending` checks open their own, `Attach.pending_checker/1`).
+  defp run_attached(probe, mode, root, conversation, options) do
+    if Keyword.get(options, :route_logs, true), do: PersistedSession.route_logs()
+    {:ok, selection} = selection(conversation)
+    approval = Keyword.get(options, :approval_mode)
+
+    params =
+      Attach.open_params(root, selection,
+        approval_mode: approval,
+        extra_read_roots: Keyword.get(options, :extra_read_roots, []),
+        interactive: false,
+        effort: Attach.client_effort()
+      )
+
+    # Tests only (R3-11.3): `lobby_on_start` sees the lobby client of this open,
+    # never the pending checks' clients.
+    connect_opts =
+      case Keyword.get(options, :lobby_on_start) do
+        fun when is_function(fun, 1) -> [on_start: fun]
+        _ -> []
+      end
+
+    answer =
+      case ServeClient.connect(probe.socket, probe.nonce, connect_opts) do
+        # U07: the lobby that greets must be the serve detection found.
+        {:ok, client, %{source_epoch: epoch}} when epoch == probe.source_epoch ->
+          try do
+            ServeClient.open_session(client, params)
+          after
+            ServeClient.close(client)
+          end
+
+        {:ok, client, _other_epoch} ->
+          ServeClient.close(client)
+          {:error, :unavailable}
+
+        {:error, _} ->
+          {:error, :unavailable}
+      end
+
+    case answer do
+      {:ok, opened} ->
+        attached_session(probe, opened, mode, approval, options)
+
+      {:error, {:refused, :untrusted_approval, _detail}} ->
+        IO.puts(:stderr, "ncode: " <> @untrusted_approval)
+        json_failure(mode, @untrusted_approval, 3, Reasons.get(:untrusted_approval))
+
+      {:error, {:refused, reason, detail}} ->
+        failed(mode, Attach.refusal(reason, detail, selection))
+
+      # r3-contracts R3: bad session options are a usage error, not a dead serve.
+      {:error, :invalid_request} ->
+        failed(mode, Attach.invalid_request())
+
+      {:error, _} ->
+        failed(mode, Attach.unavailable())
+    end
+  end
+
+  defp attached_session(probe, opened, mode, approval, options) do
+    session = Attach.session(opened)
+    if notice = opened.notice, do: IO.puts(:stderr, "ncode: " <> notice)
+    warn_full_access(session, mode, approval)
+    {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
+    Process.unlink(supervisor)
+    # C19: the attached client tree ends with its caller, even when a :kill
+    # skips the `after` below. Serve-owned runs are untouched: the source
+    # closes, the one-shot finishes as :session_closed and its check job
+    # ends with it. The guard ends with the supervisor.
+    caller = self()
+    spawn(fn -> guard_client(caller, supervisor) end)
+
+    try do
+      case child(supervisor, Daemon,
+             socket_path: probe.socket,
+             nonce: opened.nonce,
+             source_epoch: opened.source_epoch
+           ) do
+        {:ok, source} ->
+          present(
+            mode,
+            source,
+            opened.source_epoch,
+            opened.conversation_id,
+            present_options(opened.project_root, options) ++
+              [
+                launch_pending?: Attach.pending_checker(probe),
+                recheck_ms: 250,
+                attached?: true
+              ]
+          )
+
+        _ ->
+          fail_json(
+            mode,
+            "ncode serve did not take the session.",
+            Reasons.get(:session_unavailable)
+          )
+      end
+    after
+      if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :normal, 15_000)
+    end
+  end
+
+  # pass 89a (C19): stops the attached client supervisor when its caller
+  # dies; ends as soon as either is gone.
+  defp guard_client(caller, supervisor) do
+    caller_ref = Process.monitor(caller)
+    supervisor_ref = Process.monitor(supervisor)
+
+    receive do
+      {:DOWN, ^caller_ref, :process, _, _} ->
+        try do
+          Supervisor.stop(supervisor, :shutdown, 15_000)
+        catch
+          :exit, _ -> :ok
+        end
+
+      {:DOWN, ^supervisor_ref, :process, _, _} ->
+        :ok
+    end
   end
 
   @doc """
@@ -134,11 +307,6 @@ defmodule SwarmCodeCLI.Release.Headless do
   # cli020 B19: an id, an id prefix or a title; the session resolves it.
   defp selection(value) when is_binary(value), do: {:ok, value}
 
-  # cli020 B23 + F8: `auto`/`full_access` for one run still need the user's
-  # trust in the project (the engine refuses them as `:untrusted_project`).
-  @untrusted_approval "--approval auto and full need a trusted project. " <>
-                        "Run /trust in ncode first, or use --approval read-only."
-
   defp run_session(session, mode, options) do
     approval = Keyword.get(options, :approval_mode)
 
@@ -197,19 +365,12 @@ defmodule SwarmCodeCLI.Release.Headless do
                nonce: nonce,
                source_epoch: source_epoch
              ) do
-        present(mode, source, source_epoch, session.conversation.id,
-          fail_on_denied: Keyword.get(options, :fail_on_denied, false),
-          project_root: session.project.root_path,
-          # cli020 B23
-          max_turns: Keyword.get(options, :max_turns),
-          max_budget_usd: Keyword.get(options, :max_budget_usd),
-          # pass 77 C-FEAT-10: `--image` files (attached before the prompt) and
-          # `-o`, the file the final answer is also written to.
-          images: Keyword.get(options, :images, []),
-          output_file: expand_output_file(Keyword.get(options, :output_file)),
-          output: Keyword.get(options, :output, :standard_io),
-          # review 1019 RC-1: the typed events of the turn (`ncode acp`).
-          sink: Keyword.get(options, :sink)
+        present(
+          mode,
+          source,
+          source_epoch,
+          session.conversation.id,
+          present_options(session.project.root_path, options)
         )
       else
         _ ->
@@ -223,6 +384,25 @@ defmodule SwarmCodeCLI.Release.Headless do
       if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :normal, 15_000)
       remove_private_directory(dir, stat)
     end
+  end
+
+  # The one-shot's options from the launcher's (both the own and the attached path).
+  defp present_options(project_root, options) do
+    [
+      fail_on_denied: Keyword.get(options, :fail_on_denied, false),
+      project_root: project_root,
+      # cli020 B23
+      max_turns: Keyword.get(options, :max_turns),
+      max_budget_usd: Keyword.get(options, :max_budget_usd),
+      # pass 77 C-FEAT-10: `--image` files and `-o`, the answer's file.
+      images: Keyword.get(options, :images, []),
+      output_file: expand_output_file(Keyword.get(options, :output_file)),
+      output: Keyword.get(options, :output, :standard_io),
+      # review 1019 RC-1: the typed events of the turn (`ncode acp`).
+      sink: Keyword.get(options, :sink),
+      # pass 89a (R3-11.4): tests hear which runs the one-shot tracks.
+      tracked_hook: Keyword.get(options, :tracked_hook)
+    ]
   end
 
   # pass71 F9 (review R6): `-p` runs with the project's approval mode, and in
@@ -246,17 +426,20 @@ defmodule SwarmCodeCLI.Release.Headless do
 
   defp present({:prompt, prompt, format}, source, epoch, conversation, extra) do
     OneShot.run(
-      [
-        data_source: source,
-        source_epoch: epoch,
-        conversation_id: conversation,
-        prompt: prompt,
-        format: format,
-        progress: tty?(:stderr),
-        # A finished workflow starts its continuation before its process ends,
-        # and may hand it to a task that waits for a compaction.
-        launch_pending?: &RunProcesses.pending?/1
-      ] ++ extra
+      Keyword.merge(
+        [
+          data_source: source,
+          source_epoch: epoch,
+          conversation_id: conversation,
+          prompt: prompt,
+          format: format,
+          progress: tty?(:stderr),
+          # A finished workflow starts its continuation before its process ends,
+          # and may hand it to a task that waits for a compaction.
+          launch_pending?: &RunProcesses.pending?/1
+        ],
+        extra
+      )
     )
   end
 

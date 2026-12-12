@@ -244,7 +244,7 @@ ncode acp
 - Closing the terminal (SIGHUP) with runs still going does not stop them: they
   keep going without a screen until they finish, wait for you (an approval or a
   question) or are paused, and then ncode quits. Ctrl-C still asks "Stop N live runs?" and
-  SIGTERM still stops them.
+  SIGTERM still stops them. Attached to ncode serve, an attached `-p` stops no run on SIGHUP or SIGTERM: the runs keep going in the serve.
 - A workflow's `await_user` gate shows as a question card in the full-screen view
   and can be answered there and with the feature commands; under `-p` it ends the
   run with exit `1` and the reason `question_asked` (the question is in the
@@ -260,7 +260,7 @@ ncode acp
   the database, no provider, an incompatible schema: one line says which), `129`
   and `143` closed by SIGHUP or SIGTERM (SIGTERM stops the live runs and the session
   closes first; SIGHUP lets them finish first, as above; a second signal a second or
-  more later halts at once).
+  more later halts at once). Attached to ncode serve, `143` and `129` stop no run.
 
 ```sh
 ncode -p "summarise the open TODOs in lib/" > todos.md
@@ -336,7 +336,7 @@ Exit `129` and `143`, closed by a signal:
 | Reason | Meaning |
 | --- | --- |
 | `sighup` | The terminal closed (SIGHUP). |
-| `sigterm` | SIGTERM; the live runs were stopped. |
+| `sigterm` | SIGTERM; the live runs were stopped (attached to ncode serve, they keep going there). |
 
 <!-- reasons:end -->
 

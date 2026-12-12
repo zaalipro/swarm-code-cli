@@ -63,6 +63,9 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   @settled [:paused | @terminal]
   # How often a pending launch is asked about again.
   @recheck_ms 25
+  # pass 89a: an attached one-shot whose serve did not say whether a finished
+  # workflow still launches its continuation.
+  @launch_unknown "ncode serve stopped answering whether a finished workflow still starts its next turn."
   # A model that keeps asking for what nobody can approve is stopped rather
   # than denied forever.
   @max_denials 8
@@ -82,7 +85,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   events, see `emit/2`),
   `progress` (tool lines on `error`), `clock` (a zero-arity millisecond clock),
   `launch_pending?` (`run_id -> boolean`: does the run still have a launch to
-  make; none by default) and `recheck_ms` (how often that is asked again).
+  make; none by default), `recheck_ms` (how often that is asked again),
+  `attached?` (pass 89a: a client of `ncode serve`; `launch_pending?` may then
+  answer `:unavailable`, its checks run in an owned job, a signal stops no run
+  and a run this one-shot only steered is left to its own client) and
+  `tracked_hook` (tests: an arity-1 function called with
+  `{disposition, run_ids}` once the prompt's outcome is tracked).
   """
   @spec run(keyword()) :: 0 | 1 | 129 | 143
   def run(options) do
@@ -177,6 +185,17 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # A finished workflow may still be starting its continuation.
         launch_pending?: Keyword.get(options, :launch_pending?, fn _ -> false end),
         recheck_ms: Keyword.get(options, :recheck_ms, @recheck_ms),
+        # pass 89a: a client of `ncode serve`: a signal stops nothing there,
+        # and a run this one-shot only steered is another client's (foreign).
+        attached?: Keyword.get(options, :attached?, false) == true,
+        foreign?: false,
+        # pass 89a (R3-11.1): an attached one-shot asks `ncode serve` about
+        # pending launches in one owned job at a time, under `check_sup` (a
+        # Task.Supervisor linked to this process, so it ends with it).
+        check_sup: nil,
+        check_job: nil,
+        # pass 89a (R3-11.4): a test hears which runs the one-shot tracks.
+        tracked_hook: Keyword.get(options, :tracked_hook),
         launch_timer: nil,
         # The settled summaries of the tracked runs, once they are read, and
         # the sentence about the first that did not finish.
@@ -215,6 +234,14 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         incomplete?: false,
         sequence: 0
       }
+
+      state =
+        if state.attached? do
+          {:ok, check_sup} = Task.Supervisor.start_link()
+          %{state | check_sup: check_sup}
+        else
+          state
+        end
 
       {:ok, state, {:continue, :bind}}
     else
@@ -307,10 +334,27 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   def handle_info({:shutdown_signal, signal}, %{phase: phase} = state)
       when signal in [:sigterm, :sighup] and phase != :finished do
-    state = if state.ui, do: Enum.reduce(tracked(state), state, &signal_stop/2), else: state
-    words = SwarmCodeCLI.Release.Signals.words(signal)
-    stop(finish_with(state, signal, SwarmCodeCLI.Release.Signals.exit_code(signal), words))
+    if state.attached? do
+      # pass 89a: the runs belong to `ncode serve`; leaving stops none of them.
+      name = if signal == :sigterm, do: "SIGTERM", else: "SIGHUP"
+      words = "stopped by #{name}; the runs keep going in ncode serve."
+      stop(finish_with(state, signal, SwarmCodeCLI.Release.Signals.exit_code(signal), words))
+    else
+      state = if state.ui, do: Enum.reduce(tracked(state), state, &signal_stop/2), else: state
+      words = SwarmCodeCLI.Release.Signals.words(signal)
+      stop(finish_with(state, signal, SwarmCodeCLI.Release.Signals.exit_code(signal), words))
+    end
   end
+
+  # pass 89a (R3-11.1): the attached launch check answered, or its job ended
+  # without an answer, which counts as not knowing.
+  def handle_info({ref, answers}, %{check_job: %{ref: ref}} = state) when is_list(answers) do
+    Process.demonitor(ref, [:flush])
+    continue(launch_answered(state, answers))
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{check_job: %{ref: ref}} = state),
+    do: continue(launch_answered(state, [:unavailable]))
 
   def handle_info(_, state), do: {:noreply, state}
 
@@ -386,7 +430,21 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       %{status: :accepted, disposition: disposition, identifiers: [_ | _] = ids}
       when disposition in [:started, :steered] ->
         runs = Enum.take(ids, 8)
-        %{state | phase: :running, runs: runs, known: MapSet.new(runs)}
+        foreign? = state.attached? and disposition == :steered
+
+        state = %{
+          state
+          | phase: :running,
+            runs: runs,
+            known: MapSet.new(runs),
+            foreign?: foreign?
+        }
+
+        # pass 89a (R3-11.4): a test hears which runs are tracked, and how.
+        if is_function(state.tracked_hook, 1),
+          do: safely(fn -> state.tracked_hook.({disposition, runs}) end)
+
+        state
 
       %{status: :accepted} ->
         # A slash command answers at once and starts nothing.
@@ -482,6 +540,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp enforce_limits(%{phase: :finished} = state), do: state
+  # pass 89a: a steered run of another client of `ncode serve` is not limited here.
+  defp enforce_limits(%{foreign?: true} = state), do: state
 
   # A fired limit stays fired: the update of a run launched before it can
   # arrive after the update that crossed it, and that run is stopped too.
@@ -829,6 +889,10 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   # -- approvals and questions ------------------------------------------------
 
+  # pass 89a: a steered run of another client of `ncode serve` is that
+  # client's to answer.
+  defp answer_interactions(%{foreign?: true} = state), do: state
+
   defp answer_interactions(state) do
     state.ui.read_model.interactions
     |> Map.values()
@@ -1036,8 +1100,10 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
     cond do
       not Enum.all?(runs, &(&1 != nil and &1.state in @settled)) -> state
-      pending_launch?(state, runs) -> await_launch(state)
-      true -> query_completion(state)
+      # Attached: one check at a time, and none while a recheck is armed.
+      state.attached? and (state.check_job != nil or state.launch_timer != nil) -> state
+      state.attached? -> ask_launch(state, runs, :settle)
+      true -> resume_launch(state, :settle, launch_state(state, runs))
     end
   end
 
@@ -1053,10 +1119,137 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # it is false the launch's row exists, and a completion query sent after
   # that reads it. Only a workflow starts anything after its row is terminal;
   # a chat or swarm that lingers is the session close's to wait for.
-  defp pending_launch?(state, runs) do
-    Enum.any?(runs, fn run ->
-      ended_workflow?(run) and match?(true, safely(fn -> state.launch_pending?.(run.id) end))
-    end)
+  # pass 89a: the own path asks here, in this process (a local registry
+  # lookup); an attached one-shot asks `ncode serve` from `ask_launch/3`.
+  defp launch_state(state, runs) do
+    answers =
+      for run <- runs, ended_workflow?(run), do: safely(fn -> state.launch_pending?.(run.id) end)
+
+    launch_verdict(answers, false)
+  end
+
+  # `true` pending, `false` not, anything else: the serve did not answer.
+  # Attached, not knowing wins over a pending launch (addendum C17): it is not
+  # "launched nothing", and it is not "wait forever" either.
+  defp launch_verdict(answers, attached?) do
+    cond do
+      attached? and Enum.any?(answers, &(&1 not in [true, false])) -> :unknown
+      true in answers -> :pending
+      true -> :none
+    end
+  end
+
+  defp ended_workflow_ids(runs), do: for(run <- runs, ended_workflow?(run), do: run.id)
+
+  # pass 89a (C16, R3-11.1): the attached check runs in one owned job; this
+  # process keeps handling deliveries, signals and closes meanwhile, and
+  # `site` resumes on the answer (`launch_answered/2`). With no ended
+  # workflow there is nothing to ask.
+  defp ask_launch(state, runs, site) do
+    case ended_workflow_ids(runs) do
+      [] ->
+        resume_launch(state, site, :none)
+
+      ids ->
+        state = cancel_check(state)
+        checker = state.launch_pending?
+
+        task =
+          Task.Supervisor.async_nolink(state.check_sup, fn ->
+            Enum.map(ids, fn id ->
+              try do
+                checker.(id)
+              catch
+                _kind, _reason -> :unavailable
+              end
+            end)
+          end)
+
+        # U32: the phase, the tracked IDs and their read-model states are
+        # saved with the job, so an answer can tell whether deliveries that
+        # came while it was out changed what it was asked about.
+        %{
+          state
+          | check_job: %{
+              ref: task.ref,
+              pid: task.pid,
+              site: site,
+              ids: ids,
+              phase: state.phase,
+              watched: watched(state)
+            }
+        }
+    end
+  end
+
+  # The tracked runs and the state the read model last gave each one.
+  defp watched(state) do
+    for id <- tracked(state),
+        into: %{},
+        do: {id, state.ui.read_model.runs |> Map.get(id) |> then(&(&1 && &1.state))}
+  end
+
+  defp launch_answered(%{check_job: job} = state, answers) do
+    state = %{state | check_job: nil}
+    verdict = launch_verdict(answers, true)
+
+    cond do
+      state.phase != job.phase ->
+        state
+
+      job.site == :settle ->
+        settle_answered(state, job, verdict)
+
+      true ->
+        completion_answered(state, job, verdict)
+    end
+  end
+
+  # The runs may have moved on while the serve was asked: a run the job did
+  # not track, or a tracked run whose state changed, makes the answer stale.
+  # It is not used; settlement is evaluated again from the read model (which
+  # asks the current set again once every tracked run has settled).
+  defp settle_answered(state, job, verdict) do
+    if watched(state) != job.watched,
+      do: maybe_settle(state),
+      else: resume_launch(state, :settle, verdict)
+  end
+
+  # U32: during a completion job the phase is `:settling`, so `check/1` does
+  # not follow deliveries; follow them here. If they show a new descendant or
+  # a changed tracked run, the saved snapshot is stale: it is dropped and the
+  # turn settles again from the read model (never `read_answers/3` on it).
+  defp completion_answered(state, job, verdict) do
+    state = follow(state, Map.values(state.ui.read_model.runs))
+
+    if watched(state) != job.watched,
+      do: maybe_settle(%{state | phase: :running}),
+      else: resume_launch(state, job.site, verdict)
+  end
+
+  defp resume_launch(state, _site, :unknown),
+    do: finish_with(state, :session_unavailable, 1, @launch_unknown)
+
+  defp resume_launch(state, :settle, :pending), do: await_launch(state)
+  defp resume_launch(state, :settle, :none), do: query_completion(state)
+
+  defp resume_launch(state, {:completion, _snapshot, _runs, _known}, :pending),
+    do: await_launch(%{state | phase: :running})
+
+  # A workflow first seen in this snapshot was not asked about before it was
+  # read, and may have launched something since.
+  defp resume_launch(state, {:completion, snapshot, runs, known}, :none) do
+    if Enum.any?(runs, &(ended_workflow?(&1) and not MapSet.member?(known, &1.id))),
+      do: query_completion(%{state | phase: :running}),
+      else: read_answers(state, snapshot, runs)
+  end
+
+  defp cancel_check(%{check_job: nil} = state), do: state
+
+  defp cancel_check(%{check_job: job} = state) do
+    Process.demonitor(job.ref, [:flush])
+    _ = Task.Supervisor.terminate_child(state.check_sup, job.pid)
+    %{state | check_job: nil}
   end
 
   defp ended_workflow?(run), do: run.kind == :workflow and run.state in @terminal
@@ -1097,21 +1290,17 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     # The snapshot holds the newest runs only; a followed run beyond it is
     # what the deltas last said (all tracked runs had settled to get here).
     runs = Enum.flat_map(ids, &List.wrap(by_id[&1] || model_runs[&1]))
+    site = {:completion, snapshot, runs, known}
 
     cond do
       length(runs) != length(ids) or not Enum.all?(runs, &(&1.state in @settled)) ->
         %{state | phase: :running}
 
-      pending_launch?(state, runs) ->
-        await_launch(%{state | phase: :running})
-
-      # A workflow first seen here was not asked about before this snapshot
-      # was read, and may have launched something since.
-      Enum.any?(runs, &(ended_workflow?(&1) and not MapSet.member?(known, &1.id))) ->
-        query_completion(%{state | phase: :running})
+      state.attached? ->
+        ask_launch(state, runs, site)
 
       true ->
-        read_answers(state, snapshot, runs)
+        resume_launch(state, site, launch_state(state, runs))
     end
   end
 
@@ -1302,6 +1491,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   defp finish(state, code, message, reason) do
     if state.launch_timer, do: :erlang.cancel_timer(state.launch_timer)
+    # pass 89a (R3-11.1): an attached launch check still out is ended.
+    state = cancel_check(state)
     {state, code, message, reason} = write_output_file(state, code, message, reason)
     state = if message, do: say(state, message), else: state
 

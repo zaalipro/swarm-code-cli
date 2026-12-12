@@ -1,0 +1,324 @@
+defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
+  @moduledoc """
+  pass 89a: `Plain.OneShot` as a client of `ncode serve` (`attached?: true`),
+  on the harness source. The launch checks run in one owned job, and an answer
+  the serve could not give ends the one-shot with `session_unavailable`
+  (addendum C15/C47, C16, C17, R3-11.1); a signal stops nothing (C22); a
+  steered run of another client is neither answered nor limited (C21).
+  """
+  use ExUnit.Case, async: true
+
+  import SwarmCodeCLI.Test.OneShotHarness
+  alias SwarmCodeCLI.Test.OneShotHarness, as: H
+  alias SwarmCodeCLI.UI.DataSource.{Delta, DTO, Request}
+
+  @workflow "77777777-7777-4777-8777-777777777777"
+  @workflow2 "88888888-8888-4888-8888-888888888888"
+  @continuation "99999999-9999-4999-8999-999999999999"
+  @interaction "66666666-6666-4666-8666-666666666666"
+  @unknown "ncode serve stopped answering whether a finished workflow still starts its next turn."
+
+  setup do
+    source = start_supervised!({H.Source, self()})
+    {:ok, output} = StringIO.open("")
+    {:ok, error} = StringIO.open("")
+    %{source: source, output: output, error: error}
+  end
+
+  # copied from one_shot_follow_test.exs:24-49
+  defp child(id, kind, state, parent, extra) do
+    struct!(
+      %DTO.RunSummary{
+        id: id,
+        conversation_id: H.conversation(),
+        kind: kind,
+        state: state,
+        title: "use 4 agents to review",
+        parent_run_id: parent,
+        created_sequence: 2,
+        allowed_actions: [:stop]
+      },
+      extra
+    )
+  end
+
+  defp child_update(session, %DTO.RunSummary{} = run) do
+    body = %{run | revision: session.sequence + 1}
+
+    delta(session, %Delta{
+      kind: :run_update,
+      entity_id: run.id,
+      run_id: run.id,
+      conversation_id: H.conversation(),
+      body: body
+    })
+  end
+
+  defp json(context), do: context.output |> text() |> String.trim() |> Jason.decode!()
+  defp attached(context, options), do: start(context, [attached?: true, format: :json] ++ options)
+  defp flow, do: child(@workflow, :workflow, :done, H.run_id(), title: "review flow")
+  defp flow2, do: child(@workflow2, :workflow, :done, H.run_id(), title: "second flow")
+
+  # Answers from a list, one per call; `:unavailable` once it runs out.
+  defp answers(list) do
+    agent = start_supervised!({Agent, fn -> list end})
+
+    checker = fn _id ->
+      Agent.get_and_update(agent, fn
+        [answer | rest] -> {answer, rest}
+        [] -> {:unavailable, []}
+      end)
+    end
+
+    {agent, checker}
+  end
+
+  # Tells the test about each call (from the check job) and waits for its answer.
+  defp held(test) do
+    fn id ->
+      send(test, {:checking, self(), id})
+
+      receive do
+        {:answer, answer} -> answer
+      after
+        10_000 -> :unavailable
+      end
+    end
+  end
+
+  defp answer_check(id, answer) do
+    assert_receive {:checking, checker, ^id}, 5_000
+    send(checker, {:answer, answer})
+    checker
+  end
+
+  # (1) C47/C15: false before the query, :unavailable at the completion read.
+  test "an answer the serve could not give at the completion read ends with exit 1", context do
+    {agent, checker} = answers([false, :unavailable])
+
+    session =
+      attached(context, launch_pending?: checker)
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    complete(session, [run(:done), flow()], [])
+    assert code(session) == 1
+    assert %{"exit_code" => 1, "reason" => "session_unavailable"} = json(context)
+    assert text(context.error) =~ @unknown
+    assert Agent.get(agent, & &1) == []
+  end
+
+  # (2) C17: not knowing outranks a pending launch when attached.
+  test "a pending launch does not hide an unanswered one", context do
+    checker = fn id -> if id == @workflow, do: true, else: :unavailable end
+
+    session =
+      attached(context, launch_pending?: checker)
+      |> accept()
+      |> child_update(flow())
+      |> child_update(flow2())
+      |> run_update(:done)
+
+    assert code(session) == 1
+    assert %{"reason" => "session_unavailable"} = json(context)
+    refute_received {:source, {:request, :query, %Request{}}}
+  end
+
+  # (3) C17: a checker that raises is not knowing.
+  test "a checker that raises ends with exit 1", context do
+    session =
+      attached(context, launch_pending?: fn _id -> raise "lobby gone" end)
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    assert code(session) == 1
+    assert %{"reason" => "session_unavailable"} = json(context)
+  end
+
+  # (4) C16: a job that ends without an answer is not knowing.
+  test "a check job that dies without an answer ends with exit 1", context do
+    session =
+      attached(context, launch_pending?: fn _id -> Process.exit(self(), :kill) end)
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    assert code(session) == 1
+    assert %{"reason" => "session_unavailable"} = json(context)
+  end
+
+  # (5) C17: ordinary waiting is not a failure; false at completion reads once.
+  test "pending, then not: one completion read and exit 0", context do
+    {agent, checker} = answers([true, false, false])
+
+    session =
+      attached(context, launch_pending?: checker, recheck_ms: 1)
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    complete(session, [run(:done), flow()], [])
+    assert code(session) == 0
+    assert %{"exit_code" => 0} = json(context)
+    assert Agent.get(agent, & &1) == []
+    refute_received {:source, {:request, :query, %Request{}}}
+  end
+
+  # (6) U02: a workflow only the completion snapshot showed is asked about,
+  # and the conversation is read again.
+  test "a workflow only the completion read showed is asked about, then read again", context do
+    session =
+      attached(context, launch_pending?: fn _id -> false end)
+      |> accept()
+      |> run_update(:done)
+
+    complete(session, [run(:done), flow()], [])
+    continuation = child(@continuation, :chat, :done, @workflow, created_sequence: 3)
+    complete(session, [run(:done), flow(), continuation], [])
+    assert code(session) == 0
+    assert %{"runs" => [_, _, %{"id" => @continuation}]} = json(context)
+  end
+
+  # (7) C16: a held check neither blocks a signal nor outlives the one-shot,
+  # and a delivery while it is out starts no second one.
+  test "a signal ends the one-shot while a check is held, and the check ends with it", context do
+    session =
+      attached(context, launch_pending?: held(self()))
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    assert_receive {:checking, checker, @workflow}, 5_000
+    ref = Process.monitor(checker)
+    session = upsert(session, message("still here"))
+    _ = :sys.get_state(session.owner)
+    refute_receive {:checking, _, _}, 200
+    send(session.task.pid, {:shutdown_signal, :sighup})
+    assert code(session) == 129
+    assert %{"exit_code" => 129, "reason" => "sighup"} = json(context)
+    assert_receive {:DOWN, ^ref, :process, ^checker, _}, 5_000
+  end
+
+  # (8) U32: answers about an older set of ended workflows are not used.
+  test "a stale answer is dropped and the current set of workflows is asked", context do
+    session =
+      attached(context, launch_pending?: held(self()))
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    assert_receive {:checking, first, @workflow}, 5_000
+    session = child_update(session, flow2())
+    _ = :sys.get_state(session.owner)
+    send(first, {:answer, false})
+    answer_check(@workflow, false)
+    answer_check(@workflow2, false)
+    complete(session, [run(:done), flow(), flow2()], [])
+    answer_check(@workflow, false)
+    answer_check(@workflow2, false)
+    assert code(session) == 0
+  end
+
+  # (9) C22: attached, a signal finishes with its code and stops nothing.
+  defp signal_case(context, signal, exit_code, word) do
+    session = attached(context, []) |> accept() |> run_update(:running)
+    _ = :sys.get_state(session.owner)
+    send(session.task.pid, {:shutdown_signal, signal})
+    assert code(session) == exit_code
+    assert %{"exit_code" => ^exit_code, "reason" => ^word} = json(context)
+    assert text(context.error) =~ "the runs keep going in ncode serve"
+    refute_received {:source, {:request, :command, %Request{kind: {:run_control, :stop, _}}}}
+  end
+
+  test("SIGHUP ends an attached one-shot with 129 and stops nothing", context,
+    do: signal_case(context, :sighup, 129, "sighup")
+  )
+
+  test("SIGTERM ends an attached one-shot with 143 and stops nothing", context,
+    do: signal_case(context, :sigterm, 143, "sigterm")
+  )
+
+  # (10) C21: a run this one-shot only steered: no deny, no limit, no stop.
+  test "a steered run of another client is neither answered, limited nor stopped", context do
+    approval = %DTO.PendingInteraction{
+      id: @interaction,
+      run_id: H.run_id(),
+      node_id: H.root(),
+      conversation_id: H.conversation(),
+      kind: :approval,
+      expected_revision: 1,
+      allowed_actions: [:approve, :deny],
+      approval: %DTO.Approval{
+        tool: "run_command",
+        command: "touch marker",
+        arguments_preview: "{}"
+      }
+    }
+
+    session = attached(context, max_turns: 1)
+
+    session =
+      session
+      |> respond(session.dispatch, %DTO.Outcome{
+        status: :accepted,
+        identifiers: [H.run_id()],
+        disposition: :steered
+      })
+      |> run_update(:waiting_approval)
+      |> agent_update(2)
+      |> interaction(approval)
+
+    state = :sys.get_state(session.owner)
+    assert state.foreign?
+
+    assert Enum.any?(
+             Map.values(state.ui.read_model.interactions),
+             &(&1.id == @interaction and &1.state == :pending)
+           )
+
+    assert Enum.any?(
+             Map.values(state.ui.read_model.agents),
+             &(&1.run_id == H.run_id() and &1.turn == 2)
+           )
+
+    assert MapSet.size(state.handled) == 0
+    send(session.task.pid, {:shutdown_signal, :sighup})
+    assert code(session) == 129
+    refute_received {:source, {:request, :command, _}}
+  end
+
+  # (11) U32: a descendant that arrives while the completion check is out
+  # makes that snapshot stale; the turn is not finished from it.
+  test "a run that arrives during the completion check is waited for", context do
+    session =
+      attached(context, launch_pending?: held(self()))
+      |> accept()
+      |> child_update(flow())
+      |> run_update(:done)
+
+    answer_check(@workflow, false)
+    complete(session, [run(:done), flow()], [])
+    assert_receive {:checking, checker, @workflow}, 5_000
+    running = child(@continuation, :chat, :running, @workflow, created_sequence: 3)
+    session = child_update(session, running)
+    _ = :sys.get_state(session.owner)
+    checker_ref = Process.monitor(checker)
+    send(checker, {:answer, false})
+    # The job has answered (its reply is in the one-shot's mailbox before it ends).
+    assert_receive {:DOWN, ^checker_ref, :process, ^checker, _}, 5_000
+    # The stale snapshot ended nothing: the new run is tracked and awaited.
+    state = :sys.get_state(session.owner)
+    assert state.phase == :running
+    assert @continuation in state.followed
+    refute_received {:code, _}
+
+    session = child_update(session, %{running | state: :done})
+    answer_check(@workflow, false)
+    complete(session, [run(:done), flow(), %{running | state: :done}], [])
+    answer_check(@workflow, false)
+    assert code(session) == 0
+    assert %{"runs" => [_, _, %{"id" => @continuation}]} = json(context)
+  end
+end
