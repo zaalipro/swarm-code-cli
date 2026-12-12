@@ -415,6 +415,29 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     refute File.exists?(c.socket)
   end
 
+  test "another body version belongs to another serve even with the same nonce", c do
+    {stack, info} = start_stack(c)
+
+    other =
+      info.manifest
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.merge(%{"body_version" => Manifest.body_version() + 1, "host" => "local"})
+
+    File.write!(info.manifest, Jason.encode!(other))
+    File.chmod!(info.manifest, 0o600)
+
+    log =
+      capture_log(fn ->
+        assert :ok = Stack.stop_accepting(stack)
+        assert File.exists?(info.manifest)
+        assert :ok = Stack.stop(stack)
+      end)
+
+    refute log =~ "could not be removed"
+    assert {:error, {:other_version, _}} = Manifest.read(info.manifest)
+  end
+
   test "a manifest that is no longer this serve's is left alone", c do
     {stack, info} = start_stack(c)
     other = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)

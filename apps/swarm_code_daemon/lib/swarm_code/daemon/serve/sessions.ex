@@ -19,10 +19,15 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   an open never meets a half-stopped backend of its conversation. Each open
   has a deadline a little before its request's `timeout_ms` (the Service's
   call gives up then): a caller still waiting at it hears
-  `session_unavailable` once, and an open whose caller left or whose deadline
-  passed is rolled back when its result arrives (backend stopped, a
-  conversation or project it created discarded while nobody else uses it),
-  before the lane takes its next job. A stop or rollback that fails is tried
+  `session_unavailable` once. If the caller left or the deadline passed, a
+  successful open that created its conversation is rolled back before the
+  next job (backend stopped, unused conversation or project discarded).
+  For an existing conversation the backend stays as a session without a
+  client so it can drain the queue. The default opener `open_session/3` may
+  return `{:held, pid, id, session}`; `discard:` defaults to
+  `discard_unadopted/1` (the F1 guard). See `start_link/1`.
+
+  A stop or rollback that fails is tried
   once more, then the table stops the backend itself (a lane job too, so no
   callback of the table waits for a backend's shutdown), and again every
   `idle_check_ms` while that fails: a backend the table decided to stop stays
@@ -394,7 +399,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # An open's deadline: a caller still waiting hears `session_unavailable`
   # once; an open still queued leaves the lane (its table entry and its place
-  # in the queue), one running is rolled back when its result arrives.
+  # in the queue). A running open rolls back only a new conversation;
+  # an existing conversation keeps its backend without a client.
   def handle_info({:open_deadline, id}, state) do
     case state.job_table[id] do
       %{kind: :open} = job ->
@@ -454,11 +460,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # G1: the backends that hold a slot: the sessions (retiring ones until
   # their DOWN) and the backends of rollbacks still to stop (no longer
-  # sessions). The holder an open replaces (`replaces`) is not counted: its
-  # handoff frees the slot the open takes.
+  # sessions). Only a committed handoff frees the holder's slot: a declined
+  # handoff leaves the holder running while the open retries.
   defp slots(state, job) do
-    sessions = state.sessions |> Map.delete(job.replaces) |> map_size()
-    sessions + Enum.count(state.job_table, fn {_id, other} -> rollback?(other) end)
+    sessions =
+      if job.committed, do: Map.delete(state.sessions, job.replaces), else: state.sessions
+
+    map_size(sessions) + Enum.count(state.job_table, fn {_id, other} -> rollback?(other) end)
   end
 
   defp rollback?(%{kind: :rollback}), do: true
@@ -1187,7 +1195,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # Match the lobby client's display limits without changing stored titles.
   defp wire_title(title) do
-    clean = String.replace(title, ~r/[\x00-\x1F\x7F-\x9F]/u, " ")
+    clean = title |> String.replace_invalid() |> String.replace(~r/[\x00-\x1F\x7F-\x9F]/u, " ")
 
     case title_bytes(clean, 120, 0) do
       0 -> "(untitled)"

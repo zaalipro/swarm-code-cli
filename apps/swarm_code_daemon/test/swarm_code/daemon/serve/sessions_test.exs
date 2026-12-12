@@ -65,7 +65,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     huge = "e" <> String.duplicate("\u0301", 2_048)
 
     rows =
-      for {title, n} <- Enum.with_index([long, "x" <> huge, huge], 1) do
+      for {title, n} <- Enum.with_index([long, "x" <> huge, huge, <<"bad", 255, 10>>], 1) do
         id = "abcdef00-0000-4000-8000-00000000000#{n}"
         Repo.insert!(%Conversation{id: id, project_id: opened.project.id, title: title})
       end
@@ -76,16 +76,18 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         "conversation" => "abcdef00-0000-4000-8000-00000000000"
     }
 
-    assert {:error, :conversation_ambiguous, %{"count" => 3, "matches" => matches}} =
+    assert {:error, :conversation_ambiguous, %{"count" => 4, "matches" => matches}} =
              Sessions.open_session(params, %{})
 
-    assert length(matches) == 3
+    assert length(matches) == 4
+    assert Jason.decode!(Jason.encode!(matches)) == matches
     titles = Map.new(matches, &{&1["id"], &1["title"]})
 
     assert Enum.map(rows, &titles[&1.id]) == [
              "a b  " <> String.duplicate("界", 115),
              "x",
-             "(untitled)"
+             "(untitled)",
+             "bad� "
            ]
 
     for row <- rows, do: assert(Repo.get!(Conversation, row.id).title == row.title)
@@ -1507,6 +1509,24 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
              open(sessions, %{@params | "conversation" => "y"})
 
     assert_receive {:discarded, _}
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "a declined handoff still counts its holder against the session limit" do
+    answers = start_supervised!({Agent, fn -> [] end}, id: :answers)
+    next = fn -> Agent.get_and_update(answers, fn [answer | rest] -> {answer, rest} end) end
+    session = held_session("x")
+    Agent.update(answers, fn _ -> [{:ok, session}] end)
+
+    {sessions, backends} =
+      start(max_sessions: 1, opener: fn _, _ -> next.() end, handoff?: fn _, _ -> next.() end)
+
+    params = %{@params | "conversation" => "x"}
+    assert %{"status" => "opened"} = open(sessions, params)
+    [holder] = backends_of(sessions)
+    Agent.update(answers, fn _ -> [{:held, holder, "x"}, true, false, {:ok, session}] end)
+    assert %{"reason" => "capacity_exceeded"} = open(sessions, params)
+    assert_receive {:discarded, ^session}
     assert DynamicSupervisor.count_children(backends).active == 1
   end
 

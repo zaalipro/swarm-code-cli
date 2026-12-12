@@ -119,6 +119,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :queues,
     :queue_paused,
     :queue_exhausted,
+    :queue_unsaved,
     :desktop_running,
     :vitals,
     :elsewhere,
@@ -212,11 +213,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # a moment and let go again is not one), and nothing it owns may end with
   # it: no `!cmd`, no settings job or task, and no queue work but that
   # conversation's (stored again and journaled by `terminate/2`, drained by
-  # the next backend's start). `false` on any exit.
+  # the next backend's start). A failed journal and put-back leaves the only
+  # copy here, so even that conversation must wait. `false` on any exit.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
   def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
     case GenServer.call(backend, {:handoff_facts, conversation_id}, timeout) do
-      %{holds?: true, owned?: false, queues: queues} ->
+      %{holds?: true, owned?: false, retained?: false, queues: queues} ->
         Enum.all?(queues, &(&1 == conversation_id))
 
       _owned ->
@@ -349,6 +351,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       conversation_id: shown,
       busy?: owned? or working != [],
       owned?: owned?,
+      retained?: MapSet.size(state.queue_unsaved) > 0,
       queues: queues,
       stuck?: paused? or exhausted?
     }
@@ -501,6 +504,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # retry budget and was let go with prompts still stored; a new drain
         # (`activate_queue/2`) clears the mark.
         queue_exhausted: MapSet.new(),
+        queue_unsaved: MapSet.new(),
         # cli020 C4 (bugs-6): whether the ncode app is open on this database
         # (`DesktopWatch` tells; the launcher refused to start while it was).
         desktop_running: false,
@@ -2572,7 +2576,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               |> QueueState.release(conversation_id)
               |> QueueState.reset(conversation_id)
 
-            {:ok, %{state | queues: queues}}
+            {:ok,
+             %{
+               state
+               | queues: queues,
+                 queue_unsaved: MapSet.delete(state.queue_unsaved, conversation_id)
+             }}
 
           rest ->
             # RC-13: the once-only warning is not spent again by a failed put-back.
@@ -2866,7 +2875,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     case hand_over_held(state, conversation_id, entry) do
       :ok ->
         if entry, do: cancel_queue_effects(entry)
-        state = %{state | queues: QueueState.remove(state.queues, conversation_id)}
+
+        state = %{
+          state
+          | queues: QueueState.remove(state.queues, conversation_id),
+            queue_unsaved: MapSet.delete(state.queue_unsaved, conversation_id)
+        }
+
         # pass 89a: the last work for a conversation switched away from: its claim goes.
         if claims?(state) and conversation_id != state.opts[:conversation_id],
           do: Claim.release(conversation_id)
@@ -2896,7 +2911,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       |> QueueState.keep_held(conversation_id, texts)
       |> QueueState.put_timer(conversation_id, nil)
 
-    keep_held_queue(%{state | queues: queues}, conversation_id, entry.generation)
+    state = %{
+      state
+      | queues: queues,
+        queue_unsaved: MapSet.put(state.queue_unsaved, conversation_id)
+    }
+
+    keep_held_queue(state, conversation_id, entry.generation)
   end
 
   # Review 1019 RC-3: a held prompt is the only copy of an accepted message, so a stopping
@@ -2905,8 +2926,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp keep_held_prompts(state) do
     for {conversation_id, entry} <- state.queues.entries,
         texts = QueueState.held(entry),
-        texts != [],
-        do: QueueRecovery.hand_over(conversation_id, texts)
+        texts != [] do
+      case QueueRecovery.hand_over(conversation_id, texts) do
+        :ok ->
+          :ok
+
+        {:error, {:unsaved, unsaved}} ->
+          Logger.error(
+            "persisted backend: could not save #{length(unsaved)} held prompts at shutdown"
+          )
+      end
+    end
 
     :ok
   end

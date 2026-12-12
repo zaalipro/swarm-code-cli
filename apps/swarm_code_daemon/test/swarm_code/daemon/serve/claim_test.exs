@@ -1395,7 +1395,21 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
     end)
 
-    {:ok, a} = start_backend(c, c.x)
+    sessions = sessions(c, grace_ms: 60_000)
+    first = open(sessions, c, c.x.id)
+    test = self()
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    assert_receive {:admitted, {:ok, %{backend: a}}}, 2_000
     {:ok, _} = Conversations.append_queued(c.x.id, "tail")
     hold_paused!(a, c.x.id, ["head"])
     busy_requeue!()
@@ -1417,6 +1431,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     refute QueueRecovery.pending?(c.x.id)
     assert Conversations.get(c.x.id).queued == ["tail"]
     refute Backend.retirable?(a, 5_000)
+
+    send(client, :leave)
+    assert eventually(fn -> :sys.get_state(sessions).sessions[a].clients == 0 end)
+    refute Backend.handoff?(a, c.x.id, 5_000)
+    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    assert Claim.holder(c.x.id) == a
+    assert QueueState.held(entry(a, c.x.id)) == ["head"]
 
     # Storage works again: the slow retry (fired here) stores the head
     # ahead of the tail, and the entry and the claim go.

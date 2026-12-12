@@ -130,8 +130,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @doc """
   Removes the manifest (only while it is this serve's) and stops the Service
   and its connections; nothing else stops. `:ok` once the listener is stopped
-  and the manifest is gone or known to be another's, and for a stack that has
-  already ended; `{:error, :timeout}` when that was not done within its bound
+  and the manifest is gone or known to be another's (including another body
+  version), and for a stack that has already ended; `{:error, :timeout}` when that was not done within its bound
   (a manifest of this serve that could not be removed, or could not be read
   safely, counts as not done: the listener is still stopped, and `stop/1`
   tries the removal again).
@@ -147,7 +147,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @doc """
   Stops the tree and the owner. Idempotent. `{:error, :timeout}` past
   `stop_budget_ms/0`, when the tree had to be killed, or when a manifest of
-  this serve is still in place (removed, or known to be another's, it is `:ok`).
+  this serve is still in place. A removed manifest or another serve's manifest
+  (including another body version) counts as `:ok`.
   """
   @spec stop(pid()) :: :ok | {:error, :timeout}
   def stop(stack) do
@@ -436,7 +437,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
   # Only a manifest that is still this serve's (same nonce) is removed, and
   # once. Nothing of this serve's is left when it is absent, holds another
-  # nonce, or is no manifest at all (`:invalid`). One that cannot be read
+  # nonce or body version, or is no manifest at all (`:invalid`). One that cannot be read
   # safely (`:unsafe`: its mode or owner changed, say) may still be this
   # serve's, under the same inode and nonce: its removal stays pending and
   # the failure is answered.
@@ -449,6 +450,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
         {:ok, _another} -> :ok
         {:error, :absent} -> :ok
         {:error, :invalid} -> :ok
+        {:error, {:other_version, _}} -> :ok
         {:error, reason} -> {:error, reason}
       end
 
