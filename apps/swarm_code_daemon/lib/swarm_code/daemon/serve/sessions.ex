@@ -1177,9 +1177,33 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
             {:error, :conversation_not_found, nil}
 
           {:error, {:ambiguous, count, rows}} ->
-            matches = Enum.map(rows, fn {id, title} -> %{"id" => id, "title" => title} end)
+            matches =
+              Enum.map(rows, fn {id, title} -> %{"id" => id, "title" => wire_title(title)} end)
+
             {:error, :conversation_ambiguous, %{"count" => count, "matches" => matches}}
         end
+    end
+  end
+
+  # Match the lobby client's display limits without changing stored titles.
+  defp wire_title(title) do
+    clean = String.replace(title, ~r/[\x00-\x1F\x7F-\x9F]/u, " ")
+
+    case title_bytes(clean, 120, 0) do
+      0 -> "(untitled)"
+      size -> binary_part(clean, 0, size)
+    end
+  end
+
+  defp title_bytes(_, 0, size), do: size
+
+  defp title_bytes(text, left, size) do
+    case String.next_grapheme(text) do
+      {cluster, rest} when size + byte_size(cluster) <= 4_096 ->
+        title_bytes(rest, left - 1, size + byte_size(cluster))
+
+      _ ->
+        size
     end
   end
 

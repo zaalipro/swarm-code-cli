@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
   use ExUnit.Case, async: true
-  alias SwarmCode.Protocol.{Scope, ServiceRequest}
+  alias SwarmCode.Protocol.{Frame, FrameDecoder, Message, Scope, ServiceRequest}
   alias SwarmCodeCLI.Release.ServeClient
   alias SwarmCodeCLI.Test.FakeServe
 
@@ -68,6 +68,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
     ref = Process.monitor(client)
     assert :ok = ServeClient.close(client)
     assert_receive {:DOWN, ^ref, :process, ^client, _}, 2_000
+    refute_received {:DOWN, _, :process, ^client, _}
   end
 
   test "a wrong nonce is refused and a missing socket is unavailable" do
@@ -91,16 +92,16 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
   end
 
   test "connect's one deadline covers the connect phase (B16)" do
-    # The socket path is beyond the sun_path limit (107 bytes on macOS): the
-    # connect attempt itself fails, so connect must answer in about the
-    # deadline, never several times it.
-    long = Path.join("/tmp", String.duplicate("n", 120) <> ".sock")
+    serve = FakeServe.start(fn _ -> :close end, hello: :stall)
+    hold = fn _ -> receive after: (250 -> :ok) end
 
     {ms, result} =
-      elapsed_ms(fn -> ServeClient.connect(long, String.duplicate("A", 43), timeout: 300) end)
+      elapsed_ms(fn ->
+        ServeClient.connect(serve.socket, serve.nonce, timeout: 300, on_start: hold)
+      end)
 
     assert result == {:error, :unavailable}
-    assert ms < 2_000
+    assert ms in 290..475
   end
 
   test "a hello_ok without the session capability or with another nonce is unavailable" do
@@ -321,8 +322,6 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
   end
 
   test "a reply with a non-global scope, a sequence, a time, or a non-result type ends the client (B24)" do
-    global = %Scope{kind: :global, id: nil, generation: 0}
-
     for overrides <- [
           %{
             scope: %Scope{
@@ -342,8 +341,6 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
       assert ServeClient.run_pending?(client, @run) == :unavailable, inspect(overrides)
       assert_receive {:DOWN, ^ref, :process, ^client, _}, 2_000
     end
-
-    _ = global
   end
 
   test "an error frame settles its request as unavailable and the client keeps working (B24)" do
@@ -420,7 +417,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
 
     answer = fn
       %ServiceRequest{operation: :run_pending, params: %{"run_id" => @run}} ->
-        {:delay, 400, {:ok, pending_body(true)}}
+        {:wait_for, test, {:ok, pending_body(true)}}
 
       %ServiceRequest{operation: :run_pending} ->
         send(test, {:answered, self()})
@@ -435,10 +432,138 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
     assert %{phase: :ready, pending: pending} = :sys.get_state(client)
     assert pending == %{}
 
-    # The fake answers the late reply at ~400 ms; a fresh request then succeeds.
+    assert_receive {:fake_serve_waiting, pid, ref}, 1_000
+    send(pid, {:fake_serve_release, ref})
     assert ServeClient.run_pending?(client, "7d01acff-0000-4000-8000-000000000000") == false
     assert_received {:answered, _pid}
     assert Process.alive?(client)
+  end
+
+  defp queued?(client, predicate) do
+    {:messages, messages} = Process.info(client, :messages)
+    Enum.any?(messages, predicate)
+  end
+
+  test "queued requests spend their own budget on the wire, write and timer (B17)" do
+    test = self()
+
+    serve =
+      FakeServe.start(fn request ->
+        send(test, {:wire, request.timeout_ms})
+        {:wait_for, test, {:ok, pending_body(true)}}
+      end)
+
+    hold = fn _ -> receive after: (100 -> :ok) end
+
+    {:ok, client, _} =
+      ServeClient.connect(serve.socket, serve.nonce, timeout: 3_000, on_start: hold)
+
+    socket = :sys.get_state(client).socket
+
+    assert {:ok, [send_timeout: hello, send_timeout_close: true]} =
+             :inet.getopts(socket, [:send_timeout, :send_timeout_close])
+
+    assert hello in 1..2_910
+    callers = start_supervised!({Task.Supervisor, []})
+    :sys.suspend(client)
+
+    task =
+      Task.Supervisor.async_nolink(callers, fn ->
+        ServeClient.run_pending?(client, @run, 1_000)
+      end)
+
+    try do
+      assert eventually(fn ->
+               queued?(client, &match?({:"$gen_call", _, {:request, _, _}}, &1))
+             end)
+
+      receive after: (150 -> :ok)
+    after
+      :sys.resume(client)
+    end
+
+    assert_receive {:wire, wire}, 1_000
+    assert wire in 1..860
+    assert_receive {:fake_serve_waiting, pid, ref}, 1_000
+    assert {:ok, [send_timeout: write]} = :inet.getopts(socket, [:send_timeout])
+    assert write in 1..wire
+    [{_, timer, deadline}] = Map.values(:sys.get_state(client).pending)
+    before_read = System.monotonic_time(:millisecond)
+    assert Process.read_timer(timer) in 1..(deadline - before_read + 1)
+    send(pid, {:fake_serve_release, ref})
+    assert Task.await(task) == true
+  end
+
+  test "an expired queued open never reaches the serve (B17)" do
+    test = self()
+
+    serve =
+      FakeServe.start(fn
+        %ServiceRequest{operation: :session_open} ->
+          send(test, :expired_open)
+          session(@opened)
+
+        request ->
+          pending_answer(request)
+      end)
+
+    {:ok, client, _} = ServeClient.connect(serve.socket, serve.nonce)
+    callers = start_supervised!({Task.Supervisor, []})
+    :sys.suspend(client)
+
+    task =
+      Task.Supervisor.async_nolink(callers, fn ->
+        request = %ServiceRequest{operation: :session_open, params: @params, timeout_ms: 100}
+        GenServer.call(client, {:request, request, System.monotonic_time(:millisecond) + 100})
+      end)
+
+    try do
+      assert eventually(fn ->
+               queued?(client, &match?({:"$gen_call", _, {:request, _, _}}, &1))
+             end)
+
+      receive after: (125 -> :ok)
+    after
+      :sys.resume(client)
+    end
+
+    assert Task.await(task) == {:error, :unavailable}
+    assert ServeClient.run_pending?(client, @run) == true
+    refute_received :expired_open
+  end
+
+  test "a response queued ahead of the timer but settled after expiry is unavailable (B17)" do
+    test = self()
+
+    serve =
+      FakeServe.start(fn
+        %ServiceRequest{params: %{"run_id" => @run}} ->
+          {:wait_for, test, {:ok, pending_body(true)}}
+
+        request ->
+          pending_answer(request)
+      end)
+
+    {:ok, client, _} = ServeClient.connect(serve.socket, serve.nonce)
+    callers = start_supervised!({Task.Supervisor, []})
+
+    task =
+      Task.Supervisor.async_nolink(callers, fn -> ServeClient.run_pending?(client, @run, 350) end)
+
+    assert_receive {:fake_serve_waiting, pid, ref}, 1_000
+    :sys.suspend(client)
+
+    try do
+      send(pid, {:fake_serve_release, ref})
+      assert eventually(fn -> queued?(client, &match?({:tcp, _, _}, &1)) end)
+      refute queued?(client, &match?({:request_timeout, _}, &1))
+      assert eventually(fn -> queued?(client, &match?({:request_timeout, _}, &1)) end)
+    after
+      :sys.resume(client)
+    end
+
+    assert Task.await(task) == :unavailable
+    assert ServeClient.run_pending?(client, "7d01acff-0000-4000-8000-000000000000") == false
   end
 
   test "at most 8 requests are in flight" do
@@ -493,15 +618,55 @@ defmodule SwarmCodeCLI.Release.Pass89aServeClientTest do
     assert_receive {:fake_serve_waiting, fake_pid, ref}, 2_000
 
     assert eventually(fn ->
-             Process.alive?(client) and map_size(:sys.get_state(client).pending) == 2
+             map_size(:sys.get_state(client).pending) == 2
            end)
 
+    mref = Process.monitor(client)
     send(fake_pid, {:fake_serve_release, ref})
 
     results = [Task.await(first, 5_000), Task.await(second, 5_000)]
     assert true in results
     assert :unavailable in results
-    refute Process.alive?(client)
+    assert_receive {:DOWN, ^mref, :process, ^client, _}, 2_000
+  end
+
+  test "coalesced batch leaves only the unanswered waiter for terminate (B22)" do
+    nonce = String.duplicate("N", 43)
+    second = @opened["conversation_id"]
+
+    reply = %Message{
+      version: 1,
+      type: :response,
+      request_id: @run,
+      nonce: nonce,
+      scope: %Scope{kind: :global, id: nil, generation: 0},
+      sequence: nil,
+      occurred_at: nil,
+      body: pending_body(true)
+    }
+
+    bytes =
+      IO.iodata_to_binary([
+        Frame.encode!(reply),
+        Frame.encode!(%{reply | request_id: second, nonce: String.duplicate("W", 43)})
+      ])
+
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    pending = Map.new([@run, second], fn id -> {id, {{self(), id}, make_ref(), deadline}} end)
+
+    state = %{
+      phase: :ready,
+      socket: :test,
+      decoder: FrameDecoder.new(),
+      nonce: nonce,
+      pending: pending
+    }
+
+    assert {:stop, :normal, stopped} = ServeClient.handle_info({:tcp, :test, bytes}, state)
+    assert_received {@run, {:ok, _}}
+    assert stopped.pending == Map.take(pending, [second])
+    refute_received {^second, _}
+    refute_received {@run, _}
   end
 
   test "an oversized outbound frame against the advertised limit is refused before send (B27)" do

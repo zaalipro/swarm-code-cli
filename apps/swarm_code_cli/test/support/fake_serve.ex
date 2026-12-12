@@ -6,10 +6,10 @@ defmodule SwarmCodeCLI.Test.FakeServe do
 
   - `{:ok, body}` or `{:ok, body, overrides}`: sent as a `response`;
   - `{:error, body}` or `{:error, body, overrides}`: sent as an `error` frame;
-  - `:silent` (never answered), `:close`, `{:delay, ms, spec}` (wait, then the spec);
+  - `:silent` (never answered), `:close`;
   - `{:batch, [spec]}`: the `{:ok, …}`/`{:error, …}` specs sent in one TCP write;
-  - `{:wait_for, pid, spec}`: block the acceptor until `pid` sends it
-    `:release`, then send `spec` (for coalesced-batch tests).
+  - `{:wait_for, pid, spec}`: notify `pid` with `{:fake_serve_waiting, self(), ref}`,
+    then send `spec` after `{:fake_serve_release, ref}` or 10 seconds.
 
   `overrides` is a map over `:scope`, `:sequence`, `:occurred_at`, `:nonce`,
   `:type` and `:request_id`, applied to the reply envelope.
@@ -182,11 +182,6 @@ defmodule SwarmCodeCLI.Test.FakeServe do
   # One reply spec. `:ok` keeps serving this connection, `:close` ends it.
   defp send_spec(_socket, _message, :silent, _config), do: :ok
   defp send_spec(_socket, _message, :close, _config), do: :close
-
-  defp send_spec(socket, message, {:delay, ms, spec}, config) do
-    :timer.sleep(ms)
-    send_spec(socket, message, spec, config)
-  end
 
   defp send_spec(socket, message, {:wait_for, pid, spec}, config) do
     ref = make_ref()

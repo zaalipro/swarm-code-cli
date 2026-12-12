@@ -10,7 +10,8 @@ defmodule SwarmCodeCLI.Release.ServeClient do
   hello wait; the remaining time is recomputed at each stage and rechecked
   before `hello_ok` is accepted. Once ready, every request carries its own
   absolute deadline, at most 8 are in flight, an expired queued request is
-  never sent, the write is bounded by what is left, and a reply settled after
+  never sent, the wire timeout uses the balance at encoding and the socket
+  timeout uses the balance before each write. A reply settled at or after
   its deadline is dropped. A `session.open` that expires while the serve
   works on it may have created a backend, which the serve rolls back (its
   deadline/caller-monitor logic). `hello_ok` must echo the hello's request id
@@ -163,20 +164,18 @@ defmodule SwarmCodeCLI.Release.ServeClient do
     if Process.alive?(client) do
       ref = Process.monitor(client)
 
-      stopped =
-        try do
-          GenServer.stop(client, :normal, 5_000)
-          true
-        catch
-          :exit, _ -> false
-        end
+      try do
+        GenServer.stop(client, :normal, 5_000)
+      catch
+        :exit, _ ->
+          unless down?(ref) do
+            Process.exit(client, :kill)
+            await_down(ref)
+          end
 
-      if stopped or down?(ref) do
-        :ok
-      else
-        Process.exit(client, :kill)
-        await_down(ref)
-        :ok
+          :ok
+      after
+        Process.demonitor(ref, [:flush])
       end
     else
       :ok
@@ -242,13 +241,11 @@ defmodule SwarmCodeCLI.Release.ServeClient do
                :binary,
                active: false,
                packet: :raw,
-               send_timeout: remaining,
                send_timeout_close: true
              ],
              remaining
            ),
-         {:ok, remaining} <- remaining_ms(deadline),
-         :ok <- send_bounded(socket, Frame.encode!(hello), remaining),
+         :ok <- send_bounded(socket, Frame.encode!(hello), deadline),
          :ok <- :inet.setopts(socket, active: :once),
          {:ok, remaining} <- remaining_ms(deadline) do
       {:ok,
@@ -278,12 +275,12 @@ defmodule SwarmCodeCLI.Release.ServeClient do
     if left > 0, do: {:ok, left}, else: :error
   end
 
-  # A send on a socket opened with `send_timeout`/`send_timeout_close` set to
-  # the budget left, so a stall closes it and fails here.
-  defp send_bounded(socket, frame, _remaining) do
-    case :gen_tcp.send(socket, frame) do
-      :ok -> :ok
-      _ -> :error
+  # Encoding may have consumed the last of the budget. Expiry before a
+  # write leaves the socket usable; a failed write may have sent a prefix.
+  defp send_bounded(socket, frame, deadline) do
+    with {:ok, remaining} <- remaining_ms(deadline),
+         :ok <- :inet.setopts(socket, send_timeout: remaining) do
+      :gen_tcp.send(socket, frame)
     end
   end
 
@@ -306,24 +303,25 @@ defmodule SwarmCodeCLI.Release.ServeClient do
       do: {:reply, {:error, :unavailable}, state}
 
   def handle_call({:request, request, deadline}, from, state) do
-    with {:ok, body} <- ServiceRequest.encode(request, @global),
+    with {:ok, remaining} <- remaining_ms(deadline),
+         {:ok, body} <- ServiceRequest.encode(%{request | timeout_ms: remaining}, @global),
          message = message(:request, state.nonce, @global, body),
          {:ok, frame} <- Frame.encode(message),
-         true <- IO.iodata_length(frame) - 4 <= state.frame_limit,
-         {:ok, remaining} <- remaining_ms(deadline) do
-      case send_bounded(state.socket, frame, remaining) do
+         true <- IO.iodata_length(frame) - 4 <= state.frame_limit do
+      case send_bounded(state.socket, frame, deadline) do
         :ok ->
           timer =
-            Process.send_after(
-              self(),
-              {:request_timeout, message.request_id},
-              max(remaining, 0)
+            Process.send_after(self(), {:request_timeout, message.request_id}, deadline,
+              abs: true
             )
 
           entry = {from, timer, deadline}
           {:noreply, %{state | pending: Map.put(state.pending, message.request_id, entry)}}
 
         :error ->
+          {:reply, {:error, :unavailable}, state}
+
+        {:error, _} ->
           {:stop, :normal, {:error, :unavailable}, state}
       end
     else

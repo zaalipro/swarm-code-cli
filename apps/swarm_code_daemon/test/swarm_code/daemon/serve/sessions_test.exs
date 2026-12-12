@@ -1,5 +1,5 @@
 defmodule SwarmCode.Daemon.Serve.SessionsTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   import ExUnit.CaptureLog
   alias SwarmCode.Daemon.Serve.Sessions
   alias SwarmCode.Daemon.Service
@@ -55,6 +55,41 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     "interactive" => false,
     "effort" => nil
   }
+
+  test "ambiguous id prefix keeps all rows and bounds titles only on the wire" do
+    alias SwarmCode.Domain.Conversations.Conversation
+    alias SwarmCode.Domain.Repo
+    world = SwarmCode.Test.C020Backend.setup_world("titles-#{Ecto.UUID.generate()}")
+    {:ok, opened} = SwarmCode.Daemon.Service.SessionSelection.open(world.root)
+    long = "a\tb\n\u0085" <> String.duplicate("界", 125)
+    huge = "e" <> String.duplicate("\u0301", 2_048)
+
+    rows =
+      for {title, n} <- Enum.with_index([long, "x" <> huge, huge], 1) do
+        id = "abcdef00-0000-4000-8000-00000000000#{n}"
+        Repo.insert!(%Conversation{id: id, project_id: opened.project.id, title: title})
+      end
+
+    params = %{
+      @params
+      | "project_root" => world.root,
+        "conversation" => "abcdef00-0000-4000-8000-00000000000"
+    }
+
+    assert {:error, :conversation_ambiguous, %{"count" => 3, "matches" => matches}} =
+             Sessions.open_session(params, %{})
+
+    assert length(matches) == 3
+    titles = Map.new(matches, &{&1["id"], &1["title"]})
+
+    assert Enum.map(rows, &titles[&1.id]) == [
+             "a b  " <> String.duplicate("界", 115),
+             "x",
+             "(untitled)"
+           ]
+
+    for row <- rows, do: assert(Repo.get!(Conversation, row.id).title == row.title)
+  end
 
   defp session_map do
     %{
