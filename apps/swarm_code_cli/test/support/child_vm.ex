@@ -97,20 +97,30 @@ defmodule SwarmCodeCLI.Test.ChildVM do
     finish(child, port, deadline, "")
   end
 
+  # T8-F7 round 2: the deadline is checked before every receive, so output
+  # already queued (an `after 0` still takes it) never carries a read past
+  # its deadline, to a late match or a late exit.
   defp until(%__MODULE__{port: port} = child, pattern, deadline, seen) do
-    if String.match?(seen, pattern(pattern)) do
-      {:ok, seen}
-    else
-      receive do
-        {^port, {:data, data}} -> until(child, pattern, deadline, keep(seen, data))
-        {^port, {:exit_status, status}} -> {:exit, status, seen}
-      after
-        left(deadline) -> {:deadline, seen}
-      end
+    cond do
+      String.match?(seen, pattern(pattern)) ->
+        {:ok, seen}
+
+      left(deadline) == 0 ->
+        {:deadline, seen}
+
+      true ->
+        receive do
+          {^port, {:data, data}} -> until(child, pattern, deadline, keep(seen, data))
+          {^port, {:exit_status, status}} -> {:exit, status, seen}
+        after
+          left(deadline) -> {:deadline, seen}
+        end
     end
   end
 
   defp finish(child, port, deadline, seen) do
+    if left(deadline) == 0, do: flunk("the VM did not end: #{tail(seen)}")
+
     receive do
       {^port, {:data, data}} ->
         finish(child, port, deadline, keep(seen, data))

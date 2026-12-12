@@ -1640,6 +1640,81 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert %{clients: 0} = :sys.get_state(sessions).sessions[kept]
   end
 
+  # T8-F1 round 2: the G2 handoff again, with the serve's close between the
+  # holder's stop and the reopen: the replacement backend starts after
+  # `Sessions.quiesce/2`, so it starts closing and its queue stays stored.
+  test "T8-F1: a backend a handoff starts after the quiesce never drains its queue", c do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    calls = start_supervised!({Agent, fn -> 0 end}, id: :calls)
+    test = self()
+
+    opener = fn params, env, reattachable ->
+      if Agent.get_and_update(calls, &{&1, &1 + 1}) == 2 do
+        send(test, {:reopening, self()})
+        receive(do: (:go -> :ok))
+      end
+
+      Sessions.open_session(params, env, reattachable)
+    end
+
+    sessions =
+      sessions(c,
+        opener: opener,
+        retirable?: fn _ -> false end,
+        reuse?: fn _backend, _conversation, _params -> false end
+      )
+
+    assert open(sessions, c, x.id)["status"] == "opened"
+    holder = Claim.holder(x.id)
+    ref = Process.monitor(holder)
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
+    hold_paused!(holder, x.id, [])
+    runs_before = length(Conversations.list_runs(x.id))
+
+    params = %{
+      "project_root" => c.world.root,
+      "conversation" => x.id,
+      "approval_mode" => nil,
+      "extra_read_roots" => [],
+      "interactive" => true,
+      "effort" => nil
+    }
+
+    second =
+      Task.Supervisor.async_nolink(callers, fn ->
+        RequestRouter.call(
+          sessions,
+          self(),
+          Ecto.UUID.generate(),
+          @global,
+          %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
+        )
+      end)
+
+    assert_receive {:reopening, reopener}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
+    :ok = Task.Supervisor.terminate_child(callers, second.pid)
+    assert eventually(fn -> :sys.get_state(sessions).callers == %{} end)
+
+    # The close: no backend is listed (the holder is gone), the flag is set.
+    assert Sessions.quiesce(sessions, 5_000) == :ok
+    send(reopener, :go)
+
+    assert eventually(fn -> map_size(:sys.get_state(sessions).sessions) == 1 end, 250)
+    [kept] = Map.keys(:sys.get_state(sessions).sessions)
+    refute kept == holder
+    assert Claim.holder(x.id) == kept
+    # Barriers: the init's own `{:drain_queue, id}` and any drain it sends
+    # itself are handled before these answers.
+    for _ <- 1..3, do: :sys.get_state(kept)
+
+    assert Conversations.get(x.id).queued == ["queued"]
+    assert user_texts(x.id) == []
+    assert length(Conversations.list_runs(x.id)) == runs_before
+    assert %{closing: true} = :sys.get_state(kept)
+  end
+
   test "GA5-T1: RunReaper stops a live run and waits for its end while the Repo is up", c do
     test = self()
 

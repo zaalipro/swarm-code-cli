@@ -215,6 +215,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @spec quiesce(pid(), timeout()) :: :ok
   def quiesce(backend, timeout), do: GenServer.call(backend, :quiesce, timeout)
 
+  # pass 89a (T8-F1 round 2): the sessions table's closing flag (an
+  # `:atomics` cell `Sessions.quiesce/2` sets to 1), read once at init.
+  defp serve_closing?(nil), do: false
+  defp serve_closing?(flag) when is_reference(flag), do: :atomics.get(flag, 1) == 1
+
   @doc false
   # pass 89a: whether `ncode serve` may stop this backend (no client connected)
   # so that a new session of `conversation_id` takes its place. It must hold
@@ -512,7 +517,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # pass 89a (T8-F1): `ncode serve` is closing (`quiesce/2`): no queue
         # drain pops or starts anything from here on; the stored queue stays
         # in the database and held prompts go to `terminate/2`'s hand-over.
-        closing: false,
+        # Round 2: a backend the sessions table starts after its `quiesce/2`
+        # set the flag (`serve_closing:`) starts closing.
+        closing: serve_closing?(opts[:serve_closing]),
         # pass 89a (phase gate A, K0): conversations whose queue used up its
         # retry budget and was let go with prompts still stored; a new drain
         # (`activate_queue/2`) clears the mark.

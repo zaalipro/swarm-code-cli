@@ -182,6 +182,14 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   counted; one warning names the count only. `{:error, :timeout}` when any
   did not answer (or the table or the supervisor did not), else `:ok`. The
   table's callback only names the supervisor: the calls run in the caller.
+
+  The table first sets its closing flag (T8-F1 round 2), which every
+  backend it starts afterwards reads in its `init/1` (`serve_closing:`), so
+  an open already in the lane (a handoff whose caller left, among them)
+  starts a backend that never drains either. The flag is set before the
+  backends are listed, and the supervisor starts a child (its `init/1`
+  included) inside its own callback, so a backend is either listed here or
+  reads the flag set.
   """
   @spec quiesce(pid(), pos_integer()) :: :ok | {:error, :timeout}
   def quiesce(server, timeout) when is_integer(timeout) and timeout > 0 do
@@ -190,7 +198,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     task =
       Task.async(fn ->
         try do
-          backends = GenServer.call(server, :backends, left(deadline))
+          backends = GenServer.call(server, :quiesce, left(deadline))
 
           pids =
             for {_id, pid, _type, _modules} <- DynamicSupervisor.which_children(backends),
@@ -284,6 +292,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        grace_ms: Keyword.get(opts, :grace_ms, @grace_ms),
        idle_check_ms: Keyword.get(opts, :idle_check_ms, @idle_check_ms),
        max: Keyword.get(opts, :max_sessions, @max_sessions),
+       # pass 89a (T8-F1 round 2): set once by `quiesce/2`; a backend started
+       # after that reads it in its init and never drains its queue.
+       closing: :atomics.new(1, []),
        # backend pid => %{monitor, key, conversation_id, clients, admitted,
        # timer}, where `key` is the `{sha256(nonce), source_epoch}` it admits
        # (the newest open's, F117) and `admitted` counts its admissions (F118)
@@ -356,8 +367,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   def handle_call(:count, _from, state), do: {:reply, map_size(state.sessions), state}
 
-  # pass 89a (T8-F1): `quiesce/2` asks the backends itself, in its caller.
-  def handle_call(:backends, _from, state), do: {:reply, state.backends, state}
+  # pass 89a (T8-F1): `quiesce/2` asks the backends itself, in its caller;
+  # the table only sets its closing flag (read by every backend started from
+  # now on) and names the supervisor.
+  def handle_call(:quiesce, _from, state) do
+    :ok = :atomics.put(state.closing, 1, 1)
+    {:reply, state.backends, state}
+  end
 
   def handle_call(
         {:service_request, _id, _scope,
@@ -698,6 +714,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       discard: state.discard,
       words: state.setup_words,
       backends: state.backends,
+      closing: state.closing,
       env: state.env,
       handoff?: state.handoff?,
       reuse?: state.reuse?,
@@ -751,6 +768,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       result
     end
   end
+
+  # pass 89a (T8-F1 round 2): a persisted backend's child spec carries the
+  # table's closing flag (`quiesce/2`); any other spec (a test's) is as given.
+  defp closing_flag(%{start: {PersistedBackend, :start_link, [opts]}} = child, closing)
+       when is_list(opts),
+       do: %{
+         child
+         | start: {PersistedBackend, :start_link, [Keyword.put(opts, :serve_closing, closing)]}
+       }
+
+  defp closing_flag(child, _closing), do: child
 
   # A backend already gone is stopped.
   defp stopped(:ok), do: :ok
@@ -1115,7 +1143,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp hand_over(session, context, params, epoch) do
     info = info(session)
-    child = context.spec.(session, params, epoch, context.words)
+    child = context.spec.(session, params, epoch, context.words) |> closing_flag(context.closing)
 
     case DynamicSupervisor.start_child(context.backends, child) do
       {:ok, backend} ->
