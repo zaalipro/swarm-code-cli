@@ -12,24 +12,10 @@ defmodule SwarmCodeCLI.UI.Pass89aRuntimeConversationTest do
   alias SwarmCodeCLI.UI.SessionRuntime
   alias SwarmCodeCLI.UI.DataSource.Fake.Script
 
-  # Answers every frame like a terminal until the runtime asks it to shut down.
-  defp close_like_a_terminal(runtime) do
-    receive do
-      {:draw, token, revision} ->
-        send(runtime, {:draw_result, token, revision, :ok})
-        close_like_a_terminal(runtime)
-
-      {:terminal_control, :shutdown, token} ->
-        send(runtime, {:terminal_shutdown, token, :ok})
-    after
-      5_000 -> flunk("the runtime never asked the terminal to shut down")
-    end
-  end
-
   defp quit(runtime) do
     monitor = Process.monitor(runtime)
     :ok = SessionRuntime.action(runtime, {:slash_local, :quit})
-    close_like_a_terminal(runtime)
+    Cli020Runtime.close_like_a_terminal(runtime)
     assert_receive {:DOWN, ^monitor, :process, ^runtime, :normal}, 5_000
   end
 

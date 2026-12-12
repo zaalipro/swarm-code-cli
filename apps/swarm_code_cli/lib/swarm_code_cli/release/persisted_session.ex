@@ -521,11 +521,27 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     :throw, {__MODULE__, failure} ->
       {{:failed, failure}, opened.conversation_id}
 
-    kind, _reason ->
-      Logger.error("the attached session stopped unexpectedly (#{kind})")
+    kind, reason ->
+      Logger.error(
+        "the attached session stopped unexpectedly (#{kind}, #{crash_module(kind, reason)})\n" <>
+          Exception.format_stacktrace(arities_only(__STACKTRACE__))
+      )
 
       {{:failed, failure(@exit_failure, "ncode stopped unexpectedly.", "", :unexpected_error)},
        opened.conversation_id}
+  end
+
+  # T10-F5: what a crash of the attached screen may log. The exception's
+  # message, `inspect(reason)` and every argument list stay out: they can carry
+  # the opened map with its session nonce.
+  defp crash_module(:error, %{__struct__: module, __exception__: true}), do: inspect(module)
+  defp crash_module(kind, _reason), do: inspect(kind)
+
+  defp arities_only(stacktrace) do
+    Enum.map(stacktrace, fn
+      {m, f, args, loc} when is_list(args) -> {m, f, length(args), loc}
+      frame -> frame
+    end)
   end
 
   @doc false
@@ -1094,6 +1110,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       {outcome, current_conversation(runtime, conversation_id)}
     after
       if Process.alive?(supervisor), do: stop_quietly(supervisor)
+      drain_session_conversation()
 
       case File.lstat(dir) do
         {:ok, current}
@@ -1104,6 +1121,19 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         _ ->
           :ok
       end
+    end
+  end
+
+  @doc false
+  # T10-F7: on the signal path nothing reads the conversation id the runtime
+  # sent as it stopped; it is taken here so it is not left in the launcher's
+  # mailbox.
+  @spec drain_session_conversation() :: :ok
+  def drain_session_conversation do
+    receive do
+      {:session_conversation, runtime, _id} when is_pid(runtime) -> :ok
+    after
+      0 -> :ok
     end
   end
 

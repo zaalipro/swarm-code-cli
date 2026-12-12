@@ -64,26 +64,14 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
   # An isolated log that is deliberately not empty, so report/1 would add
   # its Details line if it ran.
   defp nonempty_log do
-    dir = Path.join(System.tmp_dir!(), "p89a-log-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    name = "p89a-log-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    dir = Path.join(System.tmp_dir!(), name)
+    # mkdir!/1 fails on an existing folder, so the cleanup only ever removes ours.
+    File.mkdir!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
     log = Path.join(dir, "cli.log")
     File.write!(log, "an earlier line\n")
     log
-  end
-
-  # Answers every frame like a terminal until the runtime asks it to shut down.
-  defp close_like_a_terminal(runtime) do
-    receive do
-      {:draw, token, revision} ->
-        send(runtime, {:draw_result, token, revision, :ok})
-        close_like_a_terminal(runtime)
-
-      {:terminal_control, :shutdown, token} ->
-        send(runtime, {:terminal_shutdown, token, :ok})
-    after
-      5_000 -> flunk("the runtime never asked the terminal to shut down")
-    end
   end
 
   # Polls the runtime's screen state until `ready?` holds (200 tries, 10 ms apart).
@@ -116,7 +104,7 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
       steer.(runtime)
       monitor = Process.monitor(runtime)
       :ok = SessionRuntime.action(runtime, {:slash_local, :quit})
-      close_like_a_terminal(runtime)
+      Cli020Runtime.close_like_a_terminal(runtime)
       assert_receive {:DOWN, ^monitor, :process, ^runtime, :normal}, 5_000
       {:ok, PersistedSession.current_conversation(runtime, opened.conversation_id)}
     end
@@ -361,7 +349,11 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
       end)
 
     if :binary.match(log, canary) != :nomatch, do: flunk("the crash reason reached the log")
-    assert log =~ "stopped unexpectedly (error)"
+    # The opened map (the ui's argument) carries the session nonce.
+    if :binary.match(log, @opened["nonce"]) != :nomatch, do: flunk("the nonce reached the log")
+    assert log =~ "stopped unexpectedly (error, RuntimeError)"
+    # A stack frame, with its arguments replaced by their count.
+    assert log =~ "SwarmCodeCLI.Release.PersistedSession.run_attached_ui/2"
   end
 
   ## The data source
@@ -419,9 +411,23 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
   ## The conversation the closing words name
 
   test "a gone runtime with no message gives the opening id" do
-    pid = spawn(fn -> :ok end)
+    pid =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Task,
+           fn ->
+             receive do
+               :stop -> :ok
+             end
+           end},
+          id: :p89a_gone_runtime,
+          restart: :temporary
+        )
+      )
+
     monitor = Process.monitor(pid)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
+    :ok = stop_supervised!(:p89a_gone_runtime)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}, 2_000
     assert PersistedSession.current_conversation(pid, @id) == @id
   end
 
@@ -481,6 +487,12 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     refute out =~ Script.id(:a)
     assert err == "ncode: closed by SIGTERM; ncode serve keeps its runs going.\n"
     # The runtime still runs; stopped here, inside the test's captured log.
+    # Its last words name B to the launcher, which run_ui's after takes on the
+    # signal path (T10-F7).
     stop_supervised!(SessionRuntime)
+    {:messages, mailbox} = Process.info(self(), :messages)
+    assert Enum.any?(mailbox, &match?({:session_conversation, _, ^b}, &1))
+    :ok = PersistedSession.drain_session_conversation()
+    refute_received {:session_conversation, _, _}
   end
 end

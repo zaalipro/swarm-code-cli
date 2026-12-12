@@ -49,6 +49,20 @@ defmodule SwarmCodeCLI.Test.Cli020Runtime do
 
   def conversation, do: Script.id(:a)
 
+  @doc "Answers every frame like a terminal until the runtime asks it to shut down."
+  def close_like_a_terminal(runtime) do
+    receive do
+      {:draw, token, revision} ->
+        send(runtime, {:draw_result, token, revision, :ok})
+        close_like_a_terminal(runtime)
+
+      {:terminal_control, :shutdown, token} ->
+        send(runtime, {:terminal_shutdown, token, :ok})
+    after
+      5_000 -> flunk("the runtime never asked the terminal to shut down")
+    end
+  end
+
   def ready(runtime, attempts \\ 200)
   def ready(_, 0), do: flunk("runtime did not bind")
 
