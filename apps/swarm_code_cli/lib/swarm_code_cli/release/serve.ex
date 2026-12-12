@@ -1,0 +1,308 @@
+defmodule SwarmCodeCLI.Release.Serve do
+  @moduledoc """
+  pass 89a: `ncode serve`. In the foreground it holds the data folder's lease,
+  opens the guarded storage and serves `<runtime>/daemon.sock` for any number
+  of clients (`SwarmCode.Daemon.Serve.Stack`), until SIGTERM, or SIGHUP when
+  it runs in a terminal.
+
+  A client leaving stops nothing; the runs belong to the domain's run
+  supervisor. Closing stops accepting (manifest and socket gone), then stops
+  every run through `Daemon.Shutdown` (once: the storage's close does not run
+  it again), then the serve's tree, then the storage, within
+  `close_deadline_ms/0`. The signal traps are installed once, with a startup
+  hold. A signal while the storage opens (a backup or a migration) starts no
+  close deadline. The hold ends in place once the storage is open, or on any
+  other way out of opening it. The serve also closes when its stack, its
+  lease launcher or its Repo ends. Ctrl-C (SIGINT, untrappable under `+Bd`)
+  ends the VM at once; use `ncode serve stop`.
+  """
+  @compile {:no_warn_undefined,
+            [
+              SwarmCode.Daemon.Serve.Stack,
+              SwarmCode.Daemon.RepoLauncher,
+              SwarmCode.Daemon.Platform.Paths
+            ]}
+  require Logger
+  alias SwarmCode.Daemon.RepoLauncher
+  alias SwarmCode.Daemon.Serve.Stack
+  alias SwarmCodeCLI.Release.{PersistedSession, Signals, Words}
+
+  @doc """
+  The serve's state folder (its log): resolved like the database and the
+  socket (`BootConfig.canonical/3`, `env: %{}`), so a serve started by systemd
+  or cron and the shell reading its log agree whatever `XDG_*` each has.
+  """
+  @spec state_dir(Path.t()) :: Path.t()
+  def state_dir(home \\ System.user_home!()) do
+    case SwarmCode.Daemon.Platform.Paths.resolve(
+           platform: platform(),
+           mode: :production,
+           home: home,
+           env: %{}
+         ) do
+      {:ok, paths} -> paths.state
+      _ -> fallback_state(home)
+    end
+  rescue
+    _ -> fallback_state(home)
+  end
+
+  @doc "`serve.log` in `state_dir/0`."
+  @spec log_path() :: Path.t()
+  def log_path, do: Path.join(state_dir(), "serve.log")
+
+  @doc """
+  How long a signal's close of a serve may take: a session's close window
+  (`Signals.deadline_ms/0`) plus the serve tree's own stop budget.
+  """
+  @spec close_deadline_ms() :: pos_integer()
+  def close_deadline_ms, do: Signals.deadline_ms() + Stack.stop_budget_ms()
+
+  @doc "Runs a serve in the foreground; returns its exit code."
+  @spec foreground(keyword()) :: non_neg_integer()
+  def foreground(opts \\ []) do
+    hold = startup_hold(opts)
+    # Idempotent: `Signals.end_hold/2` on an ended hold changes nothing, and
+    # with `signals: false` there is no hold and nothing is touched.
+    hold_done = fn -> end_hold(hold) end
+
+    # `after_hold:` (child-VM tests only, R3-8.12): runs at the storage
+    # cleanup's entry, after the hold ended, to stall that cleanup.
+    after_hold = Keyword.get(opts, :after_hold, fn -> :ok end)
+
+    storage =
+      Keyword.get(opts, :storage, fn boot, log, fun ->
+        PersistedSession.with_serve_storage(boot, log, fun,
+          before_close: fn ->
+            hold_done.()
+            after_hold.()
+          end
+        )
+      end)
+
+    # B45: the hold also ends when the storage call throws, exits or raises
+    # before any `before_close` ran (a fake storage, or a raise in
+    # `with_serve_storage/4` outside `with_launcher/3`).
+    result =
+      try do
+        storage.(Keyword.get(opts, :boot), log_path(), &run_stack(&1, hold_done, opts))
+      after
+        hold_done.()
+      end
+
+    case result do
+      {:ok, code} -> code
+      {:error, failure} -> refused(failure)
+    end
+  end
+
+  # B44: one hold, shared by the traps and this process; the traps are
+  # installed once and `Signals.end_hold/2` ends the hold in place (the
+  # watchdog `Signals` registers by default; no other name).
+  # `signals: false` (tests) installs nothing, holds nothing and never
+  # touches the watchdog. `close_deadline_ms:` (child-VM tests only) replaces
+  # `close_deadline_ms/0` as the traps' deadline.
+  defp startup_hold(opts) do
+    if Keyword.get(opts, :signals, true) do
+      hold = Signals.startup_hold()
+
+      Signals.install(self(),
+        signals: hangup_signals(),
+        held: hold,
+        deadline_ms: Keyword.get_lazy(opts, :close_deadline_ms, &close_deadline_ms/0)
+      )
+
+      hold
+    end
+  end
+
+  defp end_hold(nil), do: :ok
+  defp end_hold(hold), do: Signals.end_hold(hold)
+
+  # C05: the refusal also goes to serve.log, flushed: a serve started in the
+  # background has its stderr in serve.out or the journal. The sentence and
+  # its action are fixed words with no secret in them.
+  defp refused(failure) do
+    Logger.error(String.trim("ncode serve could not start: #{failure.message} #{failure.action}"))
+    _ = SwarmCodeCLI.Release.flush_logs()
+    PersistedSession.report(failure, log_path())
+  end
+
+  # SIGHUP ends a serve only when it runs in a terminal (the terminal closed);
+  # started by nohup, cron or systemd it is ignored (Open question 5).
+  defp hangup_signals,
+    do: if(:prim_tty.isatty(:stdin) == true, do: [:sigterm, :sighup], else: [:sigterm])
+
+  defp run_stack(launcher, hold_done, opts) do
+    # B45/B58: the storage is open. From here every way out runs under the
+    # close deadline, and the traps stay installed (B44).
+    hold_done.()
+
+    case watch_storage(launcher, opts) do
+      {:ok, watched} ->
+        try do
+          start_and_serve(launcher, watched, opts)
+        after
+          Enum.each(Map.keys(watched), &Process.demonitor(&1, [:flush]))
+        end
+
+      :storage_gone ->
+        Logger.error(
+          "ncode serve: its storage stopped before the serve started; the serve closes"
+        )
+
+        1
+    end
+  end
+
+  defp start_and_serve(launcher, watched, opts) do
+    version = Application.spec(:swarm_code_daemon, :vsn) |> to_string()
+
+    with {:ok, socket} <- socket_path(launcher, opts),
+         {:ok, stack, _info} <-
+           Stack.start(
+             [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
+               Keyword.get(opts, :stack, [])
+           ) do
+      serve(stack, socket, watched, opts)
+    else
+      {:error, reason} ->
+        Logger.error("ncode serve could not start: #{inspect(reason)}")
+
+        _ =
+          PersistedSession.say(
+            :stderr,
+            "ncode: ncode serve could not open its socket (#{inspect(reason)}); see #{log_path()}."
+          )
+
+        1
+    end
+  end
+
+  # B49: the stack is owned from its start. Its monitor comes first. A
+  # callback that fails still gets the ordered close, and then fails as it
+  # did (`guarded/1` reports it). An exception in `else` is not caught by
+  # this `catch`, so the close runs once.
+  defp serve(stack, socket, watched, opts) do
+    stack_ref = Process.monitor(stack)
+
+    try do
+      Keyword.get(opts, :on_stack, fn _stack -> :ok end).(stack)
+
+      _ =
+        PersistedSession.say(
+          :stderr,
+          "ncode serve: listening on #{socket}; ncode serve stop ends it."
+        )
+
+      Logger.info("ncode serve started (pid #{System.pid()})")
+      await_close(stack, stack_ref, watched)
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        _ = close_after_failure(stack, opts)
+        :erlang.raise(kind, reason, stacktrace)
+    else
+      code -> close(stack, code, opts)
+    after
+      Process.demonitor(stack_ref, [:flush])
+    end
+  end
+
+  defp await_close(stack, stack_ref, watched) do
+    receive do
+      {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
+        Logger.info("ncode serve: closing on #{signal}")
+        Signals.exit_code(signal)
+
+      {:DOWN, ^stack_ref, :process, ^stack, _reason} ->
+        Logger.error("ncode serve: a part of the serve stopped; the serve closes")
+        1
+
+      {:DOWN, ref, :process, _pid, _reason} when is_map_key(watched, ref) ->
+        Logger.error("ncode serve: its storage stopped; the serve closes")
+        1
+    end
+  end
+
+  # Open question 15: nobody new attaches, the runs stop, then the tree.
+  # B48 (its controller direction): a timeout of `stop_accepting/1` or
+  # `stop/1` does not end the close; it makes the code 1. `Stack.stop/1` runs
+  # once, also when stopping the runs raised, and is never retried. The runs
+  # stop once: `stop_the_runs/1` marks the shutdown as taken before it calls
+  # `stop_live_runs/0`, and the storage's close then skips its fallback.
+  defp close(stack, code, opts) do
+    accepting = Stack.stop_accepting(stack)
+    runs = stop_the_runs(opts)
+    stopped = Stack.stop(stack)
+
+    if accepting != :ok,
+      do: Logger.error("ncode serve: it did not stop accepting within its bound")
+
+    if stopped != :ok,
+      do:
+        Logger.error("ncode serve: its sessions did not stop within #{Stack.stop_budget_ms()} ms")
+
+    case runs do
+      {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+      :ok -> if accepting == :ok and stopped == :ok, do: code, else: 1
+    end
+  end
+
+  # B42: the mark comes before the call, so the storage's close skips its
+  # fallback even when this shutdown raises or times out.
+  defp stop_the_runs(opts) do
+    :ok = PersistedSession.mark_shutdown_taken()
+    _ = Keyword.get(opts, :stop_runs, &PersistedSession.stop_live_runs/0).()
+    :ok
+  catch
+    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+  end
+
+  defp close_after_failure(stack, opts) do
+    close(stack, 1, opts)
+  catch
+    kind, reason ->
+      Logger.error(
+        "ncode serve: its close after a failure failed: #{Exception.format(kind, reason)}"
+      )
+
+      1
+  end
+
+  # B43: the lease's launcher and the Repo, looked up and monitored before
+  # the socket. `RepoLauncher.fail/2` stops the Repo and keeps the launcher
+  # alive, so both are watched. A Repo already gone is the storage gone
+  # (exit 1). `storage_pids:` (tests) replaces the lookup; `[]` watches
+  # nothing.
+  defp watch_storage(launcher, opts) do
+    case Keyword.fetch(opts, :storage_pids) do
+      {:ok, pids} ->
+        {:ok, monitor_all(pids)}
+
+      :error ->
+        case Process.whereis(SwarmCode.Domain.Repo) do
+          repo when is_pid(repo) -> {:ok, monitor_all([launcher, repo])}
+          nil -> :storage_gone
+        end
+    end
+  end
+
+  defp monitor_all(pids),
+    do: for(pid <- pids, is_pid(pid), into: %{}, do: {Process.monitor(pid), pid})
+
+  defp socket_path(launcher, opts) do
+    case Keyword.fetch(opts, :socket_path) do
+      {:ok, path} -> {:ok, path}
+      :error -> RepoLauncher.socket_path(launcher)
+    end
+  end
+
+  defp platform, do: if(match?({:unix, :darwin}, :os.type()), do: :macos, else: :linux)
+
+  defp fallback_state(home) do
+    if platform() == :macos,
+      do: Path.join([home, "Library", "Logs", "SwarmCode"]),
+      else: Path.join([home, ".local", "state", "swarm-code"])
+  end
+end

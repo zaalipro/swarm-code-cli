@@ -116,6 +116,46 @@ defmodule SwarmCodeCLI.Release.SignalsTest do
       refute_receive {:shutdown_signal, _}, 10
       assert_receive {:halt, 129, :deadline}, 2_000
     end
+
+    test "a startup hold holds the first signal until end_hold/2, then the deadline runs" do
+      opts = watch_opts(deadline_ms: 50, repeat_ms: 60_000)
+      hold = Signals.startup_hold()
+
+      assert :ok = Signals.deliver(self(), :sigterm, [held: hold] ++ opts)
+      assert_receive {:shutdown_signal, :sigterm}
+      refute_receive {:halt, _, _}, 300
+      assert :ok = Signals.end_hold(hold, opts[:name])
+      assert_receive {:halt, 143, :deadline}, 2_000
+    end
+
+    test "a signal after end_hold/2 is not held, and end_hold/2 with no signal is :ok" do
+      opts = watch_opts(deadline_ms: 50, repeat_ms: 60_000)
+      hold = Signals.startup_hold()
+
+      assert :ok = Signals.end_hold(hold, opts[:name])
+      assert :ok = Signals.deliver(self(), :sigterm, [held: hold] ++ opts)
+      assert_receive {:halt, 143, :deadline}, 2_000
+    end
+
+    test "a held deliver starts no deadline until release_deadline/1" do
+      test = self()
+      name = __MODULE__.HeldWatchdog
+      halt = fn code, why -> send(test, {:halted, code, why}) end
+
+      on_exit(fn ->
+        if pid = Process.whereis(name) do
+          ref = Process.monitor(pid)
+          Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
+        end
+      end)
+
+      :ok = Signals.deliver(self(), :sigterm, held: true, deadline_ms: 50, name: name, halt: halt)
+      assert_receive {:shutdown_signal, :sigterm}
+      refute_receive {:halted, _, _}, 300
+      :ok = Signals.release_deadline(name)
+      assert_receive {:halted, 143, :deadline}, 2_000
+    end
   end
 
   describe "in a real VM" do
@@ -206,6 +246,47 @@ defmodule SwarmCodeCLI.Release.SignalsTest do
       send_signal("HUP", os_pid)
 
       assert {129, output} = await_exit(port)
+      assert output =~ "closed"
+    end
+
+    # pass 89a: `ncode serve` without a terminal (nohup, cron, systemd) traps
+    # SIGTERM only; SIGHUP keeps the VM's own answer (ignored), so the TERM
+    # sent right after it is the one the owner hears.
+    test "signals: [:sigterm] leaves SIGHUP to the VM, and SIGTERM still closes with 143" do
+      {port, os_pid} = start_vm(owner_script("signals: [:sigterm], deadline_ms: 30_000", ":ok"))
+
+      await_output(port, "ready")
+      send_signal("HUP", os_pid)
+      send_signal("TERM", os_pid)
+
+      assert {143, output} = await_exit(port)
+      assert output =~ "closed"
+    end
+
+    # pass 89a: `ncode serve` installs held traps on both signals, then
+    # reinstalls with SIGTERM only when it runs without a terminal. The
+    # SIGHUP trap is gone and SIGHUP is ignored (not the OS default, which
+    # would end the VM with 129).
+    test "a reinstall with signals: [:sigterm] leaves SIGHUP ignored; SIGTERM still closes with 143" do
+      script = """
+      alias SwarmCodeCLI.Release.Signals
+      Signals.install(self(), held: true, deadline_ms: 30_000)
+      Signals.install(self(), signals: [:sigterm], deadline_ms: 30_000)
+      IO.puts("ready")
+
+      receive do
+        {:shutdown_signal, signal} ->
+          IO.puts("closing")
+          IO.puts("closed")
+          System.halt(Signals.exit_code(signal))
+      end
+      """
+
+      {port, os_pid} = start_vm(script)
+      await_output(port, "ready")
+      send_signal("HUP", os_pid)
+      send_signal("TERM", os_pid)
+      assert {143, output} = await_exit(port)
       assert output =~ "closed"
     end
 

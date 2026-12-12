@@ -163,12 +163,13 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   @doc """
-  C-FEAT-13: sends the VM's logs to the private cli.log (and off the console)
-  before a session opens, for an entry such as `ncode acp` whose stdout belongs
-  to a protocol. `with_saved_session/2` does the same for every prompt.
+  C-FEAT-13: sends the VM's logs to the private log file (and off the console)
+  before a session opens (`path`, default cli.log; `ncode serve` passes
+  serve.log), for an entry such as `ncode acp` whose stdout belongs to a
+  protocol. `with_saved_session/2` does the same for every prompt.
   """
-  @spec route_logs() :: :ok
-  def route_logs, do: route_logger!(log_path(nil))
+  @spec route_logs(Path.t()) :: :ok
+  def route_logs(path \\ log_path(nil)), do: route_logger!(path)
 
   @doc """
   pass74 S1-14: the foundation-only boot of `ncode config` — the log file,
@@ -190,6 +191,48 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         end)
 
       with_launcher(boot, [], fn -> {:ok, fun.()} end)
+    end)
+    |> case do
+      {:ok, {:ok, result}} -> {:ok, result}
+      {:ok, {:error, failure}} -> {:error, failure}
+      {:error, failure} -> {:error, failure}
+    end
+  end
+
+  @doc """
+  pass 89a: `ncode serve`'s storage. It runs these steps:
+
+  1. the log file `log`;
+  2. the applications;
+  3. the lease and the guarded storage (desktop check, verified migrations);
+  4. the boot recovery;
+  5. `fun.(launcher)`.
+
+  It always closes the owned runtime. First `opts[:before_close]` runs (on
+  every path), then the live runs of every conversation stop through
+  `Daemon.Shutdown`, unless `fun`'s close already marked and ran it
+  (`with_shutdown_once/1`, `mark_shutdown_taken/0`), then the applications
+  stop and the storage closes. Returns `{:ok, fun_result}` or
+  `{:error, failure}`; never raises.
+  """
+  @spec with_serve_storage(term(), Path.t(), (pid() -> term()), keyword()) ::
+          {:ok, term()} | {:error, failure()}
+  def with_serve_storage(test_boot, log, fun, opts \\ [])
+      when is_binary(log) and is_function(fun, 1) and is_list(opts) do
+    guarded(fn ->
+      route_logger!(log)
+      start_applications!()
+      version = Application.spec(:swarm_code_daemon, :vsn) |> to_string()
+      boot = test_boot || BootConfig.canonical(platform(), System.user_home!(), version)
+
+      # B42: the serve-only mark covers `with_launcher/3` as a whole, so its
+      # `close_owned_runtime/1` sees what the serve's close did.
+      with_shutdown_once(fn ->
+        with_launcher(boot, [before_close: Keyword.get(opts, :before_close)], fn launcher ->
+          :ok = boot_runtime()
+          {:ok, fun.(launcher)}
+        end)
+      end)
     end)
     |> case do
       {:ok, {:ok, result}} -> {:ok, result}
@@ -380,10 +423,15 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   # C-ARCH-14: the one storage-open sequence. Starts the guarded storage for
-  # `boot` (`:pool_size`, default 4), waits for it to be ready, runs `fun`, and
-  # always closes the owned runtime, whatever `fun` does. `{:error, failure}`
-  # when the storage does not come up (with the words of `Release.Words`).
-  defp with_launcher(boot, opts, fun) when is_list(opts) and is_function(fun, 0) do
+  # `boot` (`:pool_size`, default 4), waits for it to be ready, runs `fun`
+  # (of no argument, or of the launcher), and always closes the owned
+  # runtime, whatever `fun` does. pass 89a: `:before_close` (a function of no
+  # argument) runs first on every way out: success, refusal, raise or exit.
+  # `ncode serve` ends its signal hold there, so the close is bounded.
+  # `{:error, failure}` when the storage does not come up (with the words of
+  # `Release.Words`).
+  defp with_launcher(boot, opts, fun)
+       when is_list(opts) and (is_function(fun, 0) or is_function(fun, 1)) do
     {:ok, launcher} =
       RepoLauncher.start_link(boot_config: boot, pool_size: Keyword.get(opts, :pool_size, 4))
 
@@ -391,13 +439,27 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
     try do
       case await_storage(launcher, boot) do
-        :ok -> fun.()
+        :ok -> if is_function(fun, 1), do: fun.(launcher), else: fun.()
         {:error, failure} -> {:error, failure}
       end
     after
+      before_close(Keyword.get(opts, :before_close))
       close_owned_runtime(launcher)
     end
   end
+
+  # Anything but a function of no argument (nil by default) does nothing, so
+  # the close below always runs.
+  defp before_close(fun) when is_function(fun, 0) do
+    _ = fun.()
+    :ok
+  catch
+    kind, reason ->
+      Logger.error("before closing the storage: #{Exception.format(kind, reason)}")
+      :ok
+  end
+
+  defp before_close(_none), do: :ok
 
   defp await_storage(launcher, boot) do
     case RepoLauncher.await_ready(launcher, 120_000) do
@@ -908,7 +970,12 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # B6: the desktop's quit (pause workflows, stop runs, kill commands the runs
   # left running, flush, stop runs/research/MCP/LSP subtrees). Idempotent.
   # Returns the live runs it stopped (pass71 S4: `%{id, kind, title}` each).
-  defp stop_live_runs do
+  @doc false
+  # pass 89a: also the close of `ncode serve` (`Release.Serve`), between
+  # `Stack.stop_accepting/1` and `Stack.stop/1`. The serve marks the
+  # shutdown as taken first (`mark_shutdown_taken/0`), so the storage's
+  # close does not call this a second time.
+  def stop_live_runs do
     if Process.whereis(SwarmCode.Domain.Registry) do
       %{stopped_runs: stopped} =
         fun_with_deadline(
@@ -926,11 +993,54 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       []
   end
 
+  # pass 89a (B42): the key of `with_shutdown_once/1`'s mark in this
+  # process's dictionary.
+  @shutdown_once {__MODULE__, :shutdown_once}
+
+  @doc false
+  # pass 89a (B42): runs `fun` with a serve-only mark for this process.
+  # Inside it, `mark_shutdown_taken/0` records that the serve's close owns
+  # `Daemon.Shutdown`, and `close_owned_runtime/1` then skips its own call.
+  # The previous mark comes back after, on every way out.
+  @spec with_shutdown_once((-> result)) :: result when result: term()
+  def with_shutdown_once(fun) when is_function(fun, 0) do
+    previous = Process.put(@shutdown_once, :pending)
+
+    try do
+      fun.()
+    after
+      if previous == nil,
+        do: Process.delete(@shutdown_once),
+        else: Process.put(@shutdown_once, previous)
+    end
+  end
+
+  @doc false
+  # pass 89a (B42): called by the serve's close before it calls
+  # `stop_live_runs/0`, so the mark is set even when that shutdown raises
+  # or times out (it is never run a second time). Outside
+  # `with_shutdown_once/1` it does nothing.
+  @spec mark_shutdown_taken() :: :ok
+  def mark_shutdown_taken do
+    if Process.get(@shutdown_once) == :pending, do: Process.put(@shutdown_once, :taken)
+    :ok
+  end
+
+  @doc false
+  # pass 89a (B42): whether the serve's close has taken the shutdown in this
+  # scope. Always false outside `with_shutdown_once/1`.
+  @spec shutdown_taken?() :: boolean()
+  def shutdown_taken?, do: Process.get(@shutdown_once) == :taken
+
   defp fun_with_deadline(fun, timeout), do: fun |> Task.async() |> Task.await(timeout)
 
   defp close_owned_runtime(launcher) do
     if Process.whereis(SwarmCode.Domain.Registry) do
-      _ = stop_live_runs()
+      # pass 89a (B42): the fallback. The serve's close already ran
+      # `Daemon.Shutdown` when it marked it; otherwise (a socket failure, a
+      # Repo gone at start, a storage refusal, a raise before the close, and
+      # every non-serve caller) it runs here, as before.
+      unless shutdown_taken?(), do: _ = stop_live_runs()
       # This process owns the VM runtime. Stop agents, tasks, research and
       # caches before retiring the guarded storage pool.
       Application.stop(:swarm_code_daemon)

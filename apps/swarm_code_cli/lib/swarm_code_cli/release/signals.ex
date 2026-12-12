@@ -58,14 +58,27 @@ defmodule SwarmCodeCLI.Release.Signals do
 
   @doc """
   Traps SIGTERM and SIGHUP for `owner`; safe to call again (the newest owner
-  wins). `opts` go to `deliver/3`.
+  wins). `opts[:signals]` names the signals to trap (default both): pass 89a's
+  `ncode serve` without a terminal traps SIGTERM only, so SIGHUP keeps the VM's
+  own answer (ignored). The other `opts` go to `deliver/3`.
   """
   @spec install(pid(), keyword()) :: :ok
   def install(owner \\ self(), opts \\ []) when is_pid(owner) and is_list(opts) do
+    {wanted, opts} = Keyword.pop(opts, :signals, Map.keys(@signals))
+
     trapped =
       for {signal, id} <- @signals,
+          signal in wanted,
           trap(signal, id, fn -> safely(fn -> deliver(owner, signal, opts) end) end),
           do: signal
+
+    # pass 89a: a signal not wanted any more loses an earlier install's trap.
+    # `System.untrap_signal/2` leaves it at `:default` (SIGHUP's ends the VM),
+    # so SIGHUP is set to `:ignore`, the answer a serve without a terminal needs.
+    for {signal, id} <- @signals, signal not in wanted do
+      _ = System.untrap_signal(signal, id)
+      if signal == :sighup, do: :os.set_signal(:sighup, :ignore)
+    end
 
     if :sigterm in trapped, do: replace_default_handler()
     :ok
@@ -87,8 +100,11 @@ defmodule SwarmCodeCLI.Release.Signals do
   starts the watchdog that ends the VM at the deadline; a later one goes to
   the watchdog. Nothing here waits: the signal server runs every trap in turn.
 
-  Options (tests): `:deadline_ms`, `:repeat_ms`, `:name` (the watchdog's) and
-  `:halt`, a function of the exit code and `:deadline | :again`.
+  Options (tests): `:deadline_ms`, `:repeat_ms`, `:name` (the watchdog's),
+  `:held` (`true`, or a hold from `startup_hold/0`: while it holds, the
+  watchdog starts with no deadline until `release_deadline/1` or
+  `end_hold/2`) and `:halt`, a function of the exit code and
+  `:deadline | :again`.
   """
   @spec deliver(pid(), :sigterm | :sighup, keyword()) :: :ok
   def deliver(owner, signal, opts \\ []) when is_pid(owner) and signal in [:sigterm, :sighup] do
@@ -120,6 +136,31 @@ defmodule SwarmCodeCLI.Release.Signals do
   @doc "Starts a fresh close deadline after `hold_deadline/1`."
   @spec release_deadline(atom()) :: :ok
   def release_deadline(name \\ @watchdog), do: nudge(name, {:release})
+
+  @doc """
+  pass 89a: a startup hold for `install/2`'s `held:` option. While it holds,
+  a first signal tells the owner but arms the watchdog with no deadline.
+  `end_hold/2` ends it in place: the traps stay installed.
+  """
+  @spec startup_hold() :: :atomics.atomics_ref()
+  def startup_hold do
+    hold = :atomics.new(1, signed: false)
+    :ok = :atomics.put(hold, 1, 1)
+    hold
+  end
+
+  @doc """
+  pass 89a: ends a startup hold. A first signal from now on gets its deadline
+  at once. A watchdog that a held signal already started gets a fresh
+  deadline now, once: a second call changes nothing. The hold is published
+  before the watchdog is looked up, and `arm/3` checks it again after it
+  registers, so a signal racing this call is never left without a deadline.
+  """
+  @spec end_hold(:atomics.atomics_ref(), atom()) :: :ok
+  def end_hold(hold, name \\ @watchdog) when is_reference(hold) do
+    :ok = :atomics.put(hold, 1, 0)
+    nudge(name, {:release_held})
+  end
 
   defp nudge(name, message) do
     case Process.whereis(name) do
@@ -182,12 +223,27 @@ defmodule SwarmCodeCLI.Release.Signals do
     deadline = Keyword.get_lazy(opts, :deadline_ms, &deadline_ms/0)
     repeat = Keyword.get(opts, :repeat_ms, @repeat_ms)
     first_at = System.monotonic_time(:millisecond)
+    held_at_arm = held?(opts)
+    due = if held_at_arm, do: :infinity, else: first_at + deadline
 
-    watchdog =
-      spawn(fn -> watch(signal, first_at, first_at + deadline, deadline, repeat, halt) end)
-
+    watchdog = spawn(fn -> watch(signal, first_at, due, deadline, repeat, halt) end)
     true = Process.register(watchdog, name)
+
+    # pass 89a: `end_hold/2` may have run between `held?/1` above and the
+    # register (its release found no watchdog); the watchdog then releases
+    # itself, so the deadline still starts.
+    if held_at_arm and not held?(opts), do: send(watchdog, {:release_held})
     :ok
+  end
+
+  # pass 89a: `held:` is `true`, or a hold from `startup_hold/0` while its
+  # value is 1.
+  defp held?(opts) do
+    case Keyword.get(opts, :held, false) do
+      true -> true
+      hold when is_reference(hold) -> :atomics.get(hold, 1) == 1
+      _ -> false
+    end
   end
 
   defp watch(signal, first_at, due, deadline, repeat, halt) do
@@ -203,6 +259,13 @@ defmodule SwarmCodeCLI.Release.Signals do
 
       {:release} ->
         due = System.monotonic_time(:millisecond) + deadline
+        watch(signal, first_at, due, deadline, repeat, halt)
+
+      {:release_held} when due == :infinity ->
+        due = System.monotonic_time(:millisecond) + deadline
+        watch(signal, first_at, due, deadline, repeat, halt)
+
+      {:release_held} ->
         watch(signal, first_at, due, deadline, repeat, halt)
     after
       wait_ms(due) ->
