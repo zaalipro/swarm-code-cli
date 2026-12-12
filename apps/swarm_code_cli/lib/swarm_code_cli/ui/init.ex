@@ -39,7 +39,9 @@ defmodule SwarmCodeCLI.UI.Init do
     resume_picker?: false,
     # orbit: the launch opens Home (the startup default) over the conversation
     # it opened; a resume picker wins when both are set.
-    home?: false
+    home?: false,
+    # pass 89a: the session is a client of `ncode serve`; its runs live there.
+    attached?: false
   ]
 
   @type t :: %__MODULE__{}

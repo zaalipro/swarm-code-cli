@@ -199,9 +199,32 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
   def entries(state) do
     case context(state) do
       nil -> arg_entries(state)
-      {_key, query} -> catalogue(query, extras(state))
+      {_key, query} -> catalogue_for(state, query)
     end
   end
+
+  @doc """
+  pass 89a: `catalogue/2` for this session, with the state's `extras/1`; a
+  session attached to `ncode serve` (`state.attached?`) says that `/quit`
+  leaves the runs going there. The `/` list (`entries/1`) and `/help` read it.
+  """
+  @spec catalogue_for(map(), binary()) :: [map()]
+  def catalogue_for(state, query) do
+    query |> catalogue(extras(state)) |> attached_words(state)
+  end
+
+  # pass 89a: attached to `ncode serve`, /quit leaves the runs running there.
+  defp attached_words(entries, %{attached?: true}) do
+    Enum.map(entries, fn
+      %{name: "quit"} = entry ->
+        %{entry | desc: "Leave ncode; the runs keep going in ncode serve"}
+
+      entry ->
+        entry
+    end)
+  end
+
+  defp attached_words(entries, _state), do: entries
 
   # ------------------------------------------------- the argument dropdown
   #

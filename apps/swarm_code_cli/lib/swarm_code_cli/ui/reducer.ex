@@ -91,7 +91,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
              is_integer(init.id_sequence) and init.id_sequence >= 0 and is_map(init.prefs) and
              is_map(init.launch_facts) and
              SwarmCodeCLI.UI.Settings.Event.open_arg?(init.settings_open) and
-             is_boolean(init.resume_picker?) and is_boolean(init.home?),
+             is_boolean(init.resume_picker?) and is_boolean(init.home?) and
+             is_boolean(init.attached?),
            do: raise(ArgumentError, "invalid reducer init")
 
     # cli74: the boot query waits for the shell (`pending_open_settings`), and
@@ -2124,6 +2125,9 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # the daemon's `elsewhere` fact, not from the cached run rows). A terminal
   # that failed or is closing only confirms unsent work, as before.
   defp exit_requested(state, kind, count_live? \\ true) do
+    # pass 89a: attached to `ncode serve`, a quit leaves its runs running
+    # there, so only unsent work is confirmed.
+    count_live? = count_live? and not state.attached?
     live = if count_live?, do: live_run_count(state), else: 0
     elsewhere = if count_live?, do: live_elsewhere_count(state), else: 0
 

@@ -231,7 +231,9 @@ defmodule SwarmCodeCLI.UI.State do
     id_sequence: 0,
     now: 0,
     deadline_ms: 30_000,
-    timers: %{}
+    timers: %{},
+    # pass 89a: a client of `ncode serve`; a quit stops nothing there.
+    attached?: false
   ]
 
   @type t :: %__MODULE__{}

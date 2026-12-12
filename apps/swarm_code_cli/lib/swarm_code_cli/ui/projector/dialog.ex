@@ -1916,14 +1916,12 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
 
   # cli020 E7: `/help` lists the commands too (the `/` list's rows: the
   # client's own and the service's, and C-FEAT-1/8 the project's custom
-  # commands and workflows), one to a line.
+  # commands and workflows), one to a line. pass 89a: through
+  # `SlashPalette.catalogue_for/2`, so an attached session's /quit says the
+  # runs keep going in ncode serve, as the `/` list does.
   defp help_commands(width, state, policy) do
     rows =
-      for item <-
-            SwarmCodeCLI.UI.SlashPalette.catalogue(
-              "/",
-              SwarmCodeCLI.UI.SlashPalette.extras(state)
-            ),
+      for item <- SwarmCodeCLI.UI.SlashPalette.catalogue_for(state, "/"),
           do: {String.trim("/" <> item.name <> " " <> (item.args || "")), item.desc || ""}
 
     key_width =
