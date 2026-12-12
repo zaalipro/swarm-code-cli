@@ -11,7 +11,10 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
   import Bitwise
   import ExUnit.CaptureLog
-  import SwarmCode.Test.C020Backend, only: [setup_world: 1, provider!: 3, eventually: 1]
+
+  import SwarmCode.Test.C020Backend,
+    only: [setup_world: 1, provider!: 3, eventually: 1, eventually: 2]
+
   alias SwarmCode.Daemon.Serve.{Claim, Manifest, Sessions, Stack}
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend}
@@ -38,7 +41,14 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, project} = Projects.update(world.project, %{root_path: real})
     world = %{world | root: real, project: project}
     {:ok, conversation} = Conversations.create(world.project.id)
-    on_exit(fn -> Engine.stop_all(conversation.id) end)
+
+    on_exit(fn ->
+      LiveRuns.conversation_ids() |> Enum.uniq() |> Enum.each(&Engine.stop_all/1)
+
+      unless eventually(fn -> LiveRuns.all() == [] end, 500),
+        do: raise("serve test runs did not stop")
+    end)
+
     dir = Path.join("/tmp", "p89s-#{suffix}")
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)

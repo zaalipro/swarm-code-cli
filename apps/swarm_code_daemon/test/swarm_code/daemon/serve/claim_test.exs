@@ -12,7 +12,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
   alias SwarmCode.Daemon.Service.{LiveRuns, QueueRecovery, QueueState, RequestRouter}
   alias SwarmCode.Daemon.Service.SessionConfiguration
   alias SwarmCode.Daemon.Service.SessionSelection
-  alias SwarmCode.Domain.{Cache, Conversations, Providers, Repo}
+  alias SwarmCode.Domain.{Cache, Conversations, Engine, Providers, Repo}
   alias SwarmCode.Domain.Conversations.{Conversation, Message}
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
   alias SwarmCode.Test.C020Backend
@@ -24,6 +24,14 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   setup do
     world = C020Backend.setup_world("claim89a", mode: "read_only")
+
+    on_exit(fn ->
+      LiveRuns.conversation_ids() |> Enum.uniq() |> Enum.each(&Engine.stop_all/1)
+
+      unless C020Backend.eventually(fn -> LiveRuns.all() == [] end, 500),
+        do: raise("serve test runs did not stop")
+    end)
+
     # The project as `SessionSelection` (and so the serve's opener) keys it: its real root.
     {:ok, opened} = SessionSelection.open(world.root, conversation: :new)
     SessionConfiguration.clear_override()
@@ -981,6 +989,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   # -- fix round 4 ------------------------------------------------------------
 
+  # A user row is visible before start_run registers the run. An empty
+  # registry alone can therefore mean the last queued turn is still starting.
+  defp drained?(id) do
+    Enum.all?(Conversations.list_runs(id), &(&1.status == "done")) and
+      id not in LiveRuns.conversation_ids()
+  end
+
   defp user_texts(conversation_id),
     do:
       Repo.all(
@@ -1030,10 +1045,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Conversations.get(x.id).queued == []
     refute QueueRecovery.pending?(x.id)
 
-    assert eventually(
-             fn -> x.id not in LiveRuns.conversation_ids() end,
-             600
-           )
+    assert eventually(fn -> drained?(x.id) end, 600)
   end
 
   test "F116: a journal stored but not removed is not stored again by a retry", c do
@@ -1051,25 +1063,30 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       _other -> :ok
     end)
 
-    # Stored at the head; the removal fails and the journal stays on disk.
-    :ok = QueueRecovery.hand_over(c.x.id, [])
-    assert Conversations.get(c.x.id).queued == ["head", "tail"]
-    assert File.exists?(file)
-    refute QueueRecovery.pending?(c.x.id)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        # Stored at the head; the removal fails and the journal stays on disk.
+        :ok = QueueRecovery.hand_over(c.x.id, [])
+        assert Conversations.get(c.x.id).queued == ["head", "tail"]
+        assert File.exists?(file)
+        refute QueueRecovery.pending?(c.x.id)
 
-    # A retry (a restore at a backend start, a serve drain's journal_first
-    # while the pop is busy) stores nothing again.
-    :ok = QueueRecovery.restore()
+        # A retry (a restore at a backend start, a serve drain's journal_first
+        # while the pop is busy) stores nothing again.
+        :ok = QueueRecovery.restore()
 
-    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
-      :pop_queued -> raise DBConnection.ConnectionError, "connection not available"
-      _other -> :ok
-    end)
+        Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+          :pop_queued -> raise DBConnection.ConnectionError, "connection not available"
+          _other -> :ok
+        end)
 
-    {:ok, b} = start_backend(c, c.x)
-    assert eventually(fn -> match?(%{retries: n} when n >= 2, entry(b, c.x.id)) end)
-    assert Conversations.get(c.x.id).queued == ["head", "tail"]
-    :ok = DynamicSupervisor.terminate_child(c.backends, b)
+        {:ok, b} = start_backend(c, c.x)
+        assert eventually(fn -> match?(%{retries: n} when n >= 2, entry(b, c.x.id)) end)
+        assert Conversations.get(c.x.id).queued == ["head", "tail"]
+        :ok = DynamicSupervisor.terminate_child(c.backends, b)
+      end)
+
+    assert log =~ "the journal could not be removed"
 
     # Once the removal works, the journal goes and the queue is unchanged.
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
@@ -1167,7 +1184,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
     assert eventually(fn -> user_texts(x.id) == ["head"] end, 600)
     refute QueueRecovery.pending?(x.id)
-    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
     assert eventually(fn -> entry(b, x.id) == nil end)
   end
 
@@ -1377,7 +1394,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # No pause is kept: the next backend of X drains it at its start.
     assert open(sessions, c, x.id)["status"] == "opened"
     assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
-    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
   end
 
   test "K0: a stored queue past its retry budget does not keep its session; a reopen drains it",
@@ -1457,7 +1474,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
     assert open(sessions, c, x.id)["status"] == "opened"
     assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
-    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
   end
 
   test "F101: a held head that can be neither journaled nor stored stays, then is stored", c do
@@ -1620,7 +1637,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # The new backend is kept as a session nobody is connected to, and it
     # drains the conversation's queue.
     assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
-    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
     [kept] = Map.keys(:sys.get_state(sessions).sessions)
     refute kept == holder
     assert Claim.holder(x.id) == kept

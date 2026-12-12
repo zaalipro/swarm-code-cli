@@ -305,7 +305,9 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     answered? = String.contains?(text, nonce)
     refute answered?, "the status text holds the answered session nonce"
     send(b_opener, :go)
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(second, 5_000)
+    reply = Task.yield(second, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "the second open did not answer opened"
   end
 
   test "GA-12: format_status redacts the last message and the log" do
@@ -336,10 +338,14 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     second = open_async(callers, sessions, %{@params | "conversation" => "b"})
     refute_receive {:opening, "b", _}, 200
     send(a, :go)
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(first, 5_000)
+    reply = Task.yield(first, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "the first open did not answer opened"
     assert_receive {:opening, "b", b}, 2_000
     send(b, :go)
-    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(second, 5_000)
+    reply = Task.yield(second, 5_000)
+    opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
+    assert opened?, "the second open did not answer opened"
     assert Sessions.count(sessions) == 2
   end
 

@@ -52,8 +52,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     claim passes, and the new backend drains the conversation's queue. Only
     a holder that still holds that conversation and owns nothing a stop
     would end or lose hands over (`PersistedBackend.handoff?/3`: no `!cmd`,
-    no settings job or task, no queue work of another conversation). The
-    open's task asks first; a lane job asks again once the holder admits
+    no settings job or task, no queue work of another conversation).
+    A failed journal and put-back leaves the only copy here, so even that
+    conversation must wait.
+    The open's task asks first; a lane job asks again once the holder admits
     nobody, and only its yes queues the holder's stop (an ordinary stop job:
     tried again, then forced). A holder that says no there, or whose answer
     never came, was not stopped: it keeps its nonces and its grace, and the
@@ -311,7 +313,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         settled: false,
         # already retired an idle holder once (`reattach/4`)
         reattached: false,
-        # the idle holder whose handoff this open is (G1: it needs no slot)
+        # The idle holder frees its slot only once the handoff is committed (G1, GA3-S1).
         replaces: nil,
         # its holder's stop is decided: it runs even when nobody waits (G2)
         committed: false,
