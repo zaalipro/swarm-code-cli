@@ -222,12 +222,7 @@ defmodule SwarmCodeCLI.Release.Headless do
             source,
             opened.source_epoch,
             opened.conversation_id,
-            present_options(opened.project_root, options) ++
-              [
-                launch_pending?: Attach.pending_checker(probe),
-                recheck_ms: 250,
-                attached?: true
-              ]
+            one_shot_options({:attached, probe}, opened.project_root, options)
           )
 
         _ ->
@@ -386,7 +381,7 @@ defmodule SwarmCodeCLI.Release.Headless do
           source,
           source_epoch,
           session.conversation.id,
-          present_options(session.project.root_path, options)
+          one_shot_options(:own, session.project.root_path, options)
         )
       else
         _ ->
@@ -401,6 +396,26 @@ defmodule SwarmCodeCLI.Release.Headless do
       remove_private_directory(dir, stat)
     end
   end
+
+  @doc false
+  # pass 89a (GB5c-B16): the one-shot's options of each path, public so a test
+  # takes the exact ones `present/5` is given. The own path asks its own
+  # process registry whether a finished workflow still starts its next turn;
+  # the attached one asks the serve (`run.pending` through the probe).
+  @spec one_shot_options(:own | {:attached, map()}, String.t(), keyword()) :: keyword()
+  # A finished workflow starts its continuation before its process ends,
+  # and may hand it to a task that waits for a compaction.
+  def one_shot_options(:own, project_root, options),
+    do: present_options(project_root, options) ++ [launch_pending?: &RunProcesses.pending?/1]
+
+  def one_shot_options({:attached, probe}, project_root, options),
+    do:
+      present_options(project_root, options) ++
+        [
+          launch_pending?: Attach.pending_checker(probe),
+          recheck_ms: 250,
+          attached?: true
+        ]
 
   # The one-shot's options from the launcher's (both the own and the attached path).
   defp present_options(project_root, options) do
@@ -449,10 +464,7 @@ defmodule SwarmCodeCLI.Release.Headless do
           conversation_id: conversation,
           prompt: prompt,
           format: format,
-          progress: tty?(:stderr),
-          # A finished workflow starts its continuation before its process ends,
-          # and may hand it to a task that waits for a compaction.
-          launch_pending?: &RunProcesses.pending?/1
+          progress: tty?(:stderr)
         ],
         extra
       )

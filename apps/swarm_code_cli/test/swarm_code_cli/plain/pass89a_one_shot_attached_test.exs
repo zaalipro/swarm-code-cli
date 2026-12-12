@@ -138,16 +138,19 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
   end
 
   # (6) U02: a workflow only the completion snapshot showed is asked about,
-  # and the conversation is read again.
+  # and the conversation is read again. GB5c-B21: each completion read's
+  # check is seen for that workflow's id before it is answered.
   test "a workflow only the completion read showed is asked about, then read again", context do
     session =
-      attached(context, launch_pending?: fn _id -> false end)
+      attached(context, launch_pending?: held(self()))
       |> accept()
       |> run_update(:done)
 
     complete(session, [run(:done), flow()], [])
+    answer_check(@workflow, false)
     continuation = child(@continuation, :chat, :done, @workflow, created_sequence: 3)
     complete(session, [run(:done), flow(), continuation], [])
+    answer_check(@workflow, false)
     assert code(session) == 0
     assert %{"runs" => [_, _, %{"id" => @continuation}]} = json(context)
   end

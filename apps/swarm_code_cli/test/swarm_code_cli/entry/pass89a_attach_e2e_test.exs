@@ -82,7 +82,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       )
     )
 
-    assert_receive {:stack, {:ok, _stack, info}}, 10_000
+    assert_receive {:stack, {:ok, stack, info}}, 10_000
 
     probe = %{
       socket: info.socket,
@@ -94,7 +94,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       started_at: "2026-12-11T10:00:00Z"
     }
 
-    Map.merge(c, %{info: info, probe: probe})
+    Map.merge(c, %{stack: stack, info: info, probe: probe})
   end
 
   defp attach(c), do: fn nil -> {:attach, c.probe} end
@@ -122,6 +122,28 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert_received {:code, code}
     {code, stdout}
   end
+
+  # As headless/2, with what the run printed on stderr.
+  defp headless_with_stderr(mode, options) do
+    test = self()
+
+    stdout =
+      capture_io(fn ->
+        stderr =
+          capture_io(:stderr, fn -> send(test, {:code, Headless.run(mode, options)}) end)
+
+        send(test, {:stderr, stderr})
+      end)
+
+    assert_received {:code, code}
+    assert_received {:stderr, stderr}
+    {code, stdout, stderr}
+  end
+
+  # GB5c-B20: a caller the test kills is a temporary child of the test
+  # supervisor, so a failure before the kill leaves no caller behind.
+  defp start_caller(id, fun),
+    do: start_supervised!(Supervisor.child_spec({Task, fun}, id: id, restart: :temporary))
 
   # R3-11.4: the one-shot says which runs it tracks, from its own process.
   defp hook(test), do: fn info -> send(test, {:tracked, self(), info}) end
@@ -312,7 +334,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
     try do
       caller =
-        spawn(fn ->
+        start_caller(:own_killed_caller, fn ->
           Process.group_leader(self(), io)
 
           Headless.run(
@@ -346,9 +368,59 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
   test "--plain is refused while attached", c do
     c = start_stack(c)
-    {code, _stdout} = headless({:plain, :text}, opts(c, []))
+    {code, _stdout, stderr} = headless_with_stderr({:plain, :text}, opts(c, []))
     assert code == 2
+    # GB5c-B25: the words Task 17's smoke greps (report/2's form).
+    assert hd(String.split(stderr, "\n")) ==
+             "ncode: --plain cannot attach to the ncode serve running on this machine."
+
     assert Sessions.count(c.info.sessions) == 0
+  end
+
+  # GB5c-B17: a serve that closes while a -p is attached ends the -p with
+  # session_closed; the client stops no run (the serve's own close does).
+  test "a serve that stops accepting ends an attached -p with session_closed, and no run is stopped",
+       c do
+    c = start_stack(c)
+    test = self()
+
+    {conversation, _provider, _server} =
+      Fixture.provider!(c.world, c.conversation, held_reply(test))
+
+    try do
+      start_supervised!(
+        {Task,
+         fn ->
+           {status, out} =
+             headless(
+               {:prompt, "hold on", :json},
+               opts(c, conversation: conversation.id, tracked_hook: hook(test))
+             )
+
+           send(test, {:done, status, out})
+         end},
+        id: :closing_one_shot
+      )
+
+      assert_receive {:held, handler}, 30_000
+
+      try do
+        assert_receive {:tracked, _pid, {:started, [run_id]}}, 30_000
+        assert Stack.stop_accepting(c.stack) == :ok
+        assert_receive {:done, 1, out}, 30_000
+        assert %{"exit_code" => 1, "reason" => "session_closed"} = Jason.decode!(out)
+        assert RunProcesses.alive?(run_id)
+
+        assert Enum.any?(
+                 Conversations.list_runs(conversation.id),
+                 &(&1.id == run_id and &1.status == "running")
+               )
+      after
+        send(handler, :release)
+      end
+    after
+      Engine.stop_all(conversation.id)
+    end
   end
 
   # C22 (U35): signal only once the one-shot tracks the exact run; that same
@@ -431,7 +503,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
     try do
       caller =
-        spawn(fn ->
+        start_caller(:attached_killed_caller, fn ->
           Process.group_leader(self(), io)
 
           Headless.run(
@@ -698,5 +770,43 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert options[:serve_refusal] == Acp.serve_refusal()
     refute_received :own_storage
     assert Sessions.count(c.info.sessions) == 0
+
+    # GB5c-B12: that refusal ends a -p with exit 2 and the reason usage.
+    {code, stdout} =
+      headless({:prompt, "x", :json}, opts(c, serve_refusal: Acp.serve_refusal()))
+
+    assert code == 2
+    assert %{"exit_code" => 2, "reason" => "usage"} = Jason.decode!(stdout)
+    assert Sessions.count(c.info.sessions) == 0
+  end
+
+  # GB5c-B16: the attached one-shot asks the serve (`run.pending` through the
+  # probe) whether a finished workflow still starts its next turn; the own
+  # path asks its own process registry.
+  test "the attached one-shot's launch check asks the serve; the own path's asks RunProcesses" do
+    run_id = "77777777-7777-4777-8777-777777777777"
+
+    serve =
+      FakeServe.start(
+        fn %{params: %{"run_id" => id}} ->
+          {:ok,
+           %{
+             "op" => "result",
+             "response_kind" => "run_pending",
+             "value" => %{"pending" => id == run_id}
+           }}
+        end,
+        events: self()
+      )
+
+    probe = %{socket: serve.socket, nonce: serve.nonce, source_epoch: serve.source_epoch}
+    attached = Headless.one_shot_options({:attached, probe}, "/tmp", [])
+    assert attached[:attached?] == true
+    assert attached[:launch_pending?].(run_id) == true
+    assert_receive {:fake_serve, {:request, :run_pending}}, 2_000
+
+    own = Headless.one_shot_options(:own, "/tmp", [])
+    assert own[:launch_pending?] == (&RunProcesses.pending?/1)
+    refute own[:attached?]
   end
 end
