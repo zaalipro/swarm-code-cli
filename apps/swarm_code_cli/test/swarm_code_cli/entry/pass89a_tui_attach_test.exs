@@ -530,6 +530,94 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     refute_received {:session_closed, _}
   end
 
+  # A stand-in terminal owner: it stops normally once `watcher` monitors it,
+  # so run_ui's monitor sees `:normal`, never `:noproc`.
+  defp owner_that_stops_once_watched(watcher) do
+    if watcher in (Process.info(self(), :monitored_by) |> elem(1)) do
+      :ok
+    else
+      receive do
+      after
+        5 -> owner_that_stops_once_watched(watcher)
+      end
+    end
+  end
+
+  test "run_ui attached: the opened session's source, an attached Init, a source loss fails" do
+    test = self()
+    serve = FakeServe.start(fn _ -> :close end)
+    probe = probe(serve)
+
+    opened = %{
+      nonce: Base.url_encode64(:binary.copy(<<9>>, 32), padding: false),
+      source_epoch: "7d01acff-7777-4777-8777-777777777777"
+    }
+
+    start_source = fn sup, options ->
+      send(
+        test,
+        {:source_options, options[:nonce] == opened.nonce, options[:nonce] == probe.nonce,
+         options[:source_epoch], options[:socket_path]}
+      )
+
+      {:ok, pid} =
+        Supervisor.start_child(
+          sup,
+          Supervisor.child_spec(
+            {Task,
+             fn ->
+               receive do
+                 :stop -> :ok
+               end
+             end},
+            id: :p89a_fake_source,
+            restart: :temporary
+          )
+        )
+
+      pid
+    end
+
+    screen = fn sup, setup, source ->
+      send(test, {:screen, setup.attached?, setup.init_epoch, is_pid(source)})
+      launcher = self()
+
+      {:ok, owner} =
+        Supervisor.start_child(
+          sup,
+          Supervisor.child_spec(
+            {Task, fn -> owner_that_stops_once_watched(launcher) end},
+            id: :p89a_fake_owner,
+            restart: :temporary
+          )
+        )
+
+      # What the runtime says when its data source goes away.
+      send(launcher, {:session_closed, :source_unavailable})
+      # No runtime: current_conversation/2 falls back to the opening id.
+      {owner, :p89a_no_runtime}
+    end
+
+    result =
+      PersistedSession.run_ui(
+        %{conversation: %{id: @id}},
+        nil,
+        nil,
+        {:attached, probe.socket, opened},
+        start_source: start_source,
+        screen: screen
+      )
+
+    assert result == {{:failed, PersistedSession.serve_closed_failure()}, @id}
+
+    assert_received {:source_options, true, false, epoch, socket}
+    assert epoch == opened.source_epoch
+    assert socket == probe.socket
+    assert_received {:screen, true, init_epoch, true}
+    assert init_epoch == opened.source_epoch
+    refute_received {:session_closed, _}
+  end
+
   test "await_ui: an owner that stops normally with no close named is :ok" do
     {owner, owner_ref} = parked(:p89a_owner_ok)
     {sup, sup_ref} = parked(:p89a_sup_ok)

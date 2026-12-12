@@ -943,7 +943,15 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     ]
   end
 
-  defp run_ui(session, executable, opening, transport \\ :own) do
+  @doc false
+  # The full screen of a session, on this session's own backend (`:own`) or
+  # on a session of `ncode serve` (`{:attached, socket, opened}`). Gate B
+  # B10: `seams` is for tests only: `:start_source` (supervisor, options →
+  # pid) and `:screen` (supervisor, setup, source → {owner, runtime}) replace
+  # start_source!/2 and start_screen/6.
+  @spec run_ui(map(), term(), opening(), :own | {:attached, Path.t(), map()}, keyword()) ::
+          {:ok | {:signal, :sigterm | :sighup} | {:failed, failure()}, String.t()}
+  def run_ui(session, executable, opening, transport \\ :own, seams \\ []) do
     # cli020 B10: folders a hard exit left behind go first.
     _ = SwarmCodeCLI.Release.SocketSweep.sweep()
     {dir, stat} = private_directory!()
@@ -979,94 +987,16 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           source_setup(path, nonce, source_epoch)
         end)
 
-      source = start_source!(supervisor, setup.options)
+      source = Keyword.get(seams, :start_source, &start_source!/2).(supervisor, setup.options)
 
-      # pass73 T1/T2/T9: cli.json (read here, before the session starts) and
-      # the environment decide the theme, the wheel and the diffs; pass74
-      # S1-13: the launch's terminal comes from one `launch/4` (§3.8.4).
-      cli_path = SwarmCodeCLI.Release.preferences_path()
-      preferences = SwarmCodeCLI.UI.Init.Preferences.read(cli_path)
-      # pass 89a: attached, there is no database here; the serve sent its mode.
-      mode = if setup.attached?, do: session[:settings_mode], else: settings_mode()
-      launch = launch(System.get_env(), cli_path, preferences, mode)
-      put_accent(launch.accent)
+      # Gate B B10: the terminal side (the Init, the runtime, the owner);
+      # tests put their own in through `seams[:screen]`.
+      screen =
+        Keyword.get(seams, :screen, fn sup, ui_setup, ui_source ->
+          start_screen(sup, ui_setup, ui_source, session, executable, opening)
+        end)
 
-      caps = %Capabilities{
-        size: %Size{columns: 80, rows: 24},
-        stdin_tty?: true,
-        stdout_tty?: true,
-        color_mode: launch.color_mode,
-        ascii?: launch.ascii?,
-        # pass71 F4: the rich tier (thin rails, V1) where the terminal has it.
-        glyph_tier: launch.glyph_tier,
-        ambiguous_width: launch.ambiguous_width,
-        reduced_motion?: launch.reduced_motion?
-      }
-
-      init = %Init{
-        focus: "composer",
-        size: caps.size,
-        capabilities: caps,
-        source_epoch: setup.init_epoch,
-        destination: {:conversation, conversation_id},
-        banner: :persisted_banner,
-        now: System.system_time(:millisecond),
-        keymap: launch.keymap,
-        panel_mode: preferences.panel_mode,
-        show_diffs: preferences.show_diffs,
-        agent_summaries?: preferences.agent_summaries?,
-        theme_mode: launch.theme,
-        theme_env: launch.theme_env,
-        mouse?: launch.mouse?
-      }
-
-      # pass74 S1-13: the settings layer's boot query, the cli values, the
-      # launch facts and cli.json's `ask` (U1's `Init` fields; a build without
-      # them ignores the keys). orbit: `home?` opens Home over the conversation
-      # (the default; `ask` opens the resume picker instead, never both).
-      init =
-        struct(init,
-          settings_open: settings_open() || session[:open_settings],
-          prefs: launch.prefs,
-          launch_facts: launch_facts(launch, session.project.root_path, cli_path),
-          resume_picker?: opening == :picker,
-          home?: opening == :home,
-          attached?: setup.attached?
-        )
-
-      runtime =
-        child!(supervisor, SessionRuntime,
-          init: init,
-          data_source: source,
-          frame_ms: 33,
-          close_ms: 3000,
-          wall_clock: true,
-          instruction_sink: self(),
-          # pass72 P6: the panel's shape persists in cli.json beside the database.
-          preferences_path: SwarmCodeCLI.Release.preferences_path()
-        )
-
-      if launch.companion?,
-        do: start_companion(supervisor, runtime, Path.basename(session.project.root_path))
-
-      owner =
-        child!(supervisor, Owner,
-          runtime: runtime,
-          capabilities: caps,
-          # pass73 T9: wheel reports are on unless `/mouse off` or
-          # SWARM_MOUSE=0 said otherwise; with them on, Shift-drag (Option-drag
-          # in Terminal.app and iTerm2) still selects text.
-          flags: %{
-            alternate?: true,
-            focus?: true,
-            paste?: true,
-            mouse?: launch.mouse?
-          },
-          executable: executable,
-          theme: launch.theme,
-          # cli020 M2 (E27): the palette cli.json names (`terminal.palette`).
-          palette: Map.get(preferences, :palette, :carbon)
-        )
+      {owner, runtime} = screen.(supervisor, setup, source)
 
       owner_monitor = Process.monitor(owner)
       supervisor_monitor = Process.monitor(supervisor)
@@ -1091,6 +1021,102 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           :ok
       end
     end
+  end
+
+  # run_ui's terminal side: the launch facts, the Init (its epoch and
+  # `attached?` from transport_setup/2), the session runtime and the terminal
+  # owner.
+  defp start_screen(supervisor, setup, source, session, executable, opening) do
+    conversation_id = session.conversation.id
+
+    # pass73 T1/T2/T9: cli.json (read here, before the session starts) and
+    # the environment decide the theme, the wheel and the diffs; pass74
+    # S1-13: the launch's terminal comes from one `launch/4` (§3.8.4).
+    cli_path = SwarmCodeCLI.Release.preferences_path()
+    preferences = SwarmCodeCLI.UI.Init.Preferences.read(cli_path)
+    # pass 89a: attached, there is no database here; the serve sent its mode.
+    mode = if setup.attached?, do: session[:settings_mode], else: settings_mode()
+    launch = launch(System.get_env(), cli_path, preferences, mode)
+    put_accent(launch.accent)
+
+    caps = %Capabilities{
+      size: %Size{columns: 80, rows: 24},
+      stdin_tty?: true,
+      stdout_tty?: true,
+      color_mode: launch.color_mode,
+      ascii?: launch.ascii?,
+      # pass71 F4: the rich tier (thin rails, V1) where the terminal has it.
+      glyph_tier: launch.glyph_tier,
+      ambiguous_width: launch.ambiguous_width,
+      reduced_motion?: launch.reduced_motion?
+    }
+
+    init = %Init{
+      focus: "composer",
+      size: caps.size,
+      capabilities: caps,
+      source_epoch: setup.init_epoch,
+      destination: {:conversation, conversation_id},
+      banner: :persisted_banner,
+      now: System.system_time(:millisecond),
+      keymap: launch.keymap,
+      panel_mode: preferences.panel_mode,
+      show_diffs: preferences.show_diffs,
+      agent_summaries?: preferences.agent_summaries?,
+      theme_mode: launch.theme,
+      theme_env: launch.theme_env,
+      mouse?: launch.mouse?
+    }
+
+    # pass74 S1-13: the settings layer's boot query, the cli values, the
+    # launch facts and cli.json's `ask` (U1's `Init` fields; a build without
+    # them ignores the keys). orbit: `home?` opens Home over the conversation
+    # (the default; `ask` opens the resume picker instead, never both).
+    init =
+      struct(init,
+        settings_open: settings_open() || session[:open_settings],
+        prefs: launch.prefs,
+        launch_facts: launch_facts(launch, session.project.root_path, cli_path),
+        resume_picker?: opening == :picker,
+        home?: opening == :home,
+        attached?: setup.attached?
+      )
+
+    runtime =
+      child!(supervisor, SessionRuntime,
+        init: init,
+        data_source: source,
+        frame_ms: 33,
+        close_ms: 3000,
+        wall_clock: true,
+        instruction_sink: self(),
+        # pass72 P6: the panel's shape persists in cli.json beside the database.
+        preferences_path: SwarmCodeCLI.Release.preferences_path()
+      )
+
+    if launch.companion?,
+      do: start_companion(supervisor, runtime, Path.basename(session.project.root_path))
+
+    owner =
+      child!(supervisor, Owner,
+        runtime: runtime,
+        capabilities: caps,
+        # pass73 T9: wheel reports are on unless `/mouse off` or
+        # SWARM_MOUSE=0 said otherwise; with them on, Shift-drag (Option-drag
+        # in Terminal.app and iTerm2) still selects text.
+        flags: %{
+          alternate?: true,
+          focus?: true,
+          paste?: true,
+          mouse?: launch.mouse?
+        },
+        executable: executable,
+        theme: launch.theme,
+        # cli020 M2 (E27): the palette cli.json names (`terminal.palette`).
+        palette: Map.get(preferences, :palette, :carbon)
+      )
+
+    {owner, runtime}
   end
 
   @doc false
