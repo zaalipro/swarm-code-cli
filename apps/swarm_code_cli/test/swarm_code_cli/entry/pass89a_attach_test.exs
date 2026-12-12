@@ -22,8 +22,8 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
 
   defp raw_manifest!(serve, json) do
     path = Path.join(serve.dir, "daemon.json")
-    fingerprint = SwarmCode.Settings.CliFile.read_all(path).fingerprint
-    {:ok, _, _} = SwarmCode.Settings.CliFile.write_text(path, Jason.encode!(json), fingerprint)
+    File.write!(path, Jason.encode!(json))
+    File.chmod!(path, 0o600)
     %{socket: serve.socket, manifest: path}
   end
 
@@ -92,8 +92,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     paths = manifest!(serve)
     assert {:attach, probe} = Attach.detect(nil, enabled: true, paths: paths)
     assert probe.socket == serve.socket
-    matches? = probe.nonce == serve.nonce
-    assert matches?, "the probe must carry the manifest nonce"
+    assert probe.nonce == serve.nonce
     assert probe.source_epoch == serve.source_epoch
     assert probe.version == "1.0.0"
     assert probe.pid == 4242
