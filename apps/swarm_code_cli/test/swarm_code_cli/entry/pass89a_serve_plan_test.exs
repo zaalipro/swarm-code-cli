@@ -33,6 +33,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServePlanTest do
     refute Plan.own_unit?(nil)
     assert unit =~ "ExecStart=%h/.local/share/ncode/bin/ncode serve --foreground\n"
     assert unit =~ "Restart=on-failure\n"
+    assert unit =~ "RestartPreventExitStatus=2 3\n"
     assert unit =~ "KillMode=mixed\n"
     assert unit =~ "KillSignal=SIGTERM\n"
     assert unit =~ "TimeoutStopSec=75\n"

@@ -50,6 +50,7 @@ defmodule SwarmCodeCLI.Release.ServeControl.Plan do
     ExecStart=#{exec} serve --foreground
     Restart=on-failure
     RestartSec=5
+    RestartPreventExitStatus=2 3
     KillMode=mixed
     KillSignal=SIGTERM
     TimeoutStopSec=#{stop_seconds}
