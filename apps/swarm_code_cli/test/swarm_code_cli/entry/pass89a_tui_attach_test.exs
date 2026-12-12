@@ -206,6 +206,63 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     assert_receive {:params, %{"skip_held" => true}}
   end
 
+  # GB4 fix round 2 (F101): `ncode settings` skips a held newest conversation
+  # only while no conversation is named; `NCODE_CONVERSATION=latest` (the
+  # launcher's SWARM_CONVERSATION) keeps the busy refusal. The fake serve
+  # answers like a serve whose newest conversation a connected client holds.
+  test "a settings launch skips the held newest only without a conversation override" do
+    test = self()
+
+    serve =
+      FakeServe.start(fn request ->
+        send(test, {:skip_held, request.params["skip_held"]})
+        if request.params["skip_held"] == true, do: reply(@opened), else: reply(@busy)
+      end)
+
+    launch = fn conversation ->
+      saved =
+        Map.new(
+          ~w(SWARM_SETTINGS_ONLY SWARM_CONVERSATION SWARM_RESUME_PICKER),
+          &{&1, System.get_env(&1)}
+        )
+
+      try do
+        System.put_env("SWARM_SETTINGS_ONLY", "1")
+        System.delete_env("SWARM_RESUME_PICKER")
+
+        if conversation,
+          do: System.put_env("SWARM_CONVERSATION", conversation),
+          else: System.delete_env("SWARM_CONVERSATION")
+
+        {selection, opening} = PersistedSession.tui_selection()
+        env = System.get_env()
+        opts = PersistedSession.attach_open_opts(selection, opening, env)
+
+        PersistedSession.attached_run(probe(serve), "/p", selection, env, opts, fn opened ->
+          {:done, opened.conversation_id}
+        end)
+      after
+        Enum.each(saved, fn
+          {key, nil} -> System.delete_env(key)
+          {key, value} -> System.put_env(key, value)
+        end)
+      end
+    end
+
+    # No override: the newest nobody holds opens.
+    assert {:ok, :done, %{conversation_id: @id}} = launch.(nil)
+    assert_receive {:skip_held, true}
+    # An empty override is no override.
+    assert {:ok, :done, %{conversation_id: @id}} = launch.("")
+    assert_receive {:skip_held, true}
+
+    # An explicit `latest`: the held newest is refused, not skipped.
+    assert {:error, failure} = launch.("latest")
+    assert_receive {:skip_held, false}
+    assert failure.reason == :session_unavailable
+    assert failure.message == "That conversation is open in another ncode session."
+  end
+
   test "attach_session refuses --model, maps refusals and a dead serve" do
     serve = FakeServe.start(fn _ -> :close end, events: self())
 

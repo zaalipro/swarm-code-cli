@@ -332,6 +332,27 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     refute PersistedSession.skip_held?(:new, nil, true)
     refute PersistedSession.skip_held?("7d01acff-1111-4111-8111-111111111111", nil, false)
     refute PersistedSession.skip_held?("my title", nil, true)
+
+    # F101: the settings exception holds only without a conversation override.
+    settings = %{"SWARM_SETTINGS_ONLY" => "1"}
+    assert PersistedSession.attach_open_opts(:latest, nil, settings) == [skip_held: true]
+
+    assert PersistedSession.attach_open_opts(
+             :latest,
+             nil,
+             Map.put(settings, "SWARM_CONVERSATION", "")
+           ) == [skip_held: true]
+
+    assert PersistedSession.attach_open_opts(
+             :latest,
+             nil,
+             Map.put(settings, "SWARM_CONVERSATION", "latest")
+           ) == [skip_held: false]
+
+    assert PersistedSession.attach_open_opts(:latest, nil, %{}) == [skip_held: false]
+    # The bare picker does not depend on the override.
+    assert PersistedSession.attach_open_opts(:latest, :picker, %{"SWARM_CONVERSATION" => "x"}) ==
+             [skip_held: true]
   end
 
   test "client_effort reads NCODE_EFFORT, then SWARM_EFFORT, and only a level key" do

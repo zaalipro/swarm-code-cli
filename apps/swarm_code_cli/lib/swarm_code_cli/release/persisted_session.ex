@@ -466,15 +466,16 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # there. The lobby client closes as soon as the session is open; the
   # serve keeps the session for its grace until the screen connects.
   defp attached(probe, root, selection, executable, opts) do
-    skip_held = skip_held?(selection, opts[:opening], settings_only?())
+    env = System.get_env()
 
-    attached_run(probe, root, selection, System.get_env(), [skip_held: skip_held], fn opened ->
-      run_ui(
-        Attach.session(opened),
-        executable,
-        opts[:opening],
-        {:attached, probe.socket, opened}
-      )
+    attached_run(probe, root, selection, env, attach_open_opts(selection, opts[:opening], env), fn
+      opened ->
+        run_ui(
+          Attach.session(opened),
+          executable,
+          opts[:opening],
+          {:attached, probe.socket, opened}
+        )
     end)
   end
 
@@ -1332,12 +1333,29 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   @doc false
   # GB4 (B07): the openings that name no conversation (Home, the bare
-  # `--resume` picker and `ncode settings`) open the newest one nobody
-  # holds; cli.json `latest`, `new`, an id or a title keep Q3's refusal.
+  # `--resume` picker and `ncode settings` without a conversation override)
+  # open the newest one nobody holds; cli.json `latest`, `new`, an id, a title
+  # and an explicit `SWARM_CONVERSATION=latest` keep Q3's refusal.
   @spec skip_held?(:latest | :new | String.t(), opening(), boolean()) :: boolean()
-  def skip_held?(:latest, opening, _settings_only?) when opening in [:home, :picker], do: true
+  def skip_held?(:latest, opening, _unnamed_settings?) when opening in [:home, :picker],
+    do: true
+
   def skip_held?(:latest, nil, true), do: true
-  def skip_held?(_selection, _opening, _settings_only?), do: false
+  def skip_held?(_selection, _opening, _unnamed_settings?), do: false
+
+  @doc false
+  # GB4 fix round 2 (F101): the session.open options of an attached TUI
+  # launch. The settings-only exception holds only while the environment
+  # names no conversation: `NCODE_CONVERSATION=latest` (the launcher's
+  # `SWARM_CONVERSATION`) is an explicit choice and stays refused when held.
+  @spec attach_open_opts(:latest | :new | String.t(), opening(), map()) :: keyword()
+  def attach_open_opts(selection, opening, env) do
+    unnamed_settings? =
+      Map.get(env, "SWARM_SETTINGS_ONLY") == "1" and
+        Map.get(env, "SWARM_CONVERSATION") in [nil, ""]
+
+    [skip_held: skip_held?(selection, opening, unnamed_settings?)]
+  end
 
   @doc false
   @spec startup_selection(Path.t() | nil) :: {:latest | :new, opening()}
