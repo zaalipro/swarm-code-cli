@@ -222,6 +222,68 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert PersistedSession.recover_strictly(fn -> :done end, 1_000) == :ok
   end
 
+  # GB1a-T8-OOS-link: the workers are unlinked, so a worker that raises or
+  # exits never ends its caller.
+  test "stop_live_runs/2 with a worker that raises or exits answers [] and its caller lives on" do
+    assert PersistedSession.stop_live_runs(fn -> raise "shutdown broke" end, 1_000) == []
+    assert PersistedSession.stop_live_runs(fn -> exit(:shutdown_broke) end, 1_000) == []
+    assert PersistedSession.stop_live_runs(fn -> :no_runs end, 1_000) == []
+  end
+
+  test "recover_strictly/2 with a worker ended by a linked exit goes on; its caller lives on" do
+    linked_exit = fn ->
+      _ = spawn_link(fn -> exit(:recovery_broke) end)
+      receive(do: (:ncode_test_never -> :ok))
+    end
+
+    assert PersistedSession.recover_strictly(linked_exit, 5_000) == :ok
+  end
+
+  test "a shutdown worker that raises: the serve's close goes on and keeps its code" do
+    test = self()
+    fake_stack = start_supervised!({Agent, fn -> :stack end})
+    record = fn step -> fn _stack -> send(test, {:step, step}) && :ok end end
+
+    stop_runs = fn ->
+      send(test, {:step, :stop_runs})
+      PersistedSession.stop_live_runs(fn -> raise "shutdown broke" end, 1_000)
+    end
+
+    serve =
+      start_supervised!({Task,
+       fn ->
+         # The "listening" line goes to stderr; kept out of the run's output.
+         {code, _stderr} =
+           ExUnit.CaptureIO.with_io(:stderr, fn ->
+             Serve.foreground(
+               signals: false,
+               storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
+               socket_path: "/unused/daemon.sock",
+               storage_pids: [],
+               stop_runs: stop_runs,
+               on_stack: fn stack -> send(test, {:stack, stack}) end,
+               stack_api: [
+                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 stop_accepting: record.(:stop_accepting),
+                 quiesce: record.(:quiesce),
+                 stop: record.(:stop)
+               ]
+             )
+           end)
+
+         send(test, {:code, code})
+       end})
+
+    ref = Process.monitor(serve)
+    assert_receive {:stack, ^fake_stack}, 5_000
+    send(serve, {:shutdown_signal, :sigterm})
+    assert_receive {:code, 143}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^serve, :normal}, 5_000
+
+    steps = for _ <- 1..4, do: receive(do: ({:step, step} -> step), after: (0 -> nil))
+    assert steps == [:stop_accepting, :quiesce, :stop_runs, :stop]
+  end
+
   test "a signal's close of a serve may take a session's window plus the tree's stop budget" do
     assert Serve.close_deadline_ms() == Signals.deadline_ms() + Stack.stop_budget_ms()
   end
@@ -521,7 +583,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
 
       assert {1, output} = child_exit(port)
       assert output =~ "serve could not finish recovering its data in time."
-      assert output =~ "Run ncode serve again; if this repeats, check cli.log."
+      assert output =~ "Run ncode serve again; if this repeats, check serve.log."
       assert output =~ "worker down"
       refute output =~ "stack started"
       refute File.exists?(manifest)

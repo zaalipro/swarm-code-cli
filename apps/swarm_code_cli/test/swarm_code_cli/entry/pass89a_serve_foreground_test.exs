@@ -398,6 +398,47 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     assert File.read!(c.manifest) == before
   end
 
+  # GB1a-B01: SIGHUP is trapped only when stdin and stdout are terminals.
+  test "hangup_signals/2 traps SIGHUP only when stdin and stdout are both terminals" do
+    assert Serve.hangup_signals(true, true) == [:sigterm, :sighup]
+    assert Serve.hangup_signals(true, false) == [:sigterm]
+    assert Serve.hangup_signals(false, true) == [:sigterm]
+    assert Serve.hangup_signals(false, false) == [:sigterm]
+  end
+
+  # GB1a-B19: without `close_deadline_ms:` the serve installs its traps with
+  # its own close deadline, the SIGHUP rule and a startup hold.
+  test "the serve installs its traps with its own close deadline and a hold" do
+    test = self()
+
+    install = fn owner, opts ->
+      send(test, {:installed, owner, opts})
+      :ok
+    end
+
+    code =
+      Serve.foreground(
+        install_signals: install,
+        storage: fn _boot, _log, _fun -> {:ok, 0} end
+      )
+
+    assert code == 0
+    me = self()
+    assert_received {:installed, ^me, opts}
+    assert Keyword.fetch!(opts, :deadline_ms) == Serve.close_deadline_ms()
+
+    assert Keyword.fetch!(opts, :signals) ==
+             Serve.hangup_signals(
+               :prim_tty.isatty(:stdin) == true,
+               :prim_tty.isatty(:stdout) == true
+             )
+
+    assert is_reference(Keyword.fetch!(opts, :held))
+  end
+
+  # The child's test-only close deadline (`close_deadline_ms:`).
+  @child_deadline_ms 1_000
+
   describe "the startup hold in a real VM" do
     @describetag timeout: 60_000
 
@@ -424,7 +465,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
           socket_path: #{inspect(socket)},
           storage_pids: [],
           stack: [env: %{}],
-          close_deadline_ms: 1_000,
+          close_deadline_ms: #{@child_deadline_ms},
           on_stack: fn _stack -> IO.puts("up") end,
           stop_runs: fn ->
             IO.puts("closing")
@@ -471,6 +512,26 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
       assert {143, output} = child_exit(child)
       assert output =~ "closing"
       refute output =~ "returned"
+    end
+
+    # GB1a-B01: the child's stdin and stdout are pipes (nohup, cron,
+    # systemd), so SIGHUP stays ignored: the serve outlives twice its close
+    # deadline, then a TERM ends it with 143.
+    test "a HUP does not end a serve whose stdin and stdout are not terminals", c do
+      child = start_serve_vm(c, false)
+      port = child.port
+      child_output(child, "up")
+      {_, 0} = System.cmd("/bin/kill", ["-HUP", "#{child.os_pid}"])
+
+      receive do
+        {^port, {:exit_status, status}} -> flunk("the serve ended on SIGHUP with #{status}")
+      after
+        2 * @child_deadline_ms -> :ok
+      end
+
+      term!(child)
+      assert {143, output} = child_exit(child)
+      assert output =~ "closing"
     end
 
     test "a first TERM once the serve is up gets its deadline at once", c do

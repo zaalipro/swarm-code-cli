@@ -1033,4 +1033,39 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert_receive {:DOWN, ^ref, :process, ^stack, _}
     assert Stack.quiesce(stack) == :ok
   end
+
+  # GB1a-T8-F101: one bound for the owner's answer and the sessions' quiesce.
+  # The owner answers late (3 s, of the 5 s bound) and the sessions never do:
+  # the call ends at the one bound, not 3 s plus a fresh 5 s.
+  test "quiesce shares one bound between the owner's answer and the sessions" do
+    sessions =
+      start_supervised!(
+        Supervisor.child_spec({Task, fn -> receive(do: (:ncode_test_never -> :ok)) end},
+          id: :silent_sessions
+        )
+      )
+
+    owner =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Task,
+           fn ->
+             receive do
+               {:"$gen_call", from, :sessions} ->
+                 receive do
+                 after
+                   3_000 -> GenServer.reply(from, sessions)
+                 end
+             end
+
+             receive(do: (:ncode_test_never -> :ok))
+           end},
+          id: :late_owner
+        )
+      )
+
+    started = System.monotonic_time(:millisecond)
+    assert Stack.quiesce(owner) == {:error, :timeout}
+    assert System.monotonic_time(:millisecond) - started < 5_000 + 750
+  end
 end

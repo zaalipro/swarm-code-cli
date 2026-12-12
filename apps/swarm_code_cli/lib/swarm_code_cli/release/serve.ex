@@ -3,7 +3,7 @@ defmodule SwarmCodeCLI.Release.Serve do
   pass 89a: `ncode serve`. In the foreground it holds the data folder's lease,
   opens the guarded storage and serves `<runtime>/daemon.sock` for any number
   of clients (`SwarmCode.Daemon.Serve.Stack`), until SIGTERM, or SIGHUP when
-  it runs in a terminal.
+  both its stdin and its stdout are terminals (`hangup_signals/2`).
 
   A client leaving stops nothing; the runs belong to the domain's run
   supervisor. Closing stops accepting (manifest and socket gone), then stops
@@ -122,13 +122,16 @@ defmodule SwarmCodeCLI.Release.Serve do
   # watchdog `Signals` registers by default; no other name).
   # `signals: false` (tests) installs nothing, holds nothing and never
   # touches the watchdog. `close_deadline_ms:` (child-VM tests only) replaces
-  # `close_deadline_ms/0` as the traps' deadline.
+  # `close_deadline_ms/0` as the traps' deadline. `install_signals:` (tests
+  # only, GB1a-B19) replaces `Signals.install/2`, to record its options.
   defp startup_hold(opts) do
     if Keyword.get(opts, :signals, true) do
       hold = Signals.startup_hold()
+      install = Keyword.get(opts, :install_signals, &Signals.install/2)
 
-      Signals.install(self(),
-        signals: hangup_signals(),
+      install.(self(),
+        signals:
+          hangup_signals(:prim_tty.isatty(:stdin) == true, :prim_tty.isatty(:stdout) == true),
         held: hold,
         deadline_ms: Keyword.get_lazy(opts, :close_deadline_ms, &close_deadline_ms/0)
       )
@@ -154,10 +157,14 @@ defmodule SwarmCodeCLI.Release.Serve do
     PersistedSession.report(failure, log_path())
   end
 
-  # SIGHUP ends a serve only when it runs in a terminal (the terminal closed);
-  # started by nohup, cron or systemd it is ignored (Open question 5).
-  defp hangup_signals,
-    do: if(:prim_tty.isatty(:stdin) == true, do: [:sigterm, :sighup], else: [:sigterm])
+  @doc false
+  # GB1a-B01: SIGHUP ends a serve only when both its stdin and its stdout are
+  # terminals (the terminal closed). nohup (which redirects stdout and leaves
+  # stdin on the terminal), cron, systemd or a redirected stdout leave SIGHUP
+  # ignored (`Signals.install/2`), so it never ends such a serve.
+  @spec hangup_signals(boolean(), boolean()) :: [:sigterm | :sighup]
+  def hangup_signals(true, true), do: [:sigterm, :sighup]
+  def hangup_signals(_stdin_tty?, _stdout_tty?), do: [:sigterm]
 
   defp run_stack(launcher, hold_done, opts) do
     # B45/B58: the storage is open. From here every way out runs under the

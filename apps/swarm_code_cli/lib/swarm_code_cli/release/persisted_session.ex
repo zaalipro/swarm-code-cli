@@ -208,11 +208,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   4. the boot recovery;
   5. `fun.(launcher)`.
 
-  It always closes the owned runtime. First `opts[:before_close]` runs (on
-  every path), then the live runs of every conversation stop through
-  `Daemon.Shutdown`, unless `fun`'s close already marked and ran it
-  (`with_shutdown_once/1`, `mark_shutdown_taken/0`), then the applications
-  stop and the storage closes. Returns `{:ok, fun_result}` or
+  Once the lease's launcher has started, every way out closes the owned
+  runtime: first `opts[:before_close]` runs, then the live runs of every
+  conversation stop through `Daemon.Shutdown`, unless `fun`'s close already
+  marked and ran it (`with_shutdown_once/1`, `mark_shutdown_taken/0`), then
+  the applications stop and the storage closes. A failure before the
+  launcher has started (the log file, the applications, the launcher's own
+  start) never reaches `opts[:before_close]`; `Serve.foreground/1`'s own
+  `after` ends its startup hold there. Returns `{:ok, fun_result}` or
   `{:error, failure}`; never raises.
   """
   @spec with_serve_storage(term(), Path.t(), (pid() -> term()), keyword()) ::
@@ -243,7 +246,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
                failure(
                  @exit_failure,
                  "ncode serve could not finish recovering its data in time.",
-                 "Run ncode serve again; if this repeats, check cli.log.",
+                 "Run ncode serve again; if this repeats, check serve.log.",
                  :startup_failed
                )}
           end
@@ -258,24 +261,24 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   @doc false
-  # pass 89a (T8-F2): `ncode serve`'s boot recovery. `fun` runs in a task
-  # that is dead whenever this returns: past `timeout` it is killed and the
-  # answer is `{:error, :recovery_timeout}`. A raise or exit inside `fun`
-  # ended the worker, so it is logged and the start goes on, as in
-  # `boot_runtime/0`. (`ncode` itself keeps `boot_runtime/0`.)
+  # pass 89a (T8-F2): `ncode serve`'s boot recovery. `fun` runs in an
+  # unlinked task of a supervisor this call owns (GB1a-T8-OOS-link), dead
+  # whenever this returns: past `timeout` it is killed and the answer is
+  # `{:error, :recovery_timeout}`. A raise or exit inside `fun` ended the
+  # worker, so it is logged and the start goes on, as in `boot_runtime/0`;
+  # the caller never ends with it. (`ncode` itself keeps `boot_runtime/0`.)
   @spec recover_strictly((-> term()), timeout()) :: :ok | {:error, :recovery_timeout}
   def recover_strictly(fun, timeout) when is_function(fun, 0) do
-    task =
-      Task.async(fn ->
-        try do
-          _ = fun.()
-          :ok
-        catch
-          kind, reason -> {:failed, Exception.format(kind, reason, __STACKTRACE__)}
-        end
-      end)
+    worker = fn ->
+      try do
+        _ = fun.()
+        :ok
+      catch
+        kind, reason -> {:failed, Exception.format(kind, reason, __STACKTRACE__)}
+      end
+    end
 
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+    case fun_with_deadline(worker, timeout) do
       {:ok, :ok} ->
         :ok
 
@@ -283,11 +286,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         Logger.error("boot recovery failed: " <> text)
         :ok
 
-      {:exit, _reason} ->
+      :exit ->
         Logger.error("boot recovery failed: its worker ended")
         :ok
 
-      nil ->
+      :timeout ->
         {:error, :recovery_timeout}
     end
   end
@@ -1354,20 +1357,28 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   @doc false
   # pass 89a (T8-F3): the seam of `stop_live_runs/0`. The shutdown's worker
-  # is dead whenever this returns; past `timeout_ms` it is killed and the
-  # answer is `[]`.
+  # is unlinked (GB1a-T8-OOS-link) and dead whenever this returns; past
+  # `timeout_ms` it is killed, and a worker that raised or exited, or an
+  # answer without its runs, is `[]` too. The log names a fixed category,
+  # never the reason.
   @spec stop_live_runs((-> map()), pos_integer()) :: list()
   def stop_live_runs(fun, timeout_ms) do
-    %{stopped_runs: stopped} = fun_with_deadline(fun, timeout_ms)
-    stopped
-  catch
-    :exit, :timeout ->
-      Logger.error("stopping live runs did not finish within #{timeout_ms} ms")
-      []
+    case fun_with_deadline(fun, timeout_ms) do
+      {:ok, %{stopped_runs: stopped}} when is_list(stopped) ->
+        stopped
 
-    kind, reason ->
-      Logger.error("stopping live runs failed: #{Exception.format(kind, reason)}")
-      []
+      {:ok, _other} ->
+        Logger.error("stopping live runs failed: its answer named no runs")
+        []
+
+      :exit ->
+        Logger.error("stopping live runs failed: its worker ended")
+        []
+
+      :timeout ->
+        Logger.error("stopping live runs did not finish within #{timeout_ms} ms")
+        []
+    end
   end
 
   # pass 89a (B42): the key of `with_shutdown_once/1`'s mark in this
@@ -1409,14 +1420,37 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   @spec shutdown_taken?() :: boolean()
   def shutdown_taken?, do: Process.get(@shutdown_once) == :taken
 
-  # pass 89a (T8-F3): the worker is dead whenever this returns or exits.
+  # pass 89a (T8-F3, GB1a-T8-OOS-link): `fun` runs in an unlinked task of a
+  # `Task.Supervisor` this call starts, linked to the caller, and stops on
+  # every way out, so a worker that raises or exits never ends the caller,
+  # and the worker is dead whenever this returns. `{:ok, value}`, `:exit`
+  # (the worker ended without an answer) or `:timeout` (killed at `timeout`).
+  @spec fun_with_deadline((-> term()), timeout()) :: {:ok, term()} | :exit | :timeout
   defp fun_with_deadline(fun, timeout) do
-    task = Task.async(fun)
+    {:ok, supervisor} = Task.Supervisor.start_link()
 
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, value} -> value
-      {:exit, reason} -> exit(reason)
-      nil -> exit(:timeout)
+    try do
+      task = Task.Supervisor.async_nolink(supervisor, fun)
+
+      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+        {:ok, value} -> {:ok, value}
+        {:exit, _reason} -> :exit
+        nil -> :timeout
+      end
+    after
+      stop_worker_supervisor(supervisor)
+    end
+  end
+
+  # Stops the call's own supervisor; a caller that traps exits keeps no
+  # `{:EXIT, …}` of it.
+  defp stop_worker_supervisor(supervisor) do
+    :ok = Supervisor.stop(supervisor)
+
+    receive do
+      {:EXIT, ^supervisor, _reason} -> :ok
+    after
+      0 -> :ok
     end
   end
 

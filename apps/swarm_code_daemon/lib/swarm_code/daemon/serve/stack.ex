@@ -152,18 +152,29 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   overall bound of #{@quiesce_ms} ms), so a stopped turn's end starts no
   queued prompt. `:ok` also for a stack that has already ended (its tree,
   backends included, is gone); `{:error, :timeout}` when the owner or a
-  session did not answer within the bound.
+  session did not answer within the bound. The owner's answer and the
+  sessions' share that one bound (GB1a-T8-F101).
   """
   @spec quiesce(pid()) :: :ok | {:error, atom()}
   def quiesce(stack) do
-    case GenServer.call(stack, :sessions, @margin_ms) do
-      sessions when is_pid(sessions) -> Sessions.quiesce(sessions, @quiesce_ms)
-      nil -> :ok
+    deadline = System.monotonic_time(:millisecond) + @quiesce_ms
+
+    case GenServer.call(stack, :sessions, quiesce_left(deadline)) do
+      sessions when is_pid(sessions) ->
+        case quiesce_left(deadline) do
+          0 -> {:error, :timeout}
+          left -> Sessions.quiesce(sessions, left)
+        end
+
+      nil ->
+        :ok
     end
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _ended -> :ok
   end
+
+  defp quiesce_left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   @doc """
   Stops the tree and the owner. Idempotent. `{:error, :timeout}` past
