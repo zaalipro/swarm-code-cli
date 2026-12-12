@@ -533,6 +533,94 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     refute File.exists?(c.socket)
   end
 
+  test "a tree supervisor that does not answer leaves the owner free (its caller's end)", c do
+    test = self()
+
+    caller =
+      start_supervised!(
+        {Task,
+         fn ->
+           {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+           send(test, {:started, stack, info})
+           receive(do: (:never -> :ok))
+         end},
+        id: :caller
+      )
+
+    assert_receive {:started, stack, info}, 10_000
+    {supervisor, refs} = watch_tree(stack)
+    owner = Process.monitor(stack)
+    # F5: the listener stop is never answered and stays queued at the
+    # supervisor.
+    :ok = :sys.suspend(supervisor)
+    assert {:error, :timeout} = Stack.stop_accepting(stack)
+
+    # The owner still takes its caller's end and closes the serve.
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^owner, :process, ^stack, :normal}, Stack.stop_budget_ms()
+    assert_ended(refs)
+    refute File.exists?(info.manifest)
+    refute File.exists?(c.socket)
+  end
+
+  test "the listener is stopped only once the Service has ended, its supervisor gone or not",
+       c do
+    test = self()
+    {stack, info} = start_stack(c)
+    supervisor = :sys.get_state(stack).supervisor
+    service = child(stack, :service)
+    %{clients: clients, acceptor: acceptor} = :sys.get_state(service)
+    owner = Process.monitor(stack)
+    service_ref = Process.monitor(service)
+    acceptor_ref = Process.monitor(acceptor)
+
+    # F5: the Service's own stop waits for its clients' supervisor, held
+    # here inside a child start until the test lets it go.
+    hold = fn ->
+      send(test, {:held, self()})
+
+      receive do
+        :release -> :ignore
+      end
+    end
+
+    start_supervised!(
+      {Task,
+       fn ->
+         catch_exit(
+           DynamicSupervisor.start_child(clients, %{
+             id: :hold,
+             start: {:erlang, :apply, [hold, []]}
+           })
+         )
+       end},
+      id: :holder
+    )
+
+    assert_receive {:held, ^clients}, 5_000
+
+    try do
+      closing = Task.async(fn -> Stack.stop_accepting(stack) end)
+      # The Service is in its stop (its acceptor has ended) when its
+      # supervisor dies, so the stop request itself ends unanswered.
+      assert_receive {:DOWN, ^acceptor_ref, :process, ^acceptor, _}, 5_000
+      Process.exit(supervisor, :kill)
+      # No answer while the Service lives.
+      assert Task.yield(closing, 500) == nil
+      refute_received {:DOWN, ^service_ref, :process, ^service, _}
+      send(clients, :release)
+      assert {:ok, :ok} = Task.yield(closing, 7_000)
+      assert_receive {:DOWN, ^service_ref, :process, ^service, _}, 1_000
+    after
+      send(clients, :release)
+    end
+
+    # The supervisor's end then closes the serve.
+    assert_receive {:DOWN, ^owner, :process, ^stack, {:shutdown, :serve_failed}}, 10_000
+    refute File.exists?(info.manifest)
+    refute File.exists?(c.socket)
+  end
+
   test "a tree supervisor that does not stop in time is killed, and stop says so", c do
     test = self()
     {stack, info} = start_stack(c)

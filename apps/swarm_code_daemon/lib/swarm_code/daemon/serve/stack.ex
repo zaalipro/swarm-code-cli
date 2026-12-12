@@ -36,11 +36,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   Closing is two calls: `stop_accepting/1` (manifest gone, the Service and
   its connections stopped: nobody new attaches) and, after the owner has
   stopped the runs, `stop/1` (the rest of the tree, in reverse order, within
-  `stop_budget_ms/0`). Nothing here stops a run. The owner never waits on its
-  supervisor without a bound: a supervisor that does not answer in time
-  leaves the owner free to answer and to stop, and one that does not stop in
-  time is killed. A start failure logs its stage only: the failure term can
-  carry a child spec, and with it the nonce.
+  `stop_budget_ms/0`). Nothing here stops a run. The listener counts as
+  stopped only once the Service process is seen ending. The owner never waits
+  on its supervisor without a bound: a supervisor that does not answer in
+  time leaves the owner free to answer and to stop, and one that does not
+  stop in time is killed. A start failure logs its stage only: the failure
+  term can carry a child spec, and with it the nonce.
   """
   use GenServer, restart: :temporary
   import Bitwise
@@ -209,7 +210,9 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       uid: options.uid,
       nonce: nonce,
       source_epoch: epoch,
-      sessions: nil
+      sessions: nil,
+      # The listener until it is seen ending (`stop_service/1`).
+      service: nil
     }
 
     result =
@@ -238,7 +241,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                 :sessions,
                 @sessions_ms
               )},
-           {:service, {:ok, _service}} <-
+           {:service, {:ok, service}} <-
              {:service,
               child(
                 supervisor,
@@ -268,7 +271,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                 },
                 uid: options.uid
               )} do
-        {:ok, %{state | sessions: sessions}}
+        {:ok, %{state | sessions: sessions, service: service}}
       end
 
     case result do
@@ -287,7 +290,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @impl true
   def handle_call(:stop_accepting, _from, state) do
     {removed, state} = remove_own_manifest(state)
-    stopped = stop_service(state.supervisor)
+    {stopped, state} = stop_service(state)
 
     reply = if removed == :ok and stopped == :ok, do: :ok, else: {:error, :timeout}
     {:reply, reply, state}
@@ -384,23 +387,42 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     end
   end
 
-  # The Service only (its connections with it). The supervisor kills it after
-  # `@service_ms`; the owner waits for that at most `service_wait_ms/0` (the
-  # call runs in a task of the owner, killed on the timeout), so a supervisor
-  # that does not answer leaves the owner free to answer and to stop. A tree
-  # already gone has no Service.
-  defp stop_service(nil), do: :ok
+  # The Service only (its connections with it). Stopped means the Service's
+  # own end, seen through a monitor of it: neither the supervisor's answer
+  # nor the end of the call that asked for the stop counts by itself (a
+  # supervisor that dies mid-call leaves a Service that may not have read its
+  # shutdown yet, its listener still open). The supervisor kills the Service
+  # after `@service_ms`; the owner waits for its end at most
+  # `service_wait_ms/0`. The `terminate_child` call runs in a task of the
+  # owner, ended once that wait is over, so a supervisor that does not
+  # answer leaves the owner free to answer and to stop. A Service seen
+  # ending is not asked again.
+  defp stop_service(%{service: nil} = state), do: {:ok, state}
 
-  defp stop_service(supervisor) do
-    task = Task.async(fn -> Supervisor.terminate_child(supervisor, :service) end)
+  defp stop_service(%{supervisor: supervisor, service: service} = state) do
+    ref = Process.monitor(service)
 
-    case Task.yield(task, service_wait_ms()) || Task.shutdown(task, :brutal_kill) do
-      {:ok, :ok} -> :ok
-      {:ok, {:error, :not_found}} -> :ok
-      # The supervisor is gone, and its Service with it.
-      {:exit, _gone} -> :ok
-      nil -> {:error, :timeout}
-    end
+    task =
+      Task.async(fn ->
+        try do
+          Supervisor.terminate_child(supervisor, :service)
+        catch
+          # The supervisor is gone; the Service's end is awaited all the same.
+          :exit, _gone -> :gone
+        end
+      end)
+
+    stopped =
+      receive do
+        {:DOWN, ^ref, :process, ^service, _reason} -> :ok
+      after
+        service_wait_ms() ->
+          Process.demonitor(ref, [:flush])
+          {:error, :timeout}
+      end
+
+    _ = Task.shutdown(task, :brutal_kill)
+    {stopped, if(stopped == :ok, do: %{state | service: nil}, else: state)}
   end
 
   defp child(supervisor, spec, id, shutdown) do
