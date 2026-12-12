@@ -9,7 +9,7 @@ defmodule SwarmCodeCLI.Plain.OneShotFollowTest do
 
   import SwarmCodeCLI.Test.OneShotHarness
   alias SwarmCodeCLI.Test.OneShotHarness, as: H
-  alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.Request
 
   @swarm "66666666-6666-4666-8666-666666666666"
   @workflow "77777777-7777-4777-8777-777777777777"

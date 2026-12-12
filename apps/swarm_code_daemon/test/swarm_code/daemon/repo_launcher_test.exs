@@ -53,9 +53,7 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
   # one (whose cleanup releases the lease) answers `:not_ready`.
   @tag timeout: 120_000
   test "socket_path answers only while the launcher is live", %{boot: boot} do
-    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: 2)
-    Process.unlink(launcher)
-    on_exit(fn -> if Process.alive?(launcher), do: Process.exit(launcher, :kill) end)
+    launcher = start_supervised!({RepoLauncher, boot_config: boot, pool_size: 2})
     assert {:ok, _repo} = RepoLauncher.await_ready(launcher, 60_000)
     assert {:ok, socket} = RepoLauncher.socket_path(launcher)
     assert is_binary(socket)

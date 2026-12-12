@@ -1668,8 +1668,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert open(sessions, c, x.id)["status"] == "opened"
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
-    {:ok, _} = Conversations.append_queued(x.id, "queued")
     hold_paused!(holder, x.id, [])
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
     runs_before = length(Conversations.list_runs(x.id))
 
     params = %{

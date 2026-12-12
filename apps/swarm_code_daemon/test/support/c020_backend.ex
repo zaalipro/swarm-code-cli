@@ -44,17 +44,42 @@ defmodule SwarmCode.Test.C020Backend do
        log: false}
     )
 
-    Ecto.Migrator.run(
-      Repo,
-      Application.app_dir(:swarm_code_daemon, "priv/domain_repo/migrations"),
-      :up,
-      all: true,
-      log: false
-    )
+    Ecto.Migrator.run(Repo, migrations(), :up, all: true, log: false)
 
     {:ok, project} = Projects.create(%{name: name, root_path: root})
     {:ok, project} = Projects.update(project, %{approval_mode: Keyword.get(opts, :mode, "auto")})
     %{path: path, root: root, project: project}
+  end
+
+  # Migrating from a directory recompiles every module for each fixture DB.
+  defp migrations do
+    key = {__MODULE__, :migrations}
+
+    :global.trans({key, self()}, fn ->
+      case :persistent_term.get(key, nil) do
+        nil ->
+          migrations = compile_migrations()
+          :persistent_term.put(key, migrations)
+          migrations
+
+        migrations ->
+          migrations
+      end
+    end)
+  end
+
+  defp compile_migrations do
+    dir = Application.app_dir(:swarm_code_daemon, "priv/domain_repo/migrations")
+
+    for file <- Path.wildcard(Path.join(dir, "**/*.exs")),
+        {version, "_" <> _} <- [Integer.parse(Path.basename(file))] do
+      {module, _} =
+        Enum.find(Code.compile_file(file), fn {mod, _} ->
+          function_exported?(mod, :__migration__, 0)
+        end)
+
+      {version, module}
+    end
   end
 
   defp restore(key, nil), do: Application.delete_env(:swarm_code_daemon, key)

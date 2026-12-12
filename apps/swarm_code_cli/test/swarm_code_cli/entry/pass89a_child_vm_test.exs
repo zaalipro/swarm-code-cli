@@ -8,15 +8,17 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
 
   alias SwarmCodeCLI.Test.ChildVM
 
-  @queued 20_000
+  # An expired deadline must win even with 1 MiB ready to receive.
+  @chunk :binary.copy("y\n", 512)
 
   defp child do
     armed = :atomics.new(1, [])
+    :ok = :atomics.put(armed, 1, 1)
     %ChildVM{port: make_ref(), os_pid: 0, marker: "unused", armed: armed}
   end
 
   defp flood(port, last) do
-    for _ <- 1..@queued, do: send(self(), {port, {:data, "y\n"}})
+    for _ <- 1..1024, do: send(self(), {port, {:data, @chunk}})
     send(self(), last)
   end
 
@@ -27,7 +29,7 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     flood(child.port, {child.port, {:data, "late match\n"}})
 
     assert_raise ExUnit.AssertionError, ~r/no "late match" from the VM/, fn ->
-      ChildVM.output_until(child, "late match", 1)
+      ChildVM.output_until(child, "late match", 0)
     end
 
     assert queued() > 0
@@ -38,7 +40,7 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     flood(child.port, {child.port, {:exit_status, 0}})
 
     assert_raise ExUnit.AssertionError, ~r/no "never" from the VM/, fn ->
-      ChildVM.output_until(child, "never", 1)
+      ChildVM.output_until(child, "never", 0)
     end
 
     assert queued() > 0
@@ -49,7 +51,7 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     flood(child.port, {child.port, {:exit_status, 0}})
 
     assert_raise ExUnit.AssertionError, ~r/the VM did not end/, fn ->
-      ChildVM.exit_status(child, 1)
+      ChildVM.exit_status(child, 0)
     end
 
     assert queued() > 0
@@ -63,6 +65,7 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     send(self(), {port, {:exit_status, 3}})
 
     assert ChildVM.output_until(child, "up", 5_000) =~ "up"
+    assert :atomics.get(child.armed, 1) == 1
     assert {3, "bye\n"} = ChildVM.exit_status(child, 5_000)
     assert :atomics.get(child.armed, 1) == 0
   end

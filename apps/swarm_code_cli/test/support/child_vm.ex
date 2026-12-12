@@ -70,7 +70,7 @@ defmodule SwarmCodeCLI.Test.ChildVM do
   `deadline_ms` from now; returns the output read. Flunks at the deadline or
   when the child ends first.
   """
-  @spec output_until(t(), String.t() | Regex.t(), pos_integer()) :: String.t()
+  @spec output_until(t(), String.t() | Regex.t(), non_neg_integer()) :: String.t()
   def output_until(%__MODULE__{} = child, pattern, deadline_ms) do
     deadline = now() + deadline_ms
 
@@ -91,7 +91,7 @@ defmodule SwarmCodeCLI.Test.ChildVM do
   Reads until the child ends, within `deadline_ms` from now; returns
   `{status, output}` and disarms the cleanup. Flunks at the deadline.
   """
-  @spec exit_status(t(), pos_integer()) :: {non_neg_integer(), String.t()}
+  @spec exit_status(t(), non_neg_integer()) :: {non_neg_integer(), String.t()}
   def exit_status(%__MODULE__{port: port} = child, deadline_ms) do
     deadline = now() + deadline_ms
     finish(child, port, deadline, "")
@@ -171,24 +171,20 @@ defmodule SwarmCodeCLI.Test.ChildVM do
   end
 
   defp await_gone(os_pid, deadline) do
-    case ps(["-p", Integer.to_string(os_pid), "-o", "pid="]) do
-      {:ok, out} when out != "" ->
-        if left(deadline) > 0 do
-          receive do
-          after
-            50 -> await_gone(os_pid, deadline)
-          end
-        else
-          :ok
-        end
-
-      _gone ->
-        :ok
+    with true <- left(deadline) > 0,
+         {:ok, out} when out != "" <-
+           ps(["-p", Integer.to_string(os_pid), "-o", "pid="], deadline) do
+      receive do
+      after
+        min(50, left(deadline)) -> await_gone(os_pid, deadline)
+      end
+    else
+      _ -> :ok
     end
   end
 
   # `ps` with a bound; `:error` when it is missing, fails or hangs.
-  defp ps(args) do
+  defp ps(args, deadline \\ now() + @ps_ms) do
     case System.find_executable("ps") do
       nil ->
         :error
@@ -196,7 +192,7 @@ defmodule SwarmCodeCLI.Test.ChildVM do
       ps ->
         task = Task.async(fn -> System.cmd(ps, args, stderr_to_stdout: true) end)
 
-        case Task.yield(task, @ps_ms) || Task.shutdown(task, :brutal_kill) do
+        case Task.yield(task, min(@ps_ms, left(deadline))) || Task.shutdown(task, :brutal_kill) do
           {:ok, {out, 0}} -> {:ok, String.trim(out)}
           {:ok, {_out, _status}} -> {:ok, ""}
           _ -> :error
