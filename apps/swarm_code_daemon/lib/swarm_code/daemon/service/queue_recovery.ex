@@ -141,6 +141,11 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   """
   @spec pending?(String.t()) :: boolean()
   def pending?(conversation_id) when is_binary(conversation_id) do
+    # GA2 (GA-13): the `:pending` seam hook, called before the journal is
+    # read so a test can move the journal to the database deterministically
+    # inside the read (pinning Claim.queued?/1's journal-first order).
+    _ = seam(:pending)
+
     case Ecto.UUID.cast(conversation_id) do
       {:ok, ^conversation_id} ->
         case peek(conversation_id) do
@@ -229,8 +234,10 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   end
 
   # The test seam (like `Repo`'s `:busy_write_seam`): an arity-1 function called
-  # with `:remove` before a journal is removed and with `:write` before one is
-  # written; `{:error, reason}` fails that step.
+  # with `:remove` before a journal is removed, with `:write` before one is
+  # written, and (GA2) with `:pending` at the start of `pending?/1`; `{:error,
+  # reason}` fails the `:remove`/`:write` steps (a `:pending` answer is
+  # ignored).
   defp rm(file), do: with(:ok <- seam(:remove), do: File.rm(file))
 
   defp seam(step) do

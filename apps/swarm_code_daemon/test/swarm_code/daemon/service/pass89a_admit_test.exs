@@ -56,6 +56,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       {:"$gen_call", {caller, _} = from, {:service_watch, _connection, _id, _scope, request}} ->
         ref = request.params["watch_ref"]
         send(test, {:watching, ref, from})
+        send(test, {:watching_from, name, ref})
         answer(name, test, %{state | callers: Map.put(state.callers, ref, caller)})
 
       # Each unwatch also says whether the worker that asked for the watch
@@ -63,6 +64,11 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       # register the watch after it. A fact read once here, not a wait.
       {:service_unwatch, _connection, ref} ->
         send(test, {:unwatched, ref, worker_alive?(state.callers[ref])})
+        send(test, {:unwatched_from, name, ref})
+        answer(name, test, state)
+
+      {:service_credit, _connection, ref, sequence} ->
+        send(test, {:credit_from, name, ref, sequence})
         answer(name, test, state)
 
       {:"$gen_call", from, {:service_request, _id, _scope, request}} ->
@@ -114,6 +120,17 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       source_epoch: c.lobby_epoch
     }
 
+  # GA2 (GA-21): a session binding distinct from the lobby backend; it holds
+  # `run.pending` (:session) and a watch (:watch, already in the defaults, so
+  # named explicitly here rather than duplicated).
+  defp session_binding(c),
+    do: %{
+      nonce: @session,
+      backend: c.session,
+      capabilities: [:session, :watch],
+      source_epoch: c.session_epoch
+    }
+
   defp service_opts(c, name, extra),
     do:
       [
@@ -132,7 +149,12 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   end
 
   setup do
-    dir = Path.join("/tmp", "p89a-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        "/tmp",
+        "p89a-#{:os.getpid()}-#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}"
+      )
+
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
@@ -500,6 +522,83 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     send(backend, :release)
     assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
     assert {:error, :closed} = next(socket)
+  end
+
+  # GA2 (GA-21): a session-bound connection's watch, ready, delta, credit
+  # and unwatch all reach the session backend, not the lobby the Service was
+  # configured with.
+  test "GA-21: watch, delta, credit and unwatch reach the session backend", c do
+    binding = session_binding(c)
+    {_service, path} = start_service(c, "sb", admit: admitting(%{@session => binding}))
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @session)
+    assert_receive {:admitted, @session, connection}
+
+    :ok = send_request(socket, @session, watch("ready"))
+    assert_receive {:watching_from, "session", "ready"}
+    assert_receive {:watching, "ready", from}
+    GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
+    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    send(connection, {:service_delta, c.session, "ready", %{"vitals" => nil}})
+    assert {:ok, %Message{type: :event, body: event}} = next(socket)
+    assert event["op"] == "delta"
+    sequence = event["value"]["sequence"]
+    assert is_integer(sequence) and sequence >= 1
+
+    ack = %ServiceRequest{
+      operation: :ack,
+      params: %{"watch_ref" => "ready", "sequence" => sequence},
+      timeout_ms: 1_000
+    }
+
+    assert {:ok, %Message{type: :response}} = request(socket, @session, ack)
+    assert_receive {:credit_from, "session", "ready", ^sequence}
+
+    # A pending watch and the client's unwatch of it.
+    :ok = send_request(socket, @session, watch("pending"))
+    assert_receive {:watching_from, "session", "pending"}
+    assert_receive {:watching, "pending", _from}
+    assert {:ok, %Message{type: :response}} = request(socket, @session, unwatch("pending"))
+    assert_receive {:unwatched_from, "session", "pending"}
+
+    :gen_tcp.close(socket)
+  end
+
+  # GA2 (GA-21): the EOF drain unwatches to the bound (session) backend.
+  test "GA-21: EOF unwatches reach the session backend", c do
+    binding = session_binding(c)
+    {_service, path} = start_service(c, "se", admit: admitting(%{@session => binding}))
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @session)
+    assert_receive {:admitted, @session, connection}
+
+    :ok = send_request(socket, @session, watch("ready"))
+    assert_receive {:watching_from, "session", "ready"}
+    assert_receive {:watching, "ready", from}
+    GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
+    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    :gen_tcp.shutdown(socket, :write)
+    assert_receive {:unwatched_from, "session", "ready"}
+    assert_receive {:unwatched, "ready", false}
+    monitor = Process.monitor(connection)
+    assert_receive {:DOWN, ^monitor, :process, ^connection, :normal}
+  end
+
+  # GA2 (GA-21): an admit that names another nonce than the hello's closes
+  # the connection (the `nonce: ^nonce` pin).
+  test "GA-21: a binding with another nonce closes the hello", c do
+    wrong =
+      "Z" |> String.duplicate(43)
+
+    binding = %{session_binding(c) | nonce: wrong}
+    {_service, path} = start_service(c, "sx", admit: admitting(%{@session => binding}))
+    {socket, hello} = connect(path, @session)
+    assert {:error, :closed} = hello
+
+    # The connection never became ready: the socket stays closed.
+    assert {:error, reason} = next(socket)
+    assert reason in [:closed, :enotconn]
+    :gen_tcp.close(socket)
   end
 
   # Phase gate A (G11): the drain is on every connection; after the close of

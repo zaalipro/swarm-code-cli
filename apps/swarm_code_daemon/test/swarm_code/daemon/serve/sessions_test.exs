@@ -224,6 +224,54 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     refute inspect(items, limit: :infinity, printable_limit: :infinity) =~ @canary
   end
 
+  # GA2 (GA-12): an open held in its opener keeps its raw nonce in the job
+  # table; the status must not show it (nor the master's), and a nonce
+  # already answered must not reappear in a later status. Assertions use
+  # boolean match results only, never the nonce itself.
+  test "GA-12: the status never shows a queued or answered session nonce" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {sessions, _} = start(opener: gated_opener(self()))
+
+    status_text = fn ->
+      {:status, _pid, _module, items} = :sys.get_status(sessions)
+      inspect(items, limit: :infinity, printable_limit: :infinity)
+    end
+
+    no_nonce = fn text ->
+      refute Regex.match?(~r/[A-Za-z0-9_-]{43}/, text)
+      refute text =~ @lobby
+      :ok
+    end
+
+    first = open_async(callers, sessions, %{@params | "conversation" => "a"})
+    assert_receive {:opening, "a", a_opener}, 2_000
+    no_nonce.(status_text.())
+    send(a_opener, :go)
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => nonce}}}} =
+             Task.yield(first, 5_000)
+
+    second = open_async(callers, sessions, %{@params | "conversation" => "b"})
+    assert_receive {:opening, "b", b_opener}, 2_000
+    text = status_text.()
+    no_nonce.(text)
+    refute String.contains?(text, nonce)
+    send(b_opener, :go)
+    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(second, 5_000)
+  end
+
+  test "GA-12: format_status redacts the last message and the log" do
+    state = :sys.get_state(start(grace_ms: 200) |> elem(0))
+    status = %{state: state, message: {:admit, @lobby}, log: [{:info, "x"}]}
+
+    formatted = Sessions.format_status(status)
+    assert formatted.message == :redacted
+    assert formatted.log == :redacted
+    assert formatted.state.env == :redacted
+    assert formatted.state.jobs == :redacted
+    assert formatted.state.job_table == :redacted
+  end
+
   test "opens run one at a time, in order" do
     callers = start_supervised!({Task.Supervisor, []}, id: :callers)
     {sessions, _} = start(opener: gated_opener(self()))
@@ -255,37 +303,34 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert Sessions.count(sessions) == 0
   end
 
+  # GA2 (GA-17): a gated opener held past a 1_000 ms request's deadline
+  # (the table answers at 750 ms, leaving the full 250 ms margin), instead
+  # of a 50 ms deadline with 12 ms of slack.
   test "an open that ends past its deadline is refused and rolled back" do
     callers = start_supervised!({Task.Supervisor, []}, id: :callers)
     test = self()
 
     opener = fn _params, _env ->
-      started = System.monotonic_time(:millisecond)
-      send(test, :opening)
-      # Poll until the request's 50 ms deadline is surely behind us.
-      wait = fn wait ->
-        if System.monotonic_time(:millisecond) - started < 150,
-          do: receive(after: (20 -> wait.(wait))),
-          else: :ok
-      end
-
-      wait.(wait)
-      {:ok, session_map()}
+      send(test, {:opening, self()})
+      receive(do: (:go -> {:ok, session_map()}))
     end
 
     {sessions, backends} = start(opener: opener)
-    task = open_async(callers, sessions, @params, 50)
-    assert_receive :opening, 2_000
+    task = open_async(callers, sessions, @params, 1_000)
+    assert_receive {:opening, opener_pid}, 2_000
 
     assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}} =
              Task.yield(task, 5_000)
 
+    send(opener_pid, :go)
     assert_receive {:discarded, _}, 2_000
     assert eventually(fn -> DynamicSupervisor.count_children(backends).active == 0 end)
   end
 
+  # GA2 (GA-17): grace raised from 10 ms to 200 ms so listing the backend
+  # cannot race the retire.
   test "a session nobody joins retires after its grace" do
-    {sessions, _} = start(grace_ms: 10)
+    {sessions, _} = start(grace_ms: 200)
     open(sessions)
     [backend] = backends_of(sessions)
     ref = Process.monitor(backend)
@@ -321,8 +366,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     {sessions, _} =
       start(
-        grace_ms: 10,
-        idle_check_ms: 10,
+        grace_ms: 200,
+        idle_check_ms: 200,
         retirable?: fn backend ->
           send(test, {:asked, backend})
           Agent.get(flag, & &1)
@@ -463,7 +508,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {opener, spec} = holder_fakes(holders, self(), true)
     {sessions, backends} = start(opener: opener, backend_spec: spec)
 
-    a = open_async(callers, sessions, %{@params | "conversation" => "x"}, 100)
+    a = open_async(callers, sessions, %{@params | "conversation" => "x"}, 1_000)
     assert_receive {:opening, "x", a_opener}, 2_000
     b = open_async(callers, sessions, %{@params | "conversation" => "x"}, 5_000)
     # A's deadline passes while it is blocked; it hears session_unavailable.
@@ -484,13 +529,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     _a = open_async(callers, sessions, %{@params | "conversation" => "a"})
     assert_receive {:opening, "a", a}, 2_000
     started = System.monotonic_time(:millisecond)
-    b = router_open(callers, sessions, %{@params | "conversation" => "b"}, 300)
+    b = router_open(callers, sessions, %{@params | "conversation" => "b"}, 1_000)
 
     # Through the real request path: an answer, not an exit of the call.
     assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "session_unavailable"}}}} =
              Task.yield(b, 2_000)
 
-    assert System.monotonic_time(:millisecond) - started < 300
+    assert System.monotonic_time(:millisecond) - started < 1_000
     send(a, :go)
     # B never runs: it was settled and left the lane.
     refute_receive {:opening, "b", _}, 200
@@ -506,7 +551,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     end
 
     {sessions, _} = start(opener: opener)
-    task = router_open(callers, sessions, @params, 200)
+    task = router_open(callers, sessions, @params, 1_000)
     assert_receive {:opening, pid}, 2_000
 
     assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable", "detail" => nil}}}} =
@@ -552,8 +597,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {sessions, backends} =
       start(
         backend_spec: slow,
-        grace_ms: 10,
-        idle_check_ms: 10,
+        grace_ms: 200,
+        idle_check_ms: 200,
         retirable?: fn _backend -> Agent.get_and_update(once, &{&1, false}) end
       )
 
@@ -633,7 +678,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     tasks = :sys.get_state(sessions).tasks
 
     capture_log(fn ->
-      late = open_async(callers, sessions, @params, 100)
+      late = open_async(callers, sessions, @params, 1_000)
       assert_receive {:opening, "latest", opener}, 2_000
 
       assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
@@ -744,7 +789,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     # Waves of opens expire behind the blocked one; none stays queued.
     for _wave <- 1..3 do
       tasks =
-        for _ <- 1..5, do: open_async(callers, sessions, %{@params | "conversation" => "b"}, 60)
+        for _ <- 1..5,
+            do: open_async(callers, sessions, %{@params | "conversation" => "b"}, 1_000)
 
       for task <- tasks do
         assert {:ok, {:ok, %{"value" => %{"reason" => "session_unavailable"}}}} =
@@ -884,7 +930,12 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
   # A real Service in front of the table (the lobby's own connections).
   defp service!(sessions) do
-    dir = Path.join("/tmp", "p89s-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        "/tmp",
+        "p89s-#{:os.getpid()}-#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}"
+      )
+
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
@@ -961,9 +1012,9 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {first, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
     {second, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
 
-    :ok = send_request(first, @lobby, request(%{@params | "conversation" => "a"}, 300))
+    :ok = send_request(first, @lobby, request(%{@params | "conversation" => "a"}, 1_000))
     assert_receive {:opening, "a", a}, 2_000
-    :ok = send_request(second, @lobby, request(%{@params | "conversation" => "b"}, 300))
+    :ok = send_request(second, @lobby, request(%{@params | "conversation" => "b"}, 1_000))
 
     # Both answers are the table's `session_unavailable`, before the
     # connection's own deadline would answer `deadline_expired`.
@@ -1266,6 +1317,93 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     # The first open's nonce still reaches the holder: nothing was rebound.
     assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+  end
+
+  # GA2 (GA-15): a retire check that answers `true` late, after a client
+  # was admitted meanwhile, must not stop the backend under it.
+  test "GA-15: a late retire yes after an admission leaves the backend alone" do
+    test = self()
+
+    {sessions, _} =
+      start(
+        grace_ms: 200,
+        retirable?: fn backend ->
+          send(test, {:asked, self(), backend})
+          receive(do: ({:answer, answer} -> answer))
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [backend] = backends_of(sessions)
+    ref = Process.monitor(backend)
+    assert_receive {:asked, checker, ^backend}, 2_000
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    assert_receive {:admitted, {:ok, %{backend: ^backend}}}
+
+    send(checker, {:answer, true})
+    # The table consumed the late yes and did not act on it.
+    assert eventually(fn -> :sys.get_state(sessions).checks == %{} end)
+    refute_receive {:DOWN, ^ref, :process, ^backend, _}, 400
+    assert Sessions.count(sessions) == 1
+    assert {:ok, %{backend: ^backend}} = Sessions.admit(sessions, first["nonce"])
+
+    refute_receive {:asked, _, ^backend}, 2_500
+    send(client, :leave)
+  end
+
+  # GA2 (GA-15): a reuse committed onto a holder whose retire check
+  # unadmitted it meanwhile must not resurrect it: the open runs again
+  # behind the stop, on a new backend.
+  test "GA-15: a reuse held while the holder retires runs again behind the stop" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, backends} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        grace_ms: 200,
+        idle_check_ms: 200,
+        reuse?: fn backend, _conversation, _params ->
+          send(test, {:reuse_read, self(), backend})
+          receive(do: ({:answer, answer} -> answer))
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+    _holder_ref = Process.monitor(holder)
+
+    second = open_async(callers, sessions, %{@params | "conversation" => "x"}, 30_000)
+    assert_receive {:reuse_read, worker, ^holder}, 2_000
+
+    # While the reuse decision is held, the holder's grace expires and its
+    # retire check unadmits it and queues its stop. The lane is busy with
+    # the second open, so the stop runs right after it settles.
+    assert eventually(fn -> :sys.get_state(sessions).digests == %{} end)
+
+    send(worker, {:answer, true})
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => new_nonce}}}} =
+             Task.yield(second, 5_000)
+
+    assert Sessions.count(sessions) == 1
+    assert Sessions.admit(sessions, first["nonce"]) == :error
+    assert {:ok, %{backend: new_backend}} = Sessions.admit(sessions, new_nonce)
+    refute new_backend == holder
+    assert DynamicSupervisor.count_children(backends).active == 1
   end
 
   test "F103: a holder that is not reusable is handed over (no work) as before" do

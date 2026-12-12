@@ -57,6 +57,24 @@ defmodule SwarmCode.Protocol.Pass89aServeRequestTest do
     end
   end
 
+  # GA2 (GA-23): every approval mode decodes and is preserved, and a full
+  # set of eight distinct absolute read roots is accepted.
+  test "session.open keeps each approval mode and eight distinct read roots" do
+    for mode <- ["read_only", "auto", "full_access"] do
+      assert {:ok, %ServiceRequest{operation: :session_open, params: params}} =
+               ServiceRequest.decode(%{@open | "approval_mode" => mode}, @global)
+
+      assert params["approval_mode"] == mode
+    end
+
+    roots = Enum.map(1..8, &"/r#{&1}")
+
+    assert {:ok, %ServiceRequest{params: params}} =
+             ServiceRequest.decode(%{@open | "extra_read_roots" => roots}, @global)
+
+    assert params["extra_read_roots"] == roots
+  end
+
   test "a stored title of 120 CJK graphemes and an effort key are accepted" do
     title = String.duplicate("会", 120)
     assert byte_size(title) == 360

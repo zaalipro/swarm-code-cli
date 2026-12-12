@@ -256,6 +256,17 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
     end
   end
 
+  # GA2 (GA-22): the bounded decode under the manifest's own ceilings, so a
+  # test can pin max_depth and max_entries without schema validation
+  # refusing the same bytes first.
+  @doc false
+  def decode_bounded(bytes) do
+    case JsonLimits.decode(bytes, max_bytes: @max_bytes, max_depth: 1, max_entries: 32) do
+      {:ok, json} -> {:ok, json}
+      _ -> {:error, :invalid}
+    end
+  end
+
   # Bounded decode, not a plain Jason decode to a map: Jason would drop a
   # repeated key before the exact-key check (so a document with conflicting
   # `nonce`/`pid` values could pass as the six-field manifest), and there
@@ -264,12 +275,7 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   # flat six-field object (a valid document counts 12 lexical entries: one
   # opener, six colons, five commas) with margin, and the byte ceiling is
   # the file's own 4 KiB.
-  defp decode(bytes) do
-    case JsonLimits.decode(bytes, max_bytes: @max_bytes, max_depth: 1, max_entries: 32) do
-      {:ok, json} -> {:ok, json}
-      _ -> {:error, :invalid}
-    end
-  end
+  defp decode(bytes), do: decode_bounded(bytes)
 
   # This process's uid (`ProcessIdentity`, the same source the foundation
   # gate trusts). Not the home folder's owner: a `HOME` of another user must

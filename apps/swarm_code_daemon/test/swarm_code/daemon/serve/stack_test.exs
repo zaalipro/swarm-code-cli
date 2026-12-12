@@ -576,27 +576,44 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     # F5: the Service's own stop waits for its clients' supervisor, held
     # here inside a child start until the test lets it go.
+    # GA2 (GA-24): the hold has a deadline (it cannot wait forever if the
+    # readiness assertion below times out) and its result is reported to
+    # and joined by this test process.
     hold = fn ->
       send(test, {:held, self()})
 
-      receive do
-        :release -> :ignore
-      end
+      release =
+        receive do
+          :release -> :ignore
+        after
+          10_000 -> :ignore
+        end
+
+      send(test, {:hold_returned, release})
+      release
     end
 
-    start_supervised!(
-      {Task,
-       fn ->
-         catch_exit(
-           DynamicSupervisor.start_child(clients, %{
-             id: :hold,
-             start: {:erlang, :apply, [hold, []]}
-           })
-         )
-       end},
-      id: :holder
-    )
+    holder =
+      start_supervised!(
+        {Task,
+         fn ->
+           result =
+             try do
+               DynamicSupervisor.start_child(clients, %{
+                 id: :hold,
+                 start: {:erlang, :apply, [hold, []]}
+               })
+             catch
+               :exit, reason -> {:exit, reason}
+             end
 
+           send(test, {:holder_done, result})
+           result
+         end},
+        id: :holder
+      )
+
+    hold_ref = Process.monitor(holder)
     assert_receive {:held, ^clients}, 5_000
 
     try do
@@ -611,6 +628,16 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       send(clients, :release)
       assert {:ok, :ok} = Task.yield(closing, 7_000)
       assert_receive {:DOWN, ^service_ref, :process, ^service, _}, 1_000
+      send(clients, :release)
+      # Join the holder: its start_child result is the child's :ignore hold
+      # released, and the holder task ends normally.
+      assert_receive {:hold_returned, :ignore}, 5_000
+      assert_receive {:holder_done, result}, 5_000
+
+      assert result in [:ok, :ignore] or match?({:ok, _}, result) or match?({:exit, _}, result),
+             "holder result: #{inspect(result)}"
+
+      assert_receive {:DOWN, ^hold_ref, :process, ^holder, :normal}, 5_000
     after
       send(clients, :release)
     end

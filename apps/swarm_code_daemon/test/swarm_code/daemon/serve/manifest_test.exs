@@ -204,6 +204,25 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:error, :invalid} = Manifest.read(path)
   end
 
+  # GA2 (GA-22): the bounded decode's own ceilings, called directly so
+  # schema validation cannot refuse the same bytes first. Removing
+  # `max_depth: 1` admits the nested document; removing `max_entries: 32`
+  # admits the wide flat one.
+  test "the bounded decode pins its depth and entry ceilings" do
+    nested = Jason.encode!(%{"a" => %{"b" => 1}})
+    assert {:error, :invalid} = Manifest.decode_bounded(nested)
+
+    wide =
+      Jason.encode!(Map.new(1..40, fn n -> {"k#{n}", n} end))
+
+    assert byte_size(wide) < 4_096
+    assert {:error, :invalid} = Manifest.decode_bounded(wide)
+
+    good = @good |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+    assert {:ok, decoded} = Manifest.decode_bounded(Jason.encode!(good))
+    assert decoded == good
+  end
+
   test "an out-of-range pid cannot be written, and the prior manifest survives", %{path: path} do
     assert :ok = Manifest.write(path, @good)
     before = File.read!(path)

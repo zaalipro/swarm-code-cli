@@ -138,6 +138,11 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     value
   end
 
+  # GA2 (GA-14): a holder that ends while its registry partition is
+  # suspended leaves a stale entry in ETS: `Registry.lookup` still names the
+  # dead pid, but `holder/1` and `check/2` count it as none. Removing the
+  # `Process.alive?` filter in `Claim.holder/1` makes `check/2` answer
+  # `:busy` here (and the rerun open a spurious conversation_busy).
   test "Claim: take, check, holder and release; a dead holder holds nothing", c do
     test = self()
 
@@ -164,6 +169,45 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     send(holder, :release)
     assert_receive {:released, :ok}
     assert Claim.holder(c.x.id) == nil
+
+    # A holder that ends without releasing, its registry entry still there:
+    # suspend the partition so it cannot hear the exit, stop the holder,
+    # and read the stale entry back before resuming it.
+    partition =
+      SwarmCode.Domain.Registry
+      |> Supervisor.which_children()
+      |> Enum.find_value(fn {_id, pid, _, _} -> pid end)
+
+    :ok = :sys.suspend(partition)
+
+    try do
+      dead =
+        start_supervised!(
+          {Task,
+           fn ->
+             :ok = Claim.take(c.x.id)
+             send(test, {:holding, self()})
+             receive(do: (:never -> :ok))
+           end},
+          id: :dead_holder
+        )
+
+      assert_receive {:holding, ^dead}
+
+      assert Claim.holder(c.x.id) == dead
+      ref = Process.monitor(dead)
+      :ok = stop_supervised!(:dead_holder)
+      assert_receive {:DOWN, ^ref, :process, ^dead, _}
+      refute Process.alive?(dead)
+
+      assert [{^dead, _value}] =
+               Registry.lookup(SwarmCode.Domain.Registry, {:serve_conversation, c.x.id})
+
+      assert Claim.holder(c.x.id) == nil
+      assert Claim.check(c.x.id) == :ok
+    after
+      :ok = :sys.resume(partition)
+    end
 
     assert Claim.take(c.x.id) == :ok
     assert Claim.holder(c.x.id) == self()
@@ -346,7 +390,33 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Backend.retirable?(a, 5_000)
     :sys.replace_state(a, fn state -> %{state | queue_exhausted: MapSet.new()} end)
     refute Backend.retirable?(a, 5_000)
+    # Back to the exhausted queue, so only the chain can keep it below.
+    :sys.replace_state(a, fn state -> %{state | queue_exhausted: MapSet.new([c.x.id])} end)
+    assert Backend.retirable?(a, 5_000)
     refute Backend.retirable?(spawn_dead(), 100)
+
+    # GA2 (GA-18d): a compaction chain pending for this conversation (no live
+    # run, nothing busy) keeps the backend until the chain ends.
+    _chain =
+      start_supervised!(
+        {Task,
+         fn ->
+           {:ok, _} =
+             Registry.register(
+               SwarmCode.Domain.Registry,
+               {:chain, c.x.id, Ecto.UUID.generate()},
+               nil
+             )
+
+           receive(do: (:never -> :ok))
+         end},
+        id: :chain_owner
+      )
+
+    refute Backend.retirable?(a, 5_000)
+    :ok = stop_supervised!(:chain_owner)
+    assert eventually(fn -> LiveRuns.chains(c.x.id) == [] end)
+    assert Backend.retirable?(a, 5_000)
   end
 
   defp spawn_dead do
@@ -357,8 +427,40 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     pid
   end
 
+  # GA2 (GA-18a/b): the real opener against this provider-free world. An
+  # interactive open gets the setup session (Providers); a headless one is
+  # refused `provider_required`. And the settings row's mode reaches the
+  # open's answer as a value, not only as a present key.
+  test "GA-18: interactive opens Providers, headless is refused, settings_mode is the row's mode",
+       c do
+    params = %{
+      "project_root" => c.world.root,
+      "conversation" => c.x.id,
+      "approval_mode" => nil,
+      "extra_read_roots" => [],
+      "effort" => nil
+    }
+
+    assert {:error, :provider_required, _detail} =
+             Sessions.open_session(Map.put(params, "interactive", false), %{})
+
+    assert {:ok, session} = Sessions.open_session(Map.put(params, "interactive", true), %{})
+    assert session.setup == :provider_required
+    assert session.open_settings == "providers"
+
+    {:ok, _setting} = SwarmCode.Domain.Settings.update(%{mode: "light"})
+
+    sessions = sessions(c, [])
+    value = open(sessions, c, c.x.id)
+    assert value["setup"] == "provider_required"
+    assert value["open_settings"] == "providers"
+    assert value["settings_mode"] == "light"
+  end
+
   test "F4: a running settings task keeps a backend past its grace; it retires after", c do
-    sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
+    # GA2 (GA-17): a 1_000 ms grace leaves room for the replace_state below
+    # to land before the retirement check, instead of racing 10 ms.
+    sessions = sessions(c, grace_ms: 1_000, idle_check_ms: 10)
     assert open(sessions, c, c.x.id)["status"] == "opened"
     [backend] = Map.keys(:sys.get_state(sessions).sessions)
 
@@ -583,8 +685,35 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Backend.retirable?(a, 5_000)
   end
 
-  test "F102: an own-policy take never misses a prompt a concurrent restore moves", c do
+  # GA2 (GA-13): the prompt moves journal -> database synchronously inside
+  # the journal read (the `:pending` seam), so the read order is forced:
+  # journal-first sees a journaled prompt and then the stored one, while
+  # database-first reads an empty database and finds the journal already
+  # moved (and empty). The 30-iteration concurrent form stays beside it.
+  test "F102: an own-policy take never misses a prompt a restore moves inside its read", c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :queue_recovery_seam) end)
     y = conversation!(c)
+    journal!(y.id, ["journaled"])
+
+    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn
+      :pending -> QueueRecovery.hand_over(y.id, [])
+      _other -> :ok
+    end)
+
+    # The move happens inside `pending?/1`, before the journal is read; the
+    # take still refuses (the database read afterwards sees the prompt),
+    # and so does a direct queued?/1. Without the journal-first order the
+    # take would hold the conversation while the prompt waits stored.
+    assert Claim.queued?(y.id)
+    Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    refute QueueRecovery.pending?(y.id)
+    assert Conversations.get(y.id).queued == ["journaled"]
+    assert Claim.take(y.id, own_policy?: true) == {:error, :queued}
+    assert Claim.holder(y.id) == nil
+    {:ok, _} = Conversations.set_queued(Conversations.get!(y.id), [])
+
+    # The concurrent form, kept: the prompt is journaled, stored or both at
+    # every moment, so the take is queued on every interleaving.
     test = self()
 
     for n <- 1..30 do
@@ -595,7 +724,6 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         id: {:restore, n}
       )
 
-      # The prompt is in the journal, the database or both at every moment.
       assert Claim.take(y.id, own_policy?: true) == {:error, :queued}
       assert Claim.holder(y.id) == nil
       assert_receive {:restored, ^n, :ok}, 5_000
@@ -1075,6 +1203,100 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # Without a conversation named, a release under a serve changes nothing.
     :ok = SessionConfiguration.release(:chat)
     assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+  end
+
+  # GA2 (GA-20): the Settings row's release names the backend's shown
+  # conversation (A loses :chat, B keeps the serve override), and
+  # /worker_model releases only :swarm. Each from a still-overridden state.
+  test "GA-20: a values.patch of session.model releases :chat for A only; /worker_model only :swarm",
+       c do
+    alpha = provider!(%{name: "Alpha", models: ["a-model"], default_model: "a-model"})
+
+    _beta =
+      provider!(%{
+        name: "Beta",
+        base_url: "https://beta.invalid/v1",
+        models: ["b-model"],
+        default_model: "b-model"
+      })
+
+    a = conversation!(c)
+    b = conversation!(c)
+    session = %{project: c.project, conversation: a}
+
+    seed_override = fn ->
+      assert {:ok, _} =
+               SessionConfiguration.prepare(session, %{"SWARM_MODEL_OVERRIDE" => "beta/b-model"})
+
+      assert {:ok, _} =
+               SessionConfiguration.prepare_shared(session, %{"NCODE_EFFORT" => "high"})
+
+      assert SessionConfiguration.override_for(a.id) != nil
+      assert SessionConfiguration.override_for(b.id) != nil
+    end
+
+    seed_override.()
+    {:ok, backend} = start_backend(c, a)
+
+    # (1) Settings values.patch of session.model through A's serve backend.
+    params = %{
+      "action" => "values.patch",
+      "target" => nil,
+      "attributes" => %{
+        "changes" => [
+          %{
+            "key" => "session.model",
+            "value" => %{"provider_id" => alpha.id, "model" => "a-model"},
+            "target" => nil
+          }
+        ]
+      },
+      "expected" => %{"session.model" => %{"$any" => true}},
+      "secrets" => [],
+      "dry_run" => false
+    }
+
+    assert {:ok, %{"value" => %{"status" => status}}} =
+             call(backend, :settings_command, params, %Scope{
+               kind: :global,
+               id: nil,
+               generation: 3
+             })
+
+    assert status in ["accepted", "unchanged"], "settings patch status: #{status}"
+
+    assert Conversations.get!(a.id).chat_model == "a-model"
+    assert SessionConfiguration.overlay(Conversations.get!(a.id)).chat_model == "a-model"
+    assert SessionConfiguration.override_for(a.id) == nil
+    assert SessionConfiguration.override_for(b.id) != nil
+    assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+
+    # (2) Fresh override, then /worker_model: only :swarm is released.
+    seed_override.()
+
+    assert {:ok, _} =
+             call(
+               backend,
+               :dispatch_send,
+               %{
+                 "action" => "send",
+                 "text" => "/worker_model #{alpha.id}|a-model",
+                 "target" => %{"kind" => "main", "id" => nil},
+                 "attachment_refs" => []
+               },
+               %Scope{kind: :conversation, id: a.id, generation: 3}
+             )
+
+    assert Conversations.get!(a.id).swarm_model == "a-model"
+    assert SessionConfiguration.overlay(Conversations.get!(a.id)).swarm_model == "a-model"
+    assert SessionConfiguration.overlay(Conversations.get!(a.id)).chat_model == "b-model"
+
+    remaining = SessionConfiguration.override_for(a.id)
+    assert remaining != nil
+    assert SessionConfiguration.roles(remaining) == [:chat]
+    assert SessionConfiguration.override_for(b.id) != nil
+    assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+    assert SessionConfiguration.overlay(Conversations.get!(b.id)).swarm_model == "b-model"
   end
 
   # -- phase gate A (GA1) -----------------------------------------------------
