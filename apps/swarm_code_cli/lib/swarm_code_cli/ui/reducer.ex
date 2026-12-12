@@ -2178,12 +2178,16 @@ defmodule SwarmCodeCLI.UI.Reducer do
   end
 
   @doc """
-  The session's live count: the runs a quit would stop, every live run of the
-  session, in every conversation. Once the shell watch holds the elsewhere
-  fact, it is that fact's `total` (read from the run registry) and nothing
-  else, because the read model's run rows are a cache: they keep a closed
-  inspector's rows of another conversation and hold the newest 200 runs only.
-  Before any fact is held, the runs in view that have not finished.
+  The session's live count: every live run of the session, in every
+  conversation. Once the shell watch holds the elsewhere fact, it is that
+  fact's `total` (read from the run registry) and nothing else, because the
+  read model's run rows are a cache: they keep a closed inspector's rows of
+  another conversation and hold the newest 200 runs only. Before any fact is
+  held, the runs in view that have not finished.
+
+  An own session's quit stops these runs, so `exit_requested/3` confirms with
+  this count; a screen attached to `ncode serve` leaves them running there and
+  does not count them.
   """
   @spec live_run_count(State.t()) :: non_neg_integer()
   def live_run_count(%{read_model: %{elsewhere: %{total: total}}}) when is_integer(total),
