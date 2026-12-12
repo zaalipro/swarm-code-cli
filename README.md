@@ -291,6 +291,7 @@ Exit `3`, startup refused (nothing ran; the exit code and the sentence on stderr
 | `backup_failed` | The verified backup before a database upgrade could not be made. |
 | `migration_failed` | The database upgrade failed or timed out; the database was left as it was. |
 | `database_unavailable` | The conversations database could not be opened. |
+| `serve_version_mismatch` | `ncode serve` runs on this machine with another protocol version; stop it with the `ncode` that started it, then start it again with this one. |
 | `no_provider` | No model provider is set up. |
 | `no_endpoint` | `NCODE_BASE_URL` is missing. |
 | `no_model` | `NCODE_MODEL` is missing. |

@@ -29,6 +29,8 @@ defmodule SwarmCodeCLI.Release.Reasons do
     migration_failed: "migration_failed",
     migration_timeout: "migration_failed",
     database_unavailable: "database_unavailable",
+    # pass 89a: `ncode serve` on this machine speaks another protocol body.
+    serve_version_mismatch: "serve_version_mismatch",
     # The session could not be prepared.
     provider_required: "no_provider",
     endpoint_required: "no_endpoint",

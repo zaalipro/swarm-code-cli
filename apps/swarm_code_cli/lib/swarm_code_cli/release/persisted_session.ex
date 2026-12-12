@@ -438,25 +438,39 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         {:ok, id}
 
       {:error, :none} ->
-        {:error,
-         failure(
-           @exit_usage,
-           "No conversation of this project matches #{value}.",
-           "Give a title, or 6 or more characters of an id; ncode --resume alone opens the picker.",
-           :conversation_not_found
-         )}
+        {:error, resume_failure(value, :none)}
 
       {:error, {:ambiguous, n, rows}} ->
-        lines = Enum.map(rows, fn {id, title} -> "#{id}  #{title}" end)
-
-        {:error,
-         failure(
-           @exit_usage,
-           "--resume #{value} matches #{n} conversations.",
-           Enum.join(lines ++ ["Name more of the id, or run ncode --resume to pick."], "\n"),
-           :conversation_ambiguous
-         )}
+        {:error, resume_failure(value, {:ambiguous, n, rows})}
     end
+  end
+
+  @doc false
+  # pass 89a: the words of a `--resume` value that names no conversation, or
+  # several; `ncode` attached to `ncode serve` says the same (`Release.Attach`).
+  @spec resume_failure(
+          String.t(),
+          :none | {:ambiguous, pos_integer(), [{String.t(), String.t()}]}
+        ) ::
+          failure()
+  def resume_failure(value, :none),
+    do:
+      failure(
+        @exit_usage,
+        "No conversation of this project matches #{value}.",
+        "Give a title, or 6 or more characters of an id; ncode --resume alone opens the picker.",
+        :conversation_not_found
+      )
+
+  def resume_failure(value, {:ambiguous, n, rows}) do
+    lines = Enum.map(rows, fn {id, title} -> "#{id}  #{title}" end)
+
+    failure(
+      @exit_usage,
+      "--resume #{value} matches #{n} conversations.",
+      Enum.join(lines ++ ["Name more of the id, or run ncode --resume to pick."], "\n"),
+      :conversation_ambiguous
+    )
   end
 
   defp open_resolved(root, selection, interactive?) do

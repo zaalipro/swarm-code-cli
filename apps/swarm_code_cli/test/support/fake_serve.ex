@@ -26,6 +26,14 @@ defmodule SwarmCodeCLI.Test.FakeServe do
     answer it), `:stall_partial` (send 3 bytes of `hello_ok`, then nothing) or
     `:stall_partial_body` (send all but the last 5 bytes, then nothing).
 
+  - `events:` a pid (default nil) that receives, from the one acceptor process
+    and so in order: `{:fake_serve, :accepted}` after each accept,
+    `{:fake_serve, :hello}` for each decoded hello whatever its nonce (before
+    it is answered or closed), `{:fake_serve, {:request, operation}}` for each
+    decoded request (`ServiceRequest`'s operation atom, before `answer` is
+    called) and `{:fake_serve, :closed}` once when a connection ends, whoever
+    closed it. Events carry no frame contents.
+
   A hello whose `body_version` is not 1 is closed (`decode_hello/1`).
   """
   import ExUnit.Callbacks, only: [start_supervised!: 1, on_exit: 1]
@@ -54,6 +62,7 @@ defmodule SwarmCodeCLI.Test.FakeServe do
       nonce: nonce,
       epoch: epoch,
       answer: answer,
+      events: Keyword.get(opts, :events),
       capabilities: Keyword.get(opts, :capabilities, [:session]),
       max_frame_bytes: Keyword.get(opts, :max_frame_bytes, 1_048_576),
       hello_nonce: Keyword.get(opts, :hello_nonce),
@@ -75,7 +84,9 @@ defmodule SwarmCodeCLI.Test.FakeServe do
   defp accept(listener, config) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
+        notify(config, :accepted)
         serve(socket, FrameDecoder.new(), config)
+        notify(config, :closed)
         accept(listener, config)
 
       _closed ->
@@ -83,9 +94,20 @@ defmodule SwarmCodeCLI.Test.FakeServe do
     end
   end
 
+  defp notify_hellos(messages, config) do
+    Enum.each(messages, fn
+      %Message{type: :hello} -> notify(config, :hello)
+      _other -> :ok
+    end)
+  end
+
+  defp notify(%{events: nil}, _event), do: :ok
+  defp notify(%{events: pid}, event), do: send(pid, {:fake_serve, event})
+
   defp serve(socket, decoder, config) do
     with {:ok, bytes} <- :gen_tcp.recv(socket, 0),
          {:ok, messages, decoder} <- FrameDecoder.push(decoder, bytes),
+         :ok <- notify_hellos(messages, config),
          :ok <- handle(messages, socket, config) do
       serve(socket, decoder, config)
     else
@@ -162,6 +184,8 @@ defmodule SwarmCodeCLI.Test.FakeServe do
        ) do
     case ServiceRequest.decode(message.body, message.scope) do
       {:ok, request} ->
+        notify(config, {:request, request.operation})
+
         case send_spec(socket, message, config.answer.(request), config) do
           :ok -> handle(rest, socket, config)
           :close -> :close

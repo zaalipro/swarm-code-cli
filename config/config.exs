@@ -19,4 +19,8 @@ if config_env() == :test do
 
   # pass75: no AI status lines in tests unless a test turns them on.
   config :swarm_code_daemon, :summarize_agents, false
+
+  # pass 89a: tests never attach to an `ncode serve` that happens to run on
+  # the developer's machine; attach tests pass `enabled: true` themselves.
+  config :swarm_code_cli, :serve_attach, false
 end
