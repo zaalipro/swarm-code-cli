@@ -21,7 +21,7 @@ defmodule SwarmCodeCLI.UI.ConversationsTest do
     Switcher
   }
 
-  alias SwarmCodeCLI.UI.DataSource.{DTO, Delivery}
+  alias SwarmCodeCLI.UI.DataSource.{AdmissionError, DTO, Delivery}
 
   @a "11111111-1111-4111-8111-111111111111"
   @b "22222222-2222-4222-8222-222222222222"
@@ -223,6 +223,52 @@ defmodule SwarmCodeCLI.UI.ConversationsTest do
       })
 
     assert state.destination == {:conversation, @b}
+  end
+
+  # pass 89a (Gate B B08): attached, ncode serve refuses a conversation
+  # another session holds with its own sentence; the notice shows it, and the
+  # generic words stay the fallback for a refusal without words.
+  test "a refused open or new shows the service's words, else the generic ones" do
+    busy = "  That conversation is open in another ncode session. "
+    shown = "That conversation is open in another ncode session."
+
+    {state, effects} = Reducer.update(ready(), {:open_conversation, @b})
+    [open] = for({:command, request} <- effects, do: request)
+
+    # A refusal without words (no reason) keeps the generic sentence.
+    for {reason, words} <- [
+          {%DTO.Refusal{code: "conversation_busy", text: busy}, shown},
+          {nil, "That conversation could not be opened."}
+        ] do
+      {refused, _} =
+        respond(state, open, %DTO.Outcome{
+          request_id: open.request_id,
+          status: :rejected,
+          error: AdmissionError.new(:not_allowed),
+          reason: reason
+        })
+
+      assert refused.notice == {:command_feedback, words}
+      assert refused.destination == {:conversation, @a}
+    end
+
+    {state, effects} = send_draft(ready(), "/new")
+    [new] = for({:command, request} <- effects, do: request)
+
+    for {reason, words} <- [
+          {%DTO.Refusal{code: "conversation_busy", text: busy}, shown},
+          {nil, "A new conversation could not be started."}
+        ] do
+      {refused, _} =
+        respond(state, new, %DTO.Outcome{
+          request_id: new.request_id,
+          status: :rejected,
+          error: AdmissionError.new(:not_allowed),
+          reason: reason
+        })
+
+      assert refused.notice == {:command_feedback, words}
+    end
   end
 
   test "/approval sets the project's mode; bare, it opens a picker of the three" do

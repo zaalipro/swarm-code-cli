@@ -105,12 +105,18 @@ defmodule SwarmCodeCLI.UI.Projector do
     lines =
       if dirty,
         do: ["UNSENT CHANGES", "Esc CANCEL", "X CONFIRM EXIT"],
-        else: [
-          "SIZE #{state.size.columns}x#{state.size.rows} NEED 50x14",
-          "? HELP",
-          "q DETACH",
-          "P EXIT; RERUN --plain"
-        ]
+        else:
+          [
+            "SIZE #{state.size.columns}x#{state.size.rows} NEED 50x14",
+            "? HELP",
+            "q DETACH"
+          ] ++
+            if(Map.get(state, :attached?, false),
+              # pass 89a (Gate B B09): attached, there is no plain presenter
+              # to rerun into.
+              do: [],
+              else: ["P EXIT; RERUN --plain"]
+            )
 
     blocks =
       lines

@@ -156,6 +156,20 @@ defmodule SwarmCodeCLI.UI.ProjectorTest do
     assert texts(hd(scene.regions).blocks) == ["UNSENT CHA", "Esc CANCEL", "X CONFIRM "]
   end
 
+  # pass 89a (Gate B B09): attached to ncode serve, the too-small hint names
+  # no --plain; a session that owns its runtime still does.
+  test "the too-small hint names --plain only when not attached" do
+    state = fixture(40, 10)
+    {scene, _} = Projector.project(state)
+    own = texts(hd(scene.regions).blocks)
+    assert "P EXIT; RERUN --plain" in own
+
+    {scene, _} = Projector.project(%{state | attached?: true})
+    attached = texts(hd(scene.regions).blocks)
+    assert attached == ["SIZE 40x10 NEED 50x14", "? HELP", "q DETACH"]
+    refute Enum.any?(attached, &(&1 =~ "plain"))
+  end
+
   test "compressed surface retains only explicit survival actions" do
     {scene, actions} = fixture(50, 14) |> Projector.project()
     assert {:local, {:open_layer, :help}} in Map.values(actions)

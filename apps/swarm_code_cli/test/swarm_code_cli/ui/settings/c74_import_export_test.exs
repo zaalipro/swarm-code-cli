@@ -101,7 +101,9 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     assert [{:task, "export", %{"path" => path}, attrs}] =
              Sections.act(:import_export, ctx, go, :open_row)
 
-    assert path == state.path
+    # pass 89a C00: `~` is expanded in the terminal's own process.
+    assert path == Path.expand(state.path)
+    assert Path.type(path) == :absolute
     assert attrs["terminal"] == %{"panel" => "compact"}
     assert attrs["mcp_plain_values"] == false
   end
@@ -119,12 +121,68 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
       ctx |> then(&Sections.sub_rows(:import_export, &1, {:import, state})) |> find("imp:path")
 
     # cli74 G1 (QA F-20): the preview compares terminal keys with this cli.json.
-    assert [{:task, "import.preview", %{"path" => @path}, %{"terminal" => terminal}} | _] =
+    expanded = Path.expand(@path)
+
+    assert [{:task, "import.preview", %{"path" => ^expanded}, %{"terminal" => terminal}} | _] =
              Sections.commit(:import_export, ctx, path_row, "  " <> @path <> " ")
 
     assert terminal == ctx.prefs
 
     assert [{:toast, _, :warning}] = Sections.commit(:import_export, ctx, path_row, " ")
+  end
+
+  # pass 89a (Gate B C00): attached, the settings command runs in ncode
+  # serve's VM, so a relative name is made absolute here, against the
+  # terminal's folder (and `~` against its home), before the command is built.
+  test "a relative or ~ path is sent absolute, resolved in the terminal's process" do
+    ctx = base()
+    rows = Sections.rows(:import_export, ctx)
+    export = Enum.find(rows, &(&1.key == "transfer.export"))
+    [{:open, %Page{sub: {:export, state}}}] = Sections.act(:import_export, ctx, export, :open_row)
+    ectx = %{ctx | page: %Page{section: :import_export, sub: {:export, state}}}
+
+    path_row =
+      ectx |> then(&Sections.sub_rows(:import_export, &1, {:export, state})) |> find("exp:path")
+
+    for {typed, expected} <- [
+          {"out/s.json", Path.join(File.cwd!(), "out/s.json")},
+          {"~/s.json", Path.join(System.user_home!(), "s.json")}
+        ] do
+      assert [:back, {:open, %Page{sub: {:export, typed_state}} = typed_page}] =
+               Sections.commit(:import_export, ectx, path_row, typed)
+
+      # The row keeps the name as typed.
+      assert typed_state.path == typed
+      tctx = %{ectx | page: typed_page}
+
+      go =
+        tctx
+        |> then(&Sections.sub_rows(:import_export, &1, {:export, typed_state}))
+        |> find("exp:go")
+
+      assert [{:task, "export", %{"path" => ^expected}, _}] =
+               Sections.act(:import_export, tctx, go, :open_row)
+    end
+
+    import = Enum.find(rows, &(&1.key == "transfer.import"))
+
+    [{:open, %Page{sub: {:import, istate}} = ipage}] =
+      Sections.act(:import_export, ctx, import, :open_row)
+
+    ictx = %{ctx | page: ipage}
+
+    ipath =
+      ictx |> then(&Sections.sub_rows(:import_export, &1, {:import, istate})) |> find("imp:path")
+
+    for {typed, expected} <- [
+          {"in/s.json", Path.join(File.cwd!(), "in/s.json")},
+          {"~/s.json", Path.join(System.user_home!(), "s.json")}
+        ] do
+      assert [{:task, "import.preview", %{"path" => ^expected}, _} | reopened] =
+               Sections.commit(:import_export, ictx, ipath, typed)
+
+      assert [:back, {:open, %Page{sub: {:import, %{path: ^typed}}}}] = reopened
+    end
   end
 
   test "the preview (sketch): key · now · after with ticks, same and invalid rows" do

@@ -7,7 +7,7 @@ defmodule SwarmCodeCLI.UI.Pass89aAttachedQuitTest do
   use ExUnit.Case, async: true
   import SwarmCodeCLI.UI.Pass73Helpers
 
-  alias SwarmCodeCLI.UI.{Reducer, SlashPalette}
+  alias SwarmCodeCLI.UI.{Reducer, SlashPalette, Switcher}
   alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Projector.Dialog
 
@@ -90,5 +90,43 @@ defmodule SwarmCodeCLI.UI.Pass89aAttachedQuitTest do
     own = help_text(ready([]))
     assert own =~ ~r/\/quit\s+Leave ncode; running work of this session stops/
     refute own =~ "the runs keep going in ncode serve"
+  end
+
+  ## pass 89a (Gate B B09): the plain presenter cannot attach to ncode serve
+
+  @plain_words "The plain presenter cannot attach to ncode serve; use ncode -p."
+
+  test "attached, Shift-P's handoff is a notice and nothing exits" do
+    state = ready([run("r", :running, actions: [])], init: [attached?: true]) |> type("keep me")
+    {next, effects} = Reducer.update(state, {:presenter_handoff_requested, :plain})
+    assert next.notice == {:command_feedback, @plain_words}
+    assert effects == []
+    assert next.lifecycle == :running
+    assert next.exit_pending == nil
+    assert next.layers == state.layers
+    assert text(next) == "keep me"
+
+    # A confirmation that was never offered does nothing either.
+    assert {^next, []} = Reducer.update(next, {:presenter_handoff_confirmed, :plain})
+  end
+
+  test "owning its runtime, the handoff still hands off" do
+    {next, effects} = Reducer.update(ready([]), {:presenter_handoff_requested, :plain})
+    assert next.lifecycle == :closing
+    assert {:presenter_handoff, :plain} in effects
+    refute next.notice == {:command_feedback, @plain_words}
+  end
+
+  test "attached, the switcher and the help sheet do not offer the plain presenter" do
+    plain = {:local, {:presenter_handoff_requested, :plain}}
+    attached = ready([], init: [attached?: true])
+    own = ready([])
+
+    refute Enum.any?(Switcher.catalogue(attached), &(&1.target == plain))
+    assert Enum.any?(Switcher.catalogue(own), &(&1.target == plain))
+
+    # The binding's context is the transcript (select mode).
+    refute help_text(%{attached | focus: "main"}) =~ "plain presenter"
+    assert help_text(%{own | focus: "main"}) =~ "Hand off to the plain presenter"
   end
 end

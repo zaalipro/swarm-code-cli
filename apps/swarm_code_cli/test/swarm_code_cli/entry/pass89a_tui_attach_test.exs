@@ -420,6 +420,140 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     assert log =~ "SwarmCodeCLI.Release.PersistedSession.run_attached_ui/2"
   end
 
+  # Gate B T10-F101: a fun whose clause misses the opened map crashes with a
+  # FunctionClauseError whose top frame carries the argument list (the opened
+  # map, nonce included); only arities_only/1 keeps it out of the log.
+  test "a crash whose frame holds the opened map logs its arity, never the map" do
+    serve = opened_serve()
+    canary = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    ui = fn %{never_in_an_opened_map: ^canary} -> {:ok, @id} end
+
+    log =
+      capture_log(fn ->
+        result = PersistedSession.attached_run(probe(serve), "/p", :latest, %{}, ui)
+
+        failed? =
+          match?(
+            {:ok, {:failed, %{status: 1, reason: :unexpected_error}}, %{conversation_id: @id}},
+            result
+          )
+
+        assert failed?
+      end)
+
+    if :binary.match(log, @opened["nonce"]) != :nomatch, do: flunk("the nonce reached the log")
+    if :binary.match(log, canary) != :nomatch, do: flunk("the fun's pattern reached the log")
+
+    if :binary.match(log, @opened["source_epoch"]) != :nomatch,
+      do: flunk("an argument reached the log")
+
+    if :binary.match(log, "conversation_id") != :nomatch, do: flunk("an argument reached the log")
+    refute log =~ "no function clause matching"
+    assert log =~ "stopped unexpectedly (error, FunctionClauseError)"
+    # The fun's own frame, with its one argument replaced by the count.
+    assert log =~ "anonymous fn/1 in SwarmCodeCLI.Release.Pass89aTuiAttachTest."
+    assert log =~ "SwarmCodeCLI.Release.PersistedSession.run_attached_ui/2"
+  end
+
+  ## run_ui's transport setup and its receive loop (Gate B B10)
+
+  test "transport_setup: attached uses the opened session's nonce and epoch, never the lobby's" do
+    serve = FakeServe.start(fn _ -> :close end)
+    probe = probe(serve)
+
+    opened = %{
+      nonce: Base.url_encode64(:binary.copy(<<9>>, 32), padding: false),
+      source_epoch: "7d01acff-7777-4777-8777-777777777777"
+    }
+
+    setup =
+      PersistedSession.transport_setup({:attached, probe.socket, opened}, fn ->
+        flunk("the attached transport started an own backend")
+      end)
+
+    assert setup.attached? == true
+    assert setup.init_epoch == opened.source_epoch
+    same_nonce? = setup.options[:nonce] == opened.nonce
+    lobby_nonce? = setup.options[:nonce] == probe.nonce
+    assert same_nonce?
+    refute lobby_nonce?
+    assert setup.options[:source_epoch] == opened.source_epoch
+    refute setup.init_epoch == probe.source_epoch
+    assert setup.options[:socket_path] == probe.socket
+  end
+
+  test "transport_setup: own starts its source and is not attached" do
+    test = self()
+    own = PersistedSession.source_setup("/tmp/p89a-own/s", "own-nonce", "own-epoch")
+
+    setup =
+      PersistedSession.transport_setup(:own, fn ->
+        send(test, :own_started)
+        own
+      end)
+
+    assert_received :own_started
+    assert setup.attached? == false
+    assert setup.init_epoch == "own-epoch"
+    assert setup.options == own.options
+  end
+
+  defp parked(id) do
+    pid =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Task,
+           fn ->
+             receive do
+               :stop -> :ok
+             end
+           end},
+          id: id,
+          restart: :temporary
+        )
+      )
+
+    {pid, Process.monitor(pid)}
+  end
+
+  test "await_ui: a source loss the runtime named ends as the serve-closed failure" do
+    {owner, owner_ref} = parked(:p89a_owner)
+    {sup, sup_ref} = parked(:p89a_sup_loop)
+
+    send(self(), {:session_closed, :source_unavailable})
+    send(owner, :stop)
+
+    assert PersistedSession.await_ui(owner, owner_ref, sup, sup_ref) ==
+             {:failed, PersistedSession.serve_closed_failure()}
+
+    refute_received {:session_closed, _}
+  end
+
+  test "await_ui: an owner that stops normally with no close named is :ok" do
+    {owner, owner_ref} = parked(:p89a_owner_ok)
+    {sup, sup_ref} = parked(:p89a_sup_ok)
+    send(owner, :stop)
+    assert PersistedSession.await_ui(owner, owner_ref, sup, sup_ref) == :ok
+  end
+
+  test "await_ui: a signal ends the loop; the close notices left are drained" do
+    {owner, owner_ref} = parked(:p89a_owner_sig)
+    {sup, sup_ref} = parked(:p89a_sup_sig)
+    send(self(), {:shutdown_signal, :sigterm})
+
+    assert PersistedSession.await_ui(owner, owner_ref, sup, sup_ref) == {:signal, :sigterm}
+
+    # Gate B T10-OOS: what the runtime named after the signal stays unread
+    # until run_ui's cleanup drains it.
+    send(self(), {:session_closed, :source_unavailable})
+    send(self(), {:session_closed, "a frame could not be drawn"})
+    send(self(), :unrelated)
+    assert PersistedSession.drain_session_closed() == :ok
+    refute_received {:session_closed, _}
+    assert_received :unrelated
+  end
+
   ## The data source
 
   def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}

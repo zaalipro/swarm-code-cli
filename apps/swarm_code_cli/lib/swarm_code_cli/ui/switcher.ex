@@ -73,7 +73,10 @@ defmodule SwarmCodeCLI.UI.Switcher do
       entry("Help", :action, {:local, {:open_layer, :help}}, true),
       entry("Quit", :action, {:local, {:quit_requested, :detach}}),
       entry("New conversation", :conversation, {:local, :new_conversation}),
-      entry("Plain presenter", :action, {:local, {:presenter_handoff_requested, :plain}}),
+      # pass 89a (Gate B B09): the plain presenter cannot attach to ncode serve.
+      unless(Map.get(state, :attached?, false),
+        do: entry("Plain presenter", :action, {:local, {:presenter_handoff_requested, :plain}})
+      ),
       entry("Side panel: next shape", :action, {:local, {:panel_mode, :cycle}}),
       entry("Side panel: full", :action, {:local, {:panel_mode, :full}}),
       entry("Side panel: compact", :action, {:local, {:panel_mode, :compact}}),
@@ -81,6 +84,8 @@ defmodule SwarmCodeCLI.UI.Switcher do
       entry("Open visual companion", :action, {:local, :open_companion}),
       vim_mode_entry(state)
     ]
+
+    local = Enum.reject(local, &is_nil/1)
 
     # pass73-K: the /approval picker's rows (T7) and the display toggles
     # (T1, T2, T9), each naming the state it is in.

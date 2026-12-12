@@ -534,7 +534,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
     kind, reason ->
       Logger.error(
-        "the attached session stopped unexpectedly (#{kind}, #{crash_module(kind, reason)})\n" <>
+        "the attached session stopped unexpectedly (#{kind}, #{crash_module(kind, reason, __STACKTRACE__)})\n" <>
           Exception.format_stacktrace(arities_only(__STACKTRACE__))
       )
 
@@ -545,8 +545,17 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # T10-F5: what a crash of the attached screen may log. The exception's
   # message, `inspect(reason)` and every argument list stay out: they can carry
   # the opened map with its session nonce.
-  defp crash_module(:error, %{__struct__: module, __exception__: true}), do: inspect(module)
-  defp crash_module(kind, _reason), do: inspect(kind)
+  # Gate B T10-F101: an Erlang error (`:function_clause`, `:badarg` …) is
+  # named by the module Exception.normalize/3 gives it; only the module is
+  # read, never the struct's fields.
+  defp crash_module(:error, reason, stacktrace) do
+    case Exception.normalize(:error, reason, stacktrace) do
+      %{__struct__: module, __exception__: true} -> inspect(module)
+      _ -> inspect(:error)
+    end
+  end
+
+  defp crash_module(kind, _reason, _stacktrace), do: inspect(kind)
 
   defp arities_only(stacktrace) do
     Enum.map(stacktrace, fn
@@ -944,34 +953,31 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     try do
       conversation_id = session.conversation.id
 
+      # Gate B B10: both transports go through transport_setup/2, which
+      # decides the Init's epoch and attached? and the source's options.
       setup =
-        case transport do
-          :own ->
-            source_epoch = Ecto.UUID.generate()
-            nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+        transport_setup(transport, fn ->
+          source_epoch = Ecto.UUID.generate()
+          nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
 
-            backend =
-              child!(
-                supervisor,
-                PersistedBackend,
-                backend_options(session, conversation_id, source_epoch)
-              )
-
-            path = Path.join(dir, "s")
-
-            child!(supervisor, SwarmCode.Daemon.Service,
-              socket_path: path,
-              nonce: nonce,
-              source_epoch: source_epoch,
-              backend: backend
+          backend =
+            child!(
+              supervisor,
+              PersistedBackend,
+              backend_options(session, conversation_id, source_epoch)
             )
 
-            source_setup(path, nonce, source_epoch)
+          path = Path.join(dir, "s")
 
-          # pass 89a: a session of `ncode serve`; its backend lives there.
-          {:attached, socket, opened} ->
-            attached_source(socket, opened)
-        end
+          child!(supervisor, SwarmCode.Daemon.Service,
+            socket_path: path,
+            nonce: nonce,
+            source_epoch: source_epoch,
+            backend: backend
+          )
+
+          source_setup(path, nonce, source_epoch)
+        end)
 
       source = start_source!(supervisor, setup.options)
 
@@ -981,7 +987,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       cli_path = SwarmCodeCLI.Release.preferences_path()
       preferences = SwarmCodeCLI.UI.Init.Preferences.read(cli_path)
       # pass 89a: attached, there is no database here; the serve sent its mode.
-      mode = if transport == :own, do: settings_mode(), else: session[:settings_mode]
+      mode = if setup.attached?, do: session[:settings_mode], else: settings_mode()
       launch = launch(System.get_env(), cli_path, preferences, mode)
       put_accent(launch.accent)
 
@@ -1025,7 +1031,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           launch_facts: launch_facts(launch, session.project.root_path, cli_path),
           resume_picker?: opening == :picker,
           home?: opening == :home,
-          attached?: transport != :own
+          attached?: setup.attached?
         )
 
       runtime =
@@ -1065,58 +1071,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       owner_monitor = Process.monitor(owner)
       supervisor_monitor = Process.monitor(supervisor)
 
-      outcome =
-        receive do
-          {:DOWN, ^owner_monitor, :process, ^owner, :normal} ->
-            # The runtime names a close nobody asked for (the daemon connection
-            # went away, a frame could not be drawn); it is reported now that
-            # the terminal is restored.
-            receive do
-              {:session_closed, :source_unavailable} ->
-                {:failed, serve_closed_failure()}
-
-              {:session_closed, words} when is_binary(words) ->
-                {:failed,
-                 failure(
-                   @exit_failure,
-                   "The session closed because " <> words <> ".",
-                   "Run ncode again; your conversation is saved."
-                 )}
-            after
-              0 -> :ok
-            end
-
-          {:DOWN, ^owner_monitor, :process, ^owner, reason} ->
-            # C-FEAT-3: the terminal port dies with the same hang-up that
-            # sends SIGHUP; the signal may be a moment behind the port.
-            if hangup_signal?() do
-              Logger.info("closing on sighup (the terminal owner stopped first)")
-              {:signal, :sighup}
-            else
-              Logger.error("terminal owner stopped: #{inspect(reason)}")
-
-              {:failed,
-               failure(
-                 @exit_failure,
-                 "The terminal stopped responding, so ncode closed.",
-                 "Run ncode again; your conversation is saved."
-               )}
-            end
-
-          {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
-            Logger.info("closing on #{signal}")
-            {:signal, signal}
-
-          {:DOWN, ^supervisor_monitor, :process, ^supervisor, reason} ->
-            Logger.error("session supervisor stopped: #{inspect(reason)}")
-
-            {:failed,
-             failure(
-               @exit_failure,
-               "The session stopped unexpectedly, so ncode closed.",
-               "Run ncode again; your conversation is saved."
-             )}
-        end
+      outcome = await_ui(owner, owner_monitor, supervisor, supervisor_monitor)
 
       # pass71 F21: the summary describes the conversation on screen at the
       # end (after /new or /resume), not the one the session opened with.
@@ -1124,6 +1079,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     after
       if Process.alive?(supervisor), do: stop_quietly(supervisor)
       drain_session_conversation()
+      drain_session_closed()
 
       case File.lstat(dir) do
         {:ok, current}
@@ -1134,6 +1090,92 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         _ ->
           :ok
       end
+    end
+  end
+
+  @doc false
+  # Gate B B10: run_ui's receive loop. It waits for the terminal owner, the
+  # session supervisor or a signal; a close the runtime named
+  # (`{:session_closed, …}`) is read once the owner has stopped normally.
+  @spec await_ui(pid(), reference(), pid(), reference()) ::
+          :ok | {:signal, :sigterm | :sighup} | {:failed, failure()}
+  def await_ui(owner, owner_monitor, supervisor, supervisor_monitor) do
+    receive do
+      {:DOWN, ^owner_monitor, :process, ^owner, :normal} ->
+        # The runtime names a close nobody asked for (the daemon connection
+        # went away, a frame could not be drawn); it is reported now that
+        # the terminal is restored.
+        receive do
+          {:session_closed, :source_unavailable} ->
+            {:failed, serve_closed_failure()}
+
+          {:session_closed, words} when is_binary(words) ->
+            {:failed,
+             failure(
+               @exit_failure,
+               "The session closed because " <> words <> ".",
+               "Run ncode again; your conversation is saved."
+             )}
+        after
+          0 -> :ok
+        end
+
+      {:DOWN, ^owner_monitor, :process, ^owner, reason} ->
+        # C-FEAT-3: the terminal port dies with the same hang-up that
+        # sends SIGHUP; the signal may be a moment behind the port.
+        if hangup_signal?() do
+          Logger.info("closing on sighup (the terminal owner stopped first)")
+          {:signal, :sighup}
+        else
+          Logger.error("terminal owner stopped: #{inspect(reason)}")
+
+          {:failed,
+           failure(
+             @exit_failure,
+             "The terminal stopped responding, so ncode closed.",
+             "Run ncode again; your conversation is saved."
+           )}
+        end
+
+      {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
+        Logger.info("closing on #{signal}")
+        {:signal, signal}
+
+      {:DOWN, ^supervisor_monitor, :process, ^supervisor, reason} ->
+        Logger.error("session supervisor stopped: #{inspect(reason)}")
+
+        {:failed,
+         failure(
+           @exit_failure,
+           "The session stopped unexpectedly, so ncode closed.",
+           "Run ncode again; your conversation is saved."
+         )}
+    end
+  end
+
+  @doc false
+  # Gate B B10: the Init's epoch and `attached?` and the data source's
+  # options, for both transports. `:own` runs `start_own` (it starts this
+  # session's backend and service and returns source_setup/3); attached, the
+  # opened session's own nonce and epoch, never the lobby's.
+  @spec transport_setup(:own | {:attached, Path.t(), map()}, (-> map())) ::
+          %{init_epoch: String.t(), options: keyword(), attached?: boolean()}
+  def transport_setup(:own, start_own) when is_function(start_own, 0),
+    do: Map.put(start_own.(), :attached?, false)
+
+  def transport_setup({:attached, socket, opened}, _start_own),
+    do: Map.put(attached_source(socket, opened), :attached?, true)
+
+  @doc false
+  # Gate B T10-OOS: the closes the runtime named and nobody read (a signal or
+  # a crash ended the session first) are taken here, so none is left in the
+  # launcher's mailbox.
+  @spec drain_session_closed() :: :ok
+  def drain_session_closed do
+    receive do
+      {:session_closed, _} -> drain_session_closed()
+    after
+      0 -> :ok
     end
   end
 

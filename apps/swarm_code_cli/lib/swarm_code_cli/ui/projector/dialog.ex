@@ -1822,6 +1822,8 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
             context
             |> Bindings.for_context()
             |> Enum.filter(&(&1.group == group))
+            # pass 89a (Gate B B09): attached, the plain presenter is not offered.
+            |> Enum.reject(&(&1.id == :presenter_handoff and Map.get(state, :attached?, false)))
             |> Enum.map(&{&1, Bindings.keys_in_context(&1, context, overrides)})
             |> Enum.reject(fn {_binding, keys} -> alt_only?(keys) end)
             |> Enum.sort_by(fn {binding, _keys} -> help_rank(binding.id) end)

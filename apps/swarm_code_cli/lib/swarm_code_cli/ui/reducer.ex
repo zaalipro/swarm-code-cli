@@ -71,6 +71,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
   @dismissed_limit 64
   # The notice an Enter kept for the workspace shows (and clears when it sends).
   @deferred_words "Sends once the conversation has loaded."
+  # pass 89a (Gate B B09): what Shift-P says on a screen attached to ncode serve.
+  @plain_attached_words "The plain presenter cannot attach to ncode serve; use ncode -p."
 
   @spec init(Init.t()) :: {State.t(), [SwarmCodeCLI.UI.Effect.t()]}
   def init(%Init{} = init) do
@@ -1779,6 +1781,11 @@ defmodule SwarmCodeCLI.UI.Reducer do
     {%{state | notice: :daemon_shutdown_unavailable}, [{:announce, text}]}
   end
 
+  # pass 89a (Gate B B09): the plain presenter cannot attach to ncode serve,
+  # so an attached screen says so and stays open.
+  defp transition(%{attached?: true} = state, {:presenter_handoff_requested, :plain}),
+    do: {%{state | notice: {:command_feedback, @plain_attached_words}}, []}
+
   defp transition(state, {:presenter_handoff_requested, :plain}),
     do: exit_requested(state, :plain)
 
@@ -1868,8 +1875,28 @@ defmodule SwarmCodeCLI.UI.Reducer do
        when status != :accepted and mode != nil and is_binary(text) and text != "",
        do: {%{state | cycle_notice: nil, notice: {:command_feedback, String.trim(text)}}, []}
 
+  # pass 89a (Gate B B08): attached, ncode serve refuses a conversation
+  # another session holds with its own sentence; it is shown as the
+  # project_update refusal above shows its words. Without words, the generic
+  # ones below.
+  defp settle_service(state, %{kind: kind}, %Outcome{status: status, reason: %{text: text}})
+       when status != :accepted and is_binary(text) and
+              (kind == {:conversation_new} or
+                 (is_tuple(kind) and tuple_size(kind) == 2 and
+                    elem(kind, 0) == :conversation_open)) do
+    case String.trim(text) do
+      "" -> settle_refusal(state, kind)
+      words -> {%{state | notice: {:command_feedback, words}}, []}
+    end
+  end
+
   defp settle_service(state, %{kind: kind}, %Outcome{status: status})
-       when status != :accepted do
+       when status != :accepted,
+       do: settle_refusal(state, kind)
+
+  defp settle_service(state, _request, _outcome), do: {state, []}
+
+  defp settle_refusal(state, kind) do
     words =
       case kind do
         {:conversation_open, _} -> "That conversation could not be opened."
@@ -1880,8 +1907,6 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
     if words, do: {%{state | notice: {:command_feedback, words}}, []}, else: {state, []}
   end
-
-  defp settle_service(state, _request, _outcome), do: {state, []}
 
   defp navigate_conversation(state, id) do
     {state, effects} = transition(state, {:navigate, {:conversation, id}})
@@ -2153,12 +2178,12 @@ defmodule SwarmCodeCLI.UI.Reducer do
   end
 
   @doc """
-  The runs a quit would stop: every live run of the session. Once the daemon
-  has told the shell watch (`elsewhere.total`, read from its run registry) that
-  is the whole answer, because the read model's run rows are a cache: they
-  keep a closed inspector's rows of another conversation and hold the newest
-  200 runs only. Before any fact is held, the runs in view that have not
-  finished.
+  The session's live count: the runs a quit would stop, every live run of the
+  session, in every conversation. Once the shell watch holds the elsewhere
+  fact, it is that fact's `total` (read from the run registry) and nothing
+  else, because the read model's run rows are a cache: they keep a closed
+  inspector's rows of another conversation and hold the newest 200 runs only.
+  Before any fact is held, the runs in view that have not finished.
   """
   @spec live_run_count(State.t()) :: non_neg_integer()
   def live_run_count(%{read_model: %{elsewhere: %{total: total}}}) when is_integer(total),

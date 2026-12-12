@@ -193,7 +193,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
           [{:toast, "Pick at least one part to export", :warning}]
         else
           [
-            {:task, "export", %{"path" => state.path},
+            {:task, "export", %{"path" => local_path(state.path)},
              %{
                "scopes" => state.scopes,
                "terminal" => if("terminal" in state.scopes, do: ctx.prefs || %{}, else: %{}),
@@ -227,12 +227,22 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
       state = sub_state(ctx, :import)
 
       # The terminal rows compare with this terminal's cli.json (QA F-20).
-      [{:task, "import.preview", %{"path" => path}, %{"terminal" => ctx.prefs || %{}}}] ++
+      [
+        {:task, "import.preview", %{"path" => local_path(path)},
+         %{"terminal" => ctx.prefs || %{}}}
+      ] ++
         reopen(:import, %{state | path: path}, "imp:path")
     end
   end
 
   def commit(_ctx, _row, _value), do: :default
+
+  # pass 89a (Gate B C00): the settings command runs where the session's
+  # backend runs, which is ncode serve's VM when attached. A relative name or
+  # `~` is resolved here, in the terminal's own process, against the folder
+  # the user typed it in, so both transports read and write the same file.
+  # The row keeps the name as typed.
+  defp local_path(path), do: Path.expand(path)
 
   # --------------------------------------------------------------- import
 
