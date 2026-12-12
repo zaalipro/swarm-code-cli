@@ -8,6 +8,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   @moduletag :capture_log
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.RequestRouter
+  import SwarmCode.Test.ConnectionDrain
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
 
   @lobby String.duplicate("L", 43)
@@ -420,30 +421,6 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
         100 -> wait_for_message(pid, match?, tries - 1)
       end
     end
-  end
-
-  # Polls `check` (every 20 ms, for at most 2 s) until it holds.
-  defp wait_until(check, tries \\ 100) do
-    cond do
-      check.() ->
-        :ok
-
-      tries > 0 ->
-        receive do
-        after
-          20 -> wait_until(check, tries - 1)
-        end
-
-      true ->
-        flunk("the condition never held")
-    end
-  end
-
-  # The connection's own flag. One that has already stopped never drained.
-  defp draining?(connection) do
-    :sys.get_state(connection).draining
-  catch
-    :exit, _ -> flunk("the connection stopped instead of draining")
   end
 
   test "after the peer's EOF the request in flight is still answered, then the connection closes",

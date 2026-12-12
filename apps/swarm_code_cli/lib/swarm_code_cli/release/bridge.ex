@@ -32,7 +32,9 @@ defmodule SwarmCodeCLI.Release.Bridge do
 
   - 0: stdin ended before its first byte (nothing was dialled), or the serve
     closed the socket at a reply frame boundary after the last send
-    succeeded, with no stdin frame being read, held or sent.
+    succeeded, with no stdin frame being read, held or sent. At stdin's
+    end, a serve that has already closed (the half-close answers
+    `:enotconn`) is judged the same way, by what it sent and by its close.
   - 1: stdin or stdout cannot be put in binary latin1; a stdin frame of 0
     bytes or over 1 MiB, or one cut by EOF or a read error; a stdin frame in
     which no read returns bytes for `partial_ms` (2 s, Connection's own bound;
@@ -44,7 +46,8 @@ defmodule SwarmCodeCLI.Release.Bridge do
     valid bytes before it are written first); a reply frame in which no
     bytes arrive for `partial_ms` while stdout is not being written; a reply
     cut by the serve's close; a failed stdout write; replies still not
-    drained `drain_ms` (30 s) after stdin's end; a reader, writer or
+    drained `drain_ms` (30 s) after stdin's end; a half-close at stdin's end
+    that answers anything but `:ok` or `:enotconn`; a reader, writer or
     coordinator crash; a dial that fails without showing that the serve is
     absent.
   - 2: arguments.
@@ -99,11 +102,7 @@ defmodule SwarmCodeCLI.Release.Bridge do
   def entry([], opts), do: run(opts)
 
   def entry(_args, opts) do
-    IO.puts(
-      Keyword.get(opts, :error, :standard_error),
-      "usage: ncode bridge (it takes no arguments)"
-    )
-
+    say(Keyword.get(opts, :error, :standard_error), "usage: ncode bridge (it takes no arguments)")
     2
   end
 
@@ -128,7 +127,7 @@ defmodule SwarmCodeCLI.Release.Bridge do
           {:DOWN, ^monitor, :process, ^coordinator, _reason} -> :ok
         end
 
-        if words, do: IO.puts(Keyword.get(opts, :error, :standard_error), words)
+        if words, do: say(Keyword.get(opts, :error, :standard_error), words)
         code
 
       {:DOWN, ^monitor, :process, ^coordinator, _reason} ->
@@ -170,6 +169,9 @@ defmodule SwarmCodeCLI.Release.Bridge do
         :error
     end
   end
+
+  # Best effort: a stderr that is closed or refuses never changes the exit code.
+  defp say(device, words), do: io_call(fn -> IO.puts(device, words) end)
 
   defp io_call(fun) do
     fun.()
@@ -341,6 +343,7 @@ defmodule SwarmCodeCLI.Release.Bridge do
       # Unix socket). That is no verdict: the bytes it sent before and its
       # close are still to be read, and they decide; the drain bounds them.
       result when result in [:ok, {:error, :enotconn}] ->
+        observe(state, {:input_end, result})
         drain = state.drain || timer(state.token, :drain, state.drain_ms)
         loop(%{state | drain: drain})
 
@@ -647,16 +650,10 @@ defmodule SwarmCodeCLI.Release.Bridge do
     {Process.send_after(self(), {token, :timeout, id, kind}, ms), id}
   end
 
-  defp rearm(state, current, kind) do
+  # Only :partial and :reply are re-armed; the drain is armed once.
+  defp rearm(state, current, kind) when kind in [:partial, :reply] do
     cancel(current)
-
-    ms =
-      case kind do
-        :drain -> state.drain_ms
-        _partial_or_reply -> state.partial_ms
-      end
-
-    timer(state.token, kind, ms)
+    timer(state.token, kind, state.partial_ms)
   end
 
   defp cancel(nil), do: nil

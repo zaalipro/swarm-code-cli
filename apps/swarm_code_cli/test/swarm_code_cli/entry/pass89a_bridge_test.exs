@@ -7,6 +7,7 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
   use ExUnit.Case, async: true
   @moduletag :capture_log
   import ExUnit.CaptureLog
+  import SwarmCode.Test.ConnectionDrain
   alias SwarmCode.Protocol.{Frame, FrameDecoder, Message, Scope, ServiceHandshake, ServiceRequest}
   alias SwarmCodeCLI.Release.Bridge
 
@@ -467,14 +468,48 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       assert elapsed < 5_000
     end
 
-    test "a reply cut by the serve's close is exit 1", c do
-      peer(c.path, fn socket ->
-        {:ok, _bytes} = :gen_tcp.recv(socket, 0)
-        :ok = :gen_tcp.send(socket, <<10::32, "abc">>)
-        :gen_tcp.close(socket)
-      end)
+    # The serve sends `reply` and closes while stdin is still open; the
+    # bridge's stdout holds that write until the test has seen the close, so
+    # the socket is not read again and stdin's EOF finds a serve that has
+    # already closed its side (the half-close answers :enotconn on macOS and
+    # BSD). The close is then read and judged with the bytes before it.
+    for {name, reply, code} <- [
+          {"a complete reply then the serve's close is exit 0", <<2::32, "ok">>, 0},
+          {"a reply cut by the serve's close is exit 1", <<10::32, "abc">>, 1}
+        ] do
+      @reply reply
+      @code code
+      test "#{name}, also when stdin ends after the close", c do
+        test = self()
+        reply = @reply
 
-      assert {1, <<10::32, "abc">>, _} = run(c.path, frame("hi"))
+        peer(c.path, fn socket ->
+          _ = recv_frame(socket)
+          :ok = :gen_tcp.send(socket, reply)
+          :ok = :gen_tcp.close(socket)
+          send(test, :peer_closed)
+        end)
+
+        input = paced([{0, frame("hi")}, {:manual, <<>>}])
+        out = gated_output(test)
+        bridge_task(c.path, input, output: out, observer: test)
+
+        assert_receive {:writing, ^out, written}, 5_000
+        assert written == reply
+        assert_receive :peer_closed, 5_000
+        send(input, :step)
+        assert_receive {:bridge, _coordinator, {:input_end, result}}, 5_000
+
+        if match?({:unix, :darwin}, :os.type()),
+          do: assert(result == {:error, :enotconn}),
+          else: assert(result in [:ok, {:error, :enotconn}])
+
+        refute_received {:bridged, _}
+        send(out, :release)
+        code = @code
+        assert_receive {:bridged, {^code, nil, ""}}, 5_000
+        refute_received {:writing, ^out, _}
+      end
     end
 
     test "a reply header that arrives in pieces is read on and forwarded whole", c do
@@ -530,6 +565,36 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       assert {1, ^expected, _} = run(c.path, device(:input, frame("hi")), drain_ms: 5_000)
     end
 
+    test "an invalid reply header split across two reads is 1 and nothing is written", c do
+      test = self()
+
+      peer(c.path, fn socket ->
+        send(test, {:peer, self()})
+        _ = recv_frame(socket)
+        :ok = :gen_tcp.send(socket, <<0, 0>>)
+        receive(do: (:rest -> :ok))
+        :ok = :gen_tcp.send(socket, <<0, 0>>)
+        receive(do: (:never -> :ok))
+      end)
+
+      bridge_task(c.path, device(:input, frame("hi")), observer: test, partial_ms: 5_000)
+      assert_receive {:peer, peer}, 5_000
+      assert_receive {:bridge, coordinator, :armed}, 5_000
+      assert_receive {:bridge, ^coordinator, :armed}, 5_000
+      send(peer, :rest)
+      assert_receive {:bridged, {1, "", _}}, 5_000
+    end
+
+    test "a zero reply header followed by a valid frame is 1 and nothing is written", c do
+      peer(c.path, fn socket ->
+        _ = recv_frame(socket)
+        :ok = :gen_tcp.send(socket, <<0::32>> <> frame("ok"))
+        receive(do: (:never -> :ok))
+      end)
+
+      assert {1, "", _} = run(c.path, device(:input, frame("hi")), drain_ms: 5_000)
+    end
+
     test "a reply length over 1 MiB is 1 and nothing is written", c do
       peer(c.path, fn socket ->
         _ = recv_frame(socket)
@@ -583,6 +648,47 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       send(out, :release)
       send(peer, :close)
       assert_receive {:bridged, {0, nil, ""}}, 5_000
+    end
+  end
+
+  describe "reply_step/2" do
+    defp steps(parts) do
+      Enum.reduce(parts, {[], {:header, <<>>}, []}, fn part, {out, position, statuses} ->
+        {more, position, status} = Bridge.reply_step(part, position)
+        {[out, more], position, [status | statuses]}
+      end)
+    end
+
+    test "every 2-way and 3-way split of a stream gives the stream back whole" do
+      stream = frame("hello") <> frame(<<0, 1, 2>>)
+      n = byte_size(stream)
+
+      splits =
+        for(k <- 0..n, do: [binary_part(stream, 0, k), binary_part(stream, k, n - k)]) ++
+          for i <- 0..n,
+              j <- (i + 1)..n//1,
+              do: [
+                binary_part(stream, 0, i),
+                binary_part(stream, i, j - i),
+                binary_part(stream, j, n - j)
+              ]
+
+      for parts <- splits do
+        {out, position, statuses} = steps(parts)
+        assert IO.iodata_to_binary(out) == stream
+        assert position == {:header, <<>>}
+        assert Enum.all?(statuses, &(&1 == :ok))
+      end
+    end
+
+    test "a length of 0 or over 1 MiB is a bad reply; a short header is held" do
+      {out, _position, :bad_reply} =
+        Bridge.reply_step(frame("ok") <> <<0::32>> <> "junk", {:header, <<>>})
+
+      assert IO.iodata_to_binary(out) == frame("ok")
+      assert {[], _, :bad_reply} = Bridge.reply_step(<<1_048_577::32>>, {:header, <<>>})
+      assert {[], {:header, <<0, 0>>} = held, :ok} = Bridge.reply_step(<<0, 0>>, {:header, <<>>})
+      assert {[], _, :bad_reply} = Bridge.reply_step(<<0, 0>>, held)
     end
   end
 
@@ -738,6 +844,24 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       assert elem(StringIO.contents(error), 1) =~ "usage: ncode bridge"
     end
 
+    test "a stderr that refuses its writes changes no exit code", c do
+      assert Bridge.entry(["--now"], error: refusing()) == 2
+
+      base = fn ->
+        [
+          input: elem(StringIO.open(frame("hi"), encoding: :latin1), 1),
+          output: elem(StringIO.open("", encoding: :latin1), 1),
+          error: refusing(),
+          route_logs: false
+        ]
+      end
+
+      assert Bridge.entry([], [socket_path: nil] ++ base.()) == 3
+      assert Bridge.entry([], [socket_path: c.path] ++ base.()) == 3
+      unreachable = fn _, _, _, _ -> {:error, :timeout} end
+      assert Bridge.entry([], [socket_path: c.path, dial: unreachable] ++ base.()) == 1
+    end
+
     test "logs that cannot be routed are silenced, never raised" do
       test = self()
       quiet = fn -> send(test, :quiet) && :ok end
@@ -775,30 +899,6 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
 
           held_backend(test)
       end
-    end
-
-    # Polls `check` (every 20 ms, for at most 2 s) until it holds.
-    defp wait_until(check, tries \\ 100) do
-      cond do
-        check.() ->
-          :ok
-
-        tries > 0 ->
-          receive do
-          after
-            20 -> wait_until(check, tries - 1)
-          end
-
-        true ->
-          flunk("the condition never held")
-      end
-    end
-
-    # The connection's own flag. One that has already stopped never drained.
-    defp draining?(connection) do
-      :sys.get_state(connection).draining
-    catch
-      :exit, _ -> flunk("the connection stopped instead of draining")
     end
 
     defp start_service(c) do
