@@ -146,7 +146,8 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     operation = decode_operation(Map.get(body, "op"))
     keys = param_keys(operation)
 
-    if operation != nil and exact_keys?(body, ["op", "timeout_ms" | keys]) and
+    if operation != nil and
+         exact_keys?(body, ["op", "timeout_ms" | keys], optional_param_keys(operation)) and
          valid_scope?(scope) and bounded_integer?(body["timeout_ms"], 1, 600_000) do
       params = Map.drop(body, ["op", "timeout_ms"])
 
@@ -168,7 +169,12 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     if exact_keys?(request, @request_keys) do
       op = encode_operation(request.operation)
 
-      if op != nil and exact_keys?(request.params, param_keys(request.operation)) do
+      if op != nil and
+           exact_keys?(
+             request.params,
+             param_keys(request.operation),
+             optional_param_keys(request.operation)
+           ) do
         body = Map.merge(request.params, %{"op" => op, "timeout_ms" => request.timeout_ms})
 
         case decode(body, scope) do
@@ -326,6 +332,10 @@ defmodule SwarmCode.Protocol.ServiceRequest do
 
   defp param_keys(:run_pending), do: ~w(run_id)
   defp param_keys(_operation), do: []
+
+  # GB4 (B07): keys a request may leave out (absent = the default).
+  defp optional_param_keys(:session_open), do: ~w(skip_held)
+  defp optional_param_keys(_operation), do: []
 
   defp valid_params?(:query, params, scope) do
     slot_scope?(params["slot"], scope) and
@@ -504,14 +514,18 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   # conversation (`latest`, `new`, an id, a title or an id prefix; a title is
   # at most 120 graphemes, any number of bytes up to 4 KiB), the approval mode
   # of the runs it starts (nil = the project's), at most 8 read-only folders,
-  # whether a person is at a terminal, and the client's effort env (nil = none).
+  # whether a person is at a terminal, the client's effort env (nil = none) and
+  # an optional `skip_held` (absent = false): with `latest`, open the newest
+  # conversation no connected session holds (a new one when every one is
+  # held), for the openings that named no conversation (Home, the bare
+  # `--resume` picker, `ncode settings`).
   defp valid_params?(:session_open, params, scope) do
     scope.kind == :global and absolute_path?(params["project_root"]) and
       text?(params["conversation"], 4_096) and String.length(params["conversation"]) <= 120 and
       control_free?(params["conversation"]) and
       params["approval_mode"] in [nil, "read_only", "auto", "full_access"] and
       read_roots?(params["extra_read_roots"]) and is_boolean(params["interactive"]) and
-      effort_key?(params["effort"])
+      effort_key?(params["effort"]) and params["skip_held"] in [nil, true, false]
   end
 
   defp valid_params?(:run_pending, params, scope),
@@ -586,6 +600,14 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     do: map_size(map) == length(keys) and Enum.all?(keys, &Map.has_key?(map, &1))
 
   defp exact_keys?(_map, _keys), do: false
+
+  # `keys` all present, plus any of `optional`, and nothing else.
+  defp exact_keys?(map, keys, []), do: exact_keys?(map, keys)
+
+  defp exact_keys?(map, keys, optional) when is_map(map),
+    do: exact_keys?(Map.drop(map, optional), keys)
+
+  defp exact_keys?(_map, _keys, _optional), do: false
 
   defp bounded_integer?(value, minimum, maximum),
     do: is_integer(value) and value >= minimum and value <= maximum

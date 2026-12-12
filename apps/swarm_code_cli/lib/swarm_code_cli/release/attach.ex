@@ -224,7 +224,8 @@ defmodule SwarmCodeCLI.Release.Attach do
       "approval_mode" => Keyword.get(opts, :approval_mode),
       "extra_read_roots" => Keyword.get(opts, :extra_read_roots, []),
       "interactive" => Keyword.get(opts, :interactive, false),
-      "effort" => Keyword.get(opts, :effort)
+      "effort" => Keyword.get(opts, :effort),
+      "skip_held" => Keyword.get(opts, :skip_held, false) == true
     }
   end
 

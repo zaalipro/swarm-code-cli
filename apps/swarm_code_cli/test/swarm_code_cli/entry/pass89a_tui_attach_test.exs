@@ -196,7 +196,14 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     assert params["interactive"] == true
     assert params["effort"] == "high"
     assert params["extra_read_roots"] == ["/p89a/one", "/p89a/two"]
+    assert params["skip_held"] == false
     assert_receive {:fake_serve, :closed}, 1_000
+
+    # GB4 (B07): Home, the picker and settings ask for a conversation nobody holds.
+    assert {:ok, _} =
+             PersistedSession.attach_session(probe(serve), "/p", :latest, %{}, skip_held: true)
+
+    assert_receive {:params, %{"skip_held" => true}}
   end
 
   test "attach_session refuses --model, maps refusals and a dead serve" do

@@ -1758,4 +1758,117 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     Cache.clear()
     provider
   end
+
+  # -- GB4 (B07): skip_held ---------------------------------------------------
+
+  # Three conversations in `latest`'s order: newest, middle, oldest (`c.x`).
+  defp ordered!(c) do
+    newest = conversation!(c)
+    middle = conversation!(c)
+    now = DateTime.utc_now()
+
+    for {conversation, hours} <- [{newest, 1}, {middle, 2}, {c.x, 3}] do
+      at = DateTime.add(now, -hours * 3_600, :second)
+
+      Repo.update_all(from(v in Conversation, where: v.id == ^conversation.id),
+        set: [updated_at: at]
+      )
+    end
+
+    {newest, middle}
+  end
+
+  defp skip_params(c, extra) do
+    Map.merge(
+      %{
+        "project_root" => c.world.root,
+        "conversation" => "latest",
+        "approval_mode" => nil,
+        "extra_read_roots" => [],
+        "interactive" => true,
+        "effort" => nil,
+        "skip_held" => true
+      },
+      extra
+    )
+  end
+
+  # Only the outcome's kind and conversation: a failure never prints the session.
+  defp opened_shape({:ok, session}), do: {:ok, session.conversation.id}
+  defp opened_shape({:held, pid, id, session}), do: {:held, pid, id, session.conversation.id}
+  defp opened_shape({:error, reason, detail}), do: {:error, reason, detail}
+  defp opened_shape(_other), do: :unexpected
+
+  test "GB4: skip_held opens the newest conversation no connected session holds", c do
+    {newest, middle} = ordered!(c)
+    {:ok, holder} = start_backend(c, newest)
+    assert Claim.holder(newest.id) == holder
+
+    # (a) the newest is held by a connected holder: the next newest opens.
+    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, middle.id}
+
+    # (d) the same state without skip_held (an explicit latest) is refused (Q3).
+    for params <- [
+          Map.delete(skip_params(c, %{}), "skip_held"),
+          skip_params(c, %{"skip_held" => false})
+        ] do
+      assert opened_shape(Sessions.open_session(params, %{})) ==
+               {:error, :conversation_busy, %{"why" => "open"}}
+    end
+
+    # An explicit id of the held conversation is refused with skip_held too.
+    assert opened_shape(
+             Sessions.open_session(skip_params(c, %{"conversation" => newest.id}), %{})
+           ) == {:error, :conversation_busy, %{"why" => "open"}}
+
+    # (c) a holder the table could reattach counts as free: it is named.
+    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{}, MapSet.new([holder]))) ==
+             {:held, holder, newest.id, newest.id}
+
+    assert Claim.holder(newest.id) == holder
+  end
+
+  test "GB4: skip_held opens a new conversation when every one is held", c do
+    {newest, middle} = ordered!(c)
+    held = [newest, middle, c.x]
+    for conversation <- held, do: {:ok, _} = start_backend(c, conversation)
+
+    result = Sessions.open_session(skip_params(c, %{}), %{})
+    assert {:ok, id} = opened_shape(result)
+    refute id in Enum.map(held, & &1.id)
+    assert match?({:ok, %{created: %{conversation: true}}}, result)
+    assert Repo.get(Conversation, id).project_id == c.project.id
+  end
+
+  test "GB4: skip_held passes over a queued conversation under an own approval", c do
+    {newest, middle} = ordered!(c)
+    {:ok, _} = Conversations.append_queued(newest.id, "stored")
+    own = %{"approval_mode" => "read_only"}
+
+    # (e) nobody holds the newest, but its queue would run under this mode.
+    assert opened_shape(Sessions.open_session(skip_params(c, own), %{})) == {:ok, middle.id}
+
+    # Without skip_held the same open is refused as queued; with the
+    # project's policy the queued conversation is free.
+    assert opened_shape(Sessions.open_session(Map.delete(skip_params(c, own), "skip_held"), %{})) ==
+             {:error, :conversation_busy, %{"why" => "queued"}}
+
+    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, newest.id}
+  end
+
+  test "GB4: through the table, a skip_held open beside a connected session takes another", c do
+    {newest, middle} = ordered!(c)
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    first = open(sessions, c, newest.id)
+    assert first["status"] == "opened"
+    # This test process is the first session's client.
+    assert match?({:ok, _}, Sessions.admit(sessions, first["nonce"]))
+
+    second = open(sessions, c, "latest", %{"skip_held" => true})
+    assert second["status"] == "opened"
+    assert second["conversation_id"] == middle.id
+
+    third = open(sessions, c, "latest")
+    assert {third["status"], third["reason"]} == {"refused", "conversation_busy"}
+  end
 end

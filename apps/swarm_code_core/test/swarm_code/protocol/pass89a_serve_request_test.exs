@@ -89,6 +89,25 @@ defmodule SwarmCode.Protocol.Pass89aServeRequestTest do
     assert params["effort"] == "xhigh"
   end
 
+  # GB4 (B07): `skip_held` is an optional boolean; absent is accepted.
+  test "session.open takes an optional boolean skip_held" do
+    for value <- [true, false, nil] do
+      assert {:ok, %ServiceRequest{params: params}} =
+               ServiceRequest.decode(Map.put(@open, "skip_held", value), @global)
+
+      assert params["skip_held"] == value
+    end
+
+    assert {:ok, %ServiceRequest{params: params}} = ServiceRequest.decode(@open, @global)
+    refute Map.has_key?(params, "skip_held")
+
+    for bad <- ["true", 1, "yes", []] do
+      assert {:error, _} =
+               ServiceRequest.decode(Map.put(@open, "skip_held", bad), @global),
+             inspect(bad)
+    end
+  end
+
   test "run.pending takes one run id in the global scope" do
     body = %{"op" => "run.pending", "timeout_ms" => 5_000, "run_id" => @run}
     assert {:ok, %ServiceRequest{operation: :run_pending}} = ServiceRequest.decode(body, @global)

@@ -297,7 +297,8 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
              "approval_mode" => nil,
              "extra_read_roots" => [],
              "interactive" => true,
-             "effort" => nil
+             "effort" => nil,
+             "skip_held" => false
            }
 
     assert Attach.open_params("/p", :new)["conversation"] == "new"
@@ -312,10 +313,25 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
                "approval_mode" => "auto",
                "extra_read_roots" => ["/read"],
                "interactive" => false,
-               "effort" => nil
+               "effort" => nil,
+               "skip_held" => false
              }
 
     assert Attach.open_params("/p", :latest, effort: "high")["effort"] == "high"
+    assert Attach.open_params("/p", :latest, skip_held: true)["skip_held"] == true
+  end
+
+  # GB4 (B07): only Home, the bare `--resume` picker and the settings-only
+  # opening skip a held conversation; every named opening keeps Q3.
+  test "skip_held is true only for Home, the picker and the settings-only latest" do
+    assert PersistedSession.skip_held?(:latest, :home, false)
+    assert PersistedSession.skip_held?(:latest, :picker, false)
+    assert PersistedSession.skip_held?(:latest, nil, true)
+    refute PersistedSession.skip_held?(:latest, nil, false)
+    refute PersistedSession.skip_held?(:new, nil, false)
+    refute PersistedSession.skip_held?(:new, nil, true)
+    refute PersistedSession.skip_held?("7d01acff-1111-4111-8111-111111111111", nil, false)
+    refute PersistedSession.skip_held?("my title", nil, true)
   end
 
   test "client_effort reads NCODE_EFFORT, then SWARM_EFFORT, and only a level key" do

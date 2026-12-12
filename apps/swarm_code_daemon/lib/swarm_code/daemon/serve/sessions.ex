@@ -101,7 +101,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.{PersistedBackend, QueueRecovery, RunProcesses}
   alias SwarmCode.Daemon.Service.{SessionConfiguration, SessionSelection}
-  alias SwarmCode.Domain.Conversations.Message
+  alias SwarmCode.Domain.Conversations.{Conversation, Message}
+  alias SwarmCode.Domain.Projects.Project
+  alias SwarmCode.Domain.Tools.Path, as: ProjectPath
   alias SwarmCode.Protocol.{Envelope, ServiceRequest}
 
   import Ecto.Query, only: [from: 2]
@@ -1235,6 +1237,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     root = params["project_root"]
 
     with {:ok, selection} <- selection(root, params["conversation"]),
+         selection = skip_held(selection, root, params, reattachable),
          {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)) do
       configured(opened, fn -> configure(opened, params, env, reattachable) end)
     end
@@ -1277,6 +1280,70 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     kind, reason ->
       _ = discard_unadopted(opened)
       :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  # GB4 (B07): Home, the bare `--resume` picker and `ncode settings` name no
+  # conversation; they ask for the newest one of the project whose claim
+  # would be available (`claim_state/3`), else a new one. The configure
+  # path re-checks the claim inside the open lane. An unknown project keeps
+  # the plain `:latest` path, which creates it.
+  @skip_page 50
+  @skip_pages 20
+
+  defp skip_held(:latest, root, %{"skip_held" => true} = params, reattachable) do
+    with {:ok, real} <- ProjectPath.real_path(root),
+         %Project{id: project_id} <-
+           SwarmCode.Domain.Repo.one(from(p in Project, where: p.root_path == ^real, limit: 1)) do
+      :ok = QueueRecovery.restore()
+      own_policy? = params["approval_mode"] != nil
+      free_conversation(project_id, own_policy?, reattachable, nil, @skip_pages)
+    else
+      _ -> :latest
+    end
+  end
+
+  defp skip_held(selection, _root, _params, _reattachable), do: selection
+
+  defp free_conversation(_project_id, _own_policy?, _reattachable, _after, 0), do: :new
+
+  defp free_conversation(project_id, own_policy?, reattachable, after_key, pages) do
+    rows = SwarmCode.Domain.Repo.all(conversation_page(project_id, after_key))
+
+    case Enum.find(rows, fn {id, _updated_at} ->
+           match?({:ok, _}, claim_state(id, own_policy?, reattachable))
+         end) do
+      {id, _updated_at} ->
+        id
+
+      nil when length(rows) < @skip_page ->
+        :new
+
+      nil ->
+        free_conversation(project_id, own_policy?, reattachable, List.last(rows), pages - 1)
+    end
+  end
+
+  # The filters and order of `SessionSelection`'s `:latest`, a page at a time.
+  defp conversation_page(project_id, nil) do
+    from(c in Conversation,
+      where:
+        c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.scheduled_task_id),
+      order_by: [desc: c.updated_at, desc: c.id],
+      limit: @skip_page,
+      select: {c.id, c.updated_at}
+    )
+  end
+
+  defp conversation_page(project_id, {last_id, last_updated_at}) do
+    from(c in Conversation,
+      where:
+        c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.scheduled_task_id) and
+          (c.updated_at < ^last_updated_at or
+             (c.updated_at == ^last_updated_at and c.id < ^last_id)),
+      order_by: [desc: c.updated_at, desc: c.id],
+      limit: @skip_page,
+      select: {c.id, c.updated_at}
+    )
   end
 
   defp selection(_root, "latest"), do: {:ok, :latest}
@@ -1342,10 +1409,15 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # reused drain would start those prompts under this session's mode, as a
   # replacement's claim (`Claim.take/2`) refuses.
   defp claim_available(opened, approval, reattachable) do
-    id = opened.conversation.id
-    own_policy? = approval != nil
     :ok = QueueRecovery.restore()
+    claim_state(opened.conversation.id, approval != nil, reattachable)
+  end
 
+  # Whether conversation `id`'s claim is available to an open: `{:ok, nil}`
+  # free, `{:ok, {holder, id}}` held by a holder the table could reattach,
+  # else `{:error, :conversation_busy, why}`. The caller restores the queue
+  # journal first.
+  defp claim_state(id, own_policy?, reattachable) do
     case Claim.check(id, own_policy?: own_policy?) do
       :ok ->
         {:ok, nil}

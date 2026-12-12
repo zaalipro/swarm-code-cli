@@ -466,7 +466,9 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # there. The lobby client closes as soon as the session is open; the
   # serve keeps the session for its grace until the screen connects.
   defp attached(probe, root, selection, executable, opts) do
-    attached_run(probe, root, selection, System.get_env(), fn opened ->
+    skip_held = skip_held?(selection, opts[:opening], settings_only?())
+
+    attached_run(probe, root, selection, System.get_env(), [skip_held: skip_held], fn opened ->
       run_ui(
         Attach.session(opened),
         executable,
@@ -486,13 +488,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           Path.t(),
           :latest | :new | String.t(),
           map(),
+          keyword(),
           (ServeClient.opened() -> {term(), String.t()})
         ) ::
           {:ok, term(), %{attached: true, root: Path.t(), conversation_id: String.t()}}
           | {:error, failure()}
           | {:signal_before_open, :sigterm | :sighup}
-  def attached_run(probe, root, selection, env, ui) do
-    answer = attach_session(probe, root, selection, env)
+  def attached_run(probe, root, selection, env, open_opts \\ [], ui) do
+    answer = attach_session(probe, root, selection, env, open_opts)
 
     receive do
       {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
@@ -553,13 +556,15 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   @doc false
   # pass 89a: opens a session of the serve for a person at a terminal. The
-  # lobby client is closed on every path.
-  @spec attach_session(map(), Path.t(), :latest | :new | String.t(), map()) ::
+  # lobby client is closed on every path. `skip_held: true` (GB4, B07) asks
+  # the serve for the newest conversation nobody holds.
+  @spec attach_session(map(), Path.t(), :latest | :new | String.t(), map(), keyword()) ::
           {:ok, ServeClient.opened()} | {:error, failure()}
-  def attach_session(probe, root, selection, env) do
+  def attach_session(probe, root, selection, env, open_opts \\ []) do
     if Map.get(env, "SWARM_MODEL_OVERRIDE") in [nil, ""] do
       params =
         Attach.open_params(root, selection,
+          skip_held: Keyword.get(open_opts, :skip_held, false),
           interactive: true,
           extra_read_roots: SwarmCodeCLI.Release.extra_read_roots(Map.get(env, "SWARM_ADD_DIRS")),
           effort: Attach.client_effort(env)
@@ -1324,6 +1329,15 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         {selection_from_env(), nil}
     end
   end
+
+  @doc false
+  # GB4 (B07): the openings that name no conversation (Home, the bare
+  # `--resume` picker and `ncode settings`) open the newest one nobody
+  # holds; cli.json `latest`, `new`, an id or a title keep Q3's refusal.
+  @spec skip_held?(:latest | :new | String.t(), opening(), boolean()) :: boolean()
+  def skip_held?(:latest, opening, _settings_only?) when opening in [:home, :picker], do: true
+  def skip_held?(:latest, nil, true), do: true
+  def skip_held?(_selection, _opening, _settings_only?), do: false
 
   @doc false
   @spec startup_selection(Path.t() | nil) :: {:latest | :new, opening()}
