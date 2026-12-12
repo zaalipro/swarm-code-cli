@@ -24,6 +24,9 @@ defmodule SwarmCodeCLI.Release do
          ncode config COMMAND [ARGS]     (ncode config help lists them)
          ncode update [--yes]            install the latest ncode CLI
          ncode acp                       Agent Client Protocol agent over stdio (for editors)
+         ncode serve [--foreground]      keep ncode running for the clients that attach
+         ncode serve install | status | stop | logs [--lines N]
+         ncode bridge                    stdin and stdout to the local ncode serve socket (ssh)
          ncode help | version | doctor
 
   Opens the saved session for DIR (default: the current directory).
@@ -34,6 +37,8 @@ defmodule SwarmCodeCLI.Release do
     config COMMAND    read and change settings from scripts, dotfiles and SSH
     doctor            check the install, the providers and the database (config doctor)
                       (a folder with one of these names: ncode ./settings, ./config)
+    serve             Ctrl-C ends a foreground serve at once; ncode serve stop
+                      closes it cleanly (the runs stop, the database closes)
 
     --new             start a new conversation
     --continue, -c    continue the latest conversation, skipping Home
@@ -109,6 +114,10 @@ defmodule SwarmCodeCLI.Release do
   def main(["tui"]), do: SwarmCodeCLI.Release.PersistedSession.run()
   # C-FEAT-13: `ncode acp`, an Agent Client Protocol agent over stdio.
   def main(["acp"]), do: SwarmCodeCLI.Release.Acp.main([])
+
+  # pass 89a: `ncode serve …` and `ncode bridge` (the launcher checked the words).
+  def main(["serve" | rest]), do: SwarmCodeCLI.Release.Serve.main(rest)
+  def main(["bridge" | rest]), do: SwarmCodeCLI.Release.Bridge.main(rest)
 
   def main(args) when is_list(args) do
     # cli020 B2: the headless output and the prompt on stdin are UTF-8 whatever

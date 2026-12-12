@@ -32,7 +32,97 @@ defmodule SwarmCodeCLI.Release.Serve do
   require Logger
   alias SwarmCode.Daemon.RepoLauncher
   alias SwarmCode.Daemon.Serve.Stack
-  alias SwarmCodeCLI.Release.{PersistedSession, Signals, Words}
+  alias SwarmCodeCLI.Release.{PersistedSession, ServeControl, Signals, Words}
+
+  @doc """
+  `ncode serve …` (the launcher checked the words). Halts the VM with the exit
+  code. A control (anything but a serve in the foreground) traps SIGTERM and
+  SIGHUP, so OTP's `init:stop/0` (exit 0) never answers them: the control unwinds at a
+  signal check and the signal is its exit code; `Signals`' watchdog bounds the
+  wait. A foreground serve installs its own traps (`foreground/1`).
+  """
+  def main(args) do
+    # cli020 B2: UTF-8 on stdout and stderr whatever the locale says.
+    SwarmCodeCLI.Release.configure_io()
+    if control?(args), do: Signals.install(self())
+    code = args |> run() |> signalled()
+    SwarmCodeCLI.Release.flush_logs()
+    System.halt(code)
+  end
+
+  @doc "Runs `ncode serve …` and returns the exit code."
+  @spec run([String.t()]) :: non_neg_integer()
+  def run([]), do: if(linux?(), do: ServeControl.start(), else: foreground())
+  def run(["--foreground"]), do: foreground()
+  def run(["install"]), do: ServeControl.install()
+  def run(["status"]), do: ServeControl.status()
+  def run(["stop"]), do: ServeControl.stop()
+  def run(["logs"]), do: ServeControl.logs(200)
+
+  def run(["logs", "--lines", lines]) do
+    if lines =~ ~r/\A[0-9]{1,4}\z/ and String.to_integer(lines) in 1..5_000,
+      do: ServeControl.logs(String.to_integer(lines)),
+      else: usage("--lines needs a number from 1 to 5000.")
+  end
+
+  def run(_args),
+    do: usage("serve takes --foreground, install, status, stop or logs [--lines N].")
+
+  @doc false
+  # A signal that came while a control ran is its exit code (143 or 129).
+  @spec signalled(non_neg_integer()) :: non_neg_integer()
+  def signalled(code) do
+    receive do
+      {:shutdown_signal, signal} -> Signals.exit_code(signal)
+    after
+      0 -> code
+    end
+  end
+
+  @doc """
+  pass 89a (r3-contracts §1, Q19): `ncode update` runs this before its question
+  and before any download (`bin/swarm_code_cli eval`; not a subcommand). Halts
+  with 0 when no serve is detected, else says why on stderr and halts with the
+  refusal's status (3).
+  """
+  def update_check do
+    SwarmCodeCLI.Release.configure_io()
+    code = update_check_code()
+    SwarmCodeCLI.Release.flush_logs()
+    System.halt(code)
+  end
+
+  @doc """
+  The status `update_check/0` halts with. `opts`: `preflight:` (tests), a
+  function answering like `ServeControl.update_preflight/1`: `:clear` or
+  `{:refuse, failure}` (a `Words.failure/4` map), whose message and action are
+  said as one line.
+  """
+  @spec update_check_code(keyword()) :: non_neg_integer()
+  def update_check_code(opts \\ []) do
+    preflight = Keyword.get(opts, :preflight, fn -> ServeControl.update_preflight([]) end)
+
+    case preflight.() do
+      :clear ->
+        0
+
+      {:refuse, %{status: status, message: message} = failure} ->
+        words = Enum.reject([message, Map.get(failure, :action)], &(&1 in [nil, ""]))
+        IO.puts(:stderr, Enum.join(words, " "))
+        status
+    end
+  end
+
+  defp control?(["--foreground"]), do: false
+  defp control?([]), do: linux?()
+  defp control?(_args), do: true
+
+  defp linux?, do: match?({:unix, :linux}, :os.type())
+
+  defp usage(sentence) do
+    IO.puts(:stderr, "ncode: " <> sentence <> " Run 'ncode --help'.")
+    2
+  end
 
   @doc """
   The serve's state folder (its log): resolved like the database and the

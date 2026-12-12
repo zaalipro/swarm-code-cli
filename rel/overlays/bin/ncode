@@ -22,6 +22,9 @@ usage() {
        ncode config COMMAND [ARGS]     (ncode config help lists them)
        ncode update [--yes]            install the latest ncode CLI
        ncode acp                       Agent Client Protocol agent over stdio (for editors)
+       ncode serve [--foreground]      keep ncode running for the clients that attach
+       ncode serve install | status | stop | logs [--lines N]
+       ncode bridge                    stdin and stdout to the local ncode serve socket (ssh)
        ncode help | version | doctor
 
 Opens the saved session for DIR (default: the current directory).
@@ -32,6 +35,8 @@ With no flag it opens Home: recent work, live runs, resume (Esc continues the la
   config COMMAND    read and change settings from scripts, dotfiles and SSH
   doctor            check the install, the providers and the database (config doctor)
                     (a folder with one of these names: ncode ./settings, ./config)
+  serve             Ctrl-C ends a foreground serve at once; ncode serve stop
+                    closes it cleanly (the runs stop, the database closes)
 
   --new             start a new conversation
   --continue, -c    continue the latest conversation, skipping Home
@@ -116,8 +121,9 @@ version() {
 # cli020 B4: with --json on the command line a usage error also prints the
 # -p summary object on stdout (the script reads stdout). The sentence is the
 # launcher's own; control characters go and \ and " are escaped.
+# pass 89a: not for bridge, whose stdout is the protocol (its refusal is one stderr line).
 json_requested=0
-if [[ "${1:-}" != "config" && "${1:-}" != "settings" ]]; then
+if [[ "${1:-}" != "config" && "${1:-}" != "settings" && "${1:-}" != "bridge" ]]; then
   json_prev=""
   for json_arg in "$@"; do
     [[ "$json_arg" == "--" ]] && break
@@ -236,7 +242,7 @@ needs_value() {
 # (it checks the download's SHA-256). NCODE_INSTALL_URL points the download
 # elsewhere; it exists for the tests and is not in --help.
 update_cli() {
-  local yes=0 answer=""
+  local yes=0 answer="" checked=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) yes=1 ;;
@@ -244,8 +250,13 @@ update_cli() {
     esac
     shift
   done
+  [[ $yes -eq 1 || -t 0 ]] || die_usage "ncode update needs --yes without a terminal."
+  # pass 89a (Q19): no update while an ncode serve may be running. The release
+  # decides before the question and before any download (exit 0: no serve;
+  # otherwise it said why on stderr), and --yes never skips it.
+  "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.Serve.update_check()' || checked=$?
+  [[ $checked -eq 0 ]] || return "$checked"
   if [[ $yes -eq 0 ]]; then
-    [[ -t 0 ]] || die_usage "ncode update needs --yes without a terminal."
     printf '%s' 'This downloads and runs the ncode installer from https://code.llmotions.com/install.sh (it checks the download'\''s SHA-256). Continue? [y/N] ' >&2
     read -r answer || true
     case "$answer" in
@@ -268,6 +279,41 @@ if [[ $# -gt 0 ]]; then
     version) version; exit 0 ;;
     doctor) shift; set -- config doctor "$@" ;;
     update) shift; update_cli "$@"; exit $? ;;
+    # pass 89a: `ncode serve` keeps ncode running for the clients that attach
+    # (a local ncode or ncode -p, and through `ncode bridge` a remote one).
+    # Its runs use the provider settings, which load as for -p, but only for
+    # the serve that runs or that install starts: status, stop and logs need none.
+    serve)
+      shift
+      case "$#:${1:-}" in
+        0: | 1:--foreground | 1:install | 1:status | 1:stop | 1:logs) ;;
+        3:logs)
+          [[ "$2" == "--lines" ]] ||
+            die_usage "serve takes --foreground, install, status, stop or logs [--lines N]."
+          [[ "$3" =~ ^[0-9]{1,4}$ ]] && ((10#$3 >= 1 && 10#$3 <= 5000)) ||
+            die_usage "--lines needs a number from 1 to 5000."
+          ;;
+        *) die_usage "serve takes --foreground, install, status, stop or logs [--lines N]." ;;
+      esac
+      case "$#:${1:-}" in
+        0: | 1:--foreground | 1:install)
+          # shellcheck source=/dev/null
+          . "$root/bin/load_provider_env.sh"
+          ;;
+      esac
+      unset SWARM_MODEL_OVERRIDE SWARM_CONVERSATION NCODE_CONVERSATION SWARM_RELEASE_TUI \
+        SWARM_SETTINGS_OPEN SWARM_SETTINGS_ONLY SWARM_RESUME_PICKER SWARM_ADD_DIRS \
+        SWARM_HEADLESS_APPROVAL SWARM_PROJECT_ROOT SWARM_STDIN_PIPED
+      export SWARM_NCODE_BIN="$root/bin/ncode"
+      exec "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.main(System.argv())' serve "$@" ;;
+    # pass 89a: stdin and stdout to the local serve socket (for ssh).
+    bridge)
+      shift
+      [[ $# -eq 0 ]] || die_usage "bridge takes no arguments."
+      unset SWARM_MODEL_OVERRIDE SWARM_CONVERSATION NCODE_CONVERSATION SWARM_RELEASE_TUI \
+        SWARM_SETTINGS_OPEN SWARM_SETTINGS_ONLY SWARM_RESUME_PICKER SWARM_ADD_DIRS \
+        SWARM_HEADLESS_APPROVAL SWARM_PROJECT_ROOT SWARM_STDIN_PIPED
+      exec "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.main(System.argv())' bridge ;;
     # C-FEAT-13: an Agent Client Protocol agent on stdin and stdout. Nothing
     # else may reach stdout; the provider settings load as for -p.
     acp)

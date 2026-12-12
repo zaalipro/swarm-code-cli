@@ -119,6 +119,17 @@ defmodule SwarmCodeCLI.ReleaseTest do
       assert {2, "ncode: unknown option '--nope'." <> _} = halt_code(["--nope"])
       assert {2, "ncode: --json goes with -p." <> _} = halt_code(["--json"])
     end
+
+    # pass 89a: the release's own clauses send these words to Serve and Bridge.
+    test "serve and bridge reach their own entries, not the generic main/1" do
+      assert {2, serve} = halt_code(["serve", "nope"])
+
+      assert serve =~
+               "ncode: serve takes --foreground, install, status, stop or logs [--lines N]."
+
+      assert {2, bridge} = halt_code(["bridge", "x"])
+      assert bridge =~ "usage: ncode bridge (it takes no arguments)"
+    end
   end
 
   # cli020 B23 (competitors-4).

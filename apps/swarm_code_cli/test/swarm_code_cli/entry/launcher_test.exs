@@ -25,7 +25,14 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     printf 'PICKER=%s\\n' "${SWARM_RESUME_PICKER-<unset>}"
     printf 'APPROVAL=%s\\n' "${SWARM_HEADLESS_APPROVAL-<unset>}"
     printf 'ADD_DIRS=%s\\n' "$(printf '%s' "${SWARM_ADD_DIRS-<unset>}" | tr '\\n' '|')"
+    printf 'BIN=%s\\n' "${SWARM_NCODE_BIN-<unset>}"
+    printf 'NCONV=%s\\n' "${NCODE_CONVERSATION-<unset>}"
+    printf 'SETTINGS_OPEN=%s\\n' "${SWARM_SETTINGS_OPEN-<unset>}"
+    printf 'SETTINGS_ONLY=%s\\n' "${SWARM_SETTINGS_ONLY-<unset>}"
+    printf 'EFFORT=%s\\n' "${SWARM_EFFORT-<unset>}"
   } >"$STUB_LOG"
+  # pass 89a: a stub refusal (the update check's words) goes to stderr.
+  [[ -z "${STUB_STDERR-}" ]] || printf '%s\\n' "$STUB_STDERR" >&2
   exit "${STUB_EXIT:-0}"
   """
 
@@ -580,6 +587,143 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     end
   end
 
+  # pass 89a: every session variable a shell could carry into serve or bridge
+  # (each must arrive unset), and one setting that must survive them.
+  @session_env [
+    {"SWARM_CONVERSATION", @conversation},
+    {"NCODE_CONVERSATION", @conversation},
+    {"SWARM_MODEL_OVERRIDE", "m"},
+    {"SWARM_RELEASE_TUI", "1"},
+    {"SWARM_SETTINGS_OPEN", "providers"},
+    {"SWARM_SETTINGS_ONLY", "1"},
+    {"SWARM_RESUME_PICKER", "1"},
+    {"SWARM_ADD_DIRS", "/a"},
+    {"SWARM_HEADLESS_APPROVAL", "auto"},
+    {"SWARM_PROJECT_ROOT", "/stale/project"},
+    {"SWARM_STDIN_PIPED", "1"},
+    {"NCODE_EFFORT", "high"}
+  ]
+  @cleared ~w(CONVERSATION NCONV MODEL TUI SETTINGS_OPEN SETTINGS_ONLY PICKER ADD_DIRS APPROVAL ROOT PIPED)
+
+  @serve_help [
+    "       ncode serve [--foreground]      keep ncode running for the clients that attach",
+    "       ncode serve install | status | stop | logs [--lines N]",
+    "       ncode bridge                    stdin and stdout to the local ncode serve socket (ssh)",
+    "  serve             Ctrl-C ends a foreground serve at once; ncode serve stop",
+    "                    closes it cleanly (the runs stop, the database closes)"
+  ]
+
+  # pass 89a: `ncode serve …` and `ncode bridge` go straight to the release.
+  describe "serve and bridge" do
+    test "serve's words reach the release with the installed launcher's path", context do
+      for args <- [
+            ["serve"],
+            ["serve", "--foreground"],
+            ["serve", "install"],
+            ["serve", "status"],
+            ["serve", "stop"],
+            ["serve", "logs"],
+            ["serve", "logs", "--lines", "1"],
+            ["serve", "logs", "--lines", "50"],
+            ["serve", "logs", "--lines", "0050"],
+            ["serve", "logs", "--lines", "5000"]
+          ] do
+        assert {0, ""} = launch(context, args, @session_env)
+        log = stub(context)
+
+        assert log["ARGS"] ==
+                 "[eval] [SwarmCodeCLI.Release.main(System.argv())] " <>
+                   Enum.map_join(args, " ", &"[#{&1}]")
+
+        for key <- @cleared, do: assert(log[key] == "<unset>", "#{inspect(args)}: #{key}")
+        assert log["EFFORT"] == "high"
+        assert String.ends_with?(log["BIN"], "/release/bin/ncode")
+      end
+    end
+
+    test "serve refuses other words before any VM starts", context do
+      for {args, words} <- [
+            {["serve", "--verbose"],
+             "serve takes --foreground, install, status, stop or logs [--lines N]."},
+            {["serve", "install", "now"], "serve takes"},
+            {["serve", "logs", "--lines"], "serve takes"},
+            {["serve", "logs", "--count", "5"],
+             "serve takes --foreground, install, status, stop or logs [--lines N]."},
+            {["serve", "logs", "--lines", "0"], "--lines needs a number from 1 to 5000."},
+            {["serve", "logs", "--lines", "5001"], "--lines needs a number from 1 to 5000."},
+            {["serve", "logs", "--lines", "x"], "--lines needs a number from 1 to 5000."}
+          ] do
+        assert {2, output} = launch(context, args)
+        assert output =~ words
+        refute File.exists?(context.log)
+      end
+    end
+
+    test "bridge evaluates the bridge entry and takes no arguments", context do
+      assert {0, ""} = launch(context, ["bridge"], @session_env)
+      log = stub(context)
+      assert log["ARGS"] == "[eval] [SwarmCodeCLI.Release.main(System.argv())] [bridge]"
+      for key <- @cleared, do: assert(log[key] == "<unset>", key)
+      assert log["EFFORT"] == "high"
+      File.rm!(context.log)
+      assert {2, output} = launch(context, ["bridge", "x"])
+      assert output =~ "bridge takes no arguments."
+      refute File.exists?(context.log)
+    end
+
+    test "bridge with a JSON flag says its one stderr line and prints no summary", context do
+      for args <- [
+            ["bridge", "--json"],
+            ["bridge", "--output-format", "stream-json"],
+            ["bridge", "--output-format=json"]
+          ] do
+        assert {2, "ncode: bridge takes no arguments. Run 'ncode --help'.\n"} =
+                 launch(context, args)
+
+        refute File.exists?(context.log)
+      end
+    end
+
+    test "the help lists both and how to stop a foreground serve", context do
+      assert {0, help} = launch(context, ["--help"])
+      launcher = String.split(help, "\n")
+      release = String.split(SwarmCodeCLI.Release.usage(), "\n")
+
+      for line <- @serve_help do
+        assert line in launcher, line
+        assert line in release, line
+      end
+    end
+
+    # The real loader returns 2 under `set -e` when NCODE_ENV_FILE names a
+    # missing file (verified scripts/dev/load_provider_env.sh:34-40); this
+    # stand-in fails the same way, so only the commands that source it fail.
+    test "the provider settings load only for the commands that start a serve", context do
+      File.write!(
+        Path.join(Path.dirname(context.launcher), "load_provider_env.sh"),
+        "echo 'NCODE_ENV_FILE (or SWARM_ENV_FILE) must point to an existing environment file.' >&2\nreturn 2\n"
+      )
+
+      for args <- [
+            ["serve", "status"],
+            ["serve", "stop"],
+            ["serve", "logs"],
+            ["serve", "logs", "--lines", "5"],
+            ["bridge"]
+          ] do
+        assert {0, ""} = launch(context, args)
+        assert stub(context)["ARGS"] =~ "[#{List.last(args)}]"
+        File.rm!(context.log)
+      end
+
+      for args <- [["serve"], ["serve", "--foreground"], ["serve", "install"]] do
+        assert {2, output} = launch(context, args)
+        assert output =~ "must point to an existing environment file."
+        refute File.exists?(context.log)
+      end
+    end
+  end
+
   describe "--add-dir in the release" do
     alias SwarmCodeCLI.Release
     alias SwarmCodeCLI.Release.PersistedSession
@@ -618,7 +762,8 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
   # C-FEAT-9: `ncode update` runs the hosted installer; the tests point
   # NCODE_INSTALL_URL at a local script.
   describe "update" do
-    test "--yes downloads the installer and runs it", context do
+    test "--yes asks the release's serve check, then downloads the installer and runs it",
+         context do
       dir = Path.dirname(context.log)
       marker = Path.join(dir, "installer-ran")
 
@@ -633,7 +778,35 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
                ])
 
       assert File.read!(marker) == "ran\n"
-      refute File.exists?(context.log)
+      assert stub(context)["ARGS"] == "[eval] [SwarmCodeCLI.Release.Serve.update_check()]"
+    end
+
+    # pass 89a (r3-contracts §1, Q19): the release's serve check runs first;
+    # its status is the update's, and --yes never skips it.
+    test "a refusing serve check is the update's status and nothing is downloaded", context do
+      dir = Path.dirname(context.log)
+      marker = Path.join(dir, "installer-ran")
+      File.write!(Path.join(dir, "fake.sh"), "#!/bin/sh\necho ran > \"" <> marker <> "\"\n")
+
+      for sentence <- [
+            "ncode serve is running (pid 4242). Run ncode serve stop, then ncode update, then start ncode serve again.",
+            "ncode serve (pid 4242) does not answer. Run ncode serve stop, then ncode update.",
+            "ncode serve version 0.9.0 (pid 4242) is running. Stop it with the ncode that started it, then run ncode update.",
+            "ncode could not tell whether ncode serve is running. Run ncode serve status, stop it if it runs, then run ncode update again."
+          ] do
+        assert {3, output} =
+                 launch(context, ["update", "--yes"], [
+                   {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")},
+                   {"STUB_EXIT", "3"},
+                   {"STUB_STDERR", sentence}
+                 ])
+
+        assert output == sentence <> "\n"
+        assert stub(context)["ARGS"] == "[eval] [SwarmCodeCLI.Release.Serve.update_check()]"
+        File.rm!(context.log)
+      end
+
+      refute File.exists?(marker)
     end
 
     test "a failing download is the command's status", context do
@@ -650,6 +823,7 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     test "without --yes and without a terminal it is a usage error", context do
       assert {2, output} = launch(context, ["update"])
       assert output =~ "ncode: ncode update needs --yes without a terminal. Run 'ncode --help'."
+      refute File.exists?(context.log)
     end
 
     test "anything but --yes is a usage error and runs nothing", context do
@@ -664,6 +838,7 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
       end
 
       refute File.exists?(marker)
+      refute File.exists?(context.log)
     end
 
     test "--help lists it, in the launcher and in the release", context do

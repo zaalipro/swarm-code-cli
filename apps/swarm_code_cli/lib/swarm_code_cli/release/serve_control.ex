@@ -49,7 +49,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   """
   @compile {:no_warn_undefined, [SwarmCode.Daemon.Files.AtomicReplace]}
   alias SwarmCode.Protocol.JsonLimits
-  alias SwarmCodeCLI.Release.{Attach, Serve, Words}
+  alias SwarmCodeCLI.Release.{Attach, Serve, Signals, Words}
   alias SwarmCodeCLI.Release.ServeControl.{Command, Plan}
 
   @unit "ncode.service"
@@ -111,7 +111,13 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         end,
         mkdir: &private_dir/1,
         now_ms: fn -> System.monotonic_time(:millisecond) end,
-        wait: fn ms -> receive(after: (ms -> :ok)) end,
+        wait: fn ms ->
+          receive do
+            {:shutdown_signal, signal} -> throw({:shutdown_signal, signal})
+          after
+            ms -> :ok
+          end
+        end,
         say: &IO.puts/1
       }
       |> Map.merge(given)
@@ -263,11 +269,54 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         "Run ncode serve status, stop it if it runs, then run ncode update again."
       )
 
+  # Only mutating controls need cancellation between bounded operations.
+  # Guard the callbacks here so their helpers cannot miss a signal check.
+  defp control(overrides, execute) do
+    try do
+      code =
+        with {:ok, d} <- located(overrides) do
+          execute.(%{
+            d
+            | run: fn path, args, opts ->
+                check_signal()
+                d.run.(path, args, opts)
+              end,
+              write: fn path, text, mode ->
+                check_signal()
+                d.write.(path, text, mode)
+              end,
+              stage: fn path, text ->
+                check_signal()
+                d.stage.(path, text)
+              end,
+              signal: fn pid ->
+                check_signal()
+                d.signal.(pid)
+              end
+          })
+        end
+
+      check_signal()
+      code
+    catch
+      :throw, {:shutdown_signal, signal} -> Signals.exit_code(signal)
+    end
+  end
+
+  # pass 89a: a signal that came while a control ran unwinds it (R3-15.15).
+  defp check_signal do
+    receive do
+      {:shutdown_signal, signal} -> throw({:shutdown_signal, signal})
+    after
+      0 -> :ok
+    end
+  end
+
   # -- install -------------------------------------------------------------------
 
-  @spec install(keyword()) :: 0 | 1
+  @spec install(keyword()) :: 0 | 1 | 129 | 143
   def install(overrides \\ []) do
-    with {:ok, d} <- located(overrides) do
+    control(overrides, fn d ->
       with :ok <- linux(d),
            :ok <- installable(d),
            :stopped <- d.probe.(),
@@ -283,7 +332,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         {:dir, _} -> fail(d, "ncode serve could not create its private folder #{d.state_dir}.")
         other -> fail(d, busy_words(other))
       end
-    end
+    end)
   end
 
   defp linux(%{platform: :linux}), do: :ok
@@ -646,9 +695,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # -- start ---------------------------------------------------------------------
 
-  @spec start(keyword()) :: 0 | 1
+  @spec start(keyword()) :: 0 | 1 | 129 | 143
   def start(overrides \\ []) do
-    with {:ok, d} <- located(overrides) do
+    control(overrides, fn d ->
       case d.probe.() do
         {:running, running} ->
           d.say.("ncode serve is already running (pid #{running.pid}).")
@@ -660,7 +709,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         other ->
           fail(d, busy_words(other))
       end
-    end
+    end)
   end
 
   defp start_stopped(d) do
@@ -995,9 +1044,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
-  @spec stop(keyword()) :: 0 | 1
+  @spec stop(keyword()) :: 0 | 1 | 129 | 143
   def stop(overrides \\ []) do
-    with {:ok, d} <- located(overrides) do
+    control(overrides, fn d ->
       case d.probe.() do
         :stopped ->
           d.say.("ncode serve is not running.")
@@ -1015,7 +1064,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         :unknown ->
           fail(d, busy_words(:unknown))
       end
-    end
+    end)
   end
 
   # systemd stops the pid only when it is systemd's own main process;
