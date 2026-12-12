@@ -15,6 +15,17 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   made again on the opened handle, so a file swapped after the first check is
   refused. It is removed on a clean stop. The nonce is a secret: it never goes
   to a log.
+
+  The key set belongs to the body version (phase gate A, G25): a manifest
+  gains or loses a field only with a new `body_version`. `read/2` looks at
+  `body_version` first (in the same bounded, flat decode), so a manifest of
+  another body version is `{:error, {:other_version, %{body_version:,
+  version:, pid:}}}` whatever its other keys, with `version` and `pid` only
+  when they hold a value of the right type (else nil); a `body_version` that
+  is not an integer, or a `version` or `pid` of the wrong type, is
+  `:invalid`. Such a manifest is never a validated one: it names the serve
+  for a version message, never for attaching or for stopping a process. A
+  later body version's fields must stay flat (the decode admits no nesting).
   """
   import Bitwise
   alias SwarmCode.Daemon.Files.AtomicReplace
@@ -38,6 +49,13 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
           started_at: String.t()
         }
 
+  @typedoc "What a manifest of another body version says (G25)."
+  @type other :: %{
+          body_version: integer(),
+          version: String.t() | nil,
+          pid: pos_integer() | nil
+        }
+
   @doc "The protocol body version this build speaks."
   @spec body_version() :: pos_integer()
   def body_version, do: @body_version
@@ -57,7 +75,8 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   end
 
   @doc "Reads and validates the manifest at `path`. `opts`: `uid:` (tests)."
-  @spec read(Path.t(), keyword()) :: {:ok, t()} | {:error, :absent | :unsafe | :invalid}
+  @spec read(Path.t(), keyword()) ::
+          {:ok, t()} | {:error, :absent | :unsafe | :invalid | {:other_version, other()}}
   def read(path, opts \\ []) do
     with {:ok, uid} <- own_uid(opts),
          :ok <- private_dir(Path.dirname(path), uid),
@@ -72,7 +91,7 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   # made before the open): same inode and device, still private and small.
   # Public only so the replacement case can be tested without a race.
   @spec read_checked(Path.t(), File.Stat.t(), non_neg_integer()) ::
-          {:ok, t()} | {:error, :absent | :unsafe | :invalid}
+          {:ok, t()} | {:error, :absent | :unsafe | :invalid | {:other_version, other()}}
   def read_checked(path, %File.Stat{} = before, uid) do
     case :file.open(path, [:read, :binary, :raw]) do
       {:ok, io} ->
@@ -136,6 +155,12 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
        else: {:error, :unsafe}
   end
 
+  # G25: another body version is said as such before its key set is looked
+  # at; this build's keeps the exact six-key check.
+  defp from_json(%{"body_version" => body_version} = json)
+       when body_version != @body_version,
+       do: other_version(json)
+
   defp from_json(json) when is_map(json) do
     if json |> Map.keys() |> Enum.sort() == @keys do
       validate(%{
@@ -152,6 +177,17 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   end
 
   defp from_json(_json), do: {:error, :invalid}
+
+  defp other_version(json) do
+    body_version = json["body_version"]
+    version = json["version"]
+    pid = json["pid"]
+
+    if is_integer(body_version) and (version == nil or text?(version)) and
+         (pid == nil or (is_integer(pid) and pid in 1..@maximum_pid)),
+       do: {:error, {:other_version, %{body_version: body_version, version: version, pid: pid}}},
+       else: {:error, :invalid}
+  end
 
   defp validate(
          %{

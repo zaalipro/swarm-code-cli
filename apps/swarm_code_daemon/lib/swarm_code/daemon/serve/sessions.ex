@@ -52,7 +52,24 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     nobody, and only its yes queues the holder's stop (an ordinary stop job:
     tried again, then forced). A holder that says no there, or whose answer
     never came, was not stopped: it keeps its nonces and its grace, and the
-    open runs again.
+    open runs again. The handoff is the open's (phase gate A, G2): an open
+    that left before the decision (its caller gone, its deadline passed)
+    makes it a no; once the stop is decided the open runs even if nobody
+    waits for it any more.
+
+  A late open (its caller gone or its deadline passed) whose backend took
+  over a conversation that existed before it (`created.conversation`
+  false) keeps that backend as a session nobody is connected to, which
+  drains the conversation's queue and is reused or retired after its grace;
+  one that created its conversation is rolled back as above (G2).
+
+  Capacity (G1): `max_sessions` (`default_max_sessions/0` when absent) bounds the
+  backends, counted as the sessions plus the backends of rollbacks still to
+  stop, and only an open that would start a new backend is refused
+  `capacity_exceeded` (a reuse or a handoff takes no slot). Opens queued or
+  running are bounded apart, at twice `max_sessions`; past that an open is
+  refused `capacity_exceeded` at once. The backends supervisor's own
+  `{:error, :max_children}` is the same refusal.
 
   A holder with a connected client, or one outside this table, is
   `conversation_busy`, before the open's configuration is checked (F120:
@@ -106,6 +123,25 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     :session_unavailable
   ]
 
+  @doc """
+  Starts the table. `opts`: `tasks:` (a `Task.Supervisor`), `backends:` (a
+  `DynamicSupervisor`), `nonce:` (the lobby's) and `source_epoch:`, required;
+  `max_sessions:`, `grace_ms:`, `idle_check_ms:` and `env:` (the provider env
+  kept, `System.get_env/0` when absent); and, for tests, `opener:`,
+  `backend_spec:`, `discard:`, `setup_words:`, `retirable?:`, `handoff?:`,
+  `reuse?:` and `pending?:`.
+
+  The opener defaults to `open_session/3`: `(params, env, reattachable)`
+  answering `{:ok, session}`, `{:held, pid, conversation_id, session}` (a
+  conversation a holder of `reattachable` has, configured for this open, so
+  the table may reuse or retire that holder), `{:held, pid, conversation_id}`,
+  `{:held, pid}` or `{:error, reason, detail}`; a 2-arity opener
+  `(params, env)` is called without the holders. `discard:` defaults to
+  `discard_unadopted/1`, which discards what an open created only while no
+  other session holds it and it has no messages; passing
+  `SessionSelection.discard/1` instead would drop that guard (F1), so tests
+  inject only a recorder.
+  """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @doc """
@@ -251,7 +287,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         {caller, _tag} = from,
         state
       ) do
-    if map_size(state.sessions) + open_jobs(state) >= state.max do
+    # Phase gate A (G1): the opens waiting or running are bounded on their
+    # own; the session limit applies in the open's task, and only where it
+    # would start a new backend (`hand_over/4`).
+    if open_jobs(state) >= 2 * state.max do
       {:reply, {:ok, refused(:capacity_exceeded, nil)}, state}
     else
       id = make_ref()
@@ -267,6 +306,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         settled: false,
         # already retired an idle holder once (`reattach/4`)
         reattached: false,
+        # the idle holder whose handoff this open is (G1: it needs no slot)
+        replaces: nil,
+        # its holder's stop is decided: it runs even when nobody waits (G2)
+        committed: false,
         deadline: now() + within,
         timer: Process.send_after(self(), {:open_deadline, id}, within),
         epoch: Ecto.UUID.generate(),
@@ -317,7 +360,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   # The caller of an open left: a queued open leaves the lane now, a running
-  # one is rolled back at its end.
+  # one (or one whose handoff is committed) ends as a late open.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
       when is_map_key(state.callers, ref) do
     {id, callers} = Map.pop(state.callers, ref)
@@ -325,7 +368,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
     case state.job_table[id] do
       %{kind: :open} = job ->
-        if match?(%{id: ^id}, state.lane),
+        # G2: an open whose holder's stop is decided runs anyway: its backend
+        # is the conversation's next drain owner.
+        if match?(%{id: ^id}, state.lane) or job.committed,
           do: {:noreply, %{state | job_table: Map.put(state.job_table, id, %{job | gone: true})}},
           else: {:noreply, state |> forget(id, %{job | gone: true}) |> unqueue(id)}
 
@@ -355,7 +400,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       %{kind: :open} = job ->
         state = settle(state, id, job)
 
-        if match?(%{id: ^id}, state.lane),
+        if match?(%{id: ^id}, state.lane) or job.committed,
           do: {:noreply, state},
           else: {:noreply, state |> forget(id, job) |> unqueue(id)}
 
@@ -407,6 +452,28 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp open_jobs(state), do: Enum.count(state.job_table, fn {_id, job} -> job.kind == :open end)
 
+  # G1: the backends that hold a slot: the sessions (retiring ones until
+  # their DOWN) and the backends of rollbacks still to stop (no longer
+  # sessions). The holder an open replaces (`replaces`) is not counted: its
+  # handoff frees the slot the open takes.
+  defp slots(state, job) do
+    sessions = state.sessions |> Map.delete(job.replaces) |> map_size()
+    sessions + Enum.count(state.job_table, fn {_id, other} -> rollback?(other) end)
+  end
+
+  defp rollback?(%{kind: :rollback}), do: true
+  defp rollback?(%{kind: :force, of: :rollback}), do: true
+  defp rollback?(_job), do: false
+
+  # G2: an open still waiting for its answer (or whose handoff is committed).
+  defp waiting?(state, id) do
+    case state.job_table[id] do
+      %{kind: :open, committed: true} -> true
+      %{kind: :open, gone: false, settled: false} = job -> now() < job.deadline
+      _other -> false
+    end
+  end
+
   defp run_lane(%{lane: nil} = state) do
     case :queue.out(state.jobs) do
       {:empty, _jobs} ->
@@ -418,6 +485,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         case Map.fetch(state.job_table, id) do
           {:ok, %{kind: :open} = job} ->
             cond do
+              job.committed ->
+                start_job(state, id, job)
+
               job.gone or job.settled ->
                 run_lane(forget(state, id, job))
 
@@ -427,6 +497,12 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
               true ->
                 start_job(state, id, job)
             end
+
+          # G2: a handoff whose open no longer waits is not asked: the holder stays.
+          {:ok, %{kind: :handoff, open: open} = job} ->
+            if waiting?(state, open),
+              do: start_job(state, id, job),
+              else: state |> finish(id, :declined) |> run_lane()
 
           {:ok, job} ->
             start_job(state, id, job)
@@ -534,6 +610,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       env: state.env,
       handoff?: state.handoff?,
       reuse?: state.reuse?,
+      # G1: the slots taken when the open starts (the lane runs one job at a
+      # time, so only a DOWN can free one meanwhile) and the limit.
+      slots: slots(state, job),
+      max: state.max,
       # The sessions nobody is connected to now (the table checks again when
       # the open ends): only one of them may be reused or hand its
       # conversation over.
@@ -628,8 +708,19 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # F114: the handoff is decided; its stop is the next job, a stop like a
   # retirement's (tried again, then forced, until the backend is gone). The
   # holder never admits again.
-  defp finished(state, _id, %{kind: :handoff, backend: backend}, :handoff),
-    do: push_front(state, make_ref(), %{kind: :stop, backend: backend, attempt: 1})
+  # G2: only while its open still waits; an open that left (caller gone,
+  # deadline) makes it a no, and the holder stays. Once the stop is decided
+  # the open runs whether or not anybody waits for it (`committed`): its
+  # backend is the conversation's next drain owner (`opened/4`).
+  defp finished(state, _id, %{kind: :handoff, backend: backend, open: open} = job, :handoff) do
+    if waiting?(state, open) do
+      state
+      |> Map.update!(:job_table, &Map.update!(&1, open, fn job -> %{job | committed: true} end))
+      |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
+    else
+      keep(state, job)
+    end
+  end
 
   # Declined, or no answer (the decision's task raised or was killed, before
   # any stop began): the holder stays; it admits again and its grace runs again.
@@ -667,6 +758,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp finished(state, _id, _job, _outcome), do: state
 
+  # G2: a late open whose backend took over a conversation that existed
+  # before it (`created.conversation` false: a handoff's reopen, or an open
+  # of a named or latest conversation) keeps it as a session nobody is
+  # connected to, which drains the conversation's queue and is reused or
+  # retired after its grace like any other. A caller still waiting hears a
+  # refusal.
+  defp opened(state, job, {:ok, backend, info, %{created: %{conversation: false}}}, true) do
+    answer(job, refused(:session_unavailable, nil))
+    adopt(state, job, backend, info)
+  end
+
   defp opened(state, job, {:ok, backend, _info, session}, true = _late?) do
     # Nobody will connect with this nonce: stop the backend, then discard
     # what the open created, before the lane's next job (an open of the same
@@ -683,6 +785,37 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   defp opened(state, job, {:ok, backend, info, _session}, false) do
+    state = adopt(state, job, backend, info)
+
+    value =
+      Map.merge(info, %{
+        "status" => "opened",
+        "nonce" => job.nonce,
+        "source_epoch" => job.epoch
+      })
+
+    answer(job, result("session", value))
+    state
+  end
+
+  defp opened(state, job, _outcome, true) do
+    answer(job, refused(:session_unavailable, nil))
+    state
+  end
+
+  defp opened(state, job, {:held, _holder, _conversation_id}, false) do
+    answer(job, refused(:conversation_busy, %{"why" => "open"}))
+    state
+  end
+
+  defp opened(state, job, {:refused, reason, detail}, false) do
+    answer(job, refused(reason, detail))
+    state
+  end
+
+  # A new backend joins the table with the open's nonce and epoch. A caller
+  # that gave up after this never connects; the grace retires it.
+  defp adopt(state, job, backend, info) do
     monitor = Process.monitor(backend)
 
     key = digest(job.nonce)
@@ -703,31 +836,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         watchers: Map.put(state.watchers, monitor, {:backend, backend})
     }
 
-    value =
-      Map.merge(info, %{
-        "status" => "opened",
-        "nonce" => job.nonce,
-        "source_epoch" => job.epoch
-      })
-
-    answer(job, result("session", value))
-    # A caller that gave up after this never connects; the grace retires it.
     arm(state, backend, state.grace_ms)
-  end
-
-  defp opened(state, job, _outcome, true) do
-    answer(job, refused(:session_unavailable, nil))
-    state
-  end
-
-  defp opened(state, job, {:held, _holder, _conversation_id}, false) do
-    answer(job, refused(:conversation_busy, %{"why" => "open"}))
-    state
-  end
-
-  defp opened(state, job, {:refused, reason, detail}, false) do
-    answer(job, refused(reason, detail))
-    state
   end
 
   # The conversation is held by a backend of this table no client is
@@ -743,10 +852,12 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       | digests: unadmit(state.digests, session),
         sessions: Map.put(state.sessions, holder, session)
     }
-    |> push_front(id, %{job | reattached: true})
+    |> push_front(id, %{job | reattached: true, replaces: holder})
     |> push_front(make_ref(), %{
       kind: :handoff,
       backend: holder,
+      # G2: the open it is for; it hands over only while that open waits.
+      open: id,
       conversation_id: job.params["conversation"],
       # A holder already retiring (its stop decided) is not admitted again.
       admitting: admitting?(state, session)
@@ -833,7 +944,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # -- the work of one session.open (in an owned task) -------------------------
 
   defp start_session(context, params, epoch) do
-    %{opener: opener, spec: spec, backends: backends, words: words} = context
+    opener = context.opener
 
     # F120: an opener that takes them is told which holders could be
     # reattached (the default opener answers busy for any other holder
@@ -845,7 +956,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
     case opening do
       {:ok, session} ->
-        case hand_over(session, spec, backends, params, epoch, words) do
+        case hand_over(session, context, params, epoch) do
           {:ok, backend, info} ->
             {:ok, backend, info, session}
 
@@ -904,17 +1015,26 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # Everything after the opener's success. A backend started is always
   # answered, so it is never left unowned; a raise or exit before that answers
-  # a refusal (its category logged) and the caller discards the open.
-  defp hand_over(session, spec, backends, params, epoch, words) do
-    info = info(session)
-    child = spec.(session, params, epoch, words)
+  # a refusal (its category logged) and the caller discards the open. G1: the
+  # only path that starts a backend, so the only one the session limit
+  # refuses (`slots` counted when the open started); the backends
+  # supervisor's own limit is the same refusal.
+  defp hand_over(_session, %{slots: slots, max: max}, _params, _epoch) when slots >= max,
+    do: {:failed, {:refused, :capacity_exceeded, nil}}
 
-    case DynamicSupervisor.start_child(backends, child) do
+  defp hand_over(session, context, params, epoch) do
+    info = info(session)
+    child = context.spec.(session, params, epoch, context.words)
+
+    case DynamicSupervisor.start_child(context.backends, child) do
       {:ok, backend} ->
         {:ok, backend, info}
 
       {:ok, backend, _extra} ->
         {:ok, backend, info}
+
+      {:error, :max_children} ->
+        {:failed, {:refused, :capacity_exceeded, nil}}
 
       {:error, {:conversation_busy, :queued}} ->
         {:failed, {:refused, :conversation_busy, %{"why" => "queued"}}}

@@ -1292,6 +1292,231 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     refute new == old
   end
 
+  # -- phase gate A (GA1) -----------------------------------------------------
+
+  test "G1: at capacity the held conversation is reused or handed over; a new one is refused" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    reuse = start_supervised!({Agent, fn -> true end}, id: :reuse)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    # Not retirable (a live run, or one waiting for an approval).
+    {sessions, backends} =
+      start(
+        max_sessions: 1,
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        reuse?: fn _backend, _conversation, _params -> Agent.get(reuse, & &1) end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+
+    # A reuse takes no slot.
+    second = open(sessions, %{@params | "conversation" => "x"})
+    assert second["status"] == "opened"
+    assert backends_of(sessions) == [holder]
+    refute second["nonce"] == first["nonce"]
+
+    # Nor does a handoff: the holder goes, a new backend takes its slot.
+    Agent.update(reuse, fn _ -> false end)
+    ref = Process.monitor(holder)
+    third = open(sessions, %{@params | "conversation" => "x"})
+    assert third["status"] == "opened"
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
+    assert {:ok, %{backend: new}} = Sessions.admit(sessions, third["nonce"])
+    refute new == holder
+
+    # A new conversation would start a second backend: refused, and its
+    # creation discarded.
+    assert %{"status" => "refused", "reason" => "capacity_exceeded"} =
+             open(sessions, %{@params | "conversation" => "y"})
+
+    assert_receive {:discarded, _}
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "G1: two new opens at the limit give one session and one capacity_exceeded" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {sessions, backends} = start(max_sessions: 1, opener: gated_opener(self()))
+
+    a = open_async(callers, sessions, %{@params | "conversation" => "a"})
+    assert_receive {:opening, "a", a_opener}, 2_000
+    # Queued behind it, admitted to the lane at the limit.
+    b = open_async(callers, sessions, %{@params | "conversation" => "b"})
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
+    send(a_opener, :go)
+    assert_receive {:opening, "b", b_opener}, 2_000
+    send(b_opener, :go)
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(a, 5_000)
+
+    assert {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "capacity_exceeded"}}}} =
+             Task.yield(b, 5_000)
+
+    assert Sessions.count(sessions) == 1
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "G1: opens queued or running are bounded at twice the limit" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {sessions, _} = start(max_sessions: 1, opener: gated_opener(self()))
+
+    a = open_async(callers, sessions, %{@params | "conversation" => "a"})
+    assert_receive {:opening, "a", a_opener}, 2_000
+    b = open_async(callers, sessions, %{@params | "conversation" => "b"})
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
+
+    # A third is refused at once, before any opener runs.
+    assert %{"status" => "refused", "reason" => "capacity_exceeded"} =
+             open(sessions, %{@params | "conversation" => "c"})
+
+    refute_received {:opening, "c", _}
+    send(a_opener, :go)
+    assert_receive {:opening, "b", b_opener}, 2_000
+    send(b_opener, :go)
+    assert {:ok, {:ok, %{"value" => %{"status" => "opened"}}}} = Task.yield(a, 5_000)
+    assert {:ok, {:ok, %{"value" => %{"reason" => "capacity_exceeded"}}}} = Task.yield(b, 5_000)
+  end
+
+  test "G19: the backends supervisor's own limit is capacity_exceeded" do
+    tasks = start_supervised!({Task.Supervisor, []}, id: :tasks)
+
+    backends =
+      start_supervised!(
+        {DynamicSupervisor, strategy: :one_for_one, max_children: 1},
+        id: :backends
+      )
+
+    # A backend the table no longer counts still takes the supervisor's slot.
+    {:ok, _stray} = DynamicSupervisor.start_child(backends, fake_spec(nil, nil, nil, nil))
+    test = self()
+
+    sessions =
+      start_supervised!(
+        {Sessions,
+         tasks: tasks,
+         backends: backends,
+         nonce: @lobby,
+         source_epoch: Ecto.UUID.generate(),
+         max_sessions: 2,
+         opener: fn _params, _env -> {:ok, session_map()} end,
+         backend_spec: &fake_spec/4,
+         discard: fn session -> send(test, {:discarded, session}) end,
+         env: %{}}
+      )
+
+    log =
+      capture_log(fn ->
+        assert %{"status" => "refused", "reason" => "capacity_exceeded"} = open(sessions)
+      end)
+
+    refute log =~ "did not start"
+    assert_receive {:discarded, _}
+    assert Sessions.count(sessions) == 0
+  end
+
+  test "G2: an open that leaves while its handoff is decided stops nothing" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    looks = start_supervised!({Agent, fn -> 0 end}, id: :looks)
+    test = self()
+    {opener, spec} = holder_fakes(holders, test)
+
+    # The open's first look says yes; the lane's decision waits for the test.
+    {sessions, backends} =
+      start(
+        opener: opener,
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn _backend, _conversation ->
+          if Agent.get_and_update(looks, &{&1, &1 + 1}) == 0 do
+            true
+          else
+            send(test, {:deciding, self()})
+            receive(do: ({:answer, answer} -> answer))
+          end
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    assert_receive {:opening, "x", _}
+    [holder] = backends_of(sessions)
+    ref = Process.monitor(holder)
+    second = open_async(callers, sessions, %{@params | "conversation" => "x"})
+    assert_receive {:opening, "x", _}, 2_000
+    assert_receive {:deciding, decider}, 2_000
+
+    # The open's caller goes while the decision runs; then the decision says yes.
+    :ok = Task.Supervisor.terminate_child(callers, second.pid)
+    assert eventually(fn -> :sys.get_state(sessions).callers == %{} end)
+    send(decider, {:answer, true})
+
+    # Not stopped: it admits its client again and its grace runs again.
+    assert eventually(fn -> :sys.get_state(sessions).lane == nil end)
+    refute_received {:DOWN, ^ref, :process, ^holder, _}
+    assert %{timer: {_timer, _token}, clients: 0} = :sys.get_state(sessions).sessions[holder]
+    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+    refute_receive {:opening, "x", _}, 200
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  test "G2: once the handoff's stop is decided, an open whose caller left still opens and keeps its backend" do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    slow_first = start_supervised!({Agent, fn -> true end}, id: :slow_first)
+    test = self()
+    {held_opener, plain} = holder_fakes(holders, test)
+
+    # The conversation exists before every open (nothing is created).
+    opener = fn params, env ->
+      case held_opener.(params, env) do
+        {:ok, session} ->
+          {:ok, Map.put(session, :created, %{project: false, conversation: false})}
+
+        other ->
+          other
+      end
+    end
+
+    # The first backend of x stops slowly (its terminate/2 waits for `:go`).
+    spec = fn session, params, epoch, words ->
+      if Agent.get_and_update(slow_first, &{&1, false}),
+        do: %{
+          id: make_ref(),
+          start: {__MODULE__, :start_slow_holder, [holders, test, session.conversation.name]},
+          restart: :temporary,
+          shutdown: :infinity
+        },
+        else: plain.(session, params, epoch, words)
+    end
+
+    {sessions, backends} =
+      start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
+
+    _first = open(sessions, %{@params | "conversation" => "x"})
+    assert_receive {:opening, "x", _}
+    [holder] = backends_of(sessions)
+    second = open_async(callers, sessions, %{@params | "conversation" => "x"})
+    assert_receive {:opening, "x", _}, 2_000
+    # The stop is decided and under way; the open waits behind it.
+    assert_receive {:terminating, ^holder}, 2_000
+    :ok = Task.Supervisor.terminate_child(callers, second.pid)
+    assert eventually(fn -> :sys.get_state(sessions).callers == %{} end)
+    send(holder, :go)
+
+    # The open runs anyway: the new backend is a session nobody is connected
+    # to (its grace runs), the conversation's next drain owner.
+    assert_receive {:opening, "x", _}, 2_000
+    assert eventually(fn -> match?([pid] when pid != holder, backends_of(sessions)) end)
+    [new] = backends_of(sessions)
+    assert %{clients: 0, timer: {_timer, _token}} = :sys.get_state(sessions).sessions[new]
+    assert Agent.get(holders, & &1["x"]) == new
+    refute_received {:discarded, _}
+    assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
   test "max_connections leaves room for a lobby and a session connection each" do
     assert Sessions.max_connections(Sessions.default_max_sessions()) == 2 * 32 + 16
   end

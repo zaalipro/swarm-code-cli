@@ -310,6 +310,42 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     {:ok, _} = Conversations.append_queued(c.x.id, "stored")
     refute Backend.retirable?(a, 5_000)
+
+    # Phase gate A (K0): the same stored prompt behind an idle paused entry
+    # (a stop paused it, nothing held) does not keep the backend...
+    hold_paused!(a, c.x.id, [])
+    assert Backend.retirable?(a, 5_000)
+
+    # ...but a held prompt does, and so does a journal still waiting.
+    :sys.replace_state(a, fn state ->
+      %{state | queues: QueueState.hold(state.queues, c.x.id, "held")}
+    end)
+
+    refute Backend.retirable?(a, 5_000)
+
+    :sys.replace_state(a, fn state ->
+      %{state | queues: QueueState.keep_held(state.queues, c.x.id, [])}
+    end)
+
+    assert Backend.retirable?(a, 5_000)
+    journal!(c.x.id, ["journaled"])
+    refute Backend.retirable?(a, 5_000)
+    File.rm!(Path.join(QueueRecovery.dir(), c.x.id <> ".json"))
+
+    # A queue let go past its retry budget is the same; a stored queue that
+    # can still go on (no mark) keeps the backend.
+    :sys.replace_state(a, fn state ->
+      %{
+        state
+        | queues: QueueState.remove(state.queues, c.x.id),
+          queue_paused: MapSet.new(),
+          queue_exhausted: MapSet.new([c.x.id])
+      }
+    end)
+
+    assert Backend.retirable?(a, 5_000)
+    :sys.replace_state(a, fn state -> %{state | queue_exhausted: MapSet.new()} end)
+    refute Backend.retirable?(a, 5_000)
     refute Backend.retirable?(spawn_dead(), 100)
   end
 
@@ -512,11 +548,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     {:ok, _} = Conversations.append_queued(c.x.id, "one")
     hold_paused!(a, c.x.id, [])
 
-    # Paused with a prompt waiting: the drain keeps the entry.
+    # Paused with a prompt waiting: the drain keeps the entry. Phase gate A
+    # (K0): that idle paused entry waits for a user, so it does not keep the
+    # backend from retiring (the next backend drains the stored prompt).
     generation = :sys.get_state(a).queues.entries[c.x.id].generation
     send(a, {:drain_queue, c.x.id, generation})
     assert :sys.get_state(a).queues.entries[c.x.id]
-    refute Backend.retirable?(a, 5_000)
+    assert Backend.retirable?(a, 5_000)
 
     assert {:ok, %{"value" => %{"status" => "accepted"}}} =
              call(
@@ -848,8 +886,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     journal!(c.x.id, ["head"])
     file = Path.join(QueueRecovery.dir(), c.x.id <> ".json")
 
-    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn :remove ->
-      {:error, :eacces}
+    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn
+      :remove -> {:error, :eacces}
+      _other -> :ok
     end)
 
     # Stored at the head; the removal fails and the journal stays on disk.
@@ -1036,6 +1075,232 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # Without a conversation named, a release under a serve changes nothing.
     :ok = SessionConfiguration.release(:chat)
     assert SessionConfiguration.overlay(Conversations.get!(b.id)).chat_model == "b-model"
+  end
+
+  # -- phase gate A (GA1) -----------------------------------------------------
+
+  test "K0: a client leaves a paused stored queue; the session retires, a reopen drains it", c do
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    gate = start_supervised!({Agent, fn -> false end}, id: :gate)
+    test = self()
+
+    # The real retirement check, asked only once the test has set the scene.
+    sessions =
+      sessions(c,
+        grace_ms: 10,
+        idle_check_ms: 10,
+        retirable?: fn backend ->
+          Agent.get(gate, & &1) and Backend.retirable?(backend, 5_000)
+        end
+      )
+
+    first = open(sessions, c, x.id)
+    [backend] = Map.keys(:sys.get_state(sessions).sessions)
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           send(test, {:admitted, Sessions.admit(sessions, first["nonce"])})
+           receive(do: (:leave -> :ok))
+         end},
+        id: :client
+      )
+
+    assert_receive {:admitted, {:ok, %{backend: ^backend}}}
+    # A stop paused the queue with a prompt stored behind it, nothing held.
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
+    hold_paused!(backend, x.id, [])
+    Agent.update(gate, fn _ -> true end)
+    ref = Process.monitor(backend)
+    send(client, :leave)
+
+    # The grace passes and the backend retires; the prompt stays stored.
+    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
+    assert eventually(fn -> Claim.holder(x.id) == nil end)
+    assert Conversations.get(x.id).queued == ["queued"]
+
+    # No pause is kept: the next backend of X drains it at its start.
+    assert open(sessions, c, x.id)["status"] == "opened"
+    assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
+    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+  end
+
+  test "K0: a stored queue past its retry budget does not keep its session; a reopen drains it",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
+
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :pop_queued -> raise DBConnection.ConnectionError, "connection not available"
+      _other -> :ok
+    end)
+
+    sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
+    assert open(sessions, c, x.id)["status"] == "opened"
+    [backend] = Map.keys(:sys.get_state(sessions).sessions)
+    ref = Process.monitor(backend)
+
+    # The drain at its start cannot pop; its retry budget is spent at once.
+    assert eventually(fn ->
+             match?(%{timer: timer} when is_reference(timer), entry(backend, x.id))
+           end)
+
+    :sys.replace_state(backend, fn state ->
+      %{
+        state
+        | queues: %{
+            state.queues
+            | entries: Map.update!(state.queues.entries, x.id, &%{&1 | retries: 8})
+          }
+      }
+    end)
+
+    # Exhausted, its entry goes and the backend retires; the prompt stays stored.
+    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 5_000
+    assert Conversations.get(x.id).queued == ["queued"]
+
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    assert open(sessions, c, x.id)["status"] == "opened"
+    assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
+    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+  end
+
+  test "F101: a held head that can be neither journaled nor stored stays, then is stored", c do
+    on_exit(fn ->
+      Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+      Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    end)
+
+    {:ok, a} = start_backend(c, c.x)
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    hold_paused!(a, c.x.id, ["head"])
+    busy_requeue!()
+
+    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn
+      :write -> {:error, :enospc}
+      _other -> :ok
+    end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} = call(a, :conversation_new, %{})
+    end)
+
+    # The switch happened; the only copy of the head stays in A, with X's
+    # entry and claim, and A does not retire.
+    refute :sys.get_state(a).opts[:conversation_id] == c.x.id
+    assert QueueState.held(entry(a, c.x.id)) == ["head"]
+    assert Claim.holder(c.x.id) == a
+    refute QueueRecovery.pending?(c.x.id)
+    assert Conversations.get(c.x.id).queued == ["tail"]
+    refute Backend.retirable?(a, 5_000)
+
+    # Storage works again: the slow retry (fired here) stores the head
+    # ahead of the tail, and the entry and the claim go.
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    %{timer: timer, generation: generation} = entry(a, c.x.id)
+    assert is_reference(timer)
+    send(a, {:timeout, timer, {:queue_retry, c.x.id, generation}})
+    assert eventually(fn -> entry(a, c.x.id) == nil end)
+    assert Conversations.get(c.x.id).queued == ["head", "tail"]
+    refute QueueRecovery.pending?(c.x.id)
+    assert Claim.holder(c.x.id) == nil
+  end
+
+  test "F123: a file where the journal folder belongs is no journal; an idle backend retires",
+       c do
+    dir = QueueRecovery.dir()
+    File.rm_rf!(dir)
+    File.mkdir_p!(Path.dirname(dir))
+    File.write!(dir, "not a folder")
+    on_exit(fn -> File.rm(dir) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        refute QueueRecovery.pending?(c.x.id)
+        refute Claim.queued?(c.x.id)
+        sessions = sessions(c, grace_ms: 10, idle_check_ms: 10)
+        assert open(sessions, c, c.x.id)["status"] == "opened"
+        [backend] = Map.keys(:sys.get_state(sessions).sessions)
+        ref = Process.monitor(backend)
+        assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
+        :ok = QueueRecovery.restore()
+      end)
+
+    lines = Regex.scan(~r/the journal folder is not a folder that can be read/, log)
+    assert length(lines) == 1, log
+    assert log =~ dir
+  end
+
+  test "G2: an open whose caller left after its holder stopped keeps its backend, which drains",
+       c do
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    calls = start_supervised!({Agent, fn -> 0 end}, id: :calls)
+    test = self()
+
+    # The third open of X (the one run again after its holder's handoff)
+    # waits for the test before it opens.
+    opener = fn params, env, reattachable ->
+      if Agent.get_and_update(calls, &{&1, &1 + 1}) == 2 do
+        send(test, {:reopening, self()})
+        receive(do: (:go -> :ok))
+      end
+
+      Sessions.open_session(params, env, reattachable)
+    end
+
+    sessions =
+      sessions(c,
+        opener: opener,
+        retirable?: fn _ -> false end,
+        reuse?: fn _backend, _conversation, _params -> false end
+      )
+
+    assert open(sessions, c, x.id)["status"] == "opened"
+    holder = Claim.holder(x.id)
+    ref = Process.monitor(holder)
+    # Its client left a stored prompt behind a paused queue.
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
+    hold_paused!(holder, x.id, [])
+
+    params = %{
+      "project_root" => c.world.root,
+      "conversation" => x.id,
+      "approval_mode" => nil,
+      "extra_read_roots" => [],
+      "interactive" => true,
+      "effort" => nil
+    }
+
+    second =
+      Task.Supervisor.async_nolink(callers, fn ->
+        RequestRouter.call(
+          sessions,
+          self(),
+          Ecto.UUID.generate(),
+          @global,
+          %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
+        )
+      end)
+
+    assert_receive {:reopening, reopener}, 5_000
+    # The holder was stopped for this open; then the open's caller goes.
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
+    :ok = Task.Supervisor.terminate_child(callers, second.pid)
+    assert eventually(fn -> :sys.get_state(sessions).callers == %{} end)
+    send(reopener, :go)
+
+    # The new backend is kept as a session nobody is connected to, and it
+    # drains the conversation's queue.
+    assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
+    assert eventually(fn -> x.id not in LiveRuns.conversation_ids() end, 600)
+    [kept] = Map.keys(:sys.get_state(sessions).sessions)
+    refute kept == holder
+    assert Claim.holder(x.id) == kept
+    assert %{clients: 0} = :sys.get_state(sessions).sessions[kept]
   end
 
   defp provider!(attrs) do

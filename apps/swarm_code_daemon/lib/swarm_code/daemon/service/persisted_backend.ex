@@ -118,6 +118,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :file_index,
     :queues,
     :queue_paused,
+    :queue_exhausted,
     :desktop_running,
     :vitals,
     :elsewhere,
@@ -182,12 +183,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # callback: the backend answers its memory (prompts held, a running `!cmd`,
   # settings jobs), and the caller reads the run registry and the stored
   # queue of the conversation the backend holds *now* (a switch is followed).
+  # Phase gate A (K0): a stored queue that cannot go on without a user (paused
+  # by a stop with nothing held, or let go past its retry budget) does not
+  # keep the backend, as quitting ended the own path's backend; the next
+  # backend of the conversation drains it at its start. A journal still
+  # waiting does keep it.
   @spec retirable?(pid(), timeout()) :: boolean()
   def retirable?(backend, timeout) do
     case GenServer.call(backend, :retire_facts, timeout) do
-      %{conversation_id: id, busy?: false} ->
+      %{conversation_id: id, busy?: false} = facts ->
         id not in LiveRuns.conversation_ids() and LiveRuns.chains(id) == [] and
-          not Conversations.queued?(id)
+          queue_settled?(id, facts)
 
       _busy ->
         false
@@ -195,6 +201,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   catch
     :exit, _ -> false
   end
+
+  defp queue_settled?(id, %{stuck?: true}), do: not QueueRecovery.pending?(id)
+  defp queue_settled?(id, _facts), do: not Conversations.queued?(id)
 
   @doc false
   # pass 89a: whether `ncode serve` may stop this backend (no client connected)
@@ -323,14 +332,34 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       state.shell != nil or map_size(state.settings_jobs) > 0 or
         SettingsTasks.running_count(state.settings_tasks) > 0
 
+    shown = state.opts[:conversation_id]
     queues = Map.keys(state.queues.entries)
+    # Phase gate A (K0): the shown conversation's queue waits for a user: an
+    # idle paused entry (nothing held, no timer, no turn watched), or no
+    # entry once its retry budget was used up. Every other entry is work.
+    paused? = idle_paused?(state, shown)
+
+    exhausted? =
+      MapSet.member?(state.queue_exhausted, shown) and
+        QueueState.entry(state.queues, shown) == nil
+
+    working = if paused?, do: List.delete(queues, shown), else: queues
 
     %{
-      conversation_id: state.opts[:conversation_id],
-      busy?: owned? or queues != [],
+      conversation_id: shown,
+      busy?: owned? or working != [],
       owned?: owned?,
-      queues: queues
+      queues: queues,
+      stuck?: paused? or exhausted?
     }
+  end
+
+  defp idle_paused?(state, conversation_id) do
+    MapSet.member?(state.queue_paused, conversation_id) and
+      match?(
+        %{held: [], timer: nil, monitors: monitors} when map_size(monitors) == 0,
+        QueueState.entry(state.queues, conversation_id)
+      )
   end
 
   # pass 89a: a serve backend pops nothing of a conversation while a journal
@@ -468,6 +497,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # cli020 C1 (bugs-17): conversations whose queue a stop the user asked
         # for paused; `queue.resume` (or the next turn the user starts) lifts it.
         queue_paused: MapSet.new(),
+        # pass 89a (phase gate A, K0): conversations whose queue used up its
+        # retry budget and was let go with prompts still stored; a new drain
+        # (`activate_queue/2`) clears the mark.
+        queue_exhausted: MapSet.new(),
         # cli020 C4 (bugs-6): whether the ncode app is open on this database
         # (`DesktopWatch` tells; the launcher refused to start while it was).
         desktop_running: false,
@@ -2443,6 +2476,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp activate_queue(state, conversation_id) do
     project_id = state.opts[:project_id]
+    state = %{state | queue_exhausted: MapSet.delete(state.queue_exhausted, conversation_id)}
 
     # A held prompt (popped, not yet stored again) keeps the queue alive, and
     # so does, in a serve backend, a journaled one the database refused at
@@ -2492,8 +2526,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           queued in [nil, []] and QueueState.held(entry) == [] ->
           remove_queue(state, conversation_id)
 
+        # Phase gate A (T4 F101): a paused queue switched away from stays
+        # only while its held prompts could not be handed over; it tries
+        # again here (`settle_claim/2`).
         MapSet.member?(state.queue_paused, conversation_id) ->
-          state
+          if claims?(state) and conversation_id != state.opts[:conversation_id],
+            do: settle_claim(state, conversation_id),
+            else: state
 
         turns != [] ->
           watch_queue(state, conversation_id, generation, turns)
@@ -2774,8 +2813,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: claims?(state) and QueueRecovery.pending?(conversation_id)
 
   defp exhausted_queue(state, conversation_id) do
-    state
-    |> remove_queue(conversation_id)
+    state = remove_queue(state, conversation_id)
+
+    %{state | queue_exhausted: MapSet.put(state.queue_exhausted, conversation_id)}
     |> toast("error", "Queue", "The queued prompt could not start.", nil)
   end
 
@@ -2816,21 +2856,47 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (`QueueRecovery.hand_over/2`, serialized per conversation, F111), as a
   # stopping backend does: a switch away from a paused queue, or a drain this
   # backend may not run, never drops an accepted prompt.
+  #
+  # Phase gate A (T4 F101): prompts the hand-over could neither journal nor
+  # store stay held here with their entry and the claim, and the hand-over is
+  # tried again slowly (`keep_unsaved/4`): nothing accepted is dropped.
   defp remove_queue(state, conversation_id) do
-    with entry when not is_nil(entry) <- QueueState.entry(state.queues, conversation_id) do
-      cancel_queue_effects(entry)
+    entry = QueueState.entry(state.queues, conversation_id)
 
-      with true <- claims?(state),
-           [_ | _] = texts <- QueueState.held(entry),
-           do: QueueRecovery.hand_over(conversation_id, texts)
+    case hand_over_held(state, conversation_id, entry) do
+      :ok ->
+        if entry, do: cancel_queue_effects(entry)
+        state = %{state | queues: QueueState.remove(state.queues, conversation_id)}
+        # pass 89a: the last work for a conversation switched away from: its claim goes.
+        if claims?(state) and conversation_id != state.opts[:conversation_id],
+          do: Claim.release(conversation_id)
+
+        state
+
+      {:error, {:unsaved, texts}} ->
+        keep_unsaved(state, conversation_id, entry, texts)
     end
+  end
 
-    state = %{state | queues: QueueState.remove(state.queues, conversation_id)}
-    # pass 89a: the last work for a conversation switched away from: its claim goes.
-    if claims?(state) and conversation_id != state.opts[:conversation_id],
-      do: Claim.release(conversation_id)
+  defp hand_over_held(state, conversation_id, entry) do
+    case QueueState.held(entry) do
+      [_ | _] = texts ->
+        if claims?(state), do: QueueRecovery.hand_over(conversation_id, texts), else: :ok
 
-    state
+      [] ->
+        :ok
+    end
+  end
+
+  defp keep_unsaved(state, conversation_id, entry, texts) do
+    if entry.timer, do: Process.cancel_timer(entry.timer)
+
+    queues =
+      state.queues
+      |> QueueState.keep_held(conversation_id, texts)
+      |> QueueState.put_timer(conversation_id, nil)
+
+    keep_held_queue(%{state | queues: queues}, conversation_id, entry.generation)
   end
 
   # Review 1019 RC-3: a held prompt is the only copy of an accepted message, so a stopping

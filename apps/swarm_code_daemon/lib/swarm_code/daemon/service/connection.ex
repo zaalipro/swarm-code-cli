@@ -89,10 +89,13 @@ defmodule SwarmCode.Daemon.Service.Connection do
 
   # pass73 T11: a write that failed (the client stopped reading past the send
   # timeout, or went away) ends the connection once, with its reason.
+  # Phase gate A (G11): a draining connection has logged its close already.
   def handle_info({:write_failed, why}, state) do
-    if why in @peer_gone,
-      do: client_gone("a write found the socket #{why}"),
-      else: closing("a frame could not be written (#{why})")
+    cond do
+      state.draining -> drained("a write found the socket #{why}")
+      why in @peer_gone -> client_gone("a write found the socket #{why}")
+      true -> closing("a frame could not be written (#{why})")
+    end
 
     {:stop, :normal, state}
   end
@@ -201,7 +204,13 @@ defmodule SwarmCode.Daemon.Service.Connection do
           # and every other request and watch carry on.
           Task.Supervisor.terminate_child(state.workers, task.pid)
           Process.demonitor(ref, [:flush])
-          Logger.warning("SwarmCode daemon: a request timed out (#{describe(message)})")
+
+          # Phase gate A (G11): a request the closed peer can no longer read
+          # times out quietly; the close was logged once already.
+          if state.draining,
+            do: drained("a request timed out (#{describe(message)})"),
+            else: Logger.warning("SwarmCode daemon: a request timed out (#{describe(message)})")
+
           fail_request(%{state | requests: requests}, message, operation, :deadline)
       end
     )
@@ -268,6 +277,12 @@ defmodule SwarmCode.Daemon.Service.Connection do
   # socket while its last unwatch is answered), not the daemon's decision.
   defp client_gone(words),
     do: Logger.info("SwarmCode daemon: the client closed its connection (" <> words <> ")")
+
+  # Phase gate A (G11): what follows the close of a draining connection (its
+  # reason is logged once, at its EOF) goes at debug, so one close logs one
+  # reason (pass73 T11).
+  defp drained(words),
+    do: Logger.debug("SwarmCode daemon: after the client's close, " <> words)
 
   defp describe_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp describe_reason(%{__exception__: true} = error), do: inspect(error.__struct__)
@@ -428,7 +443,9 @@ defmodule SwarmCode.Daemon.Service.Connection do
 
   # pass 89a: the peer's EOF ends its watches (pending ones too) but not the
   # requests it is waiting for. A frame left unfinished can no longer be
-  # completed, so its timer goes too: it would close the drain early.
+  # completed, so its timer goes too: it would close the drain early, and its
+  # bytes go with it (phase gate A, G9: nothing is read after the EOF, and a
+  # drain may last a request's whole timeout).
   #
   # The pending watch workers are stopped before any unwatch is sent. A
   # worker's registration and this connection's unwatch reach the backend from
@@ -459,6 +476,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
       | watches: %{},
         requests: Map.new(requests),
         partial_timer: nil,
+        decoder: FrameDecoder.new(),
         draining: true
     }
   end
@@ -732,7 +750,12 @@ defmodule SwarmCode.Daemon.Service.Connection do
             {:noreply, state}
 
           {:error, why} ->
-            closing("an unknown outcome could not be written (#{describe(message)}: #{why})")
+            if state.draining,
+              do:
+                drained("an unknown outcome could not be written (#{describe(message)}: #{why})"),
+              else:
+                closing("an unknown outcome could not be written (#{describe(message)}: #{why})")
+
             {:stop, :normal, state}
         end
     end
@@ -798,6 +821,10 @@ defmodule SwarmCode.Daemon.Service.Connection do
         )
 
         fail_request(state, message, operation, :untyped)
+
+      {:error, why} when state.draining ->
+        drained("a reply could not be written (#{describe(message)}: #{why})")
+        {:stop, :normal, state}
 
       {:error, why} when why in @peer_gone ->
         client_gone("while a reply was written")

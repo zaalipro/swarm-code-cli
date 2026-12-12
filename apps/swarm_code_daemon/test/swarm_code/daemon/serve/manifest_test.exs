@@ -127,6 +127,39 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:error, :invalid} = Manifest.read(path)
   end
 
+  # Phase gate A, G25: the key set belongs to the body version.
+  test "another body version is said as such whatever its keys; this one keeps the exact set", %{
+    path: path
+  } do
+    good = @good |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+    put = fn json -> File.write!(path, Jason.encode!(json)) && File.chmod!(path, 0o600) end
+
+    put.(good |> Map.put("body_version", 2) |> Map.put("host", "box"))
+
+    assert {:error, {:other_version, %{body_version: 2, version: "1.0.0", pid: 4242}}} =
+             Manifest.read(path)
+
+    # Only the three fields are read, by type; a field it lacks is nil.
+    put.(%{"body_version" => 3, "nonce" => 7})
+
+    assert {:error, {:other_version, %{body_version: 3, version: nil, pid: nil}}} =
+             Manifest.read(path)
+
+    for bad <- [
+          %{"body_version" => "2", "version" => "1.0.0", "pid" => 4242},
+          %{"body_version" => 2, "version" => 5, "pid" => 4242},
+          %{"body_version" => 2, "version" => "1.0.0", "pid" => 0}
+        ] do
+      put.(bad)
+      assert {:error, :invalid} = Manifest.read(path)
+    end
+
+    # This build's body version with a seventh key is not a manifest.
+    put.(Map.put(good, "host", "box"))
+    assert Manifest.body_version() == 1
+    assert {:error, :invalid} = Manifest.read(path)
+  end
+
   test "a repeated key, a nested value or many entries are :invalid, not silently kept", %{
     path: path
   } do

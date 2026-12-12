@@ -7,6 +7,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   use ExUnit.Case, async: true
   @moduletag :capture_log
   alias SwarmCode.Daemon.Service
+  alias SwarmCode.Daemon.Service.RequestRouter
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
 
   @lobby String.duplicate("L", 43)
@@ -442,8 +443,12 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     # A header that names 64 bytes, then 8 of them: the partial-frame timer runs.
     :ok = :gen_tcp.send(socket, <<64::32, "01234567">>)
     wait_until(fn -> :sys.get_state(connection).partial_timer != nil end)
+    assert :sys.get_state(connection).decoder.buffered_bytes == 8
     :ok = :gen_tcp.shutdown(socket, :write)
     wait_until(fn -> draining?(connection) end)
+    # Phase gate A (G9): the unfinished frame's bytes went with the EOF; the
+    # drain holds no input while the reply is pending.
+    assert %{phase: :header, buffered_bytes: 0} = :sys.get_state(connection).decoder
     monitor = Process.monitor(connection)
     # The partial-frame timer (2 s from the partial bytes) would have closed
     # the connection inside this window.
@@ -495,6 +500,104 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     send(backend, :release)
     assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
     assert {:error, :closed} = next(socket)
+  end
+
+  # Phase gate A (G11): the drain is on every connection; after the close of
+  # an ordinary connection (no `:admit`) only that close is logged, at info.
+  test "a full close with a request in flight logs one reason; the drain is quiet", c do
+    {service, path} = start_service(c, "o", [])
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+    [{_, connection, _, _}] = DynamicSupervisor.which_children(:sys.get_state(service).clients)
+    monitor = Process.monitor(connection)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        :ok = send_request(socket, @lobby, held_pending(300))
+        assert_receive {:held, backend}
+        :ok = :gen_tcp.close(socket)
+        # The drain waits for the request, which times out unread.
+        assert_receive {:DOWN, ^monitor, :process, _, :normal}, 3_000
+        send(backend, :drop)
+      end)
+
+    reasons =
+      Regex.scan(~r/the client closed its connection|closed a client connection|timed out/, log)
+
+    assert length(reasons) == 1, log
+    assert log =~ "the client closed its connection"
+  end
+
+  # Phase gate A (G8): the router's own call timing out is the request's
+  # deadline; a backend that dies is still an exit (source_unavailable).
+  test "the router's own timeout is :deadline; a backend's death is not", c do
+    request = held_pending(50)
+
+    assert {:indeterminate, :deadline} =
+             RequestRouter.call(c.lobby, self(), Ecto.UUID.generate(), @global, request)
+
+    assert_receive {:held, backend}
+    send(backend, :drop)
+
+    dying = start_supervised!({Task, fn -> receive(do: (_ -> exit(:gone))) end}, id: :dying)
+
+    assert {:gone, {GenServer, :call, _}} =
+             catch_exit(
+               RequestRouter.call(dying, self(), Ecto.UUID.generate(), @global, pending())
+             )
+  end
+
+  # Phase gate A (G7): out of descriptors, the listener waits and accepts
+  # again; the clients it has keep their connections. The seam is keyed by
+  # this test's socket path, so other tests' Services accept for real.
+  test "an accept that runs out of descriptors is tried again; admitted clients stay", c do
+    path = Path.join(c.dir, "e")
+    test = self()
+    # Accept for real (the first client), then twice out of descriptors.
+    script =
+      start_supervised!(
+        {Agent, fn -> [:accept, {:error, :emfile}, {:error, :emfile}] end},
+        id: :accept_script
+      )
+
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :service_accept_seam) end)
+
+    Application.put_env(:swarm_code_daemon, :service_accept_seam, fn
+      ^path ->
+        case Agent.get_and_update(script, fn
+               [] -> {:accept, []}
+               [next | rest] -> {next, rest}
+             end) do
+          {:error, reason} = injected ->
+            send(test, {:accept_failed, reason})
+            injected
+
+          :accept ->
+            :accept
+        end
+
+      _other ->
+        :accept
+    end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        {service, ^path} = start_service(c, "e", [])
+        monitor = Process.monitor(service)
+        {first, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+        assert_receive {:accept_failed, :emfile}, 2_000
+        assert_receive {:accept_failed, :emfile}, 2_000
+
+        # The streak ends with a real accept: a second client comes in.
+        {second, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+        refute_received {:DOWN, ^monitor, :process, _, _}
+
+        for socket <- [first, second] do
+          assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
+                   request(socket, @lobby, pending())
+        end
+      end)
+
+    assert length(Regex.scan(~r/a connection could not be accepted \(emfile\)/, log)) == 1
   end
 
   test "EOF with nothing in flight closes at once", c do

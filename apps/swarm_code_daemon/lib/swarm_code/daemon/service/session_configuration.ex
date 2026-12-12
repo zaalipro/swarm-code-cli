@@ -349,6 +349,9 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
     end
   end
 
+  # Released entries are kept for the serve's lifetime on purpose: a reopened
+  # conversation and a compaction chain read them after the backend is gone,
+  # and pruning on claim release or terminate would undo the user's model choice.
   defp release_for(%{shared: true} = override, conversation_id, slots) do
     released = Map.get(override, :released, %{})
     slots = Enum.uniq(Map.get(released, conversation_id, []) ++ slots)

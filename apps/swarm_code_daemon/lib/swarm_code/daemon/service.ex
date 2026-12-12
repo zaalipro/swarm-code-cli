@@ -18,6 +18,7 @@ defmodule SwarmCode.Daemon.Service do
   """
   use GenServer
   import Bitwise
+  require Logger
   @test_build Mix.env() == :test
   alias SwarmCode.Daemon.Service.{Connection, DesktopWatch, PersistedBackend}
   alias SwarmCode.Protocol.{Frame, Message, ServiceHandshake}
@@ -25,6 +26,8 @@ defmodule SwarmCode.Daemon.Service do
   # A socket path under 104 bytes (macOS's `sun_path` is 104 bytes).
   @socket_path_max_bytes 103
   @max_connections_range 1..1_024
+  @accept_backoff_ms 50
+  @accept_backoff_max_ms 1_000
 
   @doc "The longest socket path, in bytes, the Service accepts (pass 89a)."
   @spec socket_path_max_bytes() :: pos_integer()
@@ -198,8 +201,28 @@ defmodule SwarmCode.Daemon.Service do
   @impl true
   def format_status(status), do: %{status | state: %{status: :listening}}
 
-  defp accept(listener, clients, config) do
-    case :gen_tcp.accept(listener) do
+  # Phase gate A (G7): running out of descriptors (or ports) is passing: the
+  # loop waits (#{@accept_backoff_ms} ms, doubling to #{@accept_backoff_max_ms} ms) and
+  # accepts again, every client it has keeps its connection, and the first
+  # error of a streak is logged once. The listener's own close ends the loop
+  # (the Service is stopping); any other error ends it as before.
+  defp accept(listener, clients, config, backoff \\ nil) do
+    case accept_once(listener, config) do
+      {:error, reason} when reason in [:emfile, :enfile, :system_limit] ->
+        if backoff == nil,
+          do:
+            Logger.warning(
+              "SwarmCode daemon: a connection could not be accepted (#{reason}); " <>
+                "the listener tries again"
+            )
+
+        wait = if backoff, do: min(backoff * 2, @accept_backoff_max_ms), else: @accept_backoff_ms
+
+        receive do
+        after
+          wait -> accept(listener, clients, config, wait)
+        end
+
       {:ok, socket} ->
         case DynamicSupervisor.start_child(clients, {Connection, config}) do
           {:ok, client} ->
@@ -218,8 +241,24 @@ defmodule SwarmCode.Daemon.Service do
 
         accept(listener, clients, config)
 
-      _ ->
+      _closed_or_other ->
         :ok
+    end
+  end
+
+  # The test seam (like `QueueRecovery`'s): a function of the socket path that
+  # answers `:accept` (accept for real) or an accept's `{:error, reason}`.
+  # Unset, every accept is real.
+  defp accept_once(listener, config) do
+    case Application.get_env(:swarm_code_daemon, :service_accept_seam) do
+      seam when is_function(seam, 1) ->
+        case seam.(config.socket_path) do
+          {:error, _reason} = injected -> injected
+          _accept -> :gen_tcp.accept(listener)
+        end
+
+      _none ->
+        :gen_tcp.accept(listener)
     end
   end
 

@@ -19,6 +19,12 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   failed), so no later hand-over in this VM stores them again; the next
   hand-over removes it. Across a restart the journal is at-least-once, as
   before.
+
+  Phase gate A: a hand-over that could neither journal nor store some of the
+  prompts it was given says which (`{:error, {:unsaved, texts}}`), so the
+  caller keeps them (T4 F101). A journal folder that is not a folder, or
+  cannot be read, holds no journal: it is logged once per folder (its path
+  only) and nothing waits on it (T4 F123).
   """
   require Logger
 
@@ -60,8 +66,13 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   a restore could read a journal another hand-over had just written and not yet
   stored, and both would store its prompts (`requeue_head/2` keeps no identity).
   The lock is local, per conversation, and its holder's end frees it.
+
+  Phase gate A (T4 F101): `{:error, {:unsaved, texts}}` names the prompts of
+  `texts` that are neither stored nor in the journal on disk (the journal
+  could not be written, and the database refused them): the caller still
+  holds the only copies. A journal's own prompts are never among them.
   """
-  @spec hand_over(String.t(), [String.t()]) :: :ok
+  @spec hand_over(String.t(), [String.t()]) :: :ok | {:error, {:unsaved, [String.t()]}}
   def hand_over(conversation_id, texts) when is_binary(conversation_id) and is_list(texts) do
     :global.trans(
       {{__MODULE__, conversation_id}, self()},
@@ -77,29 +88,49 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     if pending == [] do
       # Nothing left to store: a journal whose prompts are all stored goes now.
       if on_disk, do: remove(conversation_id, on_disk)
+      :ok
     else
       # Write-ahead: the journal exists before the database is touched. A
       # failed write leaves the file as it was: `journaled` at its head.
-      {file, unstored_on_disk} =
+      {file, written?} =
         case write(conversation_id, pending) do
-          {:ok, written} -> {written, &length/1}
-          {:error, _} -> {on_disk, &min(length(&1), length(journaled))}
+          {:ok, written} -> {written, true}
+          {:error, _} -> {on_disk, false}
         end
+
+      unstored_on_disk = if written?, do: &length/1, else: &min(length(&1), length(journaled))
 
       case store(conversation_id, pending) do
         [] ->
           if file, do: remove(conversation_id, file)
-
-        ^pending ->
           :ok
 
+        ^pending ->
+          unsaved(written?, pending, journaled)
+
         rest ->
-          with {:error, _} <- write(conversation_id, rest),
-               do: if(file, do: mark(conversation_id, file, unstored_on_disk.(rest)))
+          case write(conversation_id, rest) do
+            {:ok, _written} ->
+              :ok
+
+            {:error, _} ->
+              if file, do: mark(conversation_id, file, unstored_on_disk.(rest))
+              unsaved(written?, rest, journaled)
+          end
       end
     end
+  end
 
-    :ok
+  # What the journal on disk does not hold of the unstored prompts `rest` (a
+  # prefix of the pending ones): with the write failed, the file still holds
+  # the journal's own prompts only, at its head.
+  defp unsaved(true = _written?, _rest, _journaled), do: :ok
+
+  defp unsaved(false, rest, journaled) do
+    case Enum.drop(rest, length(journaled)) do
+      [] -> :ok
+      texts -> {:error, {:unsaved, texts}}
+    end
   end
 
   @doc """
@@ -132,7 +163,11 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
         for name <- names, id <- [conversation_id(name)], id != nil, do: hand_over(id, [])
         :ok
 
+      {:error, :enoent} ->
+        :ok
+
       {:error, _} ->
+        folder_failed(dir())
         :ok
     end
   end
@@ -163,7 +198,8 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
         "token" => Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
       })
 
-    with :ok <- File.mkdir_p(directory),
+    with :ok <- seam(:write),
+         :ok <- File.mkdir_p(directory),
          :ok <- File.chmod(directory, 0o700),
          :ok <- AtomicReplace.write(path(conversation_id), body, mode: 0o600) do
       # What the file holds now is what this write says; no earlier mark applies.
@@ -193,11 +229,40 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   end
 
   # The test seam (like `Repo`'s `:busy_write_seam`): an arity-1 function called
-  # with `:remove` before a journal is removed; `{:error, reason}` fails it.
-  defp rm(file) do
+  # with `:remove` before a journal is removed and with `:write` before one is
+  # written; `{:error, reason}` fails that step.
+  defp rm(file), do: with(:ok <- seam(:remove), do: File.rm(file))
+
+  defp seam(step) do
     case Application.get_env(:swarm_code_daemon, :queue_recovery_seam) do
-      seam when is_function(seam, 1) -> with :ok <- seam.(:remove), do: File.rm(file)
-      _none -> File.rm(file)
+      seam when is_function(seam, 1) -> seam.(step)
+      _none -> :ok
+    end
+  end
+
+  # T4 F123: a journal folder that is not a usable folder holds no journal.
+  # Said once per folder (a serve has one), by its path only.
+  defp folder_failed(directory) do
+    key = {__MODULE__, :folder_failed, directory}
+
+    if :persistent_term.get(key, false) == false do
+      :persistent_term.put(key, true)
+
+      Logger.error(
+        "queue recovery: the journal folder is not a folder that can be read " <>
+          "(#{directory}); no journal is read from it"
+      )
+    end
+
+    :ok
+  end
+
+  # Whether the journal folder can be listed (`:enoent`: there is none yet).
+  defp folder_ok?(directory) do
+    case File.ls(directory) do
+      {:ok, _names} -> true
+      {:error, :enoent} -> true
+      {:error, _reason} -> false
     end
   end
 
@@ -235,10 +300,29 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
   end
 
-  # `read/1` without a side effect.
+  # `read/1` without a side effect. A file that cannot be looked at because
+  # its folder is not a usable one is no journal (T4 F123: an unreadable one
+  # would keep every drain and retirement waiting on it).
   defp peek(conversation_id) do
     file = path(conversation_id)
 
+    case File.stat(file) do
+      {:error, reason} when reason != :enoent ->
+        directory = dir()
+
+        if folder_ok?(directory) do
+          :unreadable
+        else
+          folder_failed(directory)
+          :none
+        end
+
+      _ ->
+        peek_file(conversation_id, file)
+    end
+  end
+
+  defp peek_file(conversation_id, file) do
     with {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_bytes <- File.stat(file),
          {:ok, body} <- File.read(file),
          {:ok, %{"conversation_id" => ^conversation_id, "texts" => texts}} <- Jason.decode(body),
