@@ -61,6 +61,11 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   @terminal [:done, :failed, :stopped, :interrupted, :superseded]
   # Nothing more happens to a paused run without a person.
   @settled [:paused | @terminal]
+
+  # pass 89a (T11-F7): a message that joined another ncode session's turn.
+  @foreign_limits "your message joined a turn another ncode session started; " <>
+                    "--max-turns and --max-budget-usd do not apply to it."
+  @foreign_wait "that turn is waiting for an answer in the ncode session that started it."
   # How often a pending launch is asked about again.
   @recheck_ms 25
   # pass 89a: an attached one-shot whose serve did not say whether a finished
@@ -189,6 +194,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # and a run this one-shot only steered is another client's (foreign).
         attached?: Keyword.get(options, :attached?, false) == true,
         foreign?: false,
+        # pass 89a (T11-F7): the foreign turn's wait has been said on stderr.
+        foreign_wait_said?: false,
         # pass 89a (R3-11.1): an attached one-shot asks `ncode serve` about
         # pending launches in one owned job at a time, under `check_sup` (a
         # Task.Supervisor linked to this process, so it ends with it).
@@ -444,7 +451,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         if is_function(state.tracked_hook, 1),
           do: safely(fn -> state.tracked_hook.({disposition, runs}) end)
 
-        state
+        say_foreign_limits(state)
 
       %{status: :accepted} ->
         # A slash command answers at once and starts nothing.
@@ -538,6 +545,14 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       state
     end
   end
+
+  # pass 89a (T11-F7): the limits a foreign turn drops are said once, when
+  # the message joins it (`observe_outcome/2` sets `foreign?` only there).
+  defp say_foreign_limits(%{foreign?: true} = state)
+       when state.max_turns != nil or state.max_budget_usd != nil,
+       do: say(state, @foreign_limits)
+
+  defp say_foreign_limits(state), do: state
 
   defp enforce_limits(%{phase: :finished} = state), do: state
   # pass 89a: a steered run of another client of `ncode serve` is not limited here.
@@ -890,8 +905,19 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # -- approvals and questions ------------------------------------------------
 
   # pass 89a: a steered run of another client of `ncode serve` is that
-  # client's to answer.
-  defp answer_interactions(%{foreign?: true} = state), do: state
+  # client's to answer. T11-F7: its first wait is said once, on stderr.
+  defp answer_interactions(%{foreign?: true, foreign_wait_said?: true} = state), do: state
+
+  defp answer_interactions(%{foreign?: true} = state) do
+    waiting? =
+      state.ui.read_model.interactions
+      |> Map.values()
+      |> Enum.any?(&(&1.state == :pending and MapSet.member?(state.known, &1.run_id)))
+
+    if waiting?,
+      do: say(%{state | foreign_wait_said?: true}, @foreign_wait),
+      else: state
+  end
 
   defp answer_interactions(state) do
     state.ui.read_model.interactions
@@ -1296,8 +1322,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     site = {:completion, snapshot, runs, known}
 
     cond do
+      # GB5a-B11: checked at once, since what arrived during the query (an
+      # approval, a cost past the budget) may be followed by nothing more.
+      # It cannot loop: `maybe_settle/1` returns while a tracked run is nil
+      # or unsettled in the read model.
       length(runs) != length(ids) or not Enum.all?(runs, &(&1.state in @settled)) ->
-        %{state | phase: :running}
+        check(%{state | phase: :running})
 
       state.attached? ->
         ask_launch(state, runs, site)

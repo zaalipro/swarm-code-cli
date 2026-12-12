@@ -74,7 +74,7 @@ defmodule SwarmCodeCLI.Release.Headless do
           match?({:plain, _}, mode) ->
             failed(mode, Attach.plain_refusal())
 
-          Keyword.get(options, :model) || System.get_env("SWARM_MODEL_OVERRIDE") not in [nil, ""] ->
+          model_override?(options) ->
             failed(mode, Attach.model_refusal())
 
           true ->
@@ -98,6 +98,13 @@ defmodule SwarmCodeCLI.Release.Headless do
     kind, _ ->
       fail_json(mode, "ncode stopped unexpectedly (#{kind}).", Reasons.get(:unexpected_error))
   end
+
+  # pass 89a (T11-F9): a model asked for by the option or the launcher's env;
+  # an empty value is none, from either source.
+  defp model_override?(options),
+    do:
+      Keyword.get(options, :model) not in [nil, ""] or
+        System.get_env("SWARM_MODEL_OVERRIDE") not in [nil, ""]
 
   defp run_own(mode, root, conversation, options) do
     if model = Keyword.get(options, :model), do: System.put_env("SWARM_MODEL_OVERRIDE", model)
@@ -235,8 +242,8 @@ defmodule SwarmCodeCLI.Release.Headless do
     end
   end
 
-  # pass 89a (C19): stops the attached client supervisor when its caller
-  # dies; ends as soon as either is gone.
+  # pass 89a (C19, T11-OOS): stops a session's client supervisor (attached or
+  # own) when its caller dies; ends as soon as either is gone.
   defp guard_client(caller, supervisor) do
     caller_ref = Process.monitor(caller)
     supervisor_ref = Process.monitor(supervisor)
@@ -337,6 +344,11 @@ defmodule SwarmCodeCLI.Release.Headless do
     _ = SwarmCodeCLI.Release.SocketSweep.sweep()
     {dir, stat} = private_directory()
     {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
+    # pass 89a (T11-OOS): the same guard as the attached path. `ncode acp` runs
+    # one prompt per worker in a long-lived VM, and a worker killed by a cancel
+    # skips the `after` below; the guard still stops this session's tree.
+    caller = self()
+    spawn(fn -> guard_client(caller, supervisor) end)
     Process.unlink(supervisor)
 
     try do

@@ -344,4 +344,145 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     assert %{"exit_code" => 0, "runs" => [_, _, %{"id" => @continuation}]} = json(context)
     assert text(context.error) =~ "run_command touch marker"
   end
+
+  defp approval(run_id, revision) do
+    %DTO.PendingInteraction{
+      id: @interaction,
+      run_id: run_id,
+      node_id: H.root(),
+      conversation_id: H.conversation(),
+      kind: :approval,
+      expected_revision: revision,
+      allowed_actions: [:approve, :deny],
+      approval: %DTO.Approval{
+        tool: "run_command",
+        command: "touch marker",
+        arguments_preview: "{}"
+      }
+    }
+  end
+
+  defp steered(context, options) do
+    session = attached(context, options)
+
+    respond(session, session.dispatch, %DTO.Outcome{
+      status: :accepted,
+      identifiers: [H.run_id()],
+      disposition: :steered
+    })
+  end
+
+  @foreign_limits "ncode: your message joined a turn another ncode session started; " <>
+                    "--max-turns and --max-budget-usd do not apply to it."
+  @foreign_wait "ncode: that turn is waiting for an answer in the ncode session that started it."
+
+  defp occurrences(text, line), do: length(String.split(text, line)) - 1
+
+  # (14) GB5a-B11: an approval that arrived while the completion query was
+  # out is answered when the snapshot comes back unsettled, with no further
+  # delivery.
+  test "an unsettled completion snapshot answers an approval that arrived meanwhile", context do
+    session = start(context, format: :json) |> accept() |> run_update(:done)
+
+    session =
+      session
+      |> run_update(:waiting_approval)
+      |> interaction(approval(H.run_id(), 3))
+
+    _ = :sys.get_state(session.owner)
+    refute_received {:source, {:request, :command, _}}
+    complete(session, [run(:waiting_approval)], [])
+
+    assert_receive {:source, {:request, :command, %Request{} = deny}}, 5_000
+    assert deny.kind == {:resolve_approval, H.run_id(), H.root(), @interaction, 3, :deny}
+
+    session =
+      session
+      |> respond(deny, %DTO.Outcome{status: :accepted})
+      |> run_update(:done)
+
+    complete(session, [run(:done)], [])
+    assert code(session) == 0
+  end
+
+  # (15) GB5a-B11: a live child past the budget that arrived while the
+  # completion query was out is stopped when the snapshot comes back.
+  test "an unsettled completion snapshot stops a child that is over the budget", context do
+    child = child(@continuation, :swarm, :running, H.run_id(), cost_usd: 0.04)
+
+    session =
+      start(context, format: :json, max_budget_usd: 0.05)
+      |> accept()
+      |> run_update(:done, cost_usd: 0.03)
+
+    session = child_update(session, child)
+    _ = :sys.get_state(session.owner)
+    refute_received {:source, {:request, :command, _}}
+    complete(session, [run(:done, cost_usd: 0.03), child], [])
+
+    assert_receive {:source,
+                    {:request, :command, %Request{kind: {:run_control, :stop, @continuation}}}},
+                   5_000
+
+    stopped = %{child | state: :stopped}
+    session = child_update(session, stopped)
+    complete(session, [run(:done, cost_usd: 0.03), stopped], [])
+    assert code(session) == 1
+    assert text(context.error) =~ "stopped at --max-budget-usd 0.05"
+  end
+
+  # (16) GB5a-T11-F7: the limits a foreign turn drops, and its wait, are each
+  # said once on stderr, never on stdout.
+  test "a foreign turn says once that the limits do not apply and once that it waits",
+       context do
+    session =
+      steered(context, max_turns: 1, max_budget_usd: 0.05)
+      |> run_update(:waiting_approval, cost_usd: 1.0)
+      |> agent_update(2)
+      |> interaction(approval(H.run_id(), 1))
+      |> upsert(message("still waiting"))
+      |> interaction(%{approval(H.run_id(), 1) | expected_revision: 2})
+
+    _ = :sys.get_state(session.owner)
+    error = text(context.error)
+    assert occurrences(error, @foreign_limits) == 1
+    assert occurrences(error, @foreign_wait) == 1
+    refute text(context.output) =~ "ncode:"
+    send(session.task.pid, {:shutdown_signal, :sighup})
+    assert code(session) == 129
+    refute_received {:source, {:request, :command, _}}
+    assert %{"exit_code" => 129} = json(context)
+  end
+
+  test "a foreign turn without limits says nothing about them", context do
+    session =
+      steered(context, [])
+      |> run_update(:running)
+
+    _ = :sys.get_state(session.owner)
+    error = text(context.error)
+    refute error =~ "joined a turn"
+    refute error =~ "waiting for an answer"
+    send(session.task.pid, {:shutdown_signal, :sighup})
+    assert code(session) == 129
+  end
+
+  test "an own turn says neither foreign line", context do
+    session =
+      attached(context, max_turns: 5, max_budget_usd: 1.0)
+      |> accept()
+      |> run_update(:waiting_approval)
+      |> interaction(approval(H.run_id(), 1))
+
+    assert_receive {:source,
+                    {:request, :command, %Request{kind: {:resolve_approval, _, _, _, _, :deny}}}},
+                   5_000
+
+    _ = :sys.get_state(session.owner)
+    error = text(context.error)
+    refute error =~ "joined a turn"
+    refute error =~ "waiting for an answer in the ncode session"
+    send(session.task.pid, {:shutdown_signal, :sighup})
+    assert code(session) == 129
+  end
 end

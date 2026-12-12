@@ -284,6 +284,66 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert Jason.decode!(stdout)["reason"] == "usage"
   end
 
+  # GB5a-T11-F9: an empty --model is none, as an empty env value already was.
+  test "an empty --model is not refused while attached", c do
+    c = start_stack(c)
+
+    {code, stdout} =
+      headless({:prompt, "x", :json}, opts(c, model: "", conversation: c.conversation.id))
+
+    assert code == 0
+    assert %{"exit_code" => 0, "reason" => nil} = Jason.decode!(stdout)
+  end
+
+  # GB5a-T11-OOS: the own path's client supervisor has the attached path's
+  # guard, so a killed caller (an `ncode acp` prompt worker cancelled in a
+  # long-lived VM) leaves no session tree behind.
+  test "killing the own path's caller stops its session supervisor", c do
+    test = self()
+
+    {conversation, _provider, _server} =
+      Fixture.provider!(c.world, c.conversation, held_reply(test))
+
+    {:ok, io} = StringIO.open("")
+
+    open = fn _opts, fun ->
+      {:ok, fun.(%{project: c.world.project, conversation: conversation})}
+    end
+
+    try do
+      caller =
+        spawn(fn ->
+          Process.group_leader(self(), io)
+
+          Headless.run(
+            {:prompt, "hold on", :json},
+            project_root: c.world.root,
+            conversation: conversation.id,
+            attach: fn nil -> :own end,
+            route_logs: false,
+            with_saved_session: open,
+            tracked_hook: hook(test)
+          )
+        end)
+
+      assert_receive {:held, handler}, 30_000
+
+      try do
+        assert_receive {:tracked, one_shot, {:started, [_run_id]}}, 30_000
+        source = :sys.get_state(one_shot).client
+        {:parent, supervisor} = Process.info(source, :parent)
+        supervisor_ref = Process.monitor(supervisor)
+        Process.exit(caller, :kill)
+        assert_receive {:DOWN, ^supervisor_ref, :process, ^supervisor, _}, 20_000
+      after
+        send(handler, :release)
+      end
+    after
+      Engine.stop_all(conversation.id)
+      StringIO.close(io)
+    end
+  end
+
   test "--plain is refused while attached", c do
     c = start_stack(c)
     {code, _stdout} = headless({:plain, :text}, opts(c, []))
