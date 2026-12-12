@@ -70,6 +70,20 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {stack, info}
   end
 
+  defp start_result(opts) do
+    case Stack.start(opts) do
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, stack, _info} ->
+        Stack.stop(stack)
+        :unexpected_start
+
+      _ ->
+        :unexpected
+    end
+  end
+
   # A retirement predicate that is the real one and tells the test what it
   # answered (B11: the barrier that the table saw every client leave).
   defp watched(test) do
@@ -90,11 +104,20 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   # One frame, its length checked before its body is read (B14).
-  defp next(socket, deadline) do
+  defp next(socket, deadline, operation \\ nil) do
     with {:ok, <<length::32>>} <- :gen_tcp.recv(socket, 4, left(deadline)),
          :ok <- frame_length(length),
          {:ok, bytes} <- :gen_tcp.recv(socket, length, left(deadline)) do
-      Envelope.decode(bytes)
+      case Envelope.decode(bytes) do
+        {:ok, %Message{body: %{"value" => %{"nonce" => _}}}} when operation != :session_open ->
+          flunk("unexpected session reply")
+
+        {:ok, message} ->
+          {:ok, %{message | nonce: nil}}
+
+        error ->
+          error
+      end
     end
   end
 
@@ -149,7 +172,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     # The answer is due by the request's own deadline; a little more for
     # the transport.
-    next(socket, deadline(timeout + 5_000))
+    next(socket, deadline(timeout + 5_000), operation)
   end
 
   defp open!(c, info, conversation, extra \\ %{}) do
@@ -168,10 +191,10 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
         extra
       )
 
-    assert {:ok, %Message{type: :response, body: %{"value" => value}}} =
-             call(lobby, info.nonce, :session_open, params)
-
-    {lobby, value}
+    case call(lobby, info.nonce, :session_open, params) do
+      {:ok, %Message{type: :response, body: %{"value" => value}}} -> {lobby, value}
+      _ -> flunk("expected a session.open response")
+    end
   end
 
   # The backend holding a conversation, looked up without being admitted as
@@ -197,7 +220,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert band(File.stat!(manifest).mode, 0o777) == 0o600
     json = manifest |> File.read!() |> Jason.decode!()
     assert Enum.sort(Map.keys(json)) == ~w(body_version nonce pid source_epoch started_at version)
-    assert json["nonce"] == info.nonce
+    same? = json["nonce"] == info.nonce
+    assert same?, "unexpected manifest nonce"
     assert json["source_epoch"] == info.source_epoch
     assert json["body_version"] == Manifest.body_version()
     assert json["pid"] == String.to_integer(System.pid())
@@ -211,7 +235,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
   test "a path that is not a socket is refused and left alone", c do
     File.write!(c.socket, "not a socket")
-    assert {:error, :socket_path_taken} = Stack.start(socket_path: c.socket, version: "1.0.0")
+    assert {:error, :socket_path_taken} = start_result(socket_path: c.socket, version: "1.0.0")
     assert File.read!(c.socket) == "not a socket"
   end
 
@@ -231,11 +255,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     log =
       capture_log(fn ->
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: long, version: "1.0.0", env: %{}, nonce: nonce)
+                 start_result(socket_path: long, version: "1.0.0", env: %{}, nonce: nonce)
       end)
 
-    assert log =~ "ncode serve could not start (stage: options)"
-    refute log =~ nonce
+    found? = log =~ "ncode serve could not start (stage: options)"
+    assert found?, "unexpected serve log content"
+    found? = log =~ nonce
+    refute found?, "unexpected serve log content"
     assert File.read!(Manifest.path(long)) == "keep"
 
     # The longest path the Service takes still starts.
@@ -253,10 +279,11 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       log =
         capture_log(fn ->
           assert {:error, :serve_unavailable} =
-                   Stack.start(socket_path: Path.join(c.dir, name), version: "1.0.0", env: %{})
+                   start_result(socket_path: Path.join(c.dir, name), version: "1.0.0", env: %{})
         end)
 
-      assert log =~ "ncode serve could not start (stage: options)"
+      found? = log =~ "ncode serve could not start (stage: options)"
+      assert found?, "unexpected serve log content"
       assert File.ls!(c.dir) == []
     end
   end
@@ -268,11 +295,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       capture_log(fn ->
         # The sessions table takes only a map for `env:`.
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: c.socket, version: "1.0.0", env: :bad, nonce: nonce)
+                 start_result(socket_path: c.socket, version: "1.0.0", env: :bad, nonce: nonce)
       end)
 
-    assert log =~ "ncode serve could not start (stage: sessions)"
-    refute log =~ nonce
+    found? = log =~ "ncode serve could not start (stage: sessions)"
+    assert found?, "unexpected serve log content"
+    found? = log =~ nonce
+    refute found?, "unexpected serve log content"
     refute File.exists?(Manifest.path(c.socket))
     refute File.exists?(c.socket)
   end
@@ -288,7 +317,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       log =
         capture_log(fn ->
           assert {:error, :serve_unavailable} =
-                   Stack.start(
+                   start_result(
                      socket_path: c.socket,
                      version: "1.0.0",
                      env: %{},
@@ -296,7 +325,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
                    )
         end)
 
-      assert log =~ "ncode serve could not start (stage: options)"
+      found? = log =~ "ncode serve could not start (stage: options)"
+      assert found?, "unexpected serve log content"
       assert File.exists?(c.socket)
       assert File.read!(manifest) == "stale"
     end
@@ -333,10 +363,11 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     log =
       capture_log(fn ->
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: socket, version: "1.0.0", env: %{})
+                 start_result(socket_path: socket, version: "1.0.0", env: %{})
       end)
 
-    assert log =~ "ncode serve could not start (stage: options)"
+    found? = log =~ "ncode serve could not start (stage: options)"
+    assert found?, "unexpected serve log content"
     assert File.exists?(socket)
     assert File.read!(Manifest.path(socket)) == "stale"
   end
@@ -348,13 +379,14 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     log =
       capture_log(fn ->
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: same, version: "1.0.0", env: %{})
+                 start_result(socket_path: same, version: "1.0.0", env: %{})
 
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: "daemon.sock", version: "1.0.0", env: %{})
+                 start_result(socket_path: "daemon.sock", version: "1.0.0", env: %{})
       end)
 
-    assert log =~ "ncode serve could not start (stage: options)"
+    found? = log =~ "ncode serve could not start (stage: options)"
+    assert found?, "unexpected serve log content"
     assert File.read!(same) == "keep"
   end
 
@@ -366,10 +398,11 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     log =
       capture_log(fn ->
         assert {:error, :serve_unavailable} =
-                 Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+                 start_result(socket_path: c.socket, version: "1.0.0", env: %{})
       end)
 
-    assert log =~ "ncode serve could not start (stage: cleanup)"
+    found? = log =~ "ncode serve could not start (stage: cleanup)"
+    assert found?, "unexpected serve log content"
     assert File.exists?(c.socket)
     assert File.dir?(Manifest.path(c.socket))
   end
@@ -429,8 +462,10 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
         assert :ok = Stack.stop(stack)
       end)
 
-    refute log =~ "could not be removed"
-    assert {:error, {:other_version, _}} = Manifest.read(info.manifest)
+    found? = log =~ "could not be removed"
+    refute found?, "unexpected serve log content"
+    expected? = match?({:error, {:other_version, _}}, Manifest.read(info.manifest))
+    assert expected?, "unexpected replacement manifest"
   end
 
   test "a manifest that is no longer this serve's is left alone", c do
@@ -439,7 +474,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, current} = Manifest.read(info.manifest)
     :ok = Manifest.write(info.manifest, %{current | nonce: other})
     assert :ok = Stack.stop(stack)
-    assert {:ok, %{nonce: ^other}} = Manifest.read(info.manifest)
+    expected? = match?({:ok, %{nonce: ^other}}, Manifest.read(info.manifest))
+    assert expected?, "unexpected replacement manifest"
   end
 
   test "a manifest of this serve that cannot be read safely stays pending, never done", c do
@@ -449,7 +485,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     File.chmod!(info.manifest, 0o400)
 
     log = capture_log(fn -> assert {:error, :timeout} = Stack.stop_accepting(stack) end)
-    assert log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    found? = log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    assert found?, "unexpected serve log content"
     # The listener is stopped all the same; the manifest stays.
     refute File.exists?(c.socket)
     assert File.exists?(info.manifest)
@@ -462,7 +499,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
     File.chmod!(info.manifest, 0o400)
     log = capture_log(fn -> assert {:error, :timeout} = Stack.stop(stack) end)
-    assert log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    found? = log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    assert found?, "unexpected serve log content"
     assert File.exists?(info.manifest)
     refute File.exists?(c.socket)
   end
@@ -708,11 +746,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert first["status"] == "opened"
     assert first["conversation_id"] == conversation.id
     assert first["project_root"] == c.world.root
-    assert Map.has_key?(first, "settings_mode")
+    has_mode? = Map.has_key?(first, "settings_mode")
+    assert has_mode?, "missing settings mode"
     {_lobby2, other} = open!(c, info, second.id)
     assert other["status"] == "opened"
     assert other["conversation_id"] == second.id
-    refute other["nonce"] == first["nonce"]
+    same_nonce? = other["nonce"] == first["nonce"]
+    refute same_nonce?, "expected different session nonces"
 
     sessions = [
       {hello!(c.socket, first["nonce"], first["source_epoch"]), first, conversation.id},
@@ -738,14 +778,16 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {conversation, _provider, _server} = provider!(c.world, titled, fn _ -> {:text, "ok"} end)
     {_stack, info} = start_stack(c)
     {_lobby, value} = open!(c, info, title)
-    assert %{"status" => "opened", "conversation_id" => id} = value
-    assert id == conversation.id
+
+    assert {value["status"], value["conversation_id"]} == {"opened", conversation.id},
+           "expected the titled conversation"
   end
 
   test "a title that matches nothing is refused", c do
     {_stack, info} = start_stack(c)
     {_lobby, value} = open!(c, info, "no such title anywhere")
-    assert %{"status" => "refused", "reason" => "conversation_not_found"} = value
+    refused? = match?(%{"status" => "refused", "reason" => "conversation_not_found"}, value)
+    assert refused?, "unexpected session.open refusal"
   end
 
   test "--approval auto in an untrusted project is refused before a backend starts", c do
@@ -754,7 +796,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     {_stack, info} = start_stack(c)
     {_lobby, value} = open!(c, info, c.conversation.id, %{"approval_mode" => "auto"})
-    assert %{"status" => "refused", "reason" => "untrusted_approval"} = value
+    refused? = match?(%{"status" => "refused", "reason" => "untrusted_approval"}, value)
+    assert refused?, "unexpected session.open refusal"
     assert Sessions.count(info.sessions) == 0
   end
 
@@ -767,7 +810,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {_lobby, value} = open!(c, info, conversation.id)
     _session = hello!(c.socket, value["nonce"], value["source_epoch"])
     {_lobby2, refused} = open!(c, info, second.id)
-    assert %{"status" => "refused", "reason" => "capacity_exceeded"} = refused
+    refused? = match?(%{"status" => "refused", "reason" => "capacity_exceeded"}, refused)
+    assert refused?, "unexpected session.open refusal"
   end
 
   test "one conversation has one backend: a second open and a switch into it are refused", c do
@@ -784,11 +828,17 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     {_lobby2, again} = open!(c, info, conversation.id)
 
-    assert %{
-             "status" => "refused",
-             "reason" => "conversation_busy",
-             "detail" => %{"why" => "open"}
-           } = again
+    refused? =
+      match?(
+        %{
+          "status" => "refused",
+          "reason" => "conversation_busy",
+          "detail" => %{"why" => "open"}
+        },
+        again
+      )
+
+    assert refused?, "unexpected session.open refusal"
 
     {_lobby3, elsewhere} = open!(c, info, other.id)
     assert elsewhere["status"] == "opened"
@@ -810,11 +860,17 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {_stack, info} = start_stack(c)
     {_lobby, value} = open!(c, info, conversation.id, %{"approval_mode" => "read_only"})
 
-    assert %{
-             "status" => "refused",
-             "reason" => "conversation_busy",
-             "detail" => %{"why" => "queued"}
-           } = value
+    refused? =
+      match?(
+        %{
+          "status" => "refused",
+          "reason" => "conversation_busy",
+          "detail" => %{"why" => "queued"}
+        },
+        value
+      )
+
+    assert refused?, "unexpected session.open refusal"
   end
 
   test "a running !cmd keeps a client-less backend until it ends", c do
@@ -1002,6 +1058,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
       runs = length(Conversations.list_runs(conversation.id))
 
+      monitors = fn ->
+        get_in(:sys.get_state(backend, 5_000).queues.entries, [conversation.id, :monitors]) ||
+          %{}
+      end
+
+      assert eventually(fn -> map_size(monitors.()) > 0 end)
+
       assert :ok = Stack.stop_accepting(stack)
       assert :ok = Stack.quiesce(stack)
       Engine.stop_all(conversation.id)
@@ -1014,8 +1077,9 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
              end)
 
       assert eventually(fn -> run_id not in Engine.running_run_ids() end)
-      # The backend has handled the turn's end (its DOWN came before this call).
-      _ = :sys.get_state(backend, 5_000)
+      # Registry removal does not order the backend's DOWN. Wait until it
+      # consumes the queue monitor and returns from its drain callback.
+      assert eventually(fn -> monitors.() == %{} end)
 
       assert Conversations.get(conversation.id).queued == ["successor"]
       assert length(Conversations.list_runs(conversation.id)) == runs

@@ -8,7 +8,7 @@ defmodule SwarmCode.Test.RunReaper do
   Start this with `start_supervised!(SwarmCode.Test.RunReaper)` right after
   `C020Backend.setup_world/2`: children stop in reverse start order, so the
   supervisor stops the reaper before the Repo, and its `terminate/2` stops
-  every live run and waits (bounded) for the run registry to empty.
+  pending compaction chains and every live run, then waits (bounded) for the run registry to empty.
   """
   # The shutdown is above the reaper's own 10 s wait plus the stops before it,
   # so the supervisor does not kill it mid-wait.
@@ -33,13 +33,16 @@ defmodule SwarmCode.Test.RunReaper do
   @impl true
   def terminate(_reason, _state) do
     deadline = System.monotonic_time(:millisecond) + @wait_ms
-    LiveRuns.conversation_ids() |> Enum.uniq() |> Enum.each(&stop_all/1)
+    stop_all()
     await_none(deadline)
   end
 
   # A stop that raises or exits (a run already gone) must not end the wait.
-  defp stop_all(conversation_id) do
-    Engine.stop_all(conversation_id)
+  # These serial fixtures own the domain registry. The all-conversation path
+  # monitors, cancels and joins even chains with no registered run before
+  # taking its snapshot of runs to stop.
+  defp stop_all do
+    Engine.stop_all()
   rescue
     _ -> :ok
   catch

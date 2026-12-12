@@ -277,8 +277,13 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert hello.source_epoch == c.lobby_epoch
     assert hello.capabilities == [:session]
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
-             request(socket, @lobby, pending())
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}},
+        request(socket, @lobby, pending())
+      )
+
+    assert expected?, "unexpected service reply"
   end
 
   test "a session nonce binds that session's backend, epoch and capabilities", c do
@@ -287,31 +292,41 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert hello.source_epoch == c.session_epoch
     assert length(hello.capabilities) == length(Service.default_capabilities())
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "session"}}}} =
-             request(socket, @session, list())
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "session"}}}},
+        request(socket, @session, list())
+      )
+
+    assert expected?, "unexpected service reply"
   end
 
   test "an unknown nonce is closed at the hello", c do
     {_socket, reply} = connect(c.path, @stranger)
-    assert {:error, :closed} = reply
+    closed? = match?({:error, :closed}, reply)
+    assert closed?, "expected the hello to be refused"
   end
 
   test "a request must carry the nonce its connection was admitted with", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @session)
-    assert {:error, :closed} = request(socket, @lobby, list())
+    expected? = match?({:error, :closed}, request(socket, @lobby, list()))
+    assert expected?, "unexpected service reply"
   end
 
   test "the lobby has only its own capability", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
-    assert {:error, :closed} = request(socket, @lobby, list())
+    expected? = match?({:error, :closed}, request(socket, @lobby, list()))
+    assert expected?, "unexpected service reply"
   end
 
   test "a session's backend ending closes its connections, not the lobby's", c do
     {lobby, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
     {session, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @session)
     send(c.session, :stop)
-    assert {:error, :closed} = next(session)
-    assert {:ok, %Message{type: :response}} = request(lobby, @lobby, pending())
+    expected? = match?({:error, :closed}, next(session))
+    assert expected?, "unexpected service reply"
+    expected? = match?({:ok, %Message{type: :response}}, request(lobby, @lobby, pending()))
+    assert expected?, "unexpected service reply"
   end
 
   test "admit, when given, must be a function of one argument; nil is refused", c do
@@ -371,14 +386,24 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   test "a run.pending past its deadline is an error frame; the connection stays", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
 
-    assert {:ok, %Message{type: :error, body: %{"code" => "deadline_expired"}}} =
-             request(socket, @lobby, held_pending(200))
+    expected? =
+      match?(
+        {:ok, %Message{type: :error, body: %{"code" => "deadline_expired"}}},
+        request(socket, @lobby, held_pending(200))
+      )
+
+    assert expected?, "unexpected service reply"
 
     assert_receive {:held, backend}, 2_000
     send(backend, :drop)
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
-             request(socket, @lobby, pending())
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}},
+        request(socket, @lobby, pending())
+      )
+
+    assert expected?, "unexpected service reply"
   end
 
   test "an admit that answers after the handshake deadline closes without hello_ok", c do
@@ -409,7 +434,8 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     # The handshake timer has fired while the admit was held.
     wait_for_message(connection, &match?({:handshake_timeout, _}, &1), 50)
     send(connection, :go)
-    assert {:error, :closed} = next(socket)
+    expected? = match?({:error, :closed}, next(socket))
+    assert expected?, "unexpected service reply"
   end
 
   defp wait_for_message(pid, match?, tries) when tries > 0 do
@@ -434,8 +460,15 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     wait_until(fn -> draining?(connection) end)
     send(backend, :release)
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
-    assert {:error, :closed} = next(socket)
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}},
+        next(socket)
+      )
+
+    assert expected?, "unexpected service reply"
+    expected? = match?({:error, :closed}, next(socket))
+    assert expected?, "unexpected service reply"
   end
 
   test "a frame left unfinished before the EOF does not cut the drain short", c do
@@ -458,8 +491,15 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     refute_receive {:DOWN, ^monitor, :process, _, _}, 2_500
     send(backend, :release)
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
-    assert {:error, :closed} = next(socket)
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}},
+        next(socket)
+      )
+
+    assert expected?, "unexpected service reply"
+    expected? = match?({:error, :closed}, next(socket))
+    assert expected?, "unexpected service reply"
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
   end
 
@@ -472,14 +512,22 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     :ok = send_request(socket, @lobby, watch("ready"))
     assert_receive {:watching, "ready", from}, 2_000
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
-    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    expected? =
+      match?({:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}}, next(socket))
+
+    assert expected?, "unexpected service reply"
 
     # Two watches whose snapshots never come; the client unwatches the second.
     :ok = send_request(socket, @lobby, watch("pending"))
     assert_receive {:watching, "pending", {pending, _}}, 2_000
     :ok = send_request(socket, @lobby, watch("dropped"))
     assert_receive {:watching, "dropped", {dropped, _}}, 2_000
-    assert {:ok, %Message{type: :response}} = request(socket, @lobby, unwatch("dropped"))
+
+    expected? =
+      match?({:ok, %Message{type: :response}}, request(socket, @lobby, unwatch("dropped")))
+
+    assert expected?, "unexpected service reply"
     # The client's own unwatch reaches the backend while that watch's worker
     # still waits: its registration could follow this unwatch.
     assert_receive {:unwatched, "dropped", true}, 2_000
@@ -501,8 +549,16 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert_receive {:unwatched, "dropped", false}, 2_000
 
     send(backend, :release)
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}} = next(socket)
-    assert {:error, :closed} = next(socket)
+
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"op" => "held"}}}},
+        next(socket)
+      )
+
+    assert expected?, "unexpected service reply"
+    expected? = match?({:error, :closed}, next(socket))
+    assert expected?, "unexpected service reply"
   end
 
   # GA2 (GA-21): a session-bound connection's watch, ready, delta, credit
@@ -518,11 +574,21 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert_receive {:watching_from, "session", "ready"}, 2_000
     assert_receive {:watching, "ready", from}, 2_000
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
-    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    expected? =
+      match?({:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}}, next(socket))
+
+    assert expected?, "unexpected service reply"
     assert_receive {:ready_from, "session", "ready"}, 2_000
 
     send(connection, {:service_delta, c.session, "ready", %{"vitals" => nil}})
-    assert {:ok, %Message{type: :event, body: event}} = next(socket)
+
+    event =
+      case next(socket) do
+        {:ok, %Message{type: :event, body: body}} -> body
+        _ -> flunk("expected an event")
+      end
+
     assert event["op"] == "delta"
     sequence = event["value"]["sequence"]
     assert is_integer(sequence) and sequence >= 1
@@ -533,14 +599,19 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       timeout_ms: 1_000
     }
 
-    assert {:ok, %Message{type: :response}} = request(socket, @session, ack)
+    expected? = match?({:ok, %Message{type: :response}}, request(socket, @session, ack))
+    assert expected?, "unexpected service reply"
     assert_receive {:credit_from, "session", "ready", ^sequence}, 2_000
 
     # A pending watch and the client's unwatch of it.
     :ok = send_request(socket, @session, watch("pending"))
     assert_receive {:watching_from, "session", "pending"}, 2_000
     assert_receive {:watching, "pending", pending_from}, 2_000
-    assert {:ok, %Message{type: :response}} = request(socket, @session, unwatch("pending"))
+
+    expected? =
+      match?({:ok, %Message{type: :response}}, request(socket, @session, unwatch("pending")))
+
+    assert expected?, "unexpected service reply"
     assert_receive {:unwatched_from, "session", "pending"}, 2_000
 
     # Its snapshot arrives after the unwatch: the connection unwatches it once
@@ -569,7 +640,11 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert_receive {:watching_from, "session", "ready"}, 2_000
     assert_receive {:watching, "ready", from}, 2_000
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
-    assert {:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}} = next(socket)
+
+    expected? =
+      match?({:ok, %Message{type: :event, body: %{"op" => "watch_ready"}}}, next(socket))
+
+    assert expected?, "unexpected service reply"
 
     :gen_tcp.shutdown(socket, :write)
     assert_receive {:unwatched_from, "session", "ready"}, 2_000
@@ -586,10 +661,16 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     binding = %{session_binding(c) | nonce: wrong}
     {_service, path} = start_service(c, "sx", admit: admitting(%{@session => binding}))
     {socket, hello} = connect(path, @session)
-    assert {:error, :closed} = hello
+    closed? = match?({:error, :closed}, hello)
+    assert closed?, "expected the hello to be refused"
 
     # The connection never became ready: the socket stays closed.
-    assert {:error, reason} = next(socket)
+    reason =
+      case next(socket) do
+        {:error, reason} -> reason
+        _ -> flunk("expected the connection to close")
+      end
+
     assert reason in [:closed, :enotconn]
     :gen_tcp.close(socket)
   end
@@ -684,8 +765,13 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
         refute_received {:DOWN, ^monitor, :process, _, _}
 
         for socket <- [first, second] do
-          assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
-                   request(socket, @lobby, pending())
+          expected? =
+            match?(
+              {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}},
+              request(socket, @lobby, pending())
+            )
+
+          assert expected?, "unexpected service reply"
         end
       end)
 
@@ -695,7 +781,8 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   test "EOF with nothing in flight closes at once", c do
     {socket, {:ok, %Message{type: :hello_ok}}} = connect(c.path, @lobby)
     :ok = :gen_tcp.shutdown(socket, :write)
-    assert {:error, :closed} = next(socket)
+    expected? = match?({:error, :closed}, next(socket))
+    assert expected?, "unexpected service reply"
   end
 
   test "max_connections bounds the clients", c do
@@ -709,9 +796,15 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
 
     _ = :gen_tcp.send(second, Frame.encode!(hello(@lobby)))
-    assert {:error, :closed} = next(second)
+    expected? = match?({:error, :closed}, next(second))
+    assert expected?, "unexpected service reply"
 
-    assert {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}} =
-             request(first, @lobby, pending())
+    expected? =
+      match?(
+        {:ok, %Message{type: :response, body: %{"value" => %{"backend" => "lobby"}}}},
+        request(first, @lobby, pending())
+      )
+
+    assert expected?, "unexpected service reply"
   end
 end

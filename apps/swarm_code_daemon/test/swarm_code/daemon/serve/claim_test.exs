@@ -130,16 +130,16 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       )
 
     # The real request path: the call's own timeout is the request's (F6).
-    assert {:ok, %{"response_kind" => "session", "value" => value}} =
-             RequestRouter.call(
-               sessions,
-               self(),
-               Ecto.UUID.generate(),
-               @global,
-               %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
-             )
-
-    value
+    case RequestRouter.call(
+           sessions,
+           self(),
+           Ecto.UUID.generate(),
+           @global,
+           %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
+         ) do
+      {:ok, %{"response_kind" => "session", "value" => value}} -> value
+      _ -> flunk("expected a session result")
+    end
   end
 
   # GA2 (GA-14): a holder that ends while its registry partition is
@@ -253,7 +253,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       "effort" => nil
     }
 
-    assert {:error, :conversation_busy, %{"why" => "queued"}} = Sessions.open_session(params, %{})
+    queued? =
+      match?(
+        {:error, :conversation_busy, %{"why" => "queued"}},
+        Sessions.open_session(params, %{})
+      )
+
+    assert queued?, "expected a queued conversation refusal"
     assert Conversations.queued?(z.id)
   end
 
@@ -451,10 +457,20 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       "effort" => nil
     }
 
-    assert {:error, :provider_required, _detail} =
-             Sessions.open_session(Map.put(params, "interactive", false), %{})
+    refused? =
+      match?(
+        {:error, :provider_required, _},
+        Sessions.open_session(Map.put(params, "interactive", false), %{})
+      )
 
-    assert {:ok, session} = Sessions.open_session(Map.put(params, "interactive", true), %{})
+    assert refused?, "expected a provider refusal"
+
+    session =
+      case Sessions.open_session(Map.put(params, "interactive", true), %{}) do
+        {:ok, session} -> session
+        _ -> flunk("expected interactive session setup")
+      end
+
     assert session.setup == :provider_required
     assert session.open_settings == "providers"
 
@@ -529,12 +545,17 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     sessions = sessions(c, opener: opener)
 
-    assert %{
-             "status" => "refused",
-             "reason" => "conversation_busy",
-             "detail" => %{"why" => "open"}
-           } =
-             open(sessions, c, "new")
+    expected? =
+      match?(
+        %{
+          "status" => "refused",
+          "reason" => "conversation_busy",
+          "detail" => %{"why" => "open"}
+        },
+        open(sessions, c, "new")
+      )
+
+    assert expected?, "unexpected session.open result"
 
     # The winning session keeps the conversation, its claim and its message.
     adopted = :sys.get_state(b).opts[:conversation_id]
@@ -576,8 +597,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        assert %{"status" => "refused", "reason" => "session_unavailable"} =
-                 open(sessions, c, "new")
+        expected? =
+          match?(
+            %{"status" => "refused", "reason" => "session_unavailable"},
+            open(sessions, c, "new")
+          )
+
+        assert expected?, "unexpected session.open result"
       end)
 
     refute log =~ "spec failed"
@@ -595,16 +621,19 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # retired (fix round 4, F103).
     second = open(sessions, c, c.x.id, %{"approval_mode" => "read_only"})
     assert second["status"] == "opened"
-    refute second["nonce"] == first["nonce"]
+    same_nonce? = second["nonce"] == first["nonce"]
+    refute same_nonce?, "expected different session nonces"
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
     new = Claim.holder(c.x.id)
     assert is_pid(new) and new != old
-    assert {:ok, %{backend: ^new}} = Sessions.admit(sessions, second["nonce"])
+    assert ^new = admitted_backend(sessions, second["nonce"])
 
     # This test process is now the session's client: the holder stays and
     # the open is busy.
-    assert %{"status" => "refused", "reason" => "conversation_busy"} =
-             open(sessions, c, c.x.id)
+    expected? =
+      match?(%{"status" => "refused", "reason" => "conversation_busy"}, open(sessions, c, c.x.id))
+
+    assert expected?, "unexpected session.open result"
 
     assert Claim.holder(c.x.id) == new
   end
@@ -777,7 +806,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end)
 
     refute Backend.handoff?(holder, c.x.id, 5_000)
-    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id, other)
+    expected? = match?(%{"reason" => "conversation_busy"}, open(sessions, c, c.x.id, other))
+    assert expected?, "unexpected session.open result"
     assert Claim.holder(c.x.id) == holder
 
     # Queue work of another conversation would be lost with it.
@@ -789,7 +819,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end)
 
     refute Backend.handoff?(holder, c.x.id, 5_000)
-    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id, other)
+    expected? = match?(%{"reason" => "conversation_busy"}, open(sessions, c, c.x.id, other))
+    assert expected?, "unexpected session.open result"
     assert Claim.holder(c.x.id) == holder
 
     # Queue work of the conversation itself passes to the next backend.
@@ -844,7 +875,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert second["status"] == "opened"
     assert second["conversation_id"] == c.x.id
     refute second["source_epoch"] == first["source_epoch"]
-    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, second["nonce"])
+    assert ^holder = admitted_backend(sessions, second["nonce"])
     assert Claim.holder(c.x.id) == holder
 
     state = :sys.get_state(holder)
@@ -1120,15 +1151,21 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # drain would start the stored prompt under this session's own mode.
     assert Backend.reusable?(holder, c.x.id, params, 5_000)
 
-    assert %{
-             "status" => "refused",
-             "reason" => "conversation_busy",
-             "detail" => %{"why" => "queued"}
-           } = open(sessions, c, c.x.id, own)
+    expected? =
+      match?(
+        %{
+          "status" => "refused",
+          "reason" => "conversation_busy",
+          "detail" => %{"why" => "queued"}
+        },
+        open(sessions, c, c.x.id, own)
+      )
+
+    assert expected?, "unexpected session.open result"
 
     # Nothing was rebound or stopped.
     assert Claim.holder(c.x.id) == holder
-    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+    assert ^holder = admitted_backend(sessions, first["nonce"])
     assert Conversations.get(c.x.id).queued == ["tail"]
   end
 
@@ -1138,26 +1175,41 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     first = open(sessions, c, c.x.id)
     holder = Claim.holder(c.x.id)
     # This test process is the session's client.
-    assert {:ok, %{backend: ^holder}} = Sessions.admit(sessions, first["nonce"])
+    assert ^holder = admitted_backend(sessions, first["nonce"])
 
     # An effort other than the serve's: busy, not effort_conflict.
-    assert %{
-             "status" => "refused",
-             "reason" => "conversation_busy",
-             "detail" => %{"why" => "open"}
-           } = open(sessions, c, c.x.id, %{"effort" => "high"})
+    expected? =
+      match?(
+        %{
+          "status" => "refused",
+          "reason" => "conversation_busy",
+          "detail" => %{"why" => "open"}
+        },
+        open(sessions, c, c.x.id, %{"effort" => "high"})
+      )
+
+    assert expected?, "unexpected session.open result"
 
     # A conversation another backend holds (outside the table) is busy too.
     y = conversation!(c)
     {:ok, other} = start_backend(c, y)
 
-    assert %{"reason" => "conversation_busy", "detail" => %{"why" => "open"}} =
-             open(sessions, c, y.id, %{"effort" => "high"})
+    expected? =
+      match?(
+        %{"reason" => "conversation_busy", "detail" => %{"why" => "open"}},
+        open(sessions, c, y.id, %{"effort" => "high"})
+      )
+
+    assert expected?, "unexpected session.open result"
 
     # A free conversation with that effort is refused for the effort.
     :ok = DynamicSupervisor.terminate_child(c.backends, other)
     assert eventually(fn -> Claim.holder(y.id) == nil end)
-    assert %{"reason" => "effort_conflict"} = open(sessions, c, y.id, %{"effort" => "high"})
+
+    expected? =
+      match?(%{"reason" => "effort_conflict"}, open(sessions, c, y.id, %{"effort" => "high"}))
+
+    assert expected?, "unexpected session.open result"
     assert Claim.holder(c.x.id) == holder
   end
 
@@ -1519,7 +1571,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     send(client, :leave)
     assert eventually(fn -> :sys.get_state(sessions).sessions[a].clients == 0 end)
     refute Backend.handoff?(a, c.x.id, 5_000)
-    assert %{"reason" => "conversation_busy"} = open(sessions, c, c.x.id)
+    expected? = match?(%{"reason" => "conversation_busy"}, open(sessions, c, c.x.id))
+    assert expected?, "unexpected session.open result"
     assert Claim.holder(c.x.id) == a
     assert QueueState.held(entry(a, c.x.id)) == ["head"]
 
@@ -1715,6 +1768,33 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert %{closing: true} = :sys.get_state(kept)
   end
 
+  test "RunReaper cancels a pending chain even without a registered run", c do
+    test = self()
+    id = c.x.id
+
+    chain =
+      start_supervised!(
+        {Task,
+         fn ->
+           {:ok, _} =
+             Registry.register(SwarmCode.Domain.Registry, {:chain, id, Ecto.UUID.generate()}, nil)
+
+           send(test, :registered)
+
+           receive do
+             :cancel_chain -> send(test, :cancelled)
+           end
+         end}
+      )
+
+    ref = Process.monitor(chain)
+    assert_receive :registered, 5_000
+    refute id in LiveRuns.conversation_ids()
+    assert :ok = stop_supervised(RunReaper)
+    assert_received :cancelled
+    assert_receive {:DOWN, ^ref, :process, ^chain, :normal}, 1_000
+  end
+
   test "GA5-T1: RunReaper stops a live run and waits for its end while the Repo is up", c do
     test = self()
 
@@ -1805,25 +1885,34 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Claim.holder(newest.id) == holder
 
     # (a) the newest is held by a connected holder: the next newest opens.
-    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, middle.id}
+    expected? = opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, middle.id}
+    assert expected?, "unexpected skip_held selection"
 
     # (d) the same state without skip_held (an explicit latest) is refused (Q3).
     for params <- [
           Map.delete(skip_params(c, %{}), "skip_held"),
           skip_params(c, %{"skip_held" => false})
         ] do
-      assert opened_shape(Sessions.open_session(params, %{})) ==
-               {:error, :conversation_busy, %{"why" => "open"}}
+      expected? =
+        opened_shape(Sessions.open_session(params, %{})) ==
+          {:error, :conversation_busy, %{"why" => "open"}}
+
+      assert expected?, "unexpected skip_held selection"
     end
 
     # An explicit id of the held conversation is refused with skip_held too.
-    assert opened_shape(
-             Sessions.open_session(skip_params(c, %{"conversation" => newest.id}), %{})
-           ) == {:error, :conversation_busy, %{"why" => "open"}}
+    expected? =
+      opened_shape(Sessions.open_session(skip_params(c, %{"conversation" => newest.id}), %{})) ==
+        {:error, :conversation_busy, %{"why" => "open"}}
+
+    assert expected?, "unexpected skip_held selection"
 
     # (c) a holder the table could reattach counts as free: it is named.
-    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{}, MapSet.new([holder]))) ==
-             {:held, holder, newest.id, newest.id}
+    expected? =
+      opened_shape(Sessions.open_session(skip_params(c, %{}), %{}, MapSet.new([holder]))) ==
+        {:held, holder, newest.id, newest.id}
+
+    assert expected?, "unexpected skip_held selection"
 
     assert Claim.holder(newest.id) == holder
   end
@@ -1834,9 +1923,10 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     for conversation <- held, do: {:ok, _} = start_backend(c, conversation)
 
     result = Sessions.open_session(skip_params(c, %{}), %{})
-    assert {:ok, id} = opened_shape(result)
+    assert {:ok, id} = opened_shape(result), "expected a new conversation id"
     refute id in Enum.map(held, & &1.id)
-    assert match?({:ok, %{created: %{conversation: true}}}, result)
+    created? = match?({:ok, %{created: %{conversation: true}}}, result)
+    assert created?, "expected a new conversation"
     assert Repo.get(Conversation, id).project_id == c.project.id
   end
 
@@ -1846,14 +1936,19 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     own = %{"approval_mode" => "read_only"}
 
     # (e) nobody holds the newest, but its queue would run under this mode.
-    assert opened_shape(Sessions.open_session(skip_params(c, own), %{})) == {:ok, middle.id}
+    expected? = opened_shape(Sessions.open_session(skip_params(c, own), %{})) == {:ok, middle.id}
+    assert expected?, "unexpected skip_held selection"
 
     # Without skip_held the same open is refused as queued; with the
     # project's policy the queued conversation is free.
-    assert opened_shape(Sessions.open_session(Map.delete(skip_params(c, own), "skip_held"), %{})) ==
-             {:error, :conversation_busy, %{"why" => "queued"}}
+    expected? =
+      opened_shape(Sessions.open_session(Map.delete(skip_params(c, own), "skip_held"), %{})) ==
+        {:error, :conversation_busy, %{"why" => "queued"}}
 
-    assert opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, newest.id}
+    assert expected?, "unexpected skip_held selection"
+
+    expected? = opened_shape(Sessions.open_session(skip_params(c, %{}), %{})) == {:ok, newest.id}
+    assert expected?, "unexpected skip_held selection"
   end
 
   test "GB4: through the table, a skip_held open beside a connected session takes another", c do
@@ -1862,13 +1957,16 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     first = open(sessions, c, newest.id)
     assert first["status"] == "opened"
     # This test process is the first session's client.
-    assert match?({:ok, _}, Sessions.admit(sessions, first["nonce"]))
+    admitted? = is_pid(admitted_backend(sessions, first["nonce"]))
+    assert admitted?, "expected the first session to be admitted"
 
     second = open(sessions, c, "latest", %{"skip_held" => true})
     assert second["status"] == "opened"
     assert second["conversation_id"] == middle.id
 
     third = open(sessions, c, "latest")
-    assert {third["status"], third["reason"]} == {"refused", "conversation_busy"}
+
+    assert {third["status"], third["reason"]} == {"refused", "conversation_busy"},
+           "expected a busy refusal"
   end
 end
