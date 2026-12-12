@@ -237,55 +237,64 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     refute_received {:stopping_runs, _}
   end
 
-  @tag timeout: 120_000
-  test "a stop_accepting that times out still stops the runs and the tree; the code is 1", c do
-    test = self()
-    serve = start_serve(c, test, stop_runs: gated_runs(test))
-    assert_receive {:stack, stack}, 30_000
-    ref = Process.monitor(stack)
-    :ok = :sys.suspend(stack)
-
-    try do
-      send(serve, {:shutdown_signal, :sigterm})
-      # stop_accepting/1 gives up after its own bound; the close goes on.
-      assert_receive {:stopping_runs, ^serve}, 30_000
-    after
-      :ok = :sys.resume(stack)
+  # GB1b-B15: the stack's calls are spies that answer at once and say each
+  # call, so a retried `stop_accepting/1` or `stop/1` (B48: run once, never
+  # retried) fails the test. A stand-in does not stop the tree; the stack
+  # stops it itself when its caller, the serve, ends.
+  defp spies(test, timed_out) do
+    for name <- [:stop_accepting, :stop] do
+      {name,
+       fn _stack ->
+         send(test, {:called, name})
+         if name == timed_out, do: {:error, :timeout}, else: :ok
+       end}
     end
-
-    try do
-      # The resumed owner answers the late call: nobody new can attach.
-      assert eventually(
-               fn -> not File.exists?(c.manifest) and not File.exists?(c.socket) end,
-               1_000
-             )
-    after
-      send(serve, :go_on)
-    end
-
-    assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
-    assert_receive {:code, 1}, 60_000
   end
 
-  @tag timeout: 120_000
+  defp assert_called_once(name) do
+    assert_received {:called, ^name}
+    refute_received {:called, ^name}
+  end
+
+  test "a stop_accepting that times out still stops the runs and the tree; the code is 1", c do
+    test = self()
+
+    serve =
+      start_serve(c, test,
+        stop_runs: gated_runs(test),
+        stack_api: spies(test, :stop_accepting)
+      )
+
+    assert_receive {:stack, stack}, 30_000
+    ref = Process.monitor(stack)
+    send(serve, {:shutdown_signal, :sigterm})
+    # The timeout does not end the close: the runs stop, then the tree.
+    assert_receive {:stopping_runs, ^serve}, 30_000
+    assert_received {:called, :stop_accepting}
+    refute_received {:called, :stop}
+    send(serve, :go_on)
+    assert_receive {:code, 1}, 30_000
+    assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
+    refute_received {:called, :stop_accepting}
+    assert_called_once(:stop)
+    refute File.exists?(c.manifest)
+  end
+
   test "a stop that times out makes the code 1 and is not tried again", c do
     test = self()
-    serve = start_serve(c, test, stop_runs: gated_runs(test))
+
+    serve =
+      start_serve(c, test, stop_runs: gated_runs(test), stack_api: spies(test, :stop))
+
     assert_receive {:stack, stack}, 30_000
     ref = Process.monitor(stack)
     send(serve, {:shutdown_signal, :sigterm})
     assert_receive {:stopping_runs, ^serve}, 30_000
-    :ok = :sys.suspend(stack)
-
-    try do
-      send(serve, :go_on)
-      # stop/1 gives up after the stack's stop budget.
-      assert_receive {:code, 1}, 90_000
-    after
-      :ok = :sys.resume(stack)
-    end
-
+    send(serve, :go_on)
+    assert_receive {:code, 1}, 30_000
     assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
+    assert_called_once(:stop_accepting)
+    assert_called_once(:stop)
     refute File.exists?(c.manifest)
   end
 

@@ -141,6 +141,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
 
     steps = for _ <- 1..4, do: receive(do: ({:step, step} -> step), after: (0 -> nil))
     assert steps == [:stop_accepting, :quiesce, :stop_runs, :stop]
+    # GB1b-B15: no call is made twice (B48: `stop/1` runs once, never retried).
+    refute_received {:step, _}
   end
 
   test "a quiesce that fails makes the close's code 1 and the close goes on" do
@@ -177,6 +179,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert_receive {:code, 1}, 5_000
     assert_received :stop_runs
     assert_received :stop
+    refute_received :stop
   end
 
   # T8-F3: the shutdown's worker never outlives the call.
@@ -292,6 +295,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
 
     steps = for _ <- 1..4, do: receive(do: ({:step, step} -> step), after: (0 -> nil))
     assert steps == [:stop_accepting, :quiesce, :stop_runs, :stop]
+    # GB1b-B15: no call is made twice (B48: `stop/1` runs once, never retried).
+    refute_received {:step, _}
   end
 
   test "a signal's close of a serve may take a session's window plus the tree's stop budget" do
@@ -507,6 +512,46 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       assert output =~ "step again ok"
     end
 
+    # GB1b-B18 (R3-8.1): a serve callback that raises before the serve's
+    # close marked the shutdown: the storage's close runs the fallback
+    # `Daemon.Shutdown` once, so the hooked project sees one session_end.
+    test "a callback that raises before the close: the storage's fallback runs one session_end",
+         c do
+      s = scratch(c)
+      project_root = Path.dirname(s.marker)
+
+      port =
+        start_child(s, """
+        project_root = #{inspect(project_root)}
+        File.mkdir_p!(Path.join(project_root, ".swarm_code"))
+
+        File.write!(
+          Path.join(project_root, ".swarm_code/config.json"),
+          ~s({"hooks":{"session_end":[{"command":"echo \\\\"$NCODE_EVENT\\\\" >> '#{s.marker}'"}]}})
+        )
+
+        step.("callback",
+          match?(
+            {:error, %{status: 1, reason: :unexpected_error}},
+            PersistedSession.with_serve_storage(boot.(none), log, fn _launcher ->
+              alias SwarmCode.Domain.Projects
+              {:ok, project} = Projects.create(%{name: "Hooked", root_path: project_root})
+              {:ok, project} = Projects.trust(project)
+              {:ok, _} = Projects.touch(project)
+              raise "callback failed"
+            end)
+          ))
+
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+      assert output =~ "step callback ok"
+      # The close was never reached, so nothing marked the shutdown: the
+      # fallback ran it, once.
+      assert File.read!(s.marker) |> String.split("\n", trim: true) == ["session_end"]
+    end
+
     # B45: a TERM while the storage opens, then a refusal whose cleanup
     # stalls at its entry: the hold has ended, so the deadline (1,000 ms
     # here) halts with 143.
@@ -610,6 +655,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
 
       assert {3, output} = child_exit(port)
       assert output =~ "The ncode app is open"
+      # GB1b-B22: the refusal is also in serve.log, the file the serve's
+      # startup diagnostic reads (the child's HOME is the scratch root).
+      serve_log = Path.join(Serve.state_dir(s.root), "serve.log")
+      assert File.read!(serve_log) =~ "ncode serve could not start: The ncode app is open"
     end
   end
 end
