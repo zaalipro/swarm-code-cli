@@ -10,16 +10,29 @@ defmodule SwarmCode.Daemon.Service do
   to the backend, nonce, source epoch and capabilities its nonce names
   (`ncode serve`'s lobby or one of its sessions). When the key is given it
   must be a function of one argument (`nil` is refused). With `:admit`, an
-  optional `:max_connections`, an integer in `1..1_024`, bounds the clients'
-  supervisor; it is 32 only when the key is absent (`nil` is refused). A
-  refused option makes `start_link/1` answer `{:error, :service_unavailable}`
-  before the socket is opened.
+  optional `:max_connections`, an integer in `max_connections_range/0`,
+  bounds the clients' supervisor; it is 32 only when the key is absent (`nil`
+  is refused). The socket path is absolute and at most
+  `socket_path_max_bytes/0` bytes. A refused option makes `start_link/1`
+  answer `{:error, :service_unavailable}` before the socket is opened.
   """
   use GenServer
   import Bitwise
   @test_build Mix.env() == :test
   alias SwarmCode.Daemon.Service.{Connection, DesktopWatch, PersistedBackend}
   alias SwarmCode.Protocol.{Frame, Message, ServiceHandshake}
+
+  # A socket path under 104 bytes (macOS's `sun_path` is 104 bytes).
+  @socket_path_max_bytes 103
+  @max_connections_range 1..1_024
+
+  @doc "The longest socket path, in bytes, the Service accepts (pass 89a)."
+  @spec socket_path_max_bytes() :: pos_integer()
+  def socket_path_max_bytes, do: @socket_path_max_bytes
+
+  @doc "The `:max_connections` values the Service accepts (pass 89a)."
+  @spec max_connections_range() :: Range.t()
+  def max_connections_range, do: @max_connections_range
 
   def start_link(opts) do
     if validate(opts) == :ok,
@@ -229,7 +242,7 @@ defmodule SwarmCode.Daemon.Service do
              ])
            ],
          path when is_binary(path) <- opts[:socket_path],
-         true <- Path.type(path) == :absolute and byte_size(path) < 104,
+         true <- Path.type(path) == :absolute and byte_size(path) <= @socket_path_max_bytes,
          {:error, :enoent} <- File.lstat(path),
          {:ok, %{type: :directory, mode: mode}} <- File.lstat(Path.dirname(path)),
          true <- band(mode, 0o7777) == 0o700,
@@ -239,7 +252,8 @@ defmodule SwarmCode.Daemon.Service do
          true <- not Keyword.has_key?(opts, :admit) or is_function(opts[:admit], 1),
          true <-
            not Keyword.has_key?(opts, :max_connections) or
-             (is_integer(opts[:max_connections]) and opts[:max_connections] in 1..1_024),
+             (is_integer(opts[:max_connections]) and
+                opts[:max_connections] in @max_connections_range),
          {:ok, _} <-
            Frame.encode(%Message{
              version: 1,

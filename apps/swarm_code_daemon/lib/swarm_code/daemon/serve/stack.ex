@@ -19,22 +19,28 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
   Then `daemon.json` is written. Before anything is touched the options are
   checked (stage `options`): `max_sessions` is an integer from 1 up to the
-  most the Service's connection bound allows, the socket path is
-  absolute and not the manifest's own path, and its folder is a 0700 folder
-  of this process's uid. A socket file left by a hard exit, and a manifest
-  beside it, are then removed (stage `cleanup` when that fails; a path that
-  is not a socket is `:socket_path_taken` and left alone): the caller holds
-  the lease, so no other serve can own them.
+  most the Service's connection bound allows, the socket path is absolute,
+  no longer than the Service accepts (`Service.socket_path_max_bytes/0`) and
+  not named like the manifest in any letter case, and its folder is a 0700
+  folder of this process's uid. A socket file left by a hard exit, and a
+  manifest beside it, are then removed (stage `cleanup` when that fails; a
+  path that is not a socket is `:socket_path_taken` and left alone): the
+  caller holds the lease, so no other serve can own them.
 
   The owner resolves its uid once, at start, and reads the manifest with it;
   it removes the manifest only while it is its own (same nonce), so a closing
-  serve never removes a newer one's, and only once.
+  serve never removes a newer one's, and only once. A manifest it cannot read
+  safely (its mode changed, say) may still be its own: its removal stays
+  pending and the close answers `{:error, :timeout}`.
 
   Closing is two calls: `stop_accepting/1` (manifest gone, the Service and
   its connections stopped: nobody new attaches) and, after the owner has
   stopped the runs, `stop/1` (the rest of the tree, in reverse order, within
-  `stop_budget_ms/0`). Nothing here stops a run. A start failure logs its
-  stage only: the failure term can carry a child spec, and with it the nonce.
+  `stop_budget_ms/0`). Nothing here stops a run. The owner never waits on its
+  supervisor without a bound: a supervisor that does not answer in time
+  leaves the owner free to answer and to stop, and one that does not stop in
+  time is killed. A start failure logs its stage only: the failure term can
+  carry a child spec, and with it the nonce.
   """
   use GenServer, restart: :temporary
   import Bitwise
@@ -52,10 +58,15 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @backends_ms 11_000
   @tasks_ms 5_000
   @margin_ms 5_000
+  # How long a killed supervisor's end is awaited.
+  @kill_ms 1_000
 
-  # The Service's bound on `max_connections` (`Service` refuses more): the
-  # most sessions a serve takes follows from it (`Sessions.max_connections/1`).
-  @service_max_connections 1_024
+  # The most sessions a serve takes: the largest count whose connections
+  # (`Sessions.max_connections/1`) the Service accepts. A session needs at
+  # least one connection, so no larger count can fit.
+  @max_sessions Service.max_connections_range()
+                |> Enum.filter(&(Sessions.max_connections(&1) in Service.max_connections_range()))
+                |> Enum.max()
 
   @session_keys [
     :opener,
@@ -78,10 +89,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
         }
 
   @doc """
-  Starts the tree. `opts`: `socket_path:` (absolute, in a 0700 folder of this
-  uid), `version:`, `max_sessions:` (an integer in 1..504, 32 when absent),
-  `nonce:` (tests only), and the `Sessions` options
-  `#{inspect(@session_keys)}`.
+  Starts the tree. `opts`: `socket_path:` (absolute, at most
+  #{Service.socket_path_max_bytes()} bytes, not named like the manifest beside
+  it in any letter case, in a 0700 folder of this uid), `version:`,
+  `max_sessions:` (an integer in 1..#{@max_sessions},
+  #{Sessions.default_max_sessions()} when absent), `nonce:` (tests only), and
+  the `Sessions` options `#{inspect(@session_keys)}`.
   """
   @spec start(keyword()) ::
           {:ok, pid(), info()} | {:error, :socket_path_taken | :serve_unavailable}
@@ -118,7 +131,9 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   and its connections; nothing else stops. `:ok` once the listener is stopped
   and the manifest is gone or known to be another's, and for a stack that has
   already ended; `{:error, :timeout}` when that was not done within its bound
-  (a manifest of this serve that could not be removed counts as not done).
+  (a manifest of this serve that could not be removed, or could not be read
+  safely, counts as not done: the listener is still stopped, and `stop/1`
+  tries the removal again).
   """
   @spec stop_accepting(pid()) :: :ok | {:error, :timeout}
   def stop_accepting(stack) do
@@ -128,7 +143,11 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     :exit, _ended -> :ok
   end
 
-  @doc "Stops the tree and the owner. Idempotent; `{:error, :timeout}` past `stop_budget_ms/0`."
+  @doc """
+  Stops the tree and the owner. Idempotent. `{:error, :timeout}` past
+  `stop_budget_ms/0`, when the tree had to be killed, or when a manifest of
+  this serve is still in place (removed, or known to be another's, it is `:ok`).
+  """
   @spec stop(pid()) :: :ok | {:error, :timeout}
   def stop(stack) do
     GenServer.call(stack, :stop, stop_budget_ms())
@@ -141,10 +160,14 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @spec stop_budget_ms() :: pos_integer()
   def stop_budget_ms, do: @service_ms + @sessions_ms + @backends_ms + @tasks_ms + @margin_ms
 
-  # The owner's own wait for the tree: the children's shutdowns and half the
-  # margin; the other half covers the manifest and the answer.
-  defp tree_ms,
-    do: @service_ms + @sessions_ms + @backends_ms + @tasks_ms + div(@margin_ms, 2)
+  # The owner's own wait for the tree: the stop budget less half its margin,
+  # which covers the manifest, the end of a killed supervisor (`@kill_ms`)
+  # and the answer.
+  defp tree_ms, do: stop_budget_ms() - div(@margin_ms, 2)
+
+  # The owner's own wait for the Service's stop: its shutdown and half the
+  # margin; `stop_accepting/1`'s caller waits the whole margin.
+  defp service_wait_ms, do: @service_ms + div(@margin_ms, 2)
 
   @impl true
   def init({opts, caller, tag}) do
@@ -270,9 +293,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     {:reply, reply, state}
   end
 
+  # A removal still pending (`stop_accepting/1` could not do it) is tried
+  # again; one that fails again is answered, never reported as done.
   def handle_call(:stop, _from, state) do
-    {_removed, state} = remove_own_manifest(state)
-    reply = stop_tree(state.supervisor, tree_ms())
+    {removed, state} = remove_own_manifest(state)
+    stopped = stop_tree(state.supervisor, tree_ms())
+    reply = if removed == :ok and stopped == :ok, do: :ok, else: {:error, :timeout}
     {:stop, :normal, reply, %{state | supervisor: nil}}
   end
 
@@ -320,32 +346,61 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
   defp start_failed(stage), do: Logger.error("ncode serve could not start (stage: #{stage})")
 
-  # The tree's stop, bounded: past `timeout` the supervisor is killed (its
-  # children get the exit signal through their links) and the answer says so.
+  # The tree's stop, bounded: a supervisor that has not ended within
+  # `timeout` (one that is stalled reads no stop) is killed, its children
+  # get the exit through their links, its end is awaited for at most
+  # `@kill_ms`, and the answer is a timeout. Used by every path that stops
+  # the tree: `stop/1`, the caller's end, a failed start and `terminate/2`.
   defp stop_tree(nil, _timeout), do: :ok
 
   defp stop_tree(supervisor, timeout) do
-    Supervisor.stop(supervisor, :normal, timeout)
-  catch
-    :exit, :timeout ->
-      Process.exit(supervisor, :kill)
-      {:error, :timeout}
+    ref = Process.monitor(supervisor)
 
-    :exit, _gone ->
+    stopped =
+      try do
+        Supervisor.stop(supervisor, :normal, timeout)
+      catch
+        # `GenServer.stop/3` wraps `:proc_lib.stop/3`'s timeout with its call.
+        :exit, {:timeout, {GenServer, :stop, _args}} -> :timeout
+        :exit, :timeout -> :timeout
+        # Gone already, or ended with another reason: it has ended.
+        :exit, _ended -> :ok
+      end
+
+    if stopped == :ok and ended?(ref) do
       :ok
+    else
+      Process.exit(supervisor, :kill)
+      ended?(ref) || Process.demonitor(ref, [:flush])
+      {:error, :timeout}
+    end
   end
 
-  # The Service only (its connections with it), bounded by its shutdown: the
-  # supervisor kills it after `@service_ms`. A tree already gone has none.
+  defp ended?(ref) do
+    receive do
+      {:DOWN, ^ref, :process, _supervisor, _reason} -> true
+    after
+      @kill_ms -> false
+    end
+  end
+
+  # The Service only (its connections with it). The supervisor kills it after
+  # `@service_ms`; the owner waits for that at most `service_wait_ms/0` (the
+  # call runs in a task of the owner, killed on the timeout), so a supervisor
+  # that does not answer leaves the owner free to answer and to stop. A tree
+  # already gone has no Service.
   defp stop_service(nil), do: :ok
 
   defp stop_service(supervisor) do
-    case Supervisor.terminate_child(supervisor, :service) do
-      :ok -> :ok
-      {:error, :not_found} -> :ok
+    task = Task.async(fn -> Supervisor.terminate_child(supervisor, :service) end)
+
+    case Task.yield(task, service_wait_ms()) || Task.shutdown(task, :brutal_kill) do
+      {:ok, :ok} -> :ok
+      {:ok, {:error, :not_found}} -> :ok
+      # The supervisor is gone, and its Service with it.
+      {:exit, _gone} -> :ok
+      nil -> {:error, :timeout}
     end
-  catch
-    :exit, _gone -> :ok
   end
 
   defp child(supervisor, spec, id, shutdown) do
@@ -358,15 +413,21 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   end
 
   # Only a manifest that is still this serve's (same nonce) is removed, and
-  # once: a manifest that is absent, another serve's, or one no client would
-  # accept (`Manifest.read/2` refuses it) is not this serve's to remove.
+  # once. Nothing of this serve's is left when it is absent, holds another
+  # nonce, or is no manifest at all (`:invalid`). One that cannot be read
+  # safely (`:unsafe`: its mode or owner changed, say) may still be this
+  # serve's, under the same inode and nonce: its removal stays pending and
+  # the failure is answered.
   defp remove_own_manifest(%{manifest_gone: true} = state), do: {:ok, state}
 
   defp remove_own_manifest(%{manifest: manifest, nonce: nonce, uid: uid} = state) do
     result =
       case Manifest.read(manifest, uid: uid) do
         {:ok, %{nonce: ^nonce}} -> Manifest.remove(manifest)
-        _not_ours -> :ok
+        {:ok, _another} -> :ok
+        {:error, :absent} -> :ok
+        {:error, :invalid} -> :ok
+        {:error, reason} -> {:error, reason}
       end
 
     case result do
@@ -391,8 +452,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       end)
 
     with true <- is_binary(socket) and Path.type(socket) == :absolute,
+         # The Service would refuse it, after the cleanup below.
+         true <- byte_size(socket) <= Service.socket_path_max_bytes(),
          manifest = Manifest.path(socket),
-         true <- manifest != socket,
+         # On a case-insensitive volume `DAEMON.JSON` is the manifest's entry:
+         # publishing the manifest would replace the socket.
+         true <- not same_name?(socket, manifest),
          true <- is_binary(version),
          true <- Envelope.nonce?(nonce),
          true <- max_sessions?(max),
@@ -412,8 +477,11 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     end
   end
 
-  defp max_sessions?(max),
-    do: is_integer(max) and max >= 1 and Sessions.max_connections(max) <= @service_max_connections
+  defp max_sessions?(max), do: is_integer(max) and max in 1..@max_sessions
+
+  # Both live in one folder; their names are compared in every letter case.
+  defp same_name?(socket, manifest),
+    do: String.downcase(Path.basename(socket)) == String.downcase(Path.basename(manifest))
 
   defp private_dir(dir, uid) do
     case File.lstat(dir) do

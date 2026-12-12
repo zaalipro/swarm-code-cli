@@ -13,6 +13,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   import ExUnit.CaptureLog
   import SwarmCode.Test.C020Backend, only: [setup_world: 1, provider!: 3, eventually: 1]
   alias SwarmCode.Daemon.Serve.{Claim, Manifest, Sessions, Stack}
+  alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend}
   alias SwarmCode.Domain.{Conversations, Engine, Projects}
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
@@ -25,7 +26,12 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   @grace_ms 1_000
 
   setup do
-    world = setup_world("serve-stack")
+    # Random, not VM-local (B13, F7): a folder a killed run left behind (the
+    # world's database and project, the socket folder) must not be reused by
+    # the next run's. Short, for the socket path limit.
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    suffix = "#{:os.getpid()}-#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}"
+    world = setup_world("serve-stack-#{suffix}")
     # `SessionSelection.open/2` matches the project by its real path, and
     # `System.tmp_dir!()` is a symlink on macOS (`/var` → `/private/var`).
     {:ok, real} = SwarmCode.Domain.Tools.Path.real_path(world.root)
@@ -33,11 +39,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     world = %{world | root: real, project: project}
     {:ok, conversation} = Conversations.create(world.project.id)
     on_exit(fn -> Engine.stop_all(conversation.id) end)
-    # Random, not VM-local (B13): a folder a killed run left behind must not
-    # collide with the next run's. Short, for the 104-byte socket path limit.
-    {:ok, _} = Application.ensure_all_started(:crypto)
-    suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
-    dir = Path.join("/tmp", "p89s-#{:os.getpid()}-#{suffix}")
+    dir = Path.join("/tmp", "p89s-#{suffix}")
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
@@ -218,14 +220,18 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert File.read!(c.socket) == "not a socket"
   end
 
-  test "a start that fails logs its stage, never the nonce", c do
+  test "a socket path longer than the Service takes is refused before the cleanup", c do
     nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
-    # The Service refuses a socket path of 104 bytes or more.
     deep = Path.join(c.dir, String.duplicate("d", 60))
     File.mkdir!(deep)
     File.chmod!(deep, 0o700)
-    long = Path.join(deep, String.duplicate("s", 120 - byte_size(deep)))
-    assert byte_size(long) >= 104
+    # One byte over: `deep`, a slash and the rest.
+    over = Service.socket_path_max_bytes() + 1
+    long = Path.join(deep, String.duplicate("s", over - byte_size(deep) - 1))
+    assert byte_size(long) == over
+    # F3: a manifest beside it is not removed for a start the Service would
+    # refuse anyway.
+    File.write!(Manifest.path(long), "keep")
 
     log =
       capture_log(fn ->
@@ -233,9 +239,47 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
                  Stack.start(socket_path: long, version: "1.0.0", env: %{}, nonce: nonce)
       end)
 
-    assert log =~ "ncode serve could not start (stage: service)"
+    assert log =~ "ncode serve could not start (stage: options)"
     refute log =~ nonce
-    refute File.exists?(Manifest.path(long))
+    assert File.read!(Manifest.path(long)) == "keep"
+
+    # The longest path the Service takes still starts.
+    File.rm!(Manifest.path(long))
+    longest = binary_part(long, 0, Service.socket_path_max_bytes())
+    {:ok, stack, _info} = Stack.start(socket_path: longest, version: "1.0.0", env: %{})
+    assert File.exists?(longest)
+    assert :ok = Stack.stop(stack)
+  end
+
+  test "a socket named like the manifest in another letter case is refused untouched", c do
+    # F4: on a case-insensitive volume (the macOS default) `DAEMON.JSON` and
+    # `daemon.json` are one entry, so the manifest would replace the socket.
+    for name <- ["DAEMON.JSON", "Daemon.json"] do
+      log =
+        capture_log(fn ->
+          assert {:error, :serve_unavailable} =
+                   Stack.start(socket_path: Path.join(c.dir, name), version: "1.0.0", env: %{})
+        end)
+
+      assert log =~ "ncode serve could not start (stage: options)"
+      assert File.ls!(c.dir) == []
+    end
+  end
+
+  test "a start that fails in a later stage logs that stage, never the nonce", c do
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    log =
+      capture_log(fn ->
+        # The sessions table takes only a map for `env:`.
+        assert {:error, :serve_unavailable} =
+                 Stack.start(socket_path: c.socket, version: "1.0.0", env: :bad, nonce: nonce)
+      end)
+
+    assert log =~ "ncode serve could not start (stage: sessions)"
+    refute log =~ nonce
+    refute File.exists?(Manifest.path(c.socket))
+    refute File.exists?(c.socket)
   end
 
   test "max_sessions outside 1..504, or not an integer, is refused before anything is touched",
@@ -380,6 +424,31 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert {:ok, %{nonce: ^other}} = Manifest.read(info.manifest)
   end
 
+  test "a manifest of this serve that cannot be read safely stays pending, never done", c do
+    # F2: the same inode and nonce, mode 0400: `Manifest.read/2` refuses it
+    # (`:unsafe`), yet it is still this serve's.
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    File.chmod!(info.manifest, 0o400)
+
+    log = capture_log(fn -> assert {:error, :timeout} = Stack.stop_accepting(stack) end)
+    assert log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    # The listener is stopped all the same; the manifest stays.
+    refute File.exists?(c.socket)
+    assert File.exists?(info.manifest)
+    # Readable again: `stop/1` removes it.
+    File.chmod!(info.manifest, 0o600)
+    assert :ok = Stack.stop(stack)
+    refute File.exists?(info.manifest)
+
+    # Still unreadable at `stop/1`: the stop says so and the manifest stays.
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    File.chmod!(info.manifest, 0o400)
+    log = capture_log(fn -> assert {:error, :timeout} = Stack.stop(stack) end)
+    assert log =~ "ncode serve: its manifest could not be removed (unsafe)"
+    assert File.exists?(info.manifest)
+    refute File.exists?(c.socket)
+  end
+
   test "stop_accepting closes the listener and its clients only; stop ends the rest", c do
     {conversation, _provider, _server} =
       provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
@@ -428,6 +497,75 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     # The request it took late is still carried out.
     assert eventually(fn -> not File.exists?(info.manifest) end)
+  end
+
+  # Every part of the tree, its supervisor first, each with a monitor.
+  defp watch_tree(stack) do
+    supervisor = :sys.get_state(stack).supervisor
+
+    parts = [
+      supervisor | for(id <- [:tasks, :backends, :sessions, :service], do: child(stack, id))
+    ]
+
+    {supervisor, Map.new(parts, &{Process.monitor(&1), &1})}
+  end
+
+  defp assert_ended(refs) do
+    for {ref, pid} <- refs do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 15_000
+    end
+  end
+
+  test "a tree supervisor that does not answer leaves the owner free (stop_accepting)", c do
+    {stack, info} = start_stack(c)
+    {supervisor, refs} = watch_tree(stack)
+    # F5: a suspended supervisor answers no `terminate_child`.
+    :ok = :sys.suspend(supervisor)
+
+    assert {:error, :timeout} = Stack.stop_accepting(stack)
+    # The answer came from the owner, which still answers at once.
+    assert %{supervisor: ^supervisor} = :sys.get_state(stack, 1_000)
+    refute File.exists?(info.manifest)
+    # A suspended supervisor still takes its stop (a system message), with
+    # the listener stop it never answered still queued.
+    assert :ok = Stack.stop(stack)
+    assert_ended(refs)
+    refute File.exists?(c.socket)
+  end
+
+  test "a tree supervisor that does not stop in time is killed, and stop says so", c do
+    test = self()
+    {stack, info} = start_stack(c)
+    {supervisor, refs} = watch_tree(stack)
+    owner = Process.monitor(stack)
+
+    # F1: the supervisor is held inside a child start that never returns, so
+    # it reads no message at all, its stop included (`:sys.suspend/1` would
+    # not do: a suspended process still takes its stop).
+    hold = fn ->
+      send(test, {:stalled, self()})
+
+      receive do
+        :never -> :ok
+      end
+    end
+
+    stall = %{id: :stall, start: {:erlang, :apply, [hold, []]}}
+
+    start_supervised!(
+      {Task, fn -> catch_exit(Supervisor.start_child(supervisor, stall)) end},
+      id: :staller
+    )
+
+    assert_receive {:stalled, ^supervisor}, 5_000
+    assert {:error, :timeout} = Stack.stop(stack)
+    # Killed, and its end awaited before the answer; then every child ends.
+    assert_receive {:DOWN, ^owner, :process, ^stack, :normal}, 5_000
+    sup_ref = Enum.find_value(refs, fn {ref, pid} -> pid == supervisor && ref end)
+    assert_receive {:DOWN, ^sup_ref, :process, ^supervisor, :killed}, 5_000
+    assert_ended(Map.delete(refs, sup_ref))
+    refute File.exists?(info.manifest)
+    assert eventually(fn -> not File.exists?(c.socket) end)
   end
 
   test "each session's connection talks to its own backend", c do
@@ -648,39 +786,45 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       "attachment_refs" => []
     }
 
-    assert {:ok,
-            %Message{
-              type: :response,
-              body: %{
-                "value" => %{
-                  "status" => "accepted",
-                  "disposition" => "started",
-                  "identifiers" => [run_id]
+    # F6: runs outlive the stack, so a failure from here on must still stop
+    # this conversation's run while the fixture Repo is up.
+    try do
+      assert {:ok,
+              %Message{
+                type: :response,
+                body: %{
+                  "value" => %{
+                    "status" => "accepted",
+                    "disposition" => "started",
+                    "identifiers" => [run_id]
+                  }
                 }
-              }
-            }} = call(session, value["nonce"], :dispatch_send, send_params, scope)
+              }} = call(session, value["nonce"], :dispatch_send, send_params, scope)
 
-    assert_receive {:held, handler}, 30_000
-    ref = Process.monitor(backend)
-    :gen_tcp.close(session)
-    :gen_tcp.close(lobby)
-    # The table has seen every client leave and found the run still live.
-    assert_receive {:retirable, ^backend, false}, 15_000
-    send(handler, :release)
+      assert_receive {:held, handler}, 30_000
+      ref = Process.monitor(backend)
+      :gen_tcp.close(session)
+      :gen_tcp.close(lobby)
+      # The table has seen every client leave and found the run still live.
+      assert_receive {:retirable, ^backend, false}, 15_000
+      send(handler, :release)
 
-    assert eventually(fn ->
-             Enum.any?(
-               Conversations.list_runs(conversation.id),
-               &(&1.id == run_id and &1.status == "done")
+      assert eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(conversation.id),
+                 &(&1.id == run_id and &1.status == "done")
+               )
+             end)
+
+      assert Enum.any?(
+               Conversations.list_messages(conversation.id),
+               &(&1.role == "assistant" and &1.content == "late-ok")
              )
-           end)
 
-    assert Enum.any?(
-             Conversations.list_messages(conversation.id),
-             &(&1.role == "assistant" and &1.content == "late-ok")
-           )
-
-    assert_receive {:DOWN, ^ref, :process, ^backend, _}, 15_000
-    assert eventually(fn -> Sessions.count(info.sessions) == 0 end)
+      assert_receive {:DOWN, ^ref, :process, ^backend, _}, 15_000
+      assert eventually(fn -> Sessions.count(info.sessions) == 0 end)
+    after
+      Engine.stop_all(conversation.id)
+    end
   end
 end
