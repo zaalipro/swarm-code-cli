@@ -262,7 +262,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert found?, "unexpected serve log content"
     found? = log =~ nonce
     refute found?, "unexpected serve log content"
-    assert File.read!(Manifest.path(long)) == "keep"
+    unchanged? = File.read!(Manifest.path(long)) == "keep"
+    assert unchanged?, "unexpected manifest replacement"
 
     # The longest path the Service takes still starts.
     File.rm!(Manifest.path(long))
@@ -328,7 +329,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       found? = log =~ "ncode serve could not start (stage: options)"
       assert found?, "unexpected serve log content"
       assert File.exists?(c.socket)
-      assert File.read!(manifest) == "stale"
+      unchanged? = File.read!(manifest) == "stale"
+      assert unchanged?, "unexpected manifest replacement"
     end
 
     assert Sessions.max_connections(504) == 1_024
@@ -369,7 +371,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     found? = log =~ "ncode serve could not start (stage: options)"
     assert found?, "unexpected serve log content"
     assert File.exists?(socket)
-    assert File.read!(Manifest.path(socket)) == "stale"
+    unchanged? = File.read!(Manifest.path(socket)) == "stale"
+    assert unchanged?, "unexpected manifest replacement"
   end
 
   test "a relative socket path, or the manifest's own path, is refused untouched", c do
@@ -387,7 +390,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     found? = log =~ "ncode serve could not start (stage: options)"
     assert found?, "unexpected serve log content"
-    assert File.read!(same) == "keep"
+    unchanged? = File.read!(same) == "keep"
+    assert unchanged?, "unexpected manifest replacement"
   end
 
   test "a stale manifest that cannot be removed fails the start and leaves the socket", c do
@@ -520,8 +524,11 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     refute File.exists?(info.manifest)
     refute File.exists?(c.socket)
     # Its clients are closed and nobody new connects.
-    assert {:error, :closed} = :gen_tcp.recv(session, 0, 5_000)
-    assert {:error, :closed} = :gen_tcp.recv(lobby, 0, 5_000)
+    for socket <- [session, lobby] do
+      closed? = :gen_tcp.recv(socket, 0, 5_000) == {:error, :closed}
+      assert closed?, "expected the client socket to close without another reply"
+    end
+
     assert {:error, _} = connect(c.socket)
     # The sessions table and the same backend still answer.
     assert Sessions.count(info.sessions) == 1
@@ -580,7 +587,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     assert {:error, :timeout} = Stack.stop_accepting(stack)
     # The answer came from the owner, which still answers at once.
-    assert %{supervisor: ^supervisor} = :sys.get_state(stack, 1_000)
+    assert :sys.get_state(stack, 1_000).supervisor == supervisor, "unexpected stack supervisor"
     refute File.exists?(info.manifest)
     # A suspended supervisor still takes its stop (a system message), with
     # the listener stop it never answered still queued.
@@ -743,13 +750,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, second} = Conversations.create(c.world.project.id)
     {_stack, info} = start_stack(c)
     {_lobby, first} = open!(c, info, conversation.id)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     assert first["conversation_id"] == conversation.id
     assert first["project_root"] == c.world.root
     has_mode? = Map.has_key?(first, "settings_mode")
     assert has_mode?, "missing settings mode"
     {_lobby2, other} = open!(c, info, second.id)
-    assert other["status"] == "opened"
+    assert other["status"] == "opened", "expected session.open to succeed"
     assert other["conversation_id"] == second.id
     same_nonce? = other["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
@@ -821,7 +828,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     {:ok, other} = Conversations.create(c.world.project.id)
     {_stack, info} = start_stack(c)
     {_lobby, first} = open!(c, info, conversation.id)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     # A holder with a connected client is busy (one nobody is connected to
     # is reattached, `Sessions`).
     _first_session = hello!(c.socket, first["nonce"], first["source_epoch"])
@@ -841,7 +848,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert refused?, "unexpected session.open refusal"
 
     {_lobby3, elsewhere} = open!(c, info, other.id)
-    assert elsewhere["status"] == "opened"
+    assert elsewhere["status"] == "opened", "expected session.open to succeed"
     session = hello!(c.socket, elsewhere["nonce"], elsewhere["source_epoch"])
 
     assert {:ok, %Message{type: :response, body: %{"value" => outcome}}} =

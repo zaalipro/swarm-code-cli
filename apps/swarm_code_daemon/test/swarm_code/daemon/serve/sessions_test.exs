@@ -204,7 +204,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
   test "session.open answers a fresh nonce and epoch, and admit binds them" do
     {sessions, _} = start()
     value = open(sessions)
-    assert value["status"] == "opened"
+    assert value["status"] == "opened", "expected session.open to succeed"
     has_mode? = Map.has_key?(value, "settings_mode")
     assert has_mode?, "missing settings mode"
     nonce_size? = is_binary(value["nonce"]) and byte_size(value["nonce"]) == 43
@@ -260,7 +260,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
   test "past the limit a session.open is refused" do
     {sessions, _} = start(max_sessions: 1)
-    assert open(sessions)["status"] == "opened"
+    assert open(sessions)["status"] == "opened", "expected session.open to succeed"
     expected? = match?(%{"status" => "refused", "reason" => "capacity_exceeded"}, open(sessions))
     assert expected?, "unexpected session.open result"
   end
@@ -277,7 +277,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         assert expected?, "unexpected session.open result"
       end)
 
-    refute log =~ @canary
+    logged? = log =~ @canary
+    refute logged?, "unexpected session diagnostic"
     assert Sessions.count(sessions) == 0
     assert {:ok, _} = admit(sessions, @lobby)
   end
@@ -493,10 +494,16 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
       )
     end
 
-    assert {:ok, %{"response_kind" => "run_pending", "value" => %{"pending" => true}}} =
-             ask.(known)
+    pending? =
+      match?(
+        {:ok, %{"response_kind" => "run_pending", "value" => %{"pending" => true}}},
+        ask.(known)
+      )
 
-    assert {:ok, %{"value" => %{"pending" => false}}} = ask.(Ecto.UUID.generate())
+    assert pending?, "expected the registered run to be pending"
+
+    absent? = match?({:ok, %{"value" => %{"pending" => false}}}, ask.(Ecto.UUID.generate()))
+    assert absent?, "expected the unknown run not to be pending"
   end
 
   test "admit answers :error for a nil or malformed nonce without asking, and within its bound" do
@@ -701,7 +708,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         assert expected?, "unexpected session.open result"
       end)
 
-    refute log =~ @canary
+    logged? = log =~ @canary
+    refute logged?, "unexpected session diagnostic"
     assert_receive {:discarded, %{conversation: _}}, 2_000
     refute_receive {:discarded, _}, 100
     assert DynamicSupervisor.count_children(backends).active == 0
@@ -777,8 +785,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         assert_receive {:DOWN, ^ref, :process, ^backend, _}, 2_000
         assert eventually(fn -> Task.Supervisor.children(tasks) == [] end)
         assert eventually(fn -> Sessions.count(sessions) == 0 end)
-        assert %{lane: nil, job_table: job_table} = :sys.get_state(sessions)
-        assert job_table == %{}
+        idle? = match?(%{lane: nil, job_table: jobs} when jobs == %{}, :sys.get_state(sessions))
+        assert idle?, "expected an idle session table"
       end)
 
     logged? = log =~ "a session stop failed; it runs again"
@@ -872,12 +880,12 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
       start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
 
     first = open(sessions, %{@params | "conversation" => "x"})
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     [old] = backends_of(sessions)
     ref = Process.monitor(old)
 
     second = open(sessions, %{@params | "conversation" => "x"})
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     same_nonce? = second["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
@@ -990,12 +998,16 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {sessions, backends} =
       start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
 
-    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened"
+    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened",
+           "expected session.open to succeed"
+
     assert_receive {:resolved, "x", "x"}
     old = Agent.get(holders, & &1["x"])
     ref = Process.monitor(old)
 
-    assert open(sessions, %{@params | "conversation" => "latest"})["status"] == "opened"
+    assert open(sessions, %{@params | "conversation" => "latest"})["status"] == "opened",
+           "expected session.open to succeed"
+
     assert_receive {:resolved, "latest", "x"}
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
     # The open ran again for x, by its name: y was never opened.
@@ -1079,7 +1091,11 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_received {:handoff?, ^holder, "x"}
     # Not stopped: it admits its client again, and its grace runs again.
     assert Process.alive?(holder)
-    assert %{timer: {_timer, _token}, clients: 0} = :sys.get_state(sessions).sessions[holder]
+
+    idle? =
+      match?(%{timer: {_timer, _token}, clients: 0}, :sys.get_state(sessions).sessions[holder])
+
+    assert idle?, "expected an idle session with a timer"
     assert {:ok, %{backend: ^holder}} = admit(sessions, first["nonce"])
     assert DynamicSupervisor.count_children(backends).active == 1
   end
@@ -1280,7 +1296,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     logged? = log =~ "a session stop failed; it runs again"
     assert logged?, "missing session diagnostic"
-    refute log =~ "handoff failed"
+    logged? = log =~ "handoff failed"
+    refute logged?, "unexpected session diagnostic"
     assert DynamicSupervisor.count_children(backends).active == 1
   end
 
@@ -1373,7 +1390,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     second = open(sessions, %{@params | "conversation" => "x"})
 
     # The same backend, nothing stopped, a nonce and an epoch of its own.
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     same_nonce? = second["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
     refute second["source_epoch"] == first["source_epoch"]
@@ -1443,7 +1460,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:DOWN, ^ref, :process, ^client, _}
     assert eventually(fn -> :sys.get_state(sessions).sessions[holder].clients == 0 end)
     fourth = open(sessions, %{@params | "conversation" => "x"})
-    assert fourth["status"] == "opened"
+    assert fourth["status"] == "opened", "expected session.open to succeed"
     assert backends_of(sessions) == [holder]
     assert admit(sessions, third["nonce"]) == :error
   end
@@ -1618,7 +1635,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     [old] = backends_of(sessions)
     ref = Process.monitor(old)
     second = open(sessions, %{@params | "conversation" => "x"})
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
     assert admit(sessions, first["nonce"]) == :error
     assert {:ok, %{backend: new}} = admit(sessions, second["nonce"])
@@ -1648,7 +1665,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     # A reuse takes no slot.
     second = open(sessions, %{@params | "conversation" => "x"})
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     assert backends_of(sessions) == [holder]
     same_nonce? = second["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
@@ -1657,7 +1674,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     Agent.update(reuse, fn _ -> false end)
     ref = Process.monitor(holder)
     third = open(sessions, %{@params | "conversation" => "x"})
-    assert third["status"] == "opened"
+    assert third["status"] == "opened", "expected session.open to succeed"
     assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
     assert {:ok, %{backend: new}} = admit(sessions, third["nonce"])
     refute new == holder
@@ -1787,7 +1804,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         assert expected?, "unexpected session.open result"
       end)
 
-    refute log =~ "did not start"
+    logged? = log =~ "did not start"
+    refute logged?, "unexpected session diagnostic"
     assert_receive {:discarded, _}
     assert Sessions.count(sessions) == 0
   end
@@ -1831,7 +1849,11 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     # Not stopped: it admits its client again and its grace runs again.
     assert eventually(fn -> :sys.get_state(sessions).lane == nil end)
     refute_received {:DOWN, ^ref, :process, ^holder, _}
-    assert %{timer: {_timer, _token}, clients: 0} = :sys.get_state(sessions).sessions[holder]
+
+    idle? =
+      match?(%{timer: {_timer, _token}, clients: 0}, :sys.get_state(sessions).sessions[holder])
+
+    assert idle?, "expected an idle session with a timer"
     assert {:ok, %{backend: ^holder}} = admit(sessions, first["nonce"])
     refute_receive {:opening, "x", _}, 200
     assert DynamicSupervisor.count_children(backends).active == 1
@@ -1886,7 +1908,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:opening, "x", _}, 2_000
     assert eventually(fn -> match?([pid] when pid != holder, backends_of(sessions)) end)
     [new] = backends_of(sessions)
-    assert %{clients: 0, timer: {_timer, _token}} = :sys.get_state(sessions).sessions[new]
+    idle? = match?(%{clients: 0, timer: {_timer, _token}}, :sys.get_state(sessions).sessions[new])
+    assert idle?, "expected an idle session with a timer"
     assert Agent.get(holders, & &1["x"]) == new
     refute_received {:discarded, _}
     assert DynamicSupervisor.count_children(backends).active == 1

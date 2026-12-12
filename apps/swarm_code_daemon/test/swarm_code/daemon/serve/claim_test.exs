@@ -72,14 +72,17 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end
   end
 
-  defp call(backend, operation, params, scope \\ @global),
-    do:
-      GenServer.call(
-        backend,
-        {:service_request, "claim-#{System.unique_integer([:positive])}", scope,
-         %ServiceRequest{operation: operation, params: params, timeout_ms: 5_000}},
-        10_000
-      )
+  defp call(backend, operation, params, scope \\ @global) do
+    case GenServer.call(
+           backend,
+           {:service_request, "claim-#{System.unique_integer([:positive])}", scope,
+            %ServiceRequest{operation: operation, params: params, timeout_ms: 5_000}},
+           10_000
+         ) do
+      {:ok, %{"value" => %{"nonce" => _}}} -> flunk("unexpected session reply from backend")
+      reply -> reply
+    end
+  end
 
   defp journal!(conversation_id, texts) do
     dir = QueueRecovery.dir()
@@ -500,7 +503,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         end
       )
 
-    assert open(sessions, c, c.x.id)["status"] == "opened"
+    assert open(sessions, c, c.x.id)["status"] == "opened", "expected session.open to succeed"
     [backend] = Map.keys(:sys.get_state(sessions).sessions)
 
     :sys.replace_state(backend, fn state ->
@@ -606,21 +609,22 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         assert expected?, "unexpected session.open result"
       end)
 
-    refute log =~ "spec failed"
+    logged? = log =~ "spec failed"
+    refute logged?, "unexpected session diagnostic"
     assert count.() == before
   end
 
   test "C1: a held conversation with no client is retired and opened again", c do
     sessions = sessions(c, retirable?: fn _ -> false end)
     first = open(sessions, c, c.x.id)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     old = Claim.holder(c.x.id)
     ref = Process.monitor(old)
 
     # Opened otherwise than its holder (an own approval mode): not reused,
     # retired (fix round 4, F103).
     second = open(sessions, c, c.x.id, %{"approval_mode" => "read_only"})
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     same_nonce? = second["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
@@ -795,7 +799,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   test "F103: a held conversation whose backend owns work stays busy, its work untouched", c do
     sessions = sessions(c, retirable?: fn _ -> false end)
-    assert open(sessions, c, c.x.id)["status"] == "opened"
+    assert open(sessions, c, c.x.id)["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(c.x.id)
     # Opened otherwise than the holder: it cannot be reused (fix round 4).
     other = %{"approval_mode" => "read_only"}
@@ -831,7 +835,10 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert Backend.handoff?(holder, c.x.id, 5_000)
     ref = Process.monitor(holder)
-    assert open(sessions, c, c.x.id, other)["status"] == "opened"
+
+    assert open(sessions, c, c.x.id, other)["status"] == "opened",
+           "expected session.open to succeed"
+
     assert_receive {:DOWN, ^ref, :process, ^holder, _}, 2_000
     assert is_pid(Claim.holder(c.x.id)) and Claim.holder(c.x.id) != holder
   end
@@ -872,7 +879,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
            )
 
     second = open(sessions, c, c.x.id)
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     assert second["conversation_id"] == c.x.id
     refute second["source_epoch"] == first["source_epoch"]
     assert ^holder = admitted_backend(sessions, second["nonce"])
@@ -1113,7 +1120,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         :ok = DynamicSupervisor.terminate_child(c.backends, b)
       end)
 
-    assert log =~ "the journal could not be removed"
+    diagnosed? = log =~ "the journal could not be removed"
+    assert diagnosed?, "missing journal removal diagnostic"
 
     # Once the removal works, the journal goes and the queue is unchanged.
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
@@ -1134,7 +1142,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     sessions = sessions(c, retirable?: fn _ -> false end)
     own = %{"approval_mode" => "read_only"}
     first = open(sessions, c, c.x.id, own)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(c.x.id)
 
     # Its client left a stored prompt behind a paused queue.
@@ -1440,7 +1448,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Conversations.get(x.id).queued == ["queued"]
 
     # No pause is kept: the next backend of X drains it at its start.
-    assert open(sessions, c, x.id)["status"] == "opened"
+    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
     assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
     assert eventually(fn -> drained?(x.id) end, 600)
   end
@@ -1471,7 +1479,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       )
 
     first = open(sessions, c, x.id)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     [backend] = Map.keys(:sys.get_state(sessions).sessions)
     ref = Process.monitor(backend)
 
@@ -1520,7 +1528,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Conversations.get(x.id).queued == ["queued"]
 
     Application.delete_env(:swarm_code_daemon, :busy_write_seam)
-    assert open(sessions, c, x.id)["status"] == "opened"
+    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
     assert eventually(fn -> user_texts(x.id) == ["queued"] end, 600)
     assert eventually(fn -> drained?(x.id) end, 600)
   end
@@ -1611,7 +1619,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
             retirable?: fn b -> Agent.get(gate, & &1) and Backend.retirable?(b, 5_000) end
           )
 
-        assert open(sessions, c, c.x.id)["status"] == "opened"
+        assert open(sessions, c, c.x.id)["status"] == "opened", "expected session.open to succeed"
         [backend] = Map.keys(:sys.get_state(sessions).sessions)
         ref = Process.monitor(backend)
         Agent.update(gate, fn _ -> true end)
@@ -1620,8 +1628,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       end)
 
     lines = Regex.scan(~r/the journal folder is not a folder that can be read/, log)
-    assert length(lines) == 1, log
-    assert log =~ dir
+    diagnosed? = length(lines) == 1 and log =~ dir
+    assert diagnosed?, "expected one journal folder diagnostic with its path"
   end
 
   test "G2: an open whose caller left after its holder stopped keeps its backend, which drains",
@@ -1649,7 +1657,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         reuse?: fn _backend, _conversation, _params -> false end
       )
 
-    assert open(sessions, c, x.id)["status"] == "opened"
+    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
     # Its client left a stored prompt behind a paused queue.
@@ -1690,7 +1698,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     [kept] = Map.keys(:sys.get_state(sessions).sessions)
     refute kept == holder
     assert Claim.holder(x.id) == kept
-    assert %{clients: 0} = :sys.get_state(sessions).sessions[kept]
+    assert :sys.get_state(sessions).sessions[kept].clients == 0, "expected no clients"
   end
 
   # T8-F1 round 2: the G2 handoff again, with the serve's close between the
@@ -1718,7 +1726,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         reuse?: fn _backend, _conversation, _params -> false end
       )
 
-    assert open(sessions, c, x.id)["status"] == "opened"
+    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
     hold_paused!(holder, x.id, [])
@@ -1955,13 +1963,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     {newest, middle} = ordered!(c)
     sessions = sessions(c, retirable?: fn _ -> false end)
     first = open(sessions, c, newest.id)
-    assert first["status"] == "opened"
+    assert first["status"] == "opened", "expected session.open to succeed"
     # This test process is the first session's client.
     admitted? = is_pid(admitted_backend(sessions, first["nonce"]))
     assert admitted?, "expected the first session to be admitted"
 
     second = open(sessions, c, "latest", %{"skip_held" => true})
-    assert second["status"] == "opened"
+    assert second["status"] == "opened", "expected session.open to succeed"
     assert second["conversation_id"] == middle.id
 
     third = open(sessions, c, "latest")

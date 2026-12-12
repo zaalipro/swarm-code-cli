@@ -696,8 +696,8 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     reasons =
       Regex.scan(~r/the client closed its connection|closed a client connection|timed out/, log)
 
-    assert length(reasons) == 1, log
-    assert log =~ "the client closed its connection"
+    client_close? = length(reasons) == 1 and log =~ "the client closed its connection"
+    assert client_close?, "expected exactly one client close diagnostic"
   end
 
   # Phase gate A (G8): the router's own call timing out is the request's
