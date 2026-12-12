@@ -468,34 +468,71 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       assert elapsed < 5_000
     end
 
+    # Release each matching prefix, leaving only the final write blocked.
+    defp hold_last_write(out, expected) do
+      assert_receive {:writing, ^out, written}, 5_000
+      size = byte_size(written)
+      assert size > 0
+      assert <<^written::binary-size(size), rest::binary>> = expected
+
+      if rest != "" do
+        send(out, :release)
+        hold_last_write(out, rest)
+      end
+    end
+
     # The serve sends `reply` and closes while stdin is still open; the
-    # bridge's stdout holds that write until the test has seen the close, so
+    # bridge's stdout holds the last write until the test has seen the close, so
     # the socket is not read again and stdin's EOF finds a serve that has
     # already closed its side (the half-close answers :enotconn on macOS and
     # BSD). The close is then read and judged with the bytes before it.
-    for {name, reply, code} <- [
-          {"a complete reply then the serve's close is exit 0", <<2::32, "ok">>, 0},
-          {"a reply cut by the serve's close is exit 1", <<10::32, "abc">>, 1}
+    for {name, reply, code, split?} <- [
+          {"a complete reply then the serve's close is exit 0", <<2::32, "ok">>, 0, false},
+          {"a complete reply split after the header then the serve's close is exit 0",
+           <<2::32, "ok">>, 0, true},
+          {"a reply cut by the serve's close is exit 1", <<10::32, "abc">>, 1, false}
         ] do
+      @split split?
       @reply reply
       @code code
       test "#{name}, also when stdin ends after the close", c do
         test = self()
         reply = @reply
 
-        peer(c.path, fn socket ->
-          _ = recv_frame(socket)
-          :ok = :gen_tcp.send(socket, reply)
-          :ok = :gen_tcp.close(socket)
-          send(test, :peer_closed)
-        end)
+        peer =
+          peer(c.path, fn socket ->
+            _ = recv_frame(socket)
+
+            if @split do
+              <<header::binary-size(4), body::binary>> = reply
+              :ok = :gen_tcp.send(socket, header)
+
+              receive do
+                :send_body -> :ok = :gen_tcp.send(socket, body)
+              end
+            else
+              :ok = :gen_tcp.send(socket, reply)
+            end
+
+            :ok = :gen_tcp.close(socket)
+            send(test, :peer_closed)
+          end)
 
         input = paced([{0, frame("hi")}, {:manual, <<>>}])
         out = gated_output(test)
-        bridge_task(c.path, input, output: out, observer: test)
+        # Neither partial-frame timeout may decide the close-order test.
+        bridge_task(c.path, input, output: out, observer: test, partial_ms: 60_000)
 
-        assert_receive {:writing, ^out, written}, 5_000
-        assert written == reply
+        if @split do
+          <<header::binary-size(4), body::binary>> = reply
+          hold_last_write(out, header)
+          send(out, :release)
+          send(peer, :send_body)
+          hold_last_write(out, body)
+        else
+          hold_last_write(out, reply)
+        end
+
         assert_receive :peer_closed, 5_000
         send(input, :step)
         assert_receive {:bridge, _coordinator, {:input_end, result}}, 5_000
@@ -797,10 +834,30 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       assert words =~ "ncode serve is not running on this machine"
     end
 
-    test "a path at the socket limit is dialled; a longer or relative one is not" do
+    test "a listener in a non-private folder receives no connection", c do
+      listener = listen(c.path)
+      File.chmod!(Path.dirname(c.path), 0o755)
+      assert {3, "", words} = run(c.path, frame("hi"), drain_ms: 100)
+
+      assert words ==
+               "ncode: ncode serve's folder on this machine is not private (a 0700 folder owned by you), so ncode bridge did not connect.\n"
+
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+    end
+
+    test "a missing folder counts as absent", c do
+      assert {3, "", words} =
+               run(Path.join(c.path, "daemon.sock"), frame("hi"), dial: dial_probe(self()))
+
+      assert words =~ "ncode serve is not running on this machine"
+      refute_received :dialed
+    end
+
+    test "a path at the socket limit is dialled; a longer or relative one is not", c do
       test = self()
       max = SwarmCode.Daemon.Service.socket_path_max_bytes()
-      at_limit = "/" <> String.duplicate("a", max - 1)
+      prefix = Path.dirname(c.path) <> "/"
+      at_limit = prefix <> String.duplicate("a", max - byte_size(prefix))
 
       assert {3, "", words} = run(at_limit, frame("hi"), dial: dial_probe(test))
       assert_received :dialed
@@ -820,19 +877,19 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       refute_received :dialed
     end
 
-    test "a dial that fails without showing absence is 1" do
+    test "a dial that fails without showing absence is 1", c do
       for dial <- [
             fn _, _, _, _ -> {:error, :timeout} end,
             fn _, _, _, _ -> exit(:badarg) end
           ] do
-        assert {1, "", words} = run("/tmp/none.sock", frame("hi"), dial: dial)
+        assert {1, "", words} = run(c.path, frame("hi"), dial: dial)
         assert words =~ "could not reach ncode serve on this machine"
       end
     end
 
-    test "a refused dial is 3 with the not-running sentence" do
+    test "a refused dial is 3 with the not-running sentence", c do
       dial = fn _, _, _, _ -> {:error, :econnrefused} end
-      assert {3, "", words} = run("/tmp/none.sock", frame("hi"), dial: dial)
+      assert {3, "", words} = run(c.path, frame("hi"), dial: dial)
       assert words =~ "ncode serve is not running on this machine"
     end
   end
@@ -945,6 +1002,28 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
       |> IO.iodata_to_binary()
     end
 
+    # Never include the protocol bytes or a mailbox dump in a failure.
+    defp service_event(tag) do
+      receive do
+        {^tag, value} -> value
+      after
+        10_000 -> flunk("Timed out waiting for a service event")
+      end
+    end
+
+    defp service_messages(result) do
+      case result do
+        {0, output, ""} when is_binary(output) ->
+          case FrameDecoder.push(FrameDecoder.new(), output) do
+            {:ok, messages, _} -> messages
+            _ -> flunk("Invalid service frames")
+          end
+
+        _ ->
+          flunk("Bridge did not finish cleanly")
+      end
+    end
+
     test "a request sent right before EOF is answered by a real Service, then the bridge ends 0",
          c do
       nonce = start_service(c)
@@ -974,26 +1053,31 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
 
       bridge_task(c.path, IO.iodata_to_binary([hello(nonce), request]), [])
 
-      assert_receive {:connection, connection}, 10_000
-      assert_receive {:held, held}, 10_000
+      connection = service_event(:connection)
+      held = service_event(:held)
       # The connection has handled the bridge's EOF before the answer exists (T3's drain).
       wait_until(fn -> draining?(connection) end)
       send(held, :release)
-      assert_receive {:bridged, {0, output, ""}}, 10_000
+      messages = service_event(:bridged) |> service_messages()
+      expected = %{"op" => "result", "response_kind" => "echo", "value" => %{}}
 
-      assert {:ok,
-              [
-                %Message{type: :hello_ok},
-                %Message{type: :response, request_id: ^request_id, body: body}
-              ], _decoder} = FrameDecoder.push(FrameDecoder.new(), output)
+      valid? =
+        match?(
+          [
+            %Message{type: :hello_ok},
+            %Message{type: :response, request_id: ^request_id, body: ^expected}
+          ],
+          messages
+        )
 
-      assert body == %{"op" => "result", "response_kind" => "echo", "value" => %{}}
+      assert valid?, "Expected hello acknowledgement and matching echo response"
     end
 
     test "a hello that comes after the serve's handshake clock still gets its answer", c do
       nonce = start_service(c)
-      assert {0, output, ""} = run(c.path, paced([{2_500, hello(nonce)}]))
-      assert {:ok, [%Message{type: :hello_ok}], _} = FrameDecoder.push(FrameDecoder.new(), output)
+      messages = run(c.path, paced([{2_500, hello(nonce)}])) |> service_messages()
+      valid? = match?([%Message{type: :hello_ok}], messages)
+      assert valid?, "Expected a single hello acknowledgement"
     end
   end
 end

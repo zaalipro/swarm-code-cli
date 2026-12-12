@@ -58,9 +58,10 @@ defmodule SwarmCodeCLI.Release.Bridge do
   Stdout is the protocol, relayed byte for byte, so the logs go to cli.log
   and no diagnostic ever carries frame bytes.
   """
+  alias SwarmCode.Daemon.Platform.ProcessIdentity
   alias SwarmCodeCLI.Release.{Attach, PersistedSession}
 
-  @compile {:no_warn_undefined, [SwarmCode.Daemon.Service]}
+  @compile {:no_warn_undefined, [SwarmCode.Daemon.Service, ProcessIdentity]}
 
   @max_frame 1_048_576
   @drain_ms 30_000
@@ -69,6 +70,7 @@ defmodule SwarmCodeCLI.Release.Bridge do
   @read_cap 4_096
 
   @absent "ncode: ncode serve is not running on this machine (ncode serve starts it)."
+  @not_private "ncode: ncode serve's folder on this machine is not private (a 0700 folder owned by you), so ncode bridge did not connect."
   @no_path "ncode: could not determine a valid socket path for ncode serve on this machine."
   @unreachable "ncode: could not reach ncode serve on this machine; check it with ncode serve status."
 
@@ -504,8 +506,29 @@ defmodule SwarmCodeCLI.Release.Bridge do
         {:refused, 3, @absent}
 
       true ->
-        connect(Keyword.get(opts, :dial, &:gen_tcp.connect/4), path, send_timeout)
+        with :ok <- check_folder(Path.dirname(path)) do
+          connect(Keyword.get(opts, :dial, &:gen_tcp.connect/4), path, send_timeout)
+        end
     end
+  end
+
+  # Match Serve.Manifest's private_dir rule without reading the manifest.
+  defp check_folder(dir) do
+    case File.lstat(dir) do
+      {:error, :enoent} ->
+        {:refused, 3, @absent}
+
+      {:ok, %{type: :directory, mode: mode, uid: uid}} when Bitwise.band(mode, 0o7777) == 0o700 ->
+        case ProcessIdentity.current() do
+          {:ok, %{uid: ^uid}} -> :ok
+          _ -> {:refused, 3, @not_private}
+        end
+
+      _ ->
+        {:refused, 3, @not_private}
+    end
+  catch
+    _, _ -> {:refused, 3, @not_private}
   end
 
   defp attach_socket do
