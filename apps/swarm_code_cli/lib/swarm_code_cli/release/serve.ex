@@ -15,6 +15,13 @@ defmodule SwarmCodeCLI.Release.Serve do
   other way out of opening it. The serve also closes when its stack, its
   lease launcher or its Repo ends. Ctrl-C (SIGINT, untrappable under `+Bd`)
   ends the VM at once; use `ncode serve stop`.
+
+  Before the runs stop, every session stops draining its queue
+  (`Stack.quiesce/1`), so a stopped turn starts no queued prompt. The socket
+  path is asked of the launcher right before the stack starts, and only a
+  live launcher answers it; storage lost after that answer, while the stack's
+  start clears a stale manifest and socket at that path, is a race 89a does
+  not close.
   """
   @compile {:no_warn_undefined,
             [
@@ -58,6 +65,9 @@ defmodule SwarmCodeCLI.Release.Serve do
   @spec close_deadline_ms() :: pos_integer()
   def close_deadline_ms, do: Signals.deadline_ms() + Stack.stop_budget_ms()
 
+  # Set once `Stack.start/1` answered `{:ok, …}` in this process (T8-F9).
+  @started {__MODULE__, :stack_started}
+
   @doc "Runs a serve in the foreground; returns its exit code."
   @spec foreground(keyword()) :: non_neg_integer()
   def foreground(opts \\ []) do
@@ -72,17 +82,24 @@ defmodule SwarmCodeCLI.Release.Serve do
 
     storage =
       Keyword.get(opts, :storage, fn boot, log, fun ->
-        PersistedSession.with_serve_storage(boot, log, fun,
-          before_close: fn ->
-            hold_done.()
-            after_hold.()
-          end
+        PersistedSession.with_serve_storage(
+          boot,
+          log,
+          fun,
+          [
+            before_close: fn ->
+              hold_done.()
+              after_hold.()
+            end
+          ] ++ Keyword.take(opts, [:boot_run, :recovery_timeout_ms])
         )
       end)
 
     # B45: the hold also ends when the storage call throws, exits or raises
     # before any `before_close` ran (a fake storage, or a raise in
     # `with_serve_storage/4` outside `with_launcher/3`).
+    _ = Process.delete(@started)
+
     result =
       try do
         storage.(Keyword.get(opts, :boot), log_path(), &run_stack(&1, hold_done, opts))
@@ -90,9 +107,13 @@ defmodule SwarmCodeCLI.Release.Serve do
         hold_done.()
       end
 
+    # T8-F9: whether the stack had started comes from this process's own
+    # control flow (`start_and_serve/3`), never from the failure's words.
+    started? = Process.delete(@started) == true
+
     case result do
       {:ok, code} -> code
-      {:error, failure} -> refused(failure)
+      {:error, failure} -> refused(failure, started?)
     end
   end
 
@@ -122,8 +143,13 @@ defmodule SwarmCodeCLI.Release.Serve do
   # C05: the refusal also goes to serve.log, flushed: a serve started in the
   # background has its stderr in serve.out or the journal. The sentence and
   # its action are fixed words with no secret in them.
-  defp refused(failure) do
-    Logger.error(String.trim("ncode serve could not start: #{failure.message} #{failure.action}"))
+  defp refused(failure, started?) do
+    words = String.trim("#{failure.message} #{failure.action}")
+
+    if started?,
+      do: Logger.error("ncode serve stopped: " <> words),
+      else: Logger.error("ncode serve could not start: " <> words)
+
     _ = SwarmCodeCLI.Release.flush_logs()
     PersistedSession.report(failure, log_path())
   end
@@ -157,15 +183,27 @@ defmodule SwarmCodeCLI.Release.Serve do
 
   defp start_and_serve(launcher, watched, opts) do
     version = Application.spec(:swarm_code_daemon, :vsn) |> to_string()
+    api = stack_api(opts)
 
+    # T8-F4: the socket is asked right before the stack's start; a launcher
+    # that is no longer live (its storage closed, its lease released) answers
+    # `:not_ready`, and the stack never starts.
     with {:ok, socket} <- socket_path(launcher, opts),
          {:ok, stack, _info} <-
-           Stack.start(
+           api.start.(
              [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
                Keyword.get(opts, :stack, [])
            ) do
+      Process.put(@started, true)
       serve(stack, socket, watched, opts)
     else
+      {:error, :not_ready} ->
+        Logger.error(
+          "ncode serve: its storage stopped before the serve started; the serve closes"
+        )
+
+        1
+
       {:error, reason} ->
         Logger.error("ncode serve could not start: #{inspect(reason)}")
 
@@ -231,13 +269,24 @@ defmodule SwarmCodeCLI.Release.Serve do
   # once, also when stopping the runs raised, and is never retried. The runs
   # stop once: `stop_the_runs/1` marks the shutdown as taken before it calls
   # `stop_live_runs/0`, and the storage's close then skips its fallback.
+  # T8-F1: between the two, every session stops draining its queue, so a
+  # turn the runs' stop ends starts no queued prompt after the shutdown took
+  # its snapshot of the live runs.
   defp close(stack, code, opts) do
-    accepting = Stack.stop_accepting(stack)
+    api = stack_api(opts)
+    accepting = api.stop_accepting.(stack)
+    quiesced = api.quiesce.(stack)
     runs = stop_the_runs(opts)
-    stopped = Stack.stop(stack)
+    stopped = api.stop.(stack)
 
     if accepting != :ok,
       do: Logger.error("ncode serve: it did not stop accepting within its bound")
+
+    if quiesced != :ok,
+      do:
+        Logger.error(
+          "ncode serve: its sessions did not stop taking queued prompts within its bound"
+        )
 
     if stopped != :ok,
       do:
@@ -245,8 +294,22 @@ defmodule SwarmCodeCLI.Release.Serve do
 
     case runs do
       {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
-      :ok -> if accepting == :ok and stopped == :ok, do: code, else: 1
+      :ok -> if accepting == :ok and quiesced == :ok and stopped == :ok, do: code, else: 1
     end
+  end
+
+  # `stack_api:` (tests only) replaces any of the stack's calls, to record
+  # their order or stand in for them.
+  defp stack_api(opts) do
+    Map.merge(
+      %{
+        start: &Stack.start/1,
+        stop_accepting: &Stack.stop_accepting/1,
+        quiesce: &Stack.quiesce/1,
+        stop: &Stack.stop/1
+      },
+      Map.new(Keyword.get(opts, :stack_api, []))
+    )
   end
 
   # B42: the mark comes before the call, so the storage's close skips its
@@ -296,6 +359,9 @@ defmodule SwarmCodeCLI.Release.Serve do
       {:ok, path} -> {:ok, path}
       :error -> RepoLauncher.socket_path(launcher)
     end
+  catch
+    # A launcher already gone is the storage gone.
+    :exit, _gone -> {:error, :not_ready}
   end
 
   defp platform, do: if(match?({:unix, :darwin}, :os.type()), do: :macos, else: :linux)

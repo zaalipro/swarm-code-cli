@@ -59,6 +59,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @backends_ms 11_000
   @tasks_ms 5_000
   @margin_ms 5_000
+  # `quiesce/1`'s one bound over every session's backend.
+  @quiesce_ms 5_000
   # How long a killed supervisor's end is awaited.
   @kill_ms 1_000
 
@@ -139,6 +141,25 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @spec stop_accepting(pid()) :: :ok | {:error, :timeout}
   def stop_accepting(stack) do
     GenServer.call(stack, :stop_accepting, @service_ms + @margin_ms)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _ended -> :ok
+  end
+
+  @doc """
+  pass 89a (T8-F1): after `stop_accepting/1` and before the runs stop, every
+  session's backend stops draining its queue (`Sessions.quiesce/2`, one
+  overall bound of #{@quiesce_ms} ms), so a stopped turn's end starts no
+  queued prompt. `:ok` also for a stack that has already ended (its tree,
+  backends included, is gone); `{:error, :timeout}` when the owner or a
+  session did not answer within the bound.
+  """
+  @spec quiesce(pid()) :: :ok | {:error, atom()}
+  def quiesce(stack) do
+    case GenServer.call(stack, :sessions, @margin_ms) do
+      sessions when is_pid(sessions) -> Sessions.quiesce(sessions, @quiesce_ms)
+      nil -> :ok
+    end
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _ended -> :ok
@@ -296,6 +317,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     reply = if removed == :ok and stopped == :ok, do: :ok, else: {:error, :timeout}
     {:reply, reply, state}
   end
+
+  def handle_call(:sessions, _from, state), do: {:reply, state.sessions, state}
 
   # A removal still pending (`stop_accepting/1` could not do it) is tried
   # again; one that fails again is answered, never reported as done.

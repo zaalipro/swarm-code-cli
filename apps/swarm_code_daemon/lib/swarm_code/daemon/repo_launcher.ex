@@ -180,8 +180,15 @@ defmodule SwarmCode.Daemon.RepoLauncher do
     {:reply, %{phase: state.phase, initialized_slots: slots}, state}
   end
 
-  def handle_call(:socket_path, _from, %{ready: %{paths: %{socket: socket}}} = state),
-    do: {:reply, {:ok, socket}, state}
+  # pass 89a (T8-F4): only a live launcher answers its socket. A failed one
+  # (`fail/2`, then its cleanup releases the lease) keeps `ready`, but its
+  # caller no longer holds the lease and must not touch that path.
+  def handle_call(
+        :socket_path,
+        _from,
+        %{phase: :live, ready: %{paths: %{socket: socket}}} = state
+      ),
+      do: {:reply, {:ok, socket}, state}
 
   def handle_call(:socket_path, _from, state), do: {:reply, {:error, :not_ready}, state}
 

@@ -174,6 +174,84 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   @spec count(pid()) :: non_neg_integer()
   def count(server), do: GenServer.call(server, :count, 5_000)
 
+  @doc """
+  pass 89a (T8-F1): `ncode serve`'s close, before it stops the runs. Asks
+  every live backend under the backends supervisor to stop draining its
+  queue (`PersistedBackend.quiesce/2`), all at once, within one overall
+  bound of `timeout` ms. A backend that is gone or does not answer is
+  counted; one warning names the count only. `{:error, :timeout}` when any
+  did not answer (or the table or the supervisor did not), else `:ok`. The
+  table's callback only names the supervisor: the calls run in the caller.
+  """
+  @spec quiesce(pid(), pos_integer()) :: :ok | {:error, :timeout}
+  def quiesce(server, timeout) when is_integer(timeout) and timeout > 0 do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    task =
+      Task.async(fn ->
+        try do
+          backends = GenServer.call(server, :backends, left(deadline))
+
+          pids =
+            for {_id, pid, _type, _modules} <- DynamicSupervisor.which_children(backends),
+                is_pid(pid),
+                do: pid
+
+          {:ok, pids}
+        catch
+          :exit, _reason -> :failed
+        end
+      end)
+
+    # A task the bound cut short is killed (unlinked first), never left behind.
+    case Task.yield(task, left(deadline)) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, pids}} -> quiesce_all(pids, deadline)
+      _failed -> quiesce_failed("its sessions could not be listed")
+    end
+  end
+
+  defp quiesce_all(pids, deadline) do
+    tasks =
+      Enum.map(pids, fn pid ->
+        Task.async(fn ->
+          try do
+            PersistedBackend.quiesce(pid, left(deadline))
+          catch
+            :exit, {:timeout, _} -> :timeout
+            :exit, _gone -> :gone
+          end
+        end)
+      end)
+
+    results =
+      tasks
+      |> Task.yield_many(left(deadline))
+      |> Enum.map(fn {task, result} -> result || Task.shutdown(task, :brutal_kill) end)
+      |> Enum.map(fn
+        {:ok, :ok} -> :ok
+        {:ok, :gone} -> :gone
+        _other -> :timeout
+      end)
+
+    missed = Enum.count(results, &(&1 != :ok))
+    timeouts = Enum.count(results, &(&1 == :timeout))
+
+    if missed > 0,
+      do:
+        Logger.warning(
+          "ncode serve: #{missed} session(s) did not confirm they stopped taking queued prompts"
+        )
+
+    if timeouts > 0, do: {:error, :timeout}, else: :ok
+  end
+
+  defp quiesce_failed(words) do
+    Logger.warning("ncode serve: #{words} to stop taking queued prompts")
+    {:error, :timeout}
+  end
+
+  defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
   @doc "The `max_connections` a Service needs for `max_sessions` sessions."
   @spec max_connections(pos_integer()) :: pos_integer()
   def max_connections(max_sessions), do: 2 * max_sessions + 16
@@ -277,6 +355,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   def handle_call(:count, _from, state), do: {:reply, map_size(state.sessions), state}
+
+  # pass 89a (T8-F1): `quiesce/2` asks the backends itself, in its caller.
+  def handle_call(:backends, _from, state), do: {:reply, state.backends, state}
 
   def handle_call(
         {:service_request, _id, _scope,

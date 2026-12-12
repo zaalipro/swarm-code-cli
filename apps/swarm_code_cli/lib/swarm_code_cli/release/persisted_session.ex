@@ -229,8 +229,24 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       # `close_owned_runtime/1` sees what the serve's close did.
       with_shutdown_once(fn ->
         with_launcher(boot, [before_close: Keyword.get(opts, :before_close)], fn launcher ->
-          :ok = boot_runtime()
-          {:ok, fun.(launcher)}
+          # T8-F2: the recovery has ended (or its worker is dead) before the
+          # serve publishes anything; past its bound the serve refuses.
+          case recover_strictly(
+                 Keyword.get(opts, :boot_run, &SwarmCode.Daemon.Boot.run/0),
+                 Keyword.get(opts, :recovery_timeout_ms, 30_000)
+               ) do
+            :ok ->
+              {:ok, fun.(launcher)}
+
+            {:error, :recovery_timeout} ->
+              {:error,
+               failure(
+                 @exit_failure,
+                 "ncode serve could not finish recovering its data in time.",
+                 "Run ncode serve again; if this repeats, check cli.log.",
+                 :startup_failed
+               )}
+          end
         end)
       end)
     end)
@@ -238,6 +254,41 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       {:ok, {:ok, result}} -> {:ok, result}
       {:ok, {:error, failure}} -> {:error, failure}
       {:error, failure} -> {:error, failure}
+    end
+  end
+
+  @doc false
+  # pass 89a (T8-F2): `ncode serve`'s boot recovery. `fun` runs in a task
+  # that is dead whenever this returns: past `timeout` it is killed and the
+  # answer is `{:error, :recovery_timeout}`. A raise or exit inside `fun`
+  # ended the worker, so it is logged and the start goes on, as in
+  # `boot_runtime/0`. (`ncode` itself keeps `boot_runtime/0`.)
+  @spec recover_strictly((-> term()), timeout()) :: :ok | {:error, :recovery_timeout}
+  def recover_strictly(fun, timeout) when is_function(fun, 0) do
+    task =
+      Task.async(fn ->
+        try do
+          _ = fun.()
+          :ok
+        catch
+          kind, reason -> {:failed, Exception.format(kind, reason, __STACKTRACE__)}
+        end
+      end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, :ok} ->
+        :ok
+
+      {:ok, {:failed, text}} ->
+        Logger.error("boot recovery failed: " <> text)
+        :ok
+
+      {:exit, _reason} ->
+        Logger.error("boot recovery failed: its worker ended")
+        :ok
+
+      nil ->
+        {:error, :recovery_timeout}
     end
   end
 
@@ -977,17 +1028,28 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # close does not call this a second time.
   def stop_live_runs do
     if Process.whereis(SwarmCode.Domain.Registry) do
-      %{stopped_runs: stopped} =
-        fun_with_deadline(
-          fn -> SwarmCode.Daemon.Shutdown.run() end,
-          SwarmCode.Daemon.Shutdown.budget_ms()
-        )
-
-      stopped
+      stop_live_runs(
+        fn -> SwarmCode.Daemon.Shutdown.run() end,
+        SwarmCode.Daemon.Shutdown.budget_ms()
+      )
     else
       []
     end
+  end
+
+  @doc false
+  # pass 89a (T8-F3): the seam of `stop_live_runs/0`. The shutdown's worker
+  # is dead whenever this returns; past `timeout_ms` it is killed and the
+  # answer is `[]`.
+  @spec stop_live_runs((-> map()), pos_integer()) :: list()
+  def stop_live_runs(fun, timeout_ms) do
+    %{stopped_runs: stopped} = fun_with_deadline(fun, timeout_ms)
+    stopped
   catch
+    :exit, :timeout ->
+      Logger.error("stopping live runs did not finish within #{timeout_ms} ms")
+      []
+
     kind, reason ->
       Logger.error("stopping live runs failed: #{Exception.format(kind, reason)}")
       []
@@ -1032,7 +1094,16 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   @spec shutdown_taken?() :: boolean()
   def shutdown_taken?, do: Process.get(@shutdown_once) == :taken
 
-  defp fun_with_deadline(fun, timeout), do: fun |> Task.async() |> Task.await(timeout)
+  # pass 89a (T8-F3): the worker is dead whenever this returns or exits.
+  defp fun_with_deadline(fun, timeout) do
+    task = Task.async(fun)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, value} -> value
+      {:exit, reason} -> exit(reason)
+      nil -> exit(:timeout)
+    end
+  end
 
   defp close_owned_runtime(launcher) do
     if Process.whereis(SwarmCode.Domain.Registry) do

@@ -968,4 +968,80 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       Engine.stop_all(conversation.id)
     end
   end
+
+  # T8-F1: the serve's close quiesces every session before the runs stop, so
+  # a stopped turn's end starts no queued prompt behind the shutdown.
+  test "after quiesce a stopped turn's end starts no queued prompt", c do
+    test = self()
+
+    reply = fn
+      1 ->
+        send(test, {:held, self()})
+        receive(do: (:ncode_test_never -> {:text, "never"}))
+
+      _turn ->
+        {:text, "ok"}
+    end
+
+    {conversation, _provider, _server} = provider!(c.world, c.conversation, reply)
+    {stack, info} = start_stack(c, grace_ms: @grace_ms)
+    {_lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+
+    params = fn action, text ->
+      %{
+        "action" => action,
+        "text" => text,
+        "target" => %{"kind" => "main", "id" => nil},
+        "attachment_refs" => []
+      }
+    end
+
+    try do
+      assert {:ok,
+              %Message{
+                body: %{"value" => %{"disposition" => "started", "identifiers" => [run_id]}}
+              }} =
+               call(session, value["nonce"], :dispatch_send, params.("send", "hold on"), scope)
+
+      assert_receive {:held, _handler}, 30_000
+
+      assert {:ok, %Message{body: %{"value" => %{"disposition" => "queued"}}}} =
+               call(session, value["nonce"], :dispatch_send, params.("queue", "successor"), scope)
+
+      runs = length(Conversations.list_runs(conversation.id))
+
+      assert :ok = Stack.stop_accepting(stack)
+      assert :ok = Stack.quiesce(stack)
+      Engine.stop_all(conversation.id)
+
+      assert eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(conversation.id),
+                 &(&1.id == run_id and &1.status != "running")
+               )
+             end)
+
+      assert eventually(fn -> run_id not in Engine.running_run_ids() end)
+      # The backend has handled the turn's end (its DOWN came before this call).
+      _ = :sys.get_state(backend, 5_000)
+
+      assert Conversations.get(conversation.id).queued == ["successor"]
+      assert length(Conversations.list_runs(conversation.id)) == runs
+      assert Engine.running_run_ids() == []
+      assert :ok = Stack.stop(stack)
+    after
+      Engine.stop_all(conversation.id)
+    end
+  end
+
+  test "quiesce of a stack that has ended is :ok" do
+    stack = start_supervised!({Agent, fn -> nil end}, id: :ended_stack)
+    ref = Process.monitor(stack)
+    :ok = stop_supervised(:ended_stack)
+    assert_receive {:DOWN, ^ref, :process, ^stack, _}
+    assert Stack.quiesce(stack) == :ok
+  end
 end

@@ -9,6 +9,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
   @moduletag :capture_log
   import ExUnit.CaptureIO
   alias SwarmCodeCLI.Release.{PersistedSession, Serve, Words}
+  alias SwarmCodeCLI.Test.ChildVM
 
   setup do
     # Random, not VM-local: a folder a killed run left behind must not make
@@ -329,17 +330,76 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     refute File.exists?(c.socket)
   end
 
+  # T8-F9: a failure after the stack started is logged as the serve having
+  # stopped, one before it as a serve that could not start; stderr is alike.
+  test "a failure after the stack started logs 'stopped', one before it 'could not start'",
+       c do
+    failure = %{
+      status: 1,
+      message: "ncode stopped unexpectedly.",
+      action: "Run it again; your conversation is saved.",
+      reason: :unexpected_error
+    }
+
+    storage = fn
+      :before -> fn _boot, _log, _fun -> {:error, failure} end
+      :after -> fn _boot, _log, fun -> {:error, Map.put(failure, :code, fun.(:launcher))} end
+    end
+
+    serve = fn phase ->
+      ExUnit.CaptureLog.capture_log(fn ->
+        {code, _stderr} =
+          with_io(:stderr, fn ->
+            Serve.foreground(
+              signals: false,
+              storage: storage.(phase),
+              socket_path: c.socket,
+              storage_pids: [],
+              stop_runs: fn -> :ok end,
+              on_stack: fn _stack -> send(self(), {:shutdown_signal, :sigterm}) end,
+              stack: [env: %{}]
+            )
+          end)
+
+        assert code == 1
+      end)
+    end
+
+    before = serve.(:before)
+    assert before =~ "ncode serve could not start: ncode stopped unexpectedly."
+    refute before =~ "ncode serve stopped:"
+
+    after_start = serve.(:after)
+    assert after_start =~ "ncode serve stopped: ncode stopped unexpectedly."
+    refute after_start =~ "ncode serve could not start: ncode stopped"
+  end
+
+  # T8-F4: a launcher that is no longer live answers `:not_ready` at the
+  # socket; the stack never starts and nothing at the manifest path changes.
+  test "a launcher that is not live stops the serve before its stack: exit 1", c do
+    test = self()
+    launcher = start_supervised!({SwarmCodeCLI.Test.NotReadyLauncher, []})
+    File.write!(c.manifest, "someone else's manifest")
+    before = File.read!(c.manifest)
+
+    {code, _stderr} =
+      with_io(:stderr, fn ->
+        Serve.foreground(
+          signals: false,
+          storage: fn _boot, _log, fun -> {:ok, fun.(launcher)} end,
+          storage_pids: [],
+          stop_runs: fn -> :ok end,
+          stack_api: [start: fn _opts -> send(test, :stack_started) && {:error, :unused} end]
+        )
+      end)
+
+    assert code == 1
+    refute_received :stack_started
+    assert File.read!(c.manifest) == before
+  end
+
   describe "the startup hold in a real VM" do
     @describetag timeout: 60_000
-
-    defp child_code_path do
-      :code.get_path()
-      |> Enum.map(&List.to_string/1)
-      |> Enum.reject(&(&1 == "."))
-      |> Enum.map(&Path.expand/1)
-      |> Enum.uniq()
-      |> Enum.flat_map(&["-pa", &1])
-    end
 
     # The child runs the real `Serve.foreground/1`: real traps, a 1,000 ms
     # test-only close deadline, a storage gated on a stdin line, and a close
@@ -368,7 +428,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
           on_stack: fn _stack -> IO.puts("up") end,
           stop_runs: fn ->
             IO.puts("closing")
-            Process.sleep(:infinity)
+            receive do: (:ncode_test_never -> :ok)
           end
         )
 
@@ -382,55 +442,23 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
       home = Path.join(Path.dirname(c.socket), "home")
       File.mkdir_p!(home)
 
-      port =
-        Port.open({:spawn_executable, elixir}, [
-          :binary,
-          :exit_status,
-          :stderr_to_stdout,
-          env: [{~c"HOME", String.to_charlist(home)}],
-          args: child_code_path() ++ ["-e", serve_script(c.socket, gated?)]
-        ])
-
-      {:os_pid, os_pid} = Port.info(port, :os_pid)
-
-      on_exit(fn ->
-        System.cmd("/bin/kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
-      end)
-
-      {port, os_pid}
+      ChildVM.start(
+        elixir,
+        ChildVM.code_path() ++ ["-e", serve_script(c.socket, gated?)],
+        [{"HOME", home}]
+      )
     end
 
-    defp child_output(port, text, seen \\ "") do
-      if seen =~ text do
-        seen
-      else
-        receive do
-          {^port, {:data, data}} ->
-            child_output(port, text, seen <> data)
+    defp child_output(child, text), do: ChildVM.output_until(child, text, 30_000)
+    defp child_exit(child), do: ChildVM.exit_status(child, 20_000)
 
-          {^port, {:exit_status, status}} ->
-            flunk("the VM ended (#{status}) before #{inspect(text)}: #{seen}")
-        after
-          30_000 -> flunk("no #{inspect(text)} from the VM: #{seen}")
-        end
-      end
-    end
-
-    defp child_exit(port, seen \\ "") do
-      receive do
-        {^port, {:data, data}} -> child_exit(port, seen <> data)
-        {^port, {:exit_status, status}} -> {status, seen}
-      after
-        20_000 -> flunk("the VM did not end: #{seen}")
-      end
-    end
-
-    defp term!(os_pid), do: {_, 0} = System.cmd("/bin/kill", ["-TERM", Integer.to_string(os_pid)])
+    defp term!(child), do: {_, 0} = System.cmd("/bin/kill", ["-TERM", "#{child.os_pid}"])
 
     test "a TERM while the storage opens is held; the deadline starts once it is open", c do
-      {port, os_pid} = start_serve_vm(c, true)
-      child_output(port, "opening")
-      term!(os_pid)
+      child = start_serve_vm(c, true)
+      port = child.port
+      child_output(child, "opening")
+      term!(child)
 
       # Held: with a 1,000 ms deadline an unheld watchdog would have halted.
       receive do
@@ -440,16 +468,16 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
       end
 
       true = Port.command(port, "go\n")
-      assert {143, output} = child_exit(port)
+      assert {143, output} = child_exit(child)
       assert output =~ "closing"
       refute output =~ "returned"
     end
 
     test "a first TERM once the serve is up gets its deadline at once", c do
-      {port, os_pid} = start_serve_vm(c, false)
-      child_output(port, "up")
-      term!(os_pid)
-      assert {143, output} = child_exit(port)
+      child = start_serve_vm(c, false)
+      child_output(child, "up")
+      term!(child)
+      assert {143, output} = child_exit(child)
       assert output =~ "closing"
       refute output =~ "returned"
     end

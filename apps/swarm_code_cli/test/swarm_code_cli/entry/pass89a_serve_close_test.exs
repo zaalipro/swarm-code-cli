@@ -16,79 +16,210 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   alias SwarmCode.Domain.{Conversations, Engine}
   alias SwarmCode.Test.C020Backend, as: Fixture
   alias SwarmCodeCLI.Release.{PersistedSession, Serve, Signals}
+  alias SwarmCodeCLI.Test.ChildVM
 
-  setup do
-    world = Fixture.setup_world("serve-close")
-    {:ok, conversation} = Conversations.create(world.project.id)
-    on_exit(fn -> Engine.stop_all(conversation.id) end)
-    {conversation, _provider, _server} = Fixture.provider!(world, conversation, fn _ -> :hang end)
-    # Random, not VM-local (the pass's ruling, as in manifest_test).
+  # Random, not VM-local (the pass's ruling, as in manifest_test).
+  defp socket_dir(prefix) do
+    {:ok, _} = Application.ensure_all_started(:crypto)
     suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
-    dir = Path.join("/tmp", "scl-p89c-#{:os.getpid()}-#{suffix}")
+    dir = Path.join("/tmp", "#{prefix}-#{:os.getpid()}-#{suffix}")
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
-    %{conversation: conversation, socket: Path.join(dir, "daemon.sock")}
+    dir
   end
 
-  test "SIGTERM stops the live run after accepting stops and before the tree, and exits 143",
-       c do
-    test = self()
-    {:ok, run_id} = Engine.start_chat_turn(c.conversation, "hold on")
-    assert Fixture.eventually(fn -> run_id in Engine.running_run_ids() end)
-    manifest = Path.join(Path.dirname(c.socket), "daemon.json")
+  describe "a live run" do
+    # T8-F10: only this test needs the fixture world (git, Repo, migrations,
+    # loopback HTTP, a provider).
+    setup do
+      world = Fixture.setup_world("serve-close")
+      {:ok, conversation} = Conversations.create(world.project.id)
+      on_exit(fn -> Engine.stop_all(conversation.id) end)
 
-    stop_runs = fn ->
-      send(test, {:stopping_runs, self()})
-      receive(do: (:go_on -> :ok))
-      Shutdown.run(teardown: false)
+      {conversation, _provider, _server} =
+        Fixture.provider!(world, conversation, fn _ -> :hang end)
+
+      %{conversation: conversation, socket: Path.join(socket_dir("scl-p89c"), "daemon.sock")}
     end
+
+    test "SIGTERM stops the live run after accepting stops and before the tree, and exits 143",
+         c do
+      test = self()
+      {:ok, run_id} = Engine.start_chat_turn(c.conversation, "hold on")
+      assert Fixture.eventually(fn -> run_id in Engine.running_run_ids() end)
+      manifest = Path.join(Path.dirname(c.socket), "daemon.json")
+
+      stop_runs = fn ->
+        send(test, {:stopping_runs, self()})
+        receive(do: (:go_on -> :ok))
+        Shutdown.run(teardown: false)
+      end
+
+      serve =
+        start_supervised!({Task,
+         fn ->
+           # The serve's "listening" line goes to stderr; kept out of the run's output.
+           {code, _stderr} =
+             ExUnit.CaptureIO.with_io(:stderr, fn ->
+               Serve.foreground(
+                 signals: false,
+                 storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
+                 socket_path: c.socket,
+                 storage_pids: [],
+                 stop_runs: stop_runs,
+                 on_stack: fn stack -> send(test, {:stack, stack}) end,
+                 stack: [env: %{}]
+               )
+             end)
+
+           send(test, {:code, code})
+         end})
+
+      assert_receive {:stack, stack}, 30_000
+      assert File.exists?(manifest)
+      ref = Process.monitor(stack)
+      send(serve, {:shutdown_signal, :sigterm})
+      assert_receive {:stopping_runs, ^serve}, 30_000
+
+      try do
+        # Nobody new can attach, the tree still stands, and the run still lives.
+        refute File.exists?(manifest)
+        refute File.exists?(c.socket)
+        assert %{sessions: sessions} = :sys.get_state(stack)
+        assert is_pid(sessions)
+        refute_received {:DOWN, ^ref, :process, ^stack, _}
+      after
+        send(serve, :go_on)
+      end
+
+      assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
+      assert_receive {:code, 143}, 60_000
+      refute_received {:stopping_runs, _}
+
+      assert [%{status: "stopped"}] =
+               Enum.filter(Conversations.list_runs(c.conversation.id), &(&1.id == run_id))
+
+      assert Engine.running_run_ids() == []
+    end
+  end
+
+  # T8-F1 (b): the close's order, through recorders of the stack's calls.
+  test "the close stops accepting, quiesces the sessions, stops the runs, then the stack" do
+    test = self()
+    fake_stack = start_supervised!({Agent, fn -> :stack end})
+    record = fn step -> fn _stack -> send(test, {:step, step}) && :ok end end
 
     serve =
       start_supervised!({Task,
        fn ->
-         # The serve's "listening" line goes to stderr; kept out of the run's output.
+         # The "listening" line goes to stderr; kept out of the run's output.
          {code, _stderr} =
            ExUnit.CaptureIO.with_io(:stderr, fn ->
              Serve.foreground(
                signals: false,
                storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
-               socket_path: c.socket,
+               socket_path: "/unused/daemon.sock",
                storage_pids: [],
-               stop_runs: stop_runs,
+               stop_runs: fn -> send(test, {:step, :stop_runs}) end,
                on_stack: fn stack -> send(test, {:stack, stack}) end,
-               stack: [env: %{}]
+               stack_api: [
+                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 stop_accepting: record.(:stop_accepting),
+                 quiesce: record.(:quiesce),
+                 stop: record.(:stop)
+               ]
              )
            end)
 
          send(test, {:code, code})
        end})
 
-    assert_receive {:stack, stack}, 30_000
-    assert File.exists?(manifest)
-    ref = Process.monitor(stack)
+    assert_receive {:stack, ^fake_stack}, 5_000
     send(serve, {:shutdown_signal, :sigterm})
-    assert_receive {:stopping_runs, ^serve}, 30_000
+    assert_receive {:code, 143}, 5_000
 
-    try do
-      # Nobody new can attach, the tree still stands, and the run still lives.
-      refute File.exists?(manifest)
-      refute File.exists?(c.socket)
-      assert %{sessions: sessions} = :sys.get_state(stack)
-      assert is_pid(sessions)
-      refute_received {:DOWN, ^ref, :process, ^stack, _}
-    after
-      send(serve, :go_on)
+    steps = for _ <- 1..4, do: receive(do: ({:step, step} -> step), after: (0 -> nil))
+    assert steps == [:stop_accepting, :quiesce, :stop_runs, :stop]
+  end
+
+  test "a quiesce that fails makes the close's code 1 and the close goes on" do
+    test = self()
+    fake_stack = start_supervised!({Agent, fn -> :stack end})
+
+    serve =
+      start_supervised!({Task,
+       fn ->
+         # The "listening" line goes to stderr; kept out of the run's output.
+         {code, _stderr} =
+           ExUnit.CaptureIO.with_io(:stderr, fn ->
+             Serve.foreground(
+               signals: false,
+               storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
+               socket_path: "/unused/daemon.sock",
+               storage_pids: [],
+               stop_runs: fn -> send(test, :stop_runs) end,
+               on_stack: fn stack -> send(test, {:stack, stack}) end,
+               stack_api: [
+                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 stop_accepting: fn _ -> :ok end,
+                 quiesce: fn _ -> {:error, :timeout} end,
+                 stop: fn _ -> send(test, :stop) && :ok end
+               ]
+             )
+           end)
+
+         send(test, {:code, code})
+       end})
+
+    assert_receive {:stack, ^fake_stack}, 5_000
+    send(serve, {:shutdown_signal, :sigterm})
+    assert_receive {:code, 1}, 5_000
+    assert_received :stop_runs
+    assert_received :stop
+  end
+
+  # T8-F3: the shutdown's worker never outlives the call.
+  test "stop_live_runs/2 past its bound answers [] and its worker is dead" do
+    test = self()
+
+    blocked = fn ->
+      send(test, {:worker, self()})
+      receive(do: (:ncode_test_never -> %{stopped_runs: [:never]}))
     end
 
-    assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
-    assert_receive {:code, 143}, 60_000
-    refute_received {:stopping_runs, _}
+    started = System.monotonic_time(:millisecond)
+    caller = Task.async(fn -> PersistedSession.stop_live_runs(blocked, 100) end)
+    assert_receive {:worker, worker}, 2_000
+    ref = Process.monitor(worker)
+    assert Task.await(caller, 2_000) == []
+    assert System.monotonic_time(:millisecond) - started < 2_000
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1_000
+  end
 
-    assert [%{status: "stopped"}] =
-             Enum.filter(Conversations.list_runs(c.conversation.id), &(&1.id == run_id))
+  test "stop_live_runs/2 answers the runs a quick shutdown stopped" do
+    assert PersistedSession.stop_live_runs(fn -> %{stopped_runs: [:one]} end, 1_000) == [:one]
+  end
 
-    assert Engine.running_run_ids() == []
+  # T8-F2: the serve's recovery never runs on behind a published serve.
+  test "recover_strictly/2 past its bound refuses and its worker is dead" do
+    test = self()
+
+    blocked = fn ->
+      send(test, {:worker, self()})
+      receive(do: (:ncode_test_never -> :ok))
+    end
+
+    caller = Task.async(fn -> PersistedSession.recover_strictly(blocked, 100) end)
+    assert_receive {:worker, worker}, 2_000
+    ref = Process.monitor(worker)
+    assert Task.await(caller, 2_000) == {:error, :recovery_timeout}
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1_000
+  end
+
+  test "recover_strictly/2 logs a raise in the recovery and goes on" do
+    assert PersistedSession.recover_strictly(fn -> raise "recovery broke" end, 1_000) == :ok
+    assert PersistedSession.recover_strictly(fn -> :done end, 1_000) == :ok
   end
 
   test "a signal's close of a serve may take a session's window plus the tree's stop budget" do
@@ -121,40 +252,6 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
 
   describe "the real storage in a child VM" do
     @describetag timeout: 180_000
-
-    defp child_code_path do
-      :code.get_path()
-      |> Enum.map(&List.to_string/1)
-      |> Enum.reject(&(&1 == "."))
-      |> Enum.map(&Path.expand/1)
-      |> Enum.uniq()
-      |> Enum.flat_map(&["-pa", &1])
-    end
-
-    defp child_output(port, text, seen \\ "") do
-      if seen =~ text do
-        seen
-      else
-        receive do
-          {^port, {:data, data}} ->
-            child_output(port, text, seen <> data)
-
-          {^port, {:exit_status, status}} ->
-            flunk("the VM ended (#{status}) before #{inspect(text)}: #{seen}")
-        after
-          60_000 -> flunk("no #{inspect(text)} from the VM: #{seen}")
-        end
-      end
-    end
-
-    defp child_exit(port, seen \\ "") do
-      receive do
-        {^port, {:data, data}} -> child_exit(port, seen <> data)
-        {^port, {:exit_status, status}} -> {status, seen}
-      after
-        60_000 -> flunk("the VM did not end: #{seen}")
-      end
-    end
 
     # A scratch database of the current schema, its own HOME, XDG roots,
     # config folder and socket folder (0700). Nothing points at real data.
@@ -240,28 +337,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
             do: {x, s.root}
           )
 
-      port =
-        Port.open({:spawn_executable, elixir}, [
-          :binary,
-          :exit_status,
-          :stderr_to_stdout,
-          env: for({k, v} <- env, do: {String.to_charlist(k), String.to_charlist(v)}),
-          args: child_code_path() ++ ["-e", prelude(s) <> body]
-        ])
-
-      {:os_pid, os_pid} = Port.info(port, :os_pid)
-
-      on_exit(fn ->
-        System.cmd("/bin/kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
-      end)
-
-      {port, os_pid}
+      ChildVM.start(elixir, ChildVM.code_path() ++ ["-e", prelude(s) <> body], env)
     end
+
+    defp child_output(child, text), do: ChildVM.output_until(child, text, 60_000)
+    defp child_exit(child), do: ChildVM.exit_status(child, 60_000)
+    defp term!(child), do: {_, 0} = System.cmd("/bin/kill", ["-TERM", "#{child.os_pid}"])
 
     test "both launcher arities, a refusal, a callback failure and the lease re-acquired", c do
       s = scratch(c)
 
-      {port, _} =
+      port =
         start_child(s, """
         step.("foundation",
           PersistedSession.with_foundation([boot_config: boot.(none)], fn -> :foundation end) ==
@@ -306,7 +392,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       s = scratch(c)
       project_root = Path.dirname(s.marker)
 
-      {port, os_pid} =
+      port =
         start_child(s, """
         project_root = #{inspect(project_root)}
         File.mkdir_p!(Path.join(project_root, ".swarm_code"))
@@ -334,12 +420,12 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
         """)
 
       child_output(port, "up")
-      {_, 0} = System.cmd("/bin/kill", ["-TERM", Integer.to_string(os_pid)])
+      term!(port)
       assert {143, _output} = child_exit(port)
       # B42: the serve's close ran Daemon.Shutdown; the storage's close did not run it again.
       assert File.read!(s.marker) |> String.split("\n", trim: true) == ["session_end"]
 
-      {again, _} =
+      again =
         start_child(s, """
         step.("again", PersistedSession.with_foundation([boot_config: boot.(none)], fn -> :again end) == {:ok, :again})
         System.halt(0)
@@ -355,13 +441,15 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     test "a held startup refusal with a stalled cleanup ends at the deadline", c do
       s = scratch(c)
 
-      {port, os_pid} =
+      port =
         start_child(s, """
         gate = #{inspect(s.gate)}
 
         gated = fn ->
           IO.puts("opening")
-          wait = fn wait -> if File.exists?(gate), do: :ok, else: (Process.sleep(20); wait.(wait)) end
+          wait = fn wait ->
+            if File.exists?(gate), do: :ok, else: receive(after: (20 -> wait.(wait)))
+          end
           wait.(wait)
           active.()
         end
@@ -374,7 +462,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
             close_deadline_ms: 1_000,
             after_hold: fn ->
               IO.puts("cleanup")
-              Process.sleep(:infinity)
+              receive do: (:ncode_test_never -> :ok)
             end
           )
 
@@ -382,16 +470,68 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
         """)
 
       child_output(port, "opening")
-      {_, 0} = System.cmd("/bin/kill", ["-TERM", Integer.to_string(os_pid)])
+      term!(port)
       File.write!(s.gate, "")
       assert {143, output} = child_exit(port)
       assert output =~ "cleanup"
     end
 
+    # T8-F2: a recovery that does not end within its bound (100 ms here) is
+    # a refusal: exit 1 with its words, no stack, no manifest or socket, and
+    # its worker is dead when the serve returns (seen by a monitor inside
+    # the child, which the worker tells its pid first).
+    test "a recovery past its bound refuses the serve and kills its worker", c do
+      s = scratch(c)
+      manifest = Path.join(Path.dirname(s.socket), "daemon.json")
+
+      port =
+        start_child(s, """
+        main = self()
+
+        watcher =
+          spawn_link(fn ->
+            receive do
+              {:worker, pid} ->
+                ref = Process.monitor(pid)
+                receive do: ({:DOWN, ^ref, :process, _, _} -> send(main, :worker_down))
+            end
+          end)
+
+        code =
+          Serve.foreground(
+            boot: boot.(none),
+            socket_path: #{inspect(s.socket)},
+            stack: [env: %{}],
+            recovery_timeout_ms: 100,
+            boot_run: fn ->
+              send(watcher, {:worker, self()})
+              receive do: (:ncode_test_never -> :ok)
+            end,
+            on_stack: fn _stack -> IO.puts("stack started") end
+          )
+
+        receive do
+          :worker_down -> IO.puts("worker down")
+        after
+          2_000 -> IO.puts("worker alive")
+        end
+
+        System.halt(code)
+        """)
+
+      assert {1, output} = child_exit(port)
+      assert output =~ "serve could not finish recovering its data in time."
+      assert output =~ "Run ncode serve again; if this repeats, check cli.log."
+      assert output =~ "worker down"
+      refute output =~ "stack started"
+      refute File.exists?(manifest)
+      refute File.exists?(s.socket)
+    end
+
     test "a refusal without a signal or a stall keeps its own status", c do
       s = scratch(c)
 
-      {port, _} =
+      port =
         start_child(s, """
         System.halt(Serve.foreground(boot: boot.(active), socket_path: #{inspect(s.socket)}, stack: [env: %{}]))
         """)

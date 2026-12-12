@@ -118,6 +118,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :file_index,
     :queues,
     :queue_paused,
+    :closing,
     :queue_exhausted,
     :queue_unsaved,
     :desktop_running,
@@ -205,6 +206,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp queue_settled?(id, %{stuck?: true}), do: not QueueRecovery.pending?(id)
   defp queue_settled?(id, _facts), do: not Conversations.queued?(id)
+
+  @doc false
+  # pass 89a (T8-F1): `ncode serve`'s close, before it stops the runs. From
+  # the answer on, no queue drain of this backend pops a prompt or starts a
+  # turn (a stopped turn's end, a retry timer): the stored queue stays in the
+  # database and held prompts stay for `terminate/2`'s hand-over and journal.
+  @spec quiesce(pid(), timeout()) :: :ok
+  def quiesce(backend, timeout), do: GenServer.call(backend, :quiesce, timeout)
 
   @doc false
   # pass 89a: whether `ncode serve` may stop this backend (no client connected)
@@ -500,6 +509,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # cli020 C1 (bugs-17): conversations whose queue a stop the user asked
         # for paused; `queue.resume` (or the next turn the user starts) lifts it.
         queue_paused: MapSet.new(),
+        # pass 89a (T8-F1): `ncode serve` is closing (`quiesce/2`): no queue
+        # drain pops or starts anything from here on; the stored queue stays
+        # in the database and held prompts go to `terminate/2`'s hand-over.
+        closing: false,
         # pass 89a (phase gate A, K0): conversations whose queue used up its
         # retry budget and was let go with prompts still stored; a new drain
         # (`activate_queue/2`) clears the mark.
@@ -604,6 +617,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   @impl true
+  # pass 89a (T8-F1): see `quiesce/2`.
+  def handle_call(:quiesce, _from, state), do: {:reply, :ok, %{state | closing: true}}
+
   # pass 89a: what `retirable?/2` needs from this process's memory.
   # Any queue entry (a drain of this or a conversation switched away from, a
   # held prompt among them), a running `!cmd`, a settings job, or a settings
@@ -2474,6 +2490,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # as a chat turn, a command (pass73: `/compact`, or anything sent with
   # /queue) through the dispatcher. While a turn runs it waits for its end;
   # after a command that runs no turn the next item starts at once.
+  defp drain_queue(%{closing: true} = state), do: state
+
   defp drain_queue(state) do
     activate_queue(state, state.opts[:conversation_id])
   end
@@ -2508,11 +2526,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a: a serve backend that does not hold the conversation (a claim it
   # could not keep) leaves its queue to the session that does.
+  defp drain_queue(%{closing: true} = state, _conversation_id, _generation), do: state
+
   defp drain_queue(state, conversation_id, generation) do
     if drains?(state, conversation_id),
       do: drain_held_queue(state, conversation_id, generation),
       else: remove_queue(state, conversation_id)
   end
+
+  defp drain_held_queue(%{closing: true} = state, _conversation_id, _generation), do: state
 
   defp drain_held_queue(state, conversation_id, generation) do
     project_id = state.opts[:project_id]

@@ -49,6 +49,22 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
     %{boot: boot}
   end
 
+  # pass 89a (T8-F4): only a live launcher answers its socket path; a failed
+  # one (whose cleanup releases the lease) answers `:not_ready`.
+  @tag timeout: 120_000
+  test "socket_path answers only while the launcher is live", %{boot: boot} do
+    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: 2)
+    Process.unlink(launcher)
+    on_exit(fn -> if Process.alive?(launcher), do: Process.exit(launcher, :kill) end)
+    assert {:ok, _repo} = RepoLauncher.await_ready(launcher, 60_000)
+    assert {:ok, socket} = RepoLauncher.socket_path(launcher)
+    assert is_binary(socket)
+
+    :sys.replace_state(launcher, &%{&1 | phase: :failed})
+    assert RepoLauncher.socket_path(launcher) == {:error, :not_ready}
+    assert :ok = RepoLauncher.close(launcher)
+  end
+
   @tag timeout: 120_000
   test "killing a checkout holder keeps the pool live and close settles within 3 s", %{
     boot: boot
