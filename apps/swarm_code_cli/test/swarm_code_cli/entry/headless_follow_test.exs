@@ -715,10 +715,15 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
   # pass 89a (E36): the conversation asked for an automatic compaction, so a
   # prompt's own turn is chained onto one: the send answers the compaction's
   # run, and the turn starts from the chain, with no launcher, once it ends.
+  # That turn stands for the prompt: its answer is the answer, its state the
+  # exit and its id `run_id`, for a plain prompt and for a command that starts
+  # a chat turn; a failed compaction (the engine starts the turn anyway) does
+  # not fail a turn that finished.
   describe "a prompt whose turn waits for an automatic compaction" do
-    # The compaction answers at once; the turn (its prompt holds HOLD) waits
-    # for the test, which is told `{:turn_held, pid}`.
-    defp chained_provider(c) do
+    # The compaction answers at once (`compactor: :fail` answers it 400); the
+    # turn (its prompt holds HOLD-NEXT) waits for the test, which is told
+    # `{:turn_held, pid}`.
+    defp chained_provider(c, compactor \\ :ok) do
       test = self()
 
       server =
@@ -727,6 +732,9 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
           text = Jason.encode!(last)
 
           cond do
+            String.contains?(text, "Compact this conversation") and compactor == :fail ->
+              lead_fails(socket)
+
             String.contains?(text, "Compact this conversation") ->
               compactor_answers(socket)
 
@@ -760,21 +768,26 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
       %{c | conversation: conversation}
     end
 
-    test "waits for the turn and answers with it, not with the compaction", c do
-      c = chained_provider(c)
-
+    # A first turn, then `prompt` on a conversation due for a compaction; the
+    # one-shot is still running while the chained turn is held after the
+    # compaction has ended.
+    defp through_chain(c, prompt, compaction_state \\ "done") do
       {code, first, _stderr} =
         c |> start_one_shot([], :json, prompt: "first") |> finish_one_shot()
 
       assert code == 0 and first["text"] =~ "first answer"
       :ok = Conversations.mark_compact_due(c.conversation.id)
-      running = start_one_shot(c, [], :json, prompt: "HOLD-NEXT")
+      running = start_one_shot(c, [], :json, prompt: prompt)
       assert_receive {:turn_held, handler}, 60_000
 
       try do
-        # The compaction is done and the turn is held: the one-shot waits.
+        # The compaction has ended and the turn is held: the one-shot waits.
         [compaction] = runs_of(c, "compact")
-        assert Fixture.eventually(fn -> Conversations.get_run(compaction.id).status == "done" end)
+
+        assert Fixture.eventually(fn ->
+                 Conversations.get_run(compaction.id).status == compaction_state
+               end)
+
         refute Task.yield(running.task, 1_500)
       after
         send(handler, :release)
@@ -782,16 +795,81 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
 
       {code, json, stderr} = finish_one_shot(running)
       [compaction] = runs_of(c, "compact")
-      assert code == 0
-      assert %{"exit_code" => 0, "state" => "done", "reason" => nil, "runs" => runs} = json
-      assert json["text"] =~ "the chained answer"
-      assert [%{"id" => compaction_id, "launched" => false}, turn] = runs
-      assert compaction_id == compaction.id
-      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"]
+      {compaction, {code, json, stderr}}
+    end
+
+    # The chained turn is the prompt's run: `run_id`, not launched, no launcher.
+    defp assert_turn_answers(json, compaction) do
+      assert [%{"id" => compaction_id, "launched" => false} = listed, turn] = json["runs"]
+      assert compaction_id == compaction.id and listed["state"] == compaction.status
+      assert json["run_id"] == turn["id"]
+      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"] == false
       assert turn["parent_run_id"] == nil
       assert Conversations.get_run(turn["id"]).launched_by_run_id == nil
-      assert stderr =~ ~s(ncode: the chat "HOLD-NEXT" finished.)
+      assert json["text"] =~ "the chained answer"
+      # The compaction's summary is the harness's own text, not the answer.
+      refute json["text"] =~ "summary"
+      turn
+    end
+
+    test "waits for the turn and answers with it, not with the compaction", c do
+      c = chained_provider(c)
+      {compaction, {code, json, stderr}} = through_chain(c, "HOLD-NEXT")
+
+      assert code == 0
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil} = json
+      assert_turn_answers(json, compaction)
+      refute stderr =~ "finished."
       assert run_states(c) == ["done", "done", "done"]
+    end
+
+    test "a /plan whose turn is chained answers with the turn", c do
+      c = chained_provider(c)
+      {compaction, {code, json, _stderr}} = through_chain(c, "/plan HOLD-NEXT the release")
+
+      assert code == 0
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil} = json
+      turn = assert_turn_answers(json, compaction)
+
+      assert Enum.any?(
+               Conversations.list_messages(c.conversation.id),
+               &(&1.run_id == turn["id"] and &1.content == "HOLD-NEXT the release")
+             )
+
+      assert run_states(c) == ["done", "done", "done"]
+    end
+
+    test "a custom command whose turn is chained answers with the turn", c do
+      c = chained_provider(c)
+      commands = Path.join(c.world.root, ".swarm_code/commands")
+      File.mkdir_p!(commands)
+
+      File.write!(
+        Path.join(commands, "hold.md"),
+        "---\ndescription: Hold it\n---\nHOLD-NEXT $ARGUMENTS\n"
+      )
+
+      {compaction, {code, json, _stderr}} = through_chain(c, "/hold the deploy")
+
+      assert code == 0
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil} = json
+      turn = assert_turn_answers(json, compaction)
+
+      assert Enum.any?(
+               Conversations.list_messages(c.conversation.id),
+               &(&1.run_id == turn["id"] and &1.content == "HOLD-NEXT the deploy")
+             )
+    end
+
+    test "a failed compaction does not fail the turn that followed it", c do
+      c = chained_provider(c, :fail)
+      {compaction, {code, json, stderr}} = through_chain(c, "HOLD-NEXT", "failed")
+
+      assert code == 0
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil, "error" => nil} = json
+      assert_turn_answers(json, compaction)
+      assert stderr =~ "ncode: the automatic compaction before the turn failed"
+      assert run_states(c) == ["done", "failed", "done"]
     end
   end
 end

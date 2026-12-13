@@ -13,7 +13,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   alias SwarmCode.Daemon.Serve.{Claim, Sessions, Stack}
   alias SwarmCode.Daemon.Service.{RunProcesses, SessionConfiguration}
   alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers}
-  alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.Engine.{Questions, RunServer}
   alias SwarmCode.Protocol.Scope
   alias SwarmCode.Test.C020Backend, as: Fixture
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
@@ -626,6 +626,9 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       assert Fixture.eventually(fn -> RunServer.pending_interactions(run_id) != [] end)
       # U31: the identity of the wait (its node and kind).
       [%{node_id: waiting_node, kind: ^kind}] = RunServer.pending_interactions(run_id)
+      # The wait's revision as the service projects it (`expected_revision` is
+      # the wait's start in microseconds, `PersistedBackend.pending_interaction/3`).
+      revision_before = wait_revision(other.id, run_id, waiting_node)
 
       start_supervised!(
         {Task,
@@ -651,8 +654,9 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       assert stderr =~ "ncode --resume #{other.id}"
       refute stderr =~ "was stopped"
 
-      # Nothing was answered or stopped: the same wait is there.
+      # Nothing was answered or stopped: the same wait is there, not registered again.
       assert [%{node_id: ^waiting_node, kind: ^kind}] = RunServer.pending_interactions(run_id)
+      assert wait_revision(other.id, run_id, waiting_node) == revision_before
       assert RunProcesses.alive?(run_id)
       refute File.exists?(marker)
 
@@ -668,6 +672,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       source = reopen(c, other.id)
       [item] = pending_items(source, other.id)
       assert item.run_id == run_id and item.node_id == waiting_node and item.kind == kind
+      assert item.expected_revision == revision_before
       assert %DTO.Outcome{status: :accepted} = answer(source, other.id, item)
 
       assert Fixture.eventually(fn ->
@@ -696,6 +701,18 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   )
 
   test("the question case with --add-dir", c, do: foreign_wait_case(c, :question, true))
+
+  # The start of the wait of `node_id`, in microseconds: what the service
+  # sends as its `expected_revision`.
+  defp wait_revision(conversation_id, run_id, node_id) do
+    [wait] =
+      Enum.filter(
+        Questions.list(conversation_id),
+        &(&1.run_id == run_id and &1.node_id == node_id)
+      )
+
+    DateTime.to_unix(wait.since, :microsecond)
+  end
 
   # An interactive client (the screen's open: interactive, no --approval, no
   # --add-dir) of `conversation_id`, bound to this process.
@@ -983,9 +1000,10 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   end
 
   # E36: the conversation asked for an automatic compaction, so the prompt's
-  # turn is chained onto one. The -p answers with that turn, not with the
-  # compaction, and waits for it.
-  test "an attached -p whose turn waits for an automatic compaction answers with the turn", c do
+  # turn is chained onto one. The -p waits for that turn and answers with it:
+  # its text, its state and its id (`run_id`), never the compaction's alone;
+  # for a plain prompt and for a /plan alike.
+  defp chained_case(c, prompt, stored) do
     c = start_stack(c, grace_ms: 10_000)
     test = self()
     conversation = content_provider!(c, c.conversation, [:turn])
@@ -1002,7 +1020,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
              test,
              {:done,
               headless(
-                {:prompt, "HOLD-NEXT", :json},
+                {:prompt, prompt, :json},
                 opts(c, conversation: conversation.id, tracked_hook: hook(test))
               )}
            )
@@ -1016,6 +1034,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
       try do
         # The compaction is done and its turn is held: the -p waits for it.
+        assert Fixture.eventually(fn -> Conversations.get_run(compact_id).status == "done" end)
         refute_receive {:done, _}, 1_500
       after
         send(handler, :release)
@@ -1025,14 +1044,31 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       summary = Jason.decode!(out)
       assert %{"exit_code" => 0, "state" => "done", "reason" => nil} = summary
       assert summary["text"] =~ "held-ok"
+      refute summary["text"] =~ "summary"
       assert [%{"id" => ^compact_id, "launched" => false}, turn] = summary["runs"]
-      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"]
+      assert summary["run_id"] == turn["id"]
+      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"] == false
       assert turn["parent_run_id"] == nil
       assert Conversations.get_run(turn["id"]).launched_by_run_id == nil
+
+      assert Enum.any?(
+               Conversations.list_messages(conversation.id),
+               &(&1.run_id == turn["id"] and &1.role == "user" and &1.content == stored)
+             )
     after
       Engine.stop_all(conversation.id)
     end
   end
+
+  test("an attached -p whose turn waits for an automatic compaction answers with the turn", c,
+    do: chained_case(c, "HOLD-NEXT", "HOLD-NEXT")
+  )
+
+  test(
+    "an attached -p /plan whose turn waits for an automatic compaction answers with the turn",
+    c,
+    do: chained_case(c, "/plan HOLD-NEXT the release", "HOLD-NEXT the release")
+  )
 
   # C18/C48: the untrusted folder reaches Headless.run; both modes are refused.
   test "--approval auto or full in an untrusted project is refused by the serve", c do

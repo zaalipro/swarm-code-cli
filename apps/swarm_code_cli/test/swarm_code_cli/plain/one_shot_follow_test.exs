@@ -725,4 +725,125 @@ defmodule SwarmCodeCLI.Plain.OneShotFollowTest do
       assert code(session) == 0
     end
   end
+
+  # pass 89a (E36): the prompt's run is an automatic compaction (`chained`)
+  # and its turn arrives later with `continues_run_id`. The turn stands for
+  # the prompt: its answer, its state, its id; the compaction's summary is not
+  # the answer and its failure does not fail a turn that finished.
+  describe "a prompt whose turn is chained onto an automatic compaction" do
+    @turn "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+    defp turn(state, extra \\ []),
+      do:
+        child(
+          @turn,
+          :chat,
+          state,
+          nil,
+          [continues_run_id: H.run_id(), created_sequence: 3, title: "list the notes"] ++
+            extra
+        )
+
+    defp items do
+      [
+        message("## Goal compaction summary", id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+        message("the turn's answer",
+          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          run_id: @turn,
+          node_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        )
+      ]
+    end
+
+    # The compaction (the prompt's own run) ends as `compaction`; its chain
+    # is pending until the turn exists, which then ends as `turn_state`.
+    defp chained(context, compaction, turn_state) do
+      context = pending_flag(context)
+
+      session =
+        start(context, format: :json, launch_pending?: pending?(context), recheck_ms: 1)
+        |> accept()
+        |> run_update(:running, chained: true)
+        |> upsert(hd(items()))
+        |> run_update(compaction.state, Map.to_list(Map.take(compaction, [:chained, :error])))
+
+      # The compaction has ended, its chain is pending: nothing is concluded.
+      refute_completion_query()
+      refute_received {:code, _}
+
+      session = child_update(session, turn(:running))
+      _ = :sys.get_state(session.owner)
+      Agent.update(context.pending, fn _ -> false end)
+      refute_completion_query()
+
+      ended = turn(turn_state, if(turn_state == :failed, do: [error: "HTTP 500"], else: []))
+      session = child_update(session, ended)
+      complete(session, [compaction, ended], items())
+      session
+    end
+
+    test "a failed compaction does not fail the turn that finished", context do
+      compaction = run(:failed, chained: true, error: "HTTP 400")
+      session = chained(context, compaction, :done)
+      assert code(session) == 0
+
+      assert %{
+               "exit_code" => 0,
+               "state" => "done",
+               "reason" => nil,
+               "error" => nil,
+               "run_id" => @turn,
+               "text" => "the turn's answer",
+               "runs" => [
+                 %{"state" => "failed", "launched" => false},
+                 %{"id" => @turn, "state" => "done", "launched" => false}
+               ]
+             } = json(context)
+
+      assert text(context.error) =~ "the automatic compaction before the turn failed: HTTP 400"
+    end
+
+    test "a turn that fails fails the session, under its own id", context do
+      session = chained(context, run(:done, chained: true), :failed)
+      assert code(session) == 1
+
+      assert %{
+               "exit_code" => 1,
+               "state" => "failed",
+               "reason" => "run_failed",
+               "run_id" => @turn,
+               "error" => "the run failed: HTTP 500"
+             } = json(context)
+
+      refute text(context.error) =~ "automatic compaction"
+    end
+
+    test "a chained compaction whose turn cannot be found is not a success", context do
+      session =
+        start(context, format: :json, launch_pending?: fn _id -> false end)
+        |> accept()
+        |> run_update(:done, chained: true)
+
+      complete(session, [run(:done, chained: true)], [hd(items())])
+      assert code(session) == 1
+
+      assert %{"exit_code" => 1, "reason" => "run_not_started", "error" => error} =
+               json(context)
+
+      assert error =~ "the turn for the prompt could not be followed"
+      assert error =~ "ncode --resume #{H.conversation()}"
+    end
+
+    test "a /compact the user typed is its own answer", context do
+      session =
+        start(context, format: :json, launch_pending?: fn _id -> true end)
+        |> accept()
+        |> run_update(:done)
+
+      complete(session, [run(:done)], [message("## Goal summary")])
+      assert code(session) == 0
+      assert %{"run_id" => run_id, "text" => "## Goal summary"} = json(context)
+      assert run_id == H.run_id()
+    end
+  end
 end

@@ -34,10 +34,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   that is first heard of after the limit fired.
 
   A prompt whose turn the engine chains onto an automatic compaction (the
-  conversation asked for one) answers the compaction's run; the turn starts
-  from the chain when it ends and names it in `continues_run_id` (pass 89a
-  E36). The compaction is asked about like a finished workflow, and the turn
-  is followed like a launched run, so the answer is the turn's.
+  conversation asked for one) answers the compaction's run (`chained`); the
+  turn starts from the chain when it ends and names it in `continues_run_id`
+  (pass 89a E36), for a plain prompt and for a command that starts a chat turn
+  alike. The compaction is asked about like a finished workflow, and the turn
+  is followed and then stands for the prompt: its answer is the answer (the
+  compaction's summary is not printed), and its state, not the compaction's,
+  decides the exit and `run_id`. A compaction that failed or was stopped is
+  said on stderr; the engine starts the turn anyway. A chained compaction
+  whose turn cannot be found ends with `run_not_started`, never with success.
 
   A run that parks as `paused` (a workflow whose provider stayed down, or one
   paused by hand) does not end by itself here, because nothing resumes it. The
@@ -189,6 +194,10 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # capped, and the ids of both for membership tests.
         followed: [],
         known: MapSet.new(),
+        # pass 89a (E36): an automatic compaction among `runs` => the chat
+        # turn the engine chained onto it, once that turn is known. The turn is
+        # the prompt's own run: it decides the state, the exit and `run_id`.
+        continued: %{},
         # The runs a fired limit has asked to stop.
         stopping: MapSet.new(),
         # A finished workflow may still be starting its continuation.
@@ -676,7 +685,47 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         |> Enum.reduce(acc, &Map.update(&2, &1, [run], fn list -> [run | list] end))
       end)
 
-    follow_children(state, by_parent, MapSet.to_list(state.known))
+    state = follow_children(state, by_parent, MapSet.to_list(state.known))
+
+    continued =
+      for run <- runs,
+          run.continues_run_id != nil and run.continues_run_id in state.runs,
+          reduce: state.continued,
+          do: (acc -> Map.put_new(acc, run.continues_run_id, run.id))
+
+    %{state | continued: continued}
+  end
+
+  # pass 89a (E36): the prompt's own runs (`runs`, and the turns chained onto
+  # those that are automatic compactions), as opposed to the ones they launched.
+  defp own?(state, id), do: id in state.runs or id in Map.values(state.continued)
+
+  # The run that stands for the prompt: its first run, or the turn chained
+  # onto it when it is an automatic compaction.
+  defp prompt_run_id(%{runs: [first | _]} = state), do: Map.get(state.continued, first, first)
+  defp prompt_run_id(_state), do: nil
+
+  # The runs whose state decides the outcome: all but a compaction whose
+  # chained turn is followed (that turn decides instead).
+  defp deciding(state, runs), do: Enum.reject(runs, &Map.has_key?(state.continued, &1.id))
+
+  # An automatic compaction of the prompt that ended with no chained turn
+  # found: the prompt's own turn exists nowhere this one-shot can see.
+  defp lost_chain?(state, runs),
+    do:
+      Enum.any?(
+        runs,
+        &(&1.id in state.runs and &1.chained and &1.state in @terminal and
+            not Map.has_key?(state.continued, &1.id))
+      )
+
+  # Automatic compactions a send's turn was chained onto: their summary is the
+  # harness's own text, not the prompt's answer.
+  defp chained_ids(state, runs) do
+    for run <- Map.values(state.ui.read_model.runs) ++ runs,
+        run.chained,
+        into: MapSet.new(),
+        do: run.id
   end
 
   defp follow_children(state, _by_parent, []), do: state
@@ -770,9 +819,11 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # lead's before its message exists).
   defp answer_items(state) do
     model = state.ui.read_model
+    chained = chained_ids(state, [])
 
     for item <- ReadModel.items(model, :workspace),
         MapSet.member?(state.known, item.run_id),
+        not MapSet.member?(chained, item.run_id),
         item.role == :assistant and item.kind == :text and item.id != item.node_id,
         do: ReadModel.transcript_item(model, item.id)
   end
@@ -1331,7 +1382,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # starts from the chain task once its row is terminal (`RunProcesses.chained?/1`
   # names that chain by the compaction's id).
   defp ended_launcher?(run),
-    do: (run.kind == :workflow or run.compaction) and run.state in @terminal
+    do: (run.kind == :workflow or run.chained) and run.state in @terminal
 
   defp await_launch(%{launch_timer: nil, recheck_ms: ms} = state),
     do: %{state | launch_timer: :erlang.start_timer(ms, self(), :launch_recheck)}
@@ -1417,11 +1468,13 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp read_answers(state, snapshot, runs) do
+    chained = chained_ids(state, runs)
+
     items =
       Enum.filter(
         snapshot.transcript.items,
-        &(MapSet.member?(state.known, &1.run_id) and &1.role == :assistant and
-            &1.kind == :text and &1.id != &1.node_id)
+        &(MapSet.member?(state.known, &1.run_id) and not MapSet.member?(chained, &1.run_id) and
+            &1.role == :assistant and &1.kind == :text and &1.id != &1.node_id)
       )
 
     state =
@@ -1488,12 +1541,24 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   defp conclude(state, runs) do
     state = say_no_cost(state, runs)
     state = %{state | final: runs}
+    deciding = deciding(state, runs)
 
     cond do
       runs == [] ->
         finish_with(state, :run_not_started, 1, "the run did not start.")
 
-      Enum.all?(runs, &(&1.state == :done)) ->
+      # pass 89a (E36): never "done" on the compaction alone.
+      lost_chain?(state, runs) ->
+        finish_with(
+          state,
+          :run_not_started,
+          1,
+          "the conversation was compacted first, and the turn for the prompt could not be " <>
+            "followed; see it with ncode --resume #{state.conversation}."
+        )
+
+      Enum.all?(deciding, &(&1.state == :done)) ->
+        state = say_compactions(state, runs)
         state = Enum.reduce(followed_runs(state, runs), state, &say(&2, run_words(state, &1)))
 
         cond do
@@ -1520,9 +1585,11 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # launched run that did; the summary's `error` is the first line of a
         # run that did not. The line saying why this process stopped a run was
         # written when it did.
+        state = say_compactions(state, runs)
+
         entries =
-          for run <- runs,
-              not (run.state == :done and run.id in state.runs),
+          for run <- deciding,
+              not (run.state == :done and own?(state, run.id)),
               not (state.stopped? and run.state == :stopped),
               do: {run.state, run_words(state, run)}
 
@@ -1532,13 +1599,24 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     end
   end
 
-  defp followed_runs(state, runs), do: Enum.reject(runs, &(&1.id in state.runs))
+  defp followed_runs(state, runs), do: Enum.reject(runs, &own?(state, &1.id))
+
+  # pass 89a (E36): an automatic compaction that did not finish is said; the
+  # engine started the prompt's turn anyway, on the history as it was.
+  defp say_compactions(state, runs) do
+    for run <- runs,
+        Map.has_key?(state.continued, run.id),
+        run.state != :done,
+        reduce: state,
+        do: (state ->
+               say(state, "the automatic compaction before the turn " <> run_verb(state, run)))
+  end
 
   # What a run that ended (or parked) is called: the prompt's own run is "the
   # run", one it launched by its kind and title.
   defp run_words(state, %DTO.RunSummary{} = run) do
     subject =
-      if run.id in state.runs,
+      if own?(state, run.id),
         do: "the run",
         else: "the #{run.kind} \"#{String.slice(first_line(run.title || ""), 0, 60)}\""
 
@@ -1664,14 +1742,16 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   defp summary(state, code, message, reason) do
     runs = summary_runs(state)
     # The first run that did not finish speaks for the session; the first one
-    # when all did.
-    run = Enum.find(runs, &(&1.state != :done)) || List.first(runs)
+    # when all did. pass 89a (E36): a compaction whose chained turn is
+    # followed does not speak; the turn does.
+    deciding = deciding(state, runs)
+    run = Enum.find(deciding, &(&1.state != :done)) || List.first(deciding)
 
     text = answer_text(state)
 
     %{
       "conversation_id" => state.conversation,
-      "run_id" => List.first(state.runs),
+      "run_id" => prompt_run_id(state),
       "state" => if(run, do: Atom.to_string(run.state), else: "not_started"),
       # pass76: why a non-zero exit happened, as a stable word (null when done).
       "reason" => summary_reason(state, code, run, reason),
@@ -1711,7 +1791,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       "state" => Atom.to_string(run.state),
       "title" => String.slice(first_line(run.title || ""), 0, 120),
       "parent_run_id" => run.parent_run_id,
-      "launched" => run.id not in state.runs,
+      "launched" => not own?(state, run.id),
       "error" => run.error
     }
   end

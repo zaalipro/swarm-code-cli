@@ -2215,30 +2215,27 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a (E36): a send whose turn the engine chained onto an automatic
   # compaction answers the compaction's run; the turn itself starts later,
-  # from the chain, with no launcher (`Engine.compact_then_turn/4`). The user
-  # message the engine stored for it at once (`store_user_now/4`, the newest
-  # user row with this text) is linked to the turn's run when the chain starts
-  # it, so that link names the turn (`resolve_chain_links/1`).
+  # from the chain, with no launcher (`Engine.compact_then_turn/4`). That holds
+  # for a plain prompt and for every slash command that starts a chat turn
+  # (`/plan`, `/review`, `/goal`, `/consensus`, `/create-workflow`, a custom
+  # command), from a send or from the queue. The user message the engine stored
+  # for the turn at once (`store_user_now/4`) is linked to the turn's run when
+  # the chain starts it, so that link names the turn (`resolve_chain_links/1`).
+  # The message is found by its place, never by its text (a slash command's
+  # row holds the expanded prompt, and an older row can hold the same words):
+  # see `chained_message/2`. A compaction whose message cannot be found is
+  # still noted (`message: nil`): `ncode -p` then knows a turn was chained
+  # onto it that it cannot follow, and does not report the compaction as the
+  # answer.
   @chain_links 16
 
-  defp note_chain(state, {:ok, run_id}, conversation_id, text)
-       when is_binary(run_id) and is_binary(text) do
-    alias SwarmCode.Domain.Conversations.{Message, Run}
-
-    with "compact" <- Repo.one(from(r in Run, where: r.id == ^run_id, select: r.kind)),
-         message when is_binary(message) <-
-           Repo.one(
-             from(m in Message,
-               where:
-                 m.conversation_id == ^conversation_id and m.role == "user" and
-                   m.content == ^text,
-               order_by: [desc: m.position],
-               limit: 1,
-               select: m.id
-             )
-           ) do
+  defp note_chain(state, answer, conversation_id) do
+    with run_id when is_binary(run_id) <- started_id(answer),
+         true <- is_binary(conversation_id),
+         {:ok, message} <- chained_message(run_id, conversation_id) do
       link = %{compact: run_id, message: message, chat: nil}
-      %{state | chain_links: Enum.take([link | state.chain_links], @chain_links)}
+      others = Enum.reject(state.chain_links, &(&1.compact == run_id))
+      %{state | chain_links: Enum.take([link | others], @chain_links)}
     else
       _ -> state
     end
@@ -2246,13 +2243,57 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     _ -> state
   end
 
-  defp note_chain(state, _answer, _conversation_id, _text), do: state
+  # `{:ok, message id | nil}` when `run_id` is an automatic compaction of the
+  # conversation, else `:error`. `start_compact/3` with `auto: true` stores no
+  # user row of its own (a `/compact` the user typed does) and reserves its
+  # `compact` row first; `store_user_now/4` then stores the send's user row with
+  # no run. So the turn's row is the first user row after the compact row that
+  # was stored before it had a run: its `run_id` is still nil, or names a chat
+  # run inserted after it (the chain already got there). A row `create_turn/4`
+  # wrote has its run from the same transaction, inserted first.
+  defp chained_message(run_id, conversation_id) do
+    alias SwarmCode.Domain.Conversations.{Message, Run}
+
+    floor =
+      Repo.one(
+        from(m in Message,
+          join: r in Run,
+          on: r.id == m.run_id,
+          where:
+            m.run_id == ^run_id and m.conversation_id == ^conversation_id and
+              m.role == "compact" and r.kind == "compact",
+          order_by: [asc: m.position],
+          limit: 1,
+          select: m.position
+        )
+      )
+
+    if is_integer(floor) and
+         not Repo.exists?(from(m in Message, where: m.run_id == ^run_id and m.role == "user")) do
+      {:ok,
+       Repo.one(
+         from(m in Message,
+           left_join: r in Run,
+           on: r.id == m.run_id,
+           where:
+             m.conversation_id == ^conversation_id and m.role == "user" and
+               m.position > ^floor,
+           where: is_nil(m.run_id) or (r.kind == "chat" and m.inserted_at < r.inserted_at),
+           order_by: [asc: m.position],
+           limit: 1,
+           select: m.id
+         )
+       )}
+    else
+      :error
+    end
+  end
 
   # A link whose turn is not known yet asks which run its message belongs to
   # now; one still unlinked is asked again at the next projection. The turn
   # joins `started_runs`: it runs with this backend's options.
   defp resolve_chain_links(%{chain_links: links} = state) do
-    case for(%{chat: nil, message: id} <- links, do: id) do
+    case for(%{chat: nil, message: id} <- links, is_binary(id), do: id) do
       [] ->
         state
 
@@ -2280,6 +2321,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     _ -> state
   end
 
+  # The automatic compactions a send of this backend chained a turn onto.
+  defp chained_compactions(links), do: MapSet.new(links, & &1.compact)
+
   # chat turn id => the compaction it waited for.
   defp chain_continues(links),
     do:
@@ -2305,7 +2349,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         )
       end
 
-    state = note_chain(state, answer, state.opts[:conversation_id], text)
+    state = note_chain(state, answer, state.opts[:conversation_id])
     settle_send(answer, id, text, state)
   end
 
@@ -2382,6 +2426,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end)
       end
 
+    # pass 89a (E36): a command's chat turn can be chained onto an automatic
+    # compaction too (`/plan`, `/review`, `/goal`, a custom command, …).
+    state = note_chain(state, answer, state.opts[:conversation_id])
     settle_send(answer, id, text, state)
   end
 
@@ -2766,7 +2813,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
             state =
               %{state | queues: queues}
-              |> note_chain(answer, conversation_id, text)
+              |> note_chain(answer, conversation_id)
               |> note_started(answer)
               |> refresh_queue(conversation_id)
 
@@ -4909,6 +4956,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     # pass 89a (E36): the turns chained onto a compaction a send of this backend started.
     state = resolve_chain_links(state)
     continues = chain_continues(state.chain_links)
+    chained = chained_compactions(state.chain_links)
     pending = Questions.list(conv) |> Enum.take(200)
     grouped_records = Enum.group_by(records, & &1.run_id)
     grouped_agents = Enum.group_by(agents, & &1.run_id)
@@ -4963,7 +5011,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           parent_run_id: row.launched_by_run_id,
           # pass 89a (E36): for `ncode -p` only; `parent_run_id` stays the launcher.
           continues_run_id: Map.get(continues, row.id),
-          compaction: row.kind == "compact",
+          # An automatic compaction a send's turn was chained onto: that turn,
+          # not this run, is the send's answer.
+          chained: MapSet.member?(chained, row.id),
           prompt: row.label || row.prompt || "",
           status: runtime_status(row.status),
           created: stamp(row.inserted_at),
@@ -5823,7 +5873,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp chain_facts(run) do
     %{
       "continues_run_id" => Map.get(run, :continues_run_id),
-      "compaction" => Map.get(run, :compaction)
+      "chained" => Map.get(run, :chained)
     }
     |> Map.reject(fn {_key, value} -> value in [nil, false] end)
   end

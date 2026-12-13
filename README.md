@@ -219,6 +219,10 @@ ncode acp
   end instead: `conversation_id`, `run_id`, `state`, `reason`, `text`, `error`,
   `question`, `denied`, `runs` (every run followed: `id`, `kind`, `state`, `title`, `parent_run_id`,
   `launched`, `error`), `exit_code`; `state` is that of the first run that did not finish.
+  When the conversation is due for a compaction, ncode compacts it first and then
+  starts the turn: that turn is the prompt's run (`run_id`, its answer and its
+  state decide the exit) and the compaction is listed in `runs` before it; a
+  compaction that failed is said on stderr, and the turn still runs.
 - `-p … --image PATH` attaches an image to the prompt (PNG, JPEG, GIF or WebP
   inside the project folder; repeat it, up to 4) and `-o FILE` (`--output-last-message`)
   also writes the final answer to `FILE`. Relative paths are the ones of the
@@ -317,7 +321,7 @@ Exit `1`, the session or the run failed:
 | `session_closed` | The session closed before the run finished. |
 | `prompt_not_sent` | The prompt was refused (for example `/settings` needs the full-screen view; attached to ncode serve, also a prompt that would wait on the conversation's queue behind a running compaction or turn, and a prompt with `--approval` that would join a turn another ncode session started). |
 | `conversation_busy` | The conversation still has a turn running; use `--new`. |
-| `run_not_started` | The prompt started no run. |
+| `run_not_started` | The prompt started no run (attached to ncode serve, also a prompt that went to the conversation's queue); or the conversation was compacted first and the prompt's turn after the compaction could not be followed. |
 | `answer_incomplete` | The run finished, but its answer could not be read in full (the partial text is printed). |
 | `output_not_written` | `-o FILE` could not be written; the answer was printed as usual. |
 | `run_failed` | A run, or one it launched, failed. |

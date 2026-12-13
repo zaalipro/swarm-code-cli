@@ -5,7 +5,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Pass89aHeadlessWireTest do
   - E33: a source opened for `ncode -p` (`dispatch_queue: false`) marks each
     send `"queue" => false`, and only sends; every other source sends no key.
   - E36: a run summary decodes with or without `continues_run_id` and
-    `compaction` (the service sends them only when set), and a run never
+    `chained` (the service sends them only when set), and a run never
     continues itself.
   """
   use ExUnit.Case, async: true
@@ -72,14 +72,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Pass89aHeadlessWireTest do
 
   describe "E36: the chain facts of a run summary" do
     test "absent, they default; present, they decode" do
-      assert {:ok, %DTO.RunSummary{continues_run_id: nil, compaction: false}} =
+      assert {:ok, %DTO.RunSummary{continues_run_id: nil, chained: false}} =
                DTO.RunSummary.decode(HiveWire.run_summary())
 
-      assert {:ok, %DTO.RunSummary{continues_run_id: @other, compaction: false}} =
+      assert {:ok, %DTO.RunSummary{continues_run_id: @other, chained: false}} =
                DTO.RunSummary.decode(Map.put(HiveWire.run_summary(), "continues_run_id", @other))
 
-      assert {:ok, %DTO.RunSummary{compaction: true}} =
-               DTO.RunSummary.decode(Map.put(HiveWire.run_summary(), "compaction", true))
+      assert {:ok, %DTO.RunSummary{chained: true}} =
+               DTO.RunSummary.decode(Map.put(HiveWire.run_summary(), "chained", true))
     end
 
     test "a run never continues itself, and the facts are typed" do
@@ -91,7 +91,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Pass89aHeadlessWireTest do
       assert {:error, :invalid_dto} =
                DTO.RunSummary.decode(Map.put(wire, "continues_run_id", "not an id\n"))
 
-      assert {:error, :invalid_dto} = DTO.RunSummary.decode(Map.put(wire, "compaction", "yes"))
+      assert {:error, :invalid_dto} = DTO.RunSummary.decode(Map.put(wire, "chained", "yes"))
     end
   end
 end

@@ -214,9 +214,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :verdict,
       :retry_detail,
       :plan,
-      # pass 89a (E36): sent only when set (a compaction, a chat turn chained onto one).
+      # pass 89a (E36): sent only when set (an automatic compaction a send's
+      # turn was chained onto, and that turn).
       :continues_run_id,
-      :compaction
+      :chained
     ],
     DTO.ToolCall => [
       :title,

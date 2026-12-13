@@ -12,10 +12,14 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
     an explicit `run.steer`), and a backend without `--approval` steers it as
     before.
   - E36: a send whose turn the engine chains onto an automatic compaction: the
-    compaction's summary carries `compaction`, the turn's `continues_run_id`
+    compaction's summary carries `chained`, the turn's `continues_run_id`
     (its `parent_run_id` stays nil, so every screen that reads it is
     unchanged), and `RunProcesses.pending?/1` answers for the compaction while
-    its chain waits.
+    its chain waits. The same holds for a command that starts a chat turn
+    (`/plan`, a custom command), sent or drained from the queue; the turn is
+    found by its place after the compaction's row, never by its text, so an
+    older message with the same words is never taken for it. A `/compact` the
+    user typed is not `chained`.
   """
   use ExUnit.Case, async: false
   @moduletag timeout: 120_000
@@ -321,12 +325,12 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
         by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
         assert by_id[chat.id]["continues_run_id"] == compact_id
         assert by_id[chat.id]["parent_run_id"] == nil
-        refute Map.has_key?(by_id[chat.id], "compaction")
-        assert by_id[compact_id]["compaction"] == true
+        refute Map.has_key?(by_id[chat.id], "chained")
+        assert by_id[compact_id]["chained"] == true
         refute Map.has_key?(by_id[compact_id], "continues_run_id")
         # Every other summary keeps its keys.
         refute Map.has_key?(by_id[first.id], "continues_run_id")
-        refute Map.has_key?(by_id[first.id], "compaction")
+        refute Map.has_key?(by_id[first.id], "chained")
 
         # The turn is this backend's: a message joins it under its --approval.
         assert %{"disposition" => "steered", "identifiers" => [chat_id]} =
@@ -340,6 +344,130 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       assert Fixture.eventually(fn -> all_done?(c) end)
       settle(c)
       refute RunProcesses.chained?(compact_id)
+    end
+
+    # The chain's turn of `compact_id`: the chat run whose user message the
+    # engine stored after the compaction's row.
+    defp chained_turn(c, backend, compact_id) do
+      assert Fixture.eventually(fn ->
+               Enum.any?(summaries(backend, c.scope), &(&1["continues_run_id"] == compact_id))
+             end)
+
+      by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+      [turn] = Enum.filter(Map.values(by_id), &(&1["continues_run_id"] == compact_id))
+      assert by_id[compact_id]["chained"] == true
+      assert turn["parent_run_id"] == nil
+      turn
+    end
+
+    test "a /plan and a custom command are linked by place, not by text", c do
+      c = provider!(c, [])
+
+      File.mkdir_p!(Path.join(c.world.root, ".swarm_code/commands"))
+
+      File.write!(
+        Path.join(c.world.root, ".swarm_code/commands/deploy.md"),
+        "---\ndescription: Ship it\n---\nDeploy $ARGUMENTS now\n"
+      )
+
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      for {text, stored} <- [
+            {"/plan the release", "the release"},
+            {"/deploy web", "Deploy web now"}
+          ] do
+        :ok = Conversations.mark_compact_due(c.conversation.id)
+
+        assert %{"disposition" => "started", "identifiers" => [compact_id]} =
+                 send_text(backend, c.scope, text, %{"queue" => false})
+
+        assert Conversations.get_run(compact_id).kind == "compact"
+        turn = chained_turn(c, backend, compact_id)
+
+        [message] =
+          Enum.filter(
+            Conversations.list_messages(c.conversation.id),
+            &(&1.run_id == turn["id"] and &1.role == "user")
+          )
+
+        assert message.role == "user" and message.content == stored
+        settle(c)
+      end
+
+      assert all_done?(c)
+    end
+
+    test "an older message with the same words is not taken for the turn", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation)
+
+      assert %{"disposition" => "started", "identifiers" => [old_id]} =
+               send_text(backend, c.scope, "continue")
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+      :ok = Conversations.mark_compact_due(c.conversation.id)
+
+      assert %{"disposition" => "started", "identifiers" => [compact_id]} =
+               send_text(backend, c.scope, "continue")
+
+      turn = chained_turn(c, backend, compact_id)
+      assert turn["id"] not in [old_id, compact_id]
+      assert Conversations.get_run(turn["id"]).kind == "chat"
+      settle(c)
+    end
+
+    test "a /plan drained from the queue is linked too", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      assert %{"disposition" => "started"} = send_text(backend, c.scope, "HOLD on")
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        # The screen queues it behind the live turn (Tab: a command runs
+        # beside a live turn otherwise), and the turn's end finds the
+        # conversation due for a compaction.
+        assert %{"disposition" => "queued"} =
+                 send_text(backend, c.scope, "/plan queued work", %{"action" => "queue"})
+
+        :ok = Conversations.mark_compact_due(c.conversation.id)
+      after
+        send(handler, :release)
+      end
+
+      assert Fixture.eventually(fn ->
+               queued(c) == [] and
+                 Enum.any?(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
+             end)
+
+      [compaction] =
+        Enum.filter(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
+
+      turn = chained_turn(c, backend, compaction.id)
+
+      assert Enum.any?(
+               Conversations.list_messages(c.conversation.id),
+               &(&1.run_id == turn["id"] and &1.content == "queued work")
+             )
+
+      settle(c)
+    end
+
+    test "a /compact the user typed is not chained", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      assert %{"disposition" => "started", "identifiers" => [compact_id]} =
+               send_text(backend, c.scope, "/compact", %{"queue" => false})
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+      by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+      refute Map.has_key?(by_id[compact_id], "chained")
+      refute Enum.any?(Map.values(by_id), &(&1["continues_run_id"] == compact_id))
+      settle(c)
     end
   end
 end
