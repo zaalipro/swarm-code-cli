@@ -19,6 +19,12 @@ defmodule SwarmCode.Daemon.Service.Elsewhere do
       (when it began to wait, unix microseconds), which orders waits for
       whoever must tell a new one from one that left and came back into the
       32.
+
+  pass 89a (B11): one VM of `ncode serve` runs the sessions of several
+  projects. An attached session names its project (`facts/2`, `of_project/2`)
+  and then hears only that project's conversations: its counts and waits, and
+  the notices built from them. Outside serve (no project) they stay the whole
+  VM's, which is what an own session's quit stops.
   """
   import Ecto.Query, only: [from: 2]
 
@@ -38,15 +44,28 @@ defmodule SwarmCode.Daemon.Service.Elsewhere do
         }
   @type facts :: %{total: non_neg_integer(), live: non_neg_integer(), waiting: [wait()]}
 
-  @doc "The facts of the session; `live` and `waiting` leave out `current`'s conversation."
-  @spec facts(binary() | nil) :: facts()
-  def facts(current) do
-    runs = Enum.map(LiveRuns.all(), &{&1.conversation_id, &1.kind})
+  @doc """
+  The facts of the session; `live` and `waiting` leave out `current`'s
+  conversation. With `project_id`, only that project's conversations count.
+  """
+  @spec facts(binary() | nil, binary() | nil) :: facts()
+  def facts(current, project_id \\ nil) do
+    runs = LiveRuns.all()
+    waits = Questions.list()
+
+    ours =
+      owned(
+        Enum.map(runs, & &1.conversation_id) ++ Enum.map(waits, & &1.conversation_id),
+        project_id
+      )
+
+    runs = for run <- runs, ours?(ours, run.conversation_id), do: {run.conversation_id, run.kind}
 
     live = Enum.count(runs, &match?({id, _kind} when is_binary(id) and id != current, &1))
 
     waiting =
-      for wait <- Questions.list(),
+      for wait <- waits,
+          ours?(ours, wait.conversation_id),
           is_binary(wait.conversation_id) and wait.conversation_id != current,
           is_binary(wait.run_id) and is_binary(wait.node_id) do
         %{
@@ -62,6 +81,43 @@ defmodule SwarmCode.Daemon.Service.Elsewhere do
   rescue
     ArgumentError -> %{total: 0, live: 0, waiting: []}
   end
+
+  @doc """
+  The items (maps with a `conversation_id`, such as `Questions.list/0`'s) of
+  `project_id`'s conversations; with no project, all of them.
+  """
+  @spec of_project([map()], binary() | nil) :: [map()]
+  def of_project(items, nil), do: items
+
+  def of_project(items, project_id) do
+    ours = owned(Enum.map(items, & &1.conversation_id), project_id)
+    Enum.filter(items, &ours?(ours, &1.conversation_id))
+  end
+
+  # The ids among `ids` whose conversation belongs to `project_id`, read in
+  # one query; `:all` without a project. A failed read counts none: another
+  # project's work is never told as this one's.
+  defp owned(_ids, nil), do: :all
+
+  defp owned(ids, project_id) do
+    case ids |> Enum.filter(&is_binary/1) |> Enum.uniq() do
+      [] ->
+        MapSet.new()
+
+      ids ->
+        from(c in Conversation,
+          where: c.id in ^ids and c.project_id == ^project_id,
+          select: c.id
+        )
+        |> SwarmCode.Domain.Repo.all()
+        |> MapSet.new()
+    end
+  rescue
+    _ -> MapSet.new()
+  end
+
+  defp ours?(:all, _conversation_id), do: true
+  defp ours?(ours, conversation_id), do: MapSet.member?(ours, conversation_id)
 
   defp since(%DateTime{} = at), do: max(DateTime.to_unix(at, :microsecond), 0)
   defp since(_other), do: 0

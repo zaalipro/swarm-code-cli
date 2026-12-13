@@ -168,6 +168,22 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # holder's facts before it answers the words that hold without them.
   @resume_facts_ms 1_000
 
+  # pass 89a (B9): a `!cmd` typed in another conversation of this session still runs.
+  @shell_elsewhere "A shell command from another conversation of this session is still " <>
+                     "running; open that one to stop it."
+
+  # pass 89a (E29): a /delete whose replacement another session holds.
+  @deleted_words %{
+    new:
+      "Deleted. The conversation it would open is open in another ncode session, " <>
+        "so this one is new.",
+    free:
+      "Deleted. The conversation it would open is open in another ncode session, " <>
+        "so this is the newest one free here."
+  }
+  @deleted_unopened "Deleted, but no other conversation could be opened here: start one " <>
+                      "with /new."
+
   # pass 89a: `ncode serve` holds a conversation in one backend at a time.
   @claim_words %{
     busy:
@@ -447,9 +463,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # goes with the entry (`remove_queue/2`). A paused queue has nothing left to
   # do here once its conversation is not shown, so it goes now; the prompts it
   # still holds (the only copies) are stored again first (`remove_queue/2`).
+  # B9: a `!cmd` typed there keeps the claim too, until it ends
+  # (`finish_shell/3` settles it again).
   defp settle_claim(state, conversation_id) do
     cond do
       not claims?(state) or conversation_id == state.opts[:conversation_id] ->
+        state
+
+      shell_in?(state, conversation_id) ->
         state
 
       QueueState.entry(state.queues, conversation_id) == nil ->
@@ -463,6 +484,88 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         state
     end
   end
+
+  # pass 89a (E29): after a switch away, `old` keeps its claim while work of
+  # it still runs here (`settle_claim/2`); a deleted one keeps nothing.
+  defp settle_switched_from(state, old) do
+    if claims?(state) and Conversations.get(old) == nil,
+      do: forget_deleted(state, old),
+      else: settle_claim(state, old)
+  end
+
+  # pass 89a (E29): the deleted conversation's claim and queue entry go. Its
+  # stored queue went with its row (the dispatcher's delete), so prompts this
+  # process still held for it go with it too: a hand-over would have no row
+  # to store them in and would retry forever. A `!cmd` typed there ends on
+  # its own and saves nothing (`finish_shell/3`).
+  defp forget_deleted(state, conversation_id) do
+    with %{} = entry <- QueueState.entry(state.queues, conversation_id),
+         do: cancel_queue_effects(entry)
+
+    :ok = Claim.release(conversation_id)
+
+    %{
+      state
+      | queues: QueueState.remove(state.queues, conversation_id),
+        queue_paused: MapSet.delete(state.queue_paused, conversation_id),
+        queue_exhausted: MapSet.delete(state.queue_exhausted, conversation_id),
+        queue_unsaved: MapSet.delete(state.queue_unsaved, conversation_id)
+    }
+  end
+
+  # pass 89a (E29): the dispatcher deleted the shown conversation and named
+  # one another session holds. The deletion cannot be undone, so instead of
+  # a refusal that would leave this session on a deleted row, it switches to
+  # a new conversation of the project, which no other session can hold yet,
+  # and says why. When none can be created, the newest one of the project it
+  # can hold (`claimable/3`, a bounded keyset scan); only when there is none
+  # either is it refused, in words that name the way on.
+  defp switch_from_deleted(state, id, old) do
+    {target, words} =
+      case Conversations.create(state.opts[:project_id]) do
+        {:ok, conversation} -> {conversation.id, @deleted_words.new}
+        {:error, _} -> {claimable(state, old, nil), @deleted_words.free}
+      end
+
+    with true <- is_binary(target), :ok <- claim_switch(state, target) do
+      {accepted(id, [target], notice("Conversation", words)),
+       state
+       |> switch_conversation(target)
+       |> forget_deleted(old)}
+    else
+      _failed ->
+        {refuse(id, {:busy, @deleted_unopened}, "", "dispatch"), state}
+    end
+  end
+
+  @claimable_page 50
+  @claimable_pages 4
+
+  defp claimable(state, old, cursor, pages \\ @claimable_pages)
+  defp claimable(_state, _old, _cursor, 0), do: nil
+
+  defp claimable(state, old, cursor, pages) do
+    own_policy? = state.opts[:approval_mode] != nil
+
+    case PersistedProjection.conversations(state.opts[:project_id], cursor, @claimable_page) do
+      {:ok, rows, more?} ->
+        case Enum.find(
+               rows,
+               &(&1.id != old and Claim.available?(&1.id, own_policy?: own_policy?))
+             ) do
+          %{id: found} -> found
+          nil when more? and rows != [] -> claimable(state, old, List.last(rows).id, pages - 1)
+          nil -> nil
+        end
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  # pass 89a (B9): whether the running `!cmd` was typed in `conversation_id`.
+  defp shell_in?(%{shell: %{conversation_id: id}}, id), do: true
+  defp shell_in?(_state, _conversation_id), do: false
 
   # pass 89a: a serve backend drains only a conversation it holds.
   defp drains?(state, conversation_id),
@@ -1791,7 +1894,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {accepted(id, [target]),
              state
              |> switch_conversation(target)
-             |> settle_claim(state.opts[:conversation_id])
+             |> settle_switched_from(state.opts[:conversation_id])
              |> arm_home_stale()}
 
           refusal ->
@@ -1812,7 +1915,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {accepted(id, [conversation.id]),
              state
              |> switch_conversation(conversation.id)
-             |> settle_claim(state.opts[:conversation_id])
+             |> settle_switched_from(state.opts[:conversation_id])
              |> arm_home_stale()}
 
           refusal ->
@@ -2063,34 +2166,52 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # cli020 C15 (competitors-9): `!cmd`, in the project, no approval (the user
   # typed it), one at a time per conversation.
+  # pass 89a (B9): the command belongs to the conversation it was typed in
+  # (`shell.conversation_id`): a switch away keeps that conversation's claim
+  # until it ends (`settle_claim/2`), its output is saved there
+  # (`finish_shell/3`), and only that conversation shows or stops it. This
+  # process runs one at a time, so one started elsewhere refuses another.
   defp execute(%{operation: :shell_run, params: %{"command" => text}}, _scope, id, state) do
-    if state.shell do
-      {refuse(id, {:busy, "A shell command is still running · Esc stops it."}, "", "shell.run"),
-       state}
-    else
-      ctx = %{
-        project_root: state.opts[:project_root],
-        project_id: state.opts[:project_id],
-        conversation_id: state.opts[:conversation_id],
-        settings: SwarmCode.Domain.Settings.get(),
-        run_id: nil
-      }
+    cond do
+      shell_in?(state, state.opts[:conversation_id]) ->
+        {refuse(id, {:busy, "A shell command is still running · Esc stops it."}, "", "shell.run"),
+         state}
 
-      task = ShellEscape.start(state.task_supervisor, ctx, text)
-      shell_id = Ecto.UUID.generate()
-      shell = %{task: task, id: shell_id, command: text, at: System.os_time(:millisecond)}
-      {accepted(id, [shell_id]), refresh(%{state | shell: shell})}
+      state.shell != nil ->
+        {refuse(id, {:busy, @shell_elsewhere}, "", "shell.run"), state}
+
+      true ->
+        conversation_id = state.opts[:conversation_id]
+
+        ctx = %{
+          project_root: state.opts[:project_root],
+          project_id: state.opts[:project_id],
+          conversation_id: conversation_id,
+          settings: SwarmCode.Domain.Settings.get(),
+          run_id: nil
+        }
+
+        task = ShellEscape.start(state.task_supervisor, ctx, text)
+        shell_id = Ecto.UUID.generate()
+
+        shell = %{
+          task: task,
+          id: shell_id,
+          command: text,
+          at: System.os_time(:millisecond),
+          conversation_id: conversation_id
+        }
+
+        {accepted(id, [shell_id]), refresh(%{state | shell: shell})}
     end
   end
 
   defp execute(%{operation: :shell_stop}, _scope, id, state) do
-    case state.shell do
-      %{task: task} ->
-        ShellEscape.stop(state.task_supervisor, task)
-        {accepted(id, [state.opts[:conversation_id]]), finish_shell(state, "", :stopped)}
-
-      nil ->
-        {refuse(id, :nothing_to_stop, "", "shell.stop"), state}
+    if shell_in?(state, state.opts[:conversation_id]) do
+      ShellEscape.stop(state.task_supervisor, state.shell.task)
+      {accepted(id, [state.opts[:conversation_id]]), finish_shell(state, "", :stopped)}
+    else
+      {refuse(id, :nothing_to_stop, "", "shell.stop"), state}
     end
   end
 
@@ -2682,16 +2803,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       # pass70 C7: `/new`, `/clear`, `/resume <which>` switch this service to
       # the conversation (identifiers: [its id]); the client re-scopes.
+      # pass 89a (E29): `/delete` has removed the conversation before it
+      # answers the one to switch to; this session never stays on the
+      # deleted row (`switch_from_deleted/3`).
       {:ok, %{type: :conversation, conversation_id: target}} ->
+        old = state.opts[:conversation_id]
+
         case claim_switch(state, target) do
           :ok ->
             {accepted(id, [target], navigation_feedback(:conversations)),
              state
              |> switch_conversation(target)
-             |> settle_claim(state.opts[:conversation_id])}
+             |> settle_switched_from(old)}
 
           refusal ->
-            {switch_refused(state, id, refusal, "dispatch"), state}
+            if claims?(state) and Conversations.get(old) == nil,
+              do: switch_from_deleted(state, id, old),
+              else: {switch_refused(state, id, refusal, "dispatch"), state}
         end
 
       {:ok, %{type: :navigate, destination: destination}}
@@ -3258,9 +3386,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             queue_unsaved: MapSet.delete(state.queue_unsaved, conversation_id)
         }
 
-        # pass 89a: the last work for a conversation switched away from: its claim goes.
-        if claims?(state) and conversation_id != state.opts[:conversation_id],
-          do: Claim.release(conversation_id)
+        # pass 89a: the last work for a conversation switched away from: its
+        # claim goes (B9: unless a `!cmd` typed there still runs).
+        if claims?(state) and conversation_id != state.opts[:conversation_id] and
+             not shell_in?(state, conversation_id),
+           do: Claim.release(conversation_id)
 
         state
 
@@ -3662,8 +3792,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # One toast when another conversation starts waiting (not per request: a
   # conversation already waiting is already told).
+  # pass 89a (B11): a serve session is told of its own project's only.
   defp waiting_elsewhere(state) do
-    waits = Questions.list() |> Enum.take(200)
+    waits = Questions.list() |> Elsewhere.of_project(elsewhere_project(state)) |> Enum.take(200)
     current = state.opts[:conversation_id]
 
     fresh =
@@ -3721,7 +3852,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp publish_elsewhere(state, kind) do
     if shell_watch?(state) do
-      facts = Elsewhere.facts(state.opts[:conversation_id])
+      facts = elsewhere_facts(state)
       state = if facts == state.elsewhere, do: state, else: send_elsewhere(state, facts)
 
       if kind == :settle or facts.total > 0,
@@ -3736,7 +3867,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # watch takes the facts as they are now (its snapshot says exactly these) and
   # later deltas are measured against them; the last one leaving drops them.
   defp baseline_elsewhere(%{elsewhere: nil} = state, "shell"),
-    do: %{state | elsewhere: Elsewhere.facts(state.opts[:conversation_id])}
+    do: %{state | elsewhere: elsewhere_facts(state)}
 
   defp baseline_elsewhere(state, _slot), do: state
 
@@ -3750,7 +3881,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp elsewhere_body(state),
-    do: Elsewhere.body(state.elsewhere || Elsewhere.facts(state.opts[:conversation_id]))
+    do: Elsewhere.body(state.elsewhere || elsewhere_facts(state))
+
+  # pass 89a (B11): one serve VM runs the sessions of several projects; a
+  # serve session's facts are its own project's. Outside serve they stay the
+  # whole VM's, which is what its quit stops.
+  defp elsewhere_facts(state),
+    do: Elsewhere.facts(state.opts[:conversation_id], elsewhere_project(state))
+
+  defp elsewhere_project(state), do: if(claims?(state), do: state.opts[:project_id])
 
   defp send_elsewhere(state, facts) do
     revision = state.revision + 1
@@ -3935,24 +4074,32 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp finish_shell(%{shell: nil} = state, _output, _exit), do: state
 
+  # pass 89a (B9): the message goes to the conversation the command was typed
+  # in, whichever is shown now; one deleted meanwhile gets none. Its claim,
+  # kept while the command ran, is settled once it has ended.
   defp finish_shell(%{shell: shell} = state, output, exit) do
+    origin = shell.conversation_id
     content = ShellEscape.content(shell.command, output, exit)
 
-    case Conversations.create_message(%{
-           conversation_id: state.opts[:conversation_id],
-           role: shell_message_role(),
-           content: content
-         }) do
-      {:ok, _message} ->
-        :ok
+    if Conversations.get(origin) != nil do
+      case Conversations.create_message(%{
+             conversation_id: origin,
+             role: shell_message_role(),
+             content: content
+           }) do
+        {:ok, _message} ->
+          :ok
 
-      {:error, reason} ->
-        Logger.warning(
-          "cli shell: the shell message was not saved: #{inspect(error_tag(reason))}"
-        )
+        {:error, reason} ->
+          Logger.warning(
+            "cli shell: the shell message was not saved: #{inspect(error_tag(reason))}"
+          )
+      end
     end
 
-    refresh(%{state | shell: nil})
+    %{state | shell: nil}
+    |> settle_claim(origin)
+    |> refresh()
   end
 
   defp error_tag(%Ecto.Changeset{}), do: :invalid
@@ -3985,9 +4132,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end
       end)
 
+    # pass 89a (B9): only the conversation the command was typed in shows it.
     running =
       case state.shell do
-        %{id: id, command: command, at: at} ->
+        %{id: id, command: command, at: at, conversation_id: ^conversation} ->
           [
             shell_body(
               conversation,
@@ -3999,7 +4147,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             )
           ]
 
-        nil ->
+        _none_here ->
           []
       end
 
