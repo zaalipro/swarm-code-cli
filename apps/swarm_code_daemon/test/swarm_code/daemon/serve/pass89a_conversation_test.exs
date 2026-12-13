@@ -147,6 +147,70 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
         scope(conversation_id)
       )
 
+  defp queue(backend, conversation_id, text),
+    do:
+      call(
+        backend,
+        :dispatch_send,
+        %{
+          "action" => "queue",
+          "text" => text,
+          "target" => %{"kind" => "main", "id" => nil},
+          "attachment_refs" => []
+        },
+        scope(conversation_id)
+      )
+
+  # Stands in for a chat turn's RunServer until `:finish`. It leaves the
+  # registry before it ends, so the dispatcher's own check of running work
+  # (`Engine.running_runs/1`) cannot see it after the backend hears its end.
+  defp turn!(conversation_id) do
+    test = self()
+    ref = make_ref()
+    run_id = Ecto.UUID.generate()
+
+    pid =
+      start_supervised!(
+        {Task,
+         fn ->
+           {:ok, _} =
+             Registry.register(
+               SwarmCode.Domain.Registry,
+               {:run, run_id},
+               {conversation_id, "chat"}
+             )
+
+           send(test, {:turn, ref})
+
+           receive do
+             :finish -> Registry.unregister(SwarmCode.Domain.Registry, {:run, run_id})
+           end
+         end},
+        id: {:turn, ref}
+      )
+
+    assert_receive {:turn, ^ref}
+    pid
+  end
+
+  # The fixture database refuses every new conversation from here on (a real
+  # database fault, not a seam: `Conversations.create/1` raises).
+  defp refuse_new_conversations! do
+    Repo.query!(
+      "CREATE TRIGGER pass89a_no_new_conversation BEFORE INSERT ON conversations " <>
+        "BEGIN SELECT RAISE(ABORT, 'pass89a test: no new conversation'); END"
+    )
+  end
+
+  defp project_conversations(project_id),
+    do:
+      Repo.all(
+        from(c in SwarmCode.Domain.Conversations.Conversation,
+          where: c.project_id == ^project_id,
+          select: c.id
+        )
+      )
+
   defp shell!(backend, conversation_id, command),
     do: call(backend, :shell_run, %{"command" => command}, scope(conversation_id))
 
@@ -163,6 +227,27 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
       n == 0 -> false
       true -> receive(after: (20 -> eventually(fun, n - 1)))
     end
+  end
+
+  # A backend outside serve (`ncode` with no serve): it claims nothing.
+  defp standalone!(c) do
+    start_supervised!(%{
+      id: make_ref(),
+      start:
+        {SwarmCode.Daemon.Service.PersistedBackend, :start_link,
+         [
+           [
+             mode: :persisted,
+             repo: Repo,
+             project_root: c.world.root,
+             project_id: c.project.id,
+             conversation_id: c.a.id,
+             source_epoch: Ecto.UUID.generate()
+           ]
+         ]},
+      restart: :temporary
+    })
+    |> C020Backend.settle_slash_extras()
   end
 
   defp shown(backend), do: :sys.get_state(backend).opts[:conversation_id]
@@ -261,6 +346,115 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert Claim.holder(c.a.id) == nil
   end
 
+  # A `/delete` queued during a turn runs when the turn ends, drained by the
+  # backend itself: the same rule holds there, and the backend lives on.
+  test "E29: a queued /delete beside a held last conversation lands on a new one; the backend lives",
+       c do
+    {a, _provider, _server} = C020Backend.provider!(c.world, c.a, fn _turn -> {:text, "ok"} end)
+    b = conversation!(c)
+    holder = attach!(c, b.id)
+    backend = attach!(c, a.id)
+    monitor = Process.monitor(backend)
+    turn = turn!(a.id)
+
+    queued = queue(backend, a.id, "/delete")
+    assert {queued["status"], queued["disposition"]} == {"accepted", "queued"}
+    assert Conversations.get(a.id) != nil
+    watch_shell!(backend)
+
+    send(turn, :finish)
+
+    # A crashed backend fails here (`:sys.get_state/1` exits), not later.
+    assert eventually(fn -> Conversations.get(a.id) == nil and shown(backend) != a.id end)
+
+    fresh = shown(backend)
+    refute fresh in [a.id, b.id]
+
+    # The shell watch heard where the session went, and why, before the
+    # switch asked it to look again.
+    toast = toast_until!(backend, "Conversation")
+    assert toast["conversation_id"] == fresh
+    assert toast["text"] =~ "another ncode session"
+    assert_receive {:service_resync, ^backend, "shell"}
+    project_id = c.project.id
+    assert %{project_id: ^project_id} = Conversations.get(fresh)
+    assert Claim.holder(fresh) == backend
+    assert Claim.holder(a.id) == nil
+    refute Map.has_key?(:sys.get_state(backend).queues.entries, a.id)
+    refute_received {:DOWN, ^monitor, :process, _, _}
+
+    # The other session is untouched.
+    assert Claim.holder(b.id) == holder
+    assert shown(holder) == b.id
+
+    list = sidebar(backend, fresh)
+    assert list["current_id"] == fresh
+    refute a.id in Enum.map(list["items"], & &1["id"])
+
+    {:ok, _} =
+      Conversations.update(Conversations.get(fresh), %{
+        chat_provider_id: a.chat_provider_id,
+        chat_model: "fixture"
+      })
+
+    sent = dispatch(backend, fresh, "after the queued delete")
+    assert {sent["status"], sent["disposition"]} == {"accepted", "started"}
+    assert eventually(fn -> drained?(fresh) end, 600)
+    assert messages(fresh, "user") == ["after the queued delete"]
+    assert messages(b.id, "user") == []
+  end
+
+  # When no conversation can be held or created (the database refuses new
+  # rows, the only other one is held), the session cannot stay on the deleted
+  # row: it answers in words, says them on the shell watch, and ends. The
+  # other session and its conversation are untouched; nothing is orphaned.
+  test "E29: with nothing to hold or create, /delete ends the session in words; the holder is untouched",
+       c do
+    b = conversation!(c)
+    holder = attach!(c, b.id)
+    backend = attach!(c, c.a.id)
+    watch_shell!(backend)
+    monitor = Process.monitor(backend)
+    refuse_new_conversations!()
+
+    outcome = dispatch(backend, c.a.id, "/delete")
+    assert %{"status" => "rejected", "reason" => %{"text" => words}} = outcome
+    assert words =~ "this session ends"
+
+    assert_receive {:DOWN, ^monitor, :process, _, {:shutdown, :conversation_deleted}}, 2_000
+
+    assert_received {:service_delta, ^backend, "shell",
+                     %{
+                       "kind" => "toast",
+                       "body" => %{"title" => "Conversation", "text" => ^words}
+                     }}
+
+    assert Conversations.get(c.a.id) == nil
+    assert project_conversations(c.project.id) == [b.id]
+    assert Claim.holder(c.a.id) == nil
+    assert Claim.holder(b.id) == holder
+    assert shown(holder) == b.id
+  end
+
+  test "E29: a queued /delete with nothing to land on ends the session too, without a crash",
+       c do
+    b = conversation!(c)
+    holder = attach!(c, b.id)
+    backend = attach!(c, c.a.id)
+    monitor = Process.monitor(backend)
+    turn = turn!(c.a.id)
+
+    assert queue(backend, c.a.id, "/delete")["disposition"] == "queued"
+    refuse_new_conversations!()
+    send(turn, :finish)
+
+    assert_receive {:DOWN, ^monitor, :process, _, {:shutdown, :conversation_deleted}}, 3_000
+    assert Conversations.get(c.a.id) == nil
+    assert project_conversations(c.project.id) == [b.id]
+    assert Claim.holder(b.id) == holder
+    assert shown(holder) == b.id
+  end
+
   # -- B9 ---------------------------------------------------------------------
 
   # A `!cmd` belongs to the conversation it was typed in: a switch away keeps
@@ -348,32 +542,62 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert Claim.holder(a) == backend
   end
 
-  test "B9: a !cmd whose conversation was deleted ends without a row or a crash; its claim goes",
+  # A deleted conversation keeps nothing: its `!cmd` (which could save its
+  # output nowhere and be stopped from nowhere) stops with it, so the
+  # conversation the session lands on runs, shows and stops its own at once.
+  test "B9: a !cmd whose conversation was deleted stops with it; the next !cmd and Esc work where it lands",
        c do
     b = conversation!(c)
     a = c.a.id
     backend = attach!(c, a)
+    deleted_then_own_command!(c, backend, a, b.id)
+    assert Claim.holder(a) == nil
+    assert Claim.holder(b.id) == backend
+  end
+
+  test "B9 outside serve: /delete stops the deleted conversation's !cmd too", c do
+    b = conversation!(c)
+    deleted_then_own_command!(c, standalone!(c), c.a.id, b.id)
+  end
+
+  defp deleted_then_own_command!(c, backend, a, b) do
     monitor = Process.monitor(backend)
     release = release_path(c)
+    held = release_path(c)
     marker = "b9-gone-#{System.unique_integer([:positive])}"
 
     try do
       assert shell!(backend, a, held_command(release, marker))["status"] == "accepted"
+      %{task: %Task{pid: shell_pid}} = :sys.get_state(backend).shell
+      shell_monitor = Process.monitor(shell_pid)
+
       assert dispatch(backend, a, "/delete")["status"] == "accepted"
-      assert shown(backend) == b.id
+      assert shown(backend) == b
       assert Conversations.get(a) == nil
-      assert Claim.holder(a) == nil
+
+      # Its command stopped with it, while its release file is still absent.
+      assert_receive {:DOWN, ^shell_monitor, :process, _, _}, 2_000
+      assert shell_idle?(backend)
+
+      # B runs its own `!cmd` at once, shows it running, and Esc stops it.
+      assert shell!(backend, b, held_command(held, marker <> "-held"))["status"] == "accepted"
+      shells = C020Backend.workspace(backend, scope(b))["shells"]
+      assert [%{"conversation_id" => ^b}] = Enum.filter(shells, &(&1["state"] == "running"))
+      assert call(backend, :shell_stop, %{}, scope(b))["status"] == "accepted"
+      assert shell_idle?(backend)
     after
       File.write(release, "")
+      File.write(held, "")
     end
 
-    assert eventually(fn -> shell_idle?(backend) end, 400)
     refute_received {:DOWN, ^monitor, :process, _, _}
-    assert messages(b.id, "shell") == []
     assert messages(a, "shell") == []
-    assert shell!(backend, b.id, "echo #{marker}-b")["status"] == "accepted"
+    assert [stopped] = messages(b, "shell")
+    assert stopped =~ "[exit stopped]"
+
+    assert shell!(backend, b, "echo #{marker}-b")["status"] == "accepted"
     assert eventually(fn -> shell_idle?(backend) end, 400)
-    assert [output] = messages(b.id, "shell")
+    assert [^stopped, output] = messages(b, "shell")
     assert output =~ "#{marker}-b"
   end
 
@@ -445,6 +669,17 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     end
   end
 
+  # The shell watch's deltas (each acknowledged) until a toast titled `title`.
+  defp toast_until!(backend, title) do
+    assert_receive {:service_delta, ^backend, "shell", delta}, 3_000
+    send(backend, {:service_credit, self(), "shell", delta["sequence"]})
+
+    case delta do
+      %{"kind" => "toast", "body" => %{"title" => ^title} = toast} -> toast
+      _other -> toast_until!(backend, title)
+    end
+  end
+
   defp waiting_ids(body), do: Enum.map(body["waiting"], & &1["conversation_id"])
 
   defp project_two!(c) do
@@ -507,25 +742,7 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
 
   test "B11: a session outside serve keeps hearing every project's waits and runs", c do
     {_root2, _project2, two} = project_two!(c)
-
-    standalone =
-      start_supervised!(%{
-        id: make_ref(),
-        start:
-          {SwarmCode.Daemon.Service.PersistedBackend, :start_link,
-           [
-             [
-               mode: :persisted,
-               repo: Repo,
-               project_root: c.world.root,
-               project_id: c.project.id,
-               conversation_id: c.a.id,
-               source_epoch: Ecto.UUID.generate()
-             ]
-           ]},
-        restart: :temporary
-      })
-      |> C020Backend.settle_slash_extras()
+    standalone = standalone!(c)
 
     _run_two = live_run(two.id)
     wait!(two.id)

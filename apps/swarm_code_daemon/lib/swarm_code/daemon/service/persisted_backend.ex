@@ -119,6 +119,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :queues,
     :queue_paused,
     :closing,
+    :stranded,
     :queue_exhausted,
     :queue_unsaved,
     :desktop_running,
@@ -181,8 +182,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "Deleted. The conversation it would open is open in another ncode session, " <>
         "so this is the newest one free here."
   }
-  @deleted_unopened "Deleted, but no other conversation could be opened here: start one " <>
-                      "with /new."
+  @deleted_moved "Deleted; this session moved to another conversation."
+  @deleted_queued "Deleted by a queued /delete; this session moved to another conversation."
+  @deleted_closing "Deleted, but no other conversation could be opened here, so this session " <>
+                     "ends. Run ncode again to start a new one."
 
   # pass 89a: `ncode serve` holds a conversation in one backend at a time.
   @claim_words %{
@@ -486,9 +489,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # pass 89a (E29): after a switch away, `old` keeps its claim while work of
-  # it still runs here (`settle_claim/2`); a deleted one keeps nothing.
+  # it still runs here (`settle_claim/2`); a deleted one keeps nothing, in a
+  # serve backend or not (B9: its `!cmd` stops with it).
   defp settle_switched_from(state, old) do
-    if claims?(state) and Conversations.get(old) == nil,
+    if Conversations.get(old) == nil,
       do: forget_deleted(state, old),
       else: settle_claim(state, old)
   end
@@ -496,13 +500,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass 89a (E29): the deleted conversation's claim and queue entry go. Its
   # stored queue went with its row (the dispatcher's delete), so prompts this
   # process still held for it go with it too: a hand-over would have no row
-  # to store them in and would retry forever. A `!cmd` typed there ends on
-  # its own and saves nothing (`finish_shell/3`).
+  # to store them in and would retry forever. B9: a `!cmd` typed there stops
+  # (`stop_deleted_shell/2`).
   defp forget_deleted(state, conversation_id) do
     with %{} = entry <- QueueState.entry(state.queues, conversation_id),
          do: cancel_queue_effects(entry)
 
-    :ok = Claim.release(conversation_id)
+    if claims?(state), do: :ok = Claim.release(conversation_id)
 
     %{
       state
@@ -511,32 +515,115 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         queue_exhausted: MapSet.delete(state.queue_exhausted, conversation_id),
         queue_unsaved: MapSet.delete(state.queue_unsaved, conversation_id)
     }
+    |> stop_deleted_shell(conversation_id)
   end
+
+  # pass 89a (B9, E29): a `!cmd` of a deleted conversation could save its
+  # output nowhere, and only its own conversation shows or stops a command,
+  # so it would hold this session's one command slot, unseen and unstoppable,
+  # until it ended by itself. It stops with its conversation instead, as the
+  # dispatcher's delete stops the conversation's runs.
+  defp stop_deleted_shell(%{shell: %{conversation_id: id, task: task}} = state, id) do
+    ShellEscape.stop(state.task_supervisor, task)
+    %{state | shell: nil}
+  end
+
+  defp stop_deleted_shell(state, _conversation_id), do: state
 
   # pass 89a (E29): the dispatcher deleted the shown conversation and named
-  # one another session holds. The deletion cannot be undone, so instead of
-  # a refusal that would leave this session on a deleted row, it switches to
-  # a new conversation of the project, which no other session can hold yet,
-  # and says why. When none can be created, the newest one of the project it
-  # can hold (`claimable/3`, a bounded keyset scan); only when there is none
-  # either is it refused, in words that name the way on.
-  defp switch_from_deleted(state, id, old) do
-    {target, words} =
-      case Conversations.create(state.opts[:project_id]) do
-        {:ok, conversation} -> {conversation.id, @deleted_words.new}
-        {:error, _} -> {claimable(state, old, nil), @deleted_words.free}
-      end
+  # one another session holds (or answered an error after the delete). The
+  # deletion cannot be undone, so this session never stays on the deleted
+  # row: it moves to a replacement (`replacement/2`) and says why, or, with
+  # none, it ends in words (`strand/2`).
+  defp switch_from_deleted(state, id, old, target) do
+    case deleted_target(state, old, target) do
+      {:ok, to, kind} ->
+        words = deleted_words(kind, target, @deleted_moved)
+        {accepted(id, [to], notice("Conversation", words)), move_off_deleted(state, old, to)}
 
-    with true <- is_binary(target), :ok <- claim_switch(state, target) do
-      {accepted(id, [target], notice("Conversation", words)),
-       state
-       |> switch_conversation(target)
-       |> forget_deleted(old)}
-    else
-      _failed ->
-        {refuse(id, {:busy, @deleted_unopened}, "", "dispatch"), state}
+      :none ->
+        {refuse(id, {:busy, @deleted_closing}, "", "dispatch"), strand(state, old)}
     end
   end
+
+  # pass 89a (E29): where a session whose shown conversation `old` was
+  # deleted goes: `target` (the dispatcher's pick, nil when it answered
+  # none) when it can hold it (`:target`), else a replacement (`:new` or
+  # `:free`), taken; `:none` when there is none. Never back to `old`.
+  defp deleted_target(state, old, target) do
+    if is_binary(target) and target != old and claim_switch(state, target) == :ok,
+      do: {:ok, target, :target},
+      else: replacement(state, old)
+  end
+
+  defp move_off_deleted(state, old, to),
+    do: state |> switch_conversation(to) |> forget_deleted(old)
+
+  # The words of a move off a deleted conversation: why it is not the
+  # dispatcher's pick when another session holds that one, else `default`.
+  defp deleted_words(kind, target, _default) when kind in [:new, :free] and is_binary(target),
+    do: Map.fetch!(@deleted_words, kind)
+
+  defp deleted_words(_kind, _target, default), do: default
+
+  # A new conversation of the project, which no other session can hold yet
+  # (a few tries: another session may take a new row it has just listed);
+  # when none can be created, the newest one of the project it can hold
+  # (`claimable/3`, a bounded keyset scan).
+  @replacement_tries 3
+
+  defp replacement(state, old, tries \\ @replacement_tries)
+
+  defp replacement(state, old, 0) do
+    case claimable(state, old, nil) do
+      nil -> :none
+      found -> {:ok, found, :free}
+    end
+  end
+
+  defp replacement(state, old, tries) do
+    case create_conversation(state.opts[:project_id]) do
+      {:ok, %{id: fresh}} ->
+        if claim_switch(state, fresh) == :ok,
+          do: {:ok, fresh, :new},
+          else: replacement(state, old, tries - 1)
+
+      _failed ->
+        replacement(state, old, 0)
+    end
+  end
+
+  # A database that refuses the write raises here; that is a failed create.
+  defp create_conversation(project_id) do
+    Conversations.create(project_id)
+  rescue
+    error ->
+      Logger.warning("persisted backend: no conversation could be created (#{error_kind(error)})")
+      {:error, :create_failed}
+  end
+
+  defp error_kind(%{__struct__: module}), do: inspect(module)
+
+  # pass 89a (E29): nothing to move to. The session lets the deleted row go,
+  # says why on its watches (a client hears it even if the command's answer
+  # is lost with the connection), and ends once this callback has answered
+  # (`stranded`, read by `admit_request/5` and `continue/1`), before
+  # anything could project the deleted row.
+  defp strand(state, old) do
+    Logger.warning(
+      "persisted backend: the conversation shown was deleted and no other could be opened; " <>
+        "the session ends"
+    )
+
+    %{
+      toast(forget_deleted(state, old), "error", "Conversation", @deleted_closing, nil)
+      | stranded: true
+    }
+  end
+
+  # A callback's end: a stranded session (`strand/2`) stops here.
+  defp continue(%{stranded: true} = state), do: {:stop, {:shutdown, :conversation_deleted}, state}
+  defp continue(state), do: {:noreply, state}
 
   @claimable_page 50
   @claimable_pages 4
@@ -544,15 +631,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp claimable(state, old, cursor, pages \\ @claimable_pages)
   defp claimable(_state, _old, _cursor, 0), do: nil
 
+  # The first that `claim_switch/2` takes (outside serve, the newest).
   defp claimable(state, old, cursor, pages) do
-    own_policy? = state.opts[:approval_mode] != nil
-
     case PersistedProjection.conversations(state.opts[:project_id], cursor, @claimable_page) do
       {:ok, rows, more?} ->
-        case Enum.find(
-               rows,
-               &(&1.id != old and Claim.available?(&1.id, own_policy?: own_policy?))
-             ) do
+        case Enum.find(rows, &(&1.id != old and claim_switch(state, &1.id) == :ok)) do
           %{id: found} -> found
           nil when more? and rows != [] -> claimable(state, old, List.last(rows).id, pages - 1)
           nil -> nil
@@ -561,6 +644,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:error, _} ->
         nil
     end
+  rescue
+    error ->
+      Logger.warning("persisted backend: no conversation could be listed (#{error_kind(error)})")
+      nil
   end
 
   # pass 89a (B9): whether the running `!cmd` was typed in `conversation_id`.
@@ -757,6 +844,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # Round 2: a backend the sessions table starts after its `quiesce/2`
         # set the flag (`serve_closing:`) starts closing.
         closing: serve_closing?(opts[:serve_closing]),
+        # pass 89a (E29): the conversation shown was deleted and no other
+        # could be opened (`strand/2`): the callback that set it ends this
+        # process once it has answered.
+        stranded: false,
         # pass 89a (phase gate A, K0): conversations whose queue used up its
         # retry budget and was let go with prompts still stored; a new drain
         # (`activate_queue/2`) clears the mark.
@@ -1209,14 +1300,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       else: {:noreply, state}
   end
 
+  # pass 89a (E29): a drain can pop a queued `/delete` that leaves this
+  # session nowhere to go (`continue/1` ends it then).
   def handle_info({:drain_queue, conversation_id, generation}, state),
-    do: {:noreply, drain_queue(state, conversation_id, generation)}
+    do: continue(drain_queue(state, conversation_id, generation))
 
   def handle_info({:timeout, timer, {:queue_retry, conversation_id, generation}}, state) do
     case QueueState.entry(state.queues, conversation_id) do
       %{generation: ^generation, timer: ^timer} ->
         queues = QueueState.put_timer(state.queues, conversation_id, nil)
-        {:noreply, drain_queue(%{state | queues: queues}, conversation_id, generation)}
+        continue(drain_queue(%{state | queues: queues}, conversation_id, generation))
 
       _ ->
         {:noreply, state}
@@ -1239,7 +1332,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def handle_info({:DOWN, monitor, :process, _, _}, state) do
     case QueueState.pop_monitor(state.queues, monitor) do
       {queues, {conversation_id, generation}} ->
-        {:noreply, drain_queue(%{state | queues: queues}, conversation_id, generation)}
+        continue(drain_queue(%{state | queues: queues}, conversation_id, generation))
 
       {_, :stale} ->
         {:noreply,
@@ -1644,7 +1737,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                 next =
                   if command?, do: remember_response(next, id, fingerprint, response), else: next
 
-                {:reply, response, next}
+                # pass 89a (E29): a session left nowhere by a `/delete` ends
+                # once it has answered (`strand/2`).
+                if match?(%{stranded: true}, next),
+                  do: {:stop, {:shutdown, :conversation_deleted}, response, next},
+                  else: {:reply, response, next}
             end
         end
     end
@@ -2805,7 +2902,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # the conversation (identifiers: [its id]); the client re-scopes.
       # pass 89a (E29): `/delete` has removed the conversation before it
       # answers the one to switch to; this session never stays on the
-      # deleted row (`switch_from_deleted/3`).
+      # deleted row (`switch_from_deleted/4`).
       {:ok, %{type: :conversation, conversation_id: target}} ->
         old = state.opts[:conversation_id]
 
@@ -2818,7 +2915,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
           refusal ->
             if claims?(state) and Conversations.get(old) == nil,
-              do: switch_from_deleted(state, id, old),
+              do: switch_from_deleted(state, id, old, target),
               else: {switch_refused(state, id, refusal, "dispatch"), state}
         end
 
@@ -2840,8 +2937,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, _selection} ->
         {refuse(id, :client_only, text), state}
 
+      # pass 89a (E29): the dispatcher's `/delete` removes the row before it
+      # creates the conversation it answers; when that create fails, the
+      # session still leaves the deleted row instead of staying on it.
       {:error, reason} ->
-        {refuse(id, reason, text), state}
+        if command_name(text || "") != nil and
+             Conversations.get(state.opts[:conversation_id]) == nil,
+           do: switch_from_deleted(state, id, state.opts[:conversation_id], nil),
+           else: {refuse(id, reason, text), state}
     end
   end
 
@@ -3091,49 +3194,89 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp pop_head(state, conversation_id, generation) do
     case Conversations.pop_queued(conversation_id) do
       {:ok, text, conversation} ->
-        case start_queued(conversation, text, state) do
-          {:ok, _} = answer ->
-            queues = QueueState.reset(state.queues, conversation_id)
+        answer = start_queued(conversation, text, state)
 
-            state =
-              %{state | queues: queues}
-              |> note_chain(answer, conversation_id)
-              |> note_started(answer)
-              |> refresh_queue(conversation_id)
-
-            drain_queue(state, conversation_id, generation)
-
-          {:error, reason} when reason in [:database_busy, :operation_failed] ->
-            # A prompt is never lost: back at the head in one retried IMMEDIATE
-            # write, or held in memory until that write can be made.
-            case Conversations.requeue_head(conversation_id, text) do
-              {:ok, _} ->
-                retry_queue(state, conversation_id, generation)
-
-              {:error, :not_found} ->
-                remove_queue(state, conversation_id)
-
-              {:error, _busy} ->
-                queues = QueueState.hold(state.queues, conversation_id, text)
-                retry_queue(%{state | queues: queues}, conversation_id, generation)
-            end
-
-          {:error, reason} ->
-            # It can never start (nothing to compact, an unknown command):
-            # it leaves the queue, and the toast says why.
-            {_code, words} = refusal(reason, text)
-
-            state
-            |> toast("error", "Queue", "A queued message did not start: " <> words, nil)
-            |> refresh_queue(conversation_id)
-            |> drain_queue(conversation_id, generation)
-        end
+        # pass 89a (E29): a queued `/delete` removed the conversation (its
+        # answer, whatever it is, is about a row that is gone).
+        if command_name(text) != nil and Conversations.get(conversation_id) == nil,
+          do: queued_delete(state, conversation_id, answer),
+          else: started_queued(state, conversation_id, generation, text, answer)
 
       {:error, _busy} ->
         retry_queue(state, conversation_id, generation)
 
       _empty ->
         remove_queue(state, conversation_id)
+    end
+  end
+
+  # pass 89a (E29): the queue's conversation was deleted by its own queued
+  # `/delete`. Its stored queue went with it; this process keeps nothing of
+  # it (`forget_deleted/2`). When it was the shown one, the session moves
+  # on as a typed `/delete` does (`deleted_target/3`), saying where in a
+  # toast sent before the switch re-scopes the watches that carry it, or
+  # ends with nowhere to go (`strand/2`, the drain's `continue/1`).
+  defp queued_delete(state, conversation_id, answer) do
+    target =
+      case answer do
+        {:ok, %{type: :conversation, conversation_id: target}} -> target
+        _other -> nil
+      end
+
+    if conversation_id == state.opts[:conversation_id] do
+      case deleted_target(state, conversation_id, target) do
+        {:ok, to, kind} ->
+          words = deleted_words(kind, target, @deleted_queued)
+
+          state
+          |> toast("info", "Conversation", words, nil, to)
+          |> move_off_deleted(conversation_id, to)
+
+        :none ->
+          strand(state, conversation_id)
+      end
+    else
+      forget_deleted(state, conversation_id)
+    end
+  end
+
+  defp started_queued(state, conversation_id, generation, text, answer) do
+    case answer do
+      {:ok, _} = answer ->
+        queues = QueueState.reset(state.queues, conversation_id)
+
+        state =
+          %{state | queues: queues}
+          |> note_chain(answer, conversation_id)
+          |> note_started(answer)
+          |> refresh_queue(conversation_id)
+
+        drain_queue(state, conversation_id, generation)
+
+      {:error, reason} when reason in [:database_busy, :operation_failed] ->
+        # A prompt is never lost: back at the head in one retried IMMEDIATE
+        # write, or held in memory until that write can be made.
+        case Conversations.requeue_head(conversation_id, text) do
+          {:ok, _} ->
+            retry_queue(state, conversation_id, generation)
+
+          {:error, :not_found} ->
+            remove_queue(state, conversation_id)
+
+          {:error, _busy} ->
+            queues = QueueState.hold(state.queues, conversation_id, text)
+            retry_queue(%{state | queues: queues}, conversation_id, generation)
+        end
+
+      {:error, reason} ->
+        # It can never start (nothing to compact, an unknown command):
+        # it leaves the queue, and the toast says why.
+        {_code, words} = refusal(reason, text)
+
+        state
+        |> toast("error", "Queue", "A queued message did not start: " <> words, nil)
+        |> refresh_queue(conversation_id)
+        |> drain_queue(conversation_id, generation)
     end
   end
 
