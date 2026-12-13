@@ -17,4 +17,6 @@ fi
 
 "$terminal_port_cargo" fmt --manifest-path native/terminal_port/Cargo.toml --check
 "$terminal_port_cargo" test --manifest-path native/terminal_port/Cargo.toml --locked
+# pass 89a: releases ship the optimised port on every platform.
+"$terminal_port_cargo" build --manifest-path native/terminal_port/Cargo.toml --release --locked
 python3 scripts/dev/verify_terminal_port_licenses.py

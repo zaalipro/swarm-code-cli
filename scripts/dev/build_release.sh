@@ -22,7 +22,7 @@ scripts/dev/check_terminal_port.sh
 export MIX_ENV="${MIX_ENV:-prod}"
 overlay_root="$root/rel/overlays"
 mkdir -p "$overlay_root/bin"
-cp -- "${root}/_build/terminal-port/debug/swarm-terminal-port" "$overlay_root/bin/swarm-terminal-port"
+cp -- "${root}/_build/terminal-port/release/swarm-terminal-port" "$overlay_root/bin/swarm-terminal-port"
 chmod 0755 "$overlay_root/bin/swarm-terminal-port"
 # The installed `ncode` launcher loads provider settings with the same
 # rules as the development launchers, from the same file.
