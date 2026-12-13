@@ -240,7 +240,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # so that a new session of `conversation_id` takes its place. It must hold
   # that conversation's claim when it answers (F112: a claim a switch took for
   # a moment and let go again is not one), and nothing it owns may end with
-  # it: no `!cmd`, no settings job or task, and no queue work but that
+  # it: no `!cmd`, no settings job or task, no command still being answered
+  # or ledgered (A1), and no queue work but that
   # conversation's (stored again and journaled by `terminate/2`, drained by
   # the next backend's start). A failed journal and put-back leaves the only
   # copy here, so even that conversation must wait. `false` on any exit.
@@ -468,11 +469,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: not claims?(state) or Claim.holder(conversation_id) == self()
 
   # pass 89a: what `retirable?/2` and `handoff?/3` read from this process's
-  # memory (`:retire_facts`, `{:handoff_facts, id}`).
+  # memory (`:retire_facts`, `{:handoff_facts, id}`). A1: a command a job
+  # answers is owned from its admission (the job, which carries its settle)
+  # until its ledger row is written (`ledger_settles`); a stop meanwhile
+  # would cut the write short and the row would replay as an unknown outcome.
+  # Read jobs settle nothing, so they keep nothing.
   defp retire_facts(state) do
     owned? =
       state.shell != nil or map_size(state.settings_jobs) > 0 or
-        SettingsTasks.running_count(state.settings_tasks) > 0
+        SettingsTasks.running_count(state.settings_tasks) > 0 or
+        map_size(state.ledger_settles) > 0 or settling_job?(state.jobs)
 
     shown = state.opts[:conversation_id]
     queues = Map.keys(state.queues.entries)
@@ -496,6 +502,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       stuck?: paused? or exhausted?
     }
   end
+
+  defp settling_job?(jobs), do: Enum.any?(jobs, fn {_ref, job} -> is_function(job.settle, 2) end)
 
   defp idle_paused?(state, conversation_id) do
     MapSet.member?(state.queue_paused, conversation_id) and
@@ -766,8 +774,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a: what `retirable?/2` needs from this process's memory.
   # Any queue entry (a drain of this or a conversation switched away from, a
-  # held prompt among them), a running `!cmd`, a settings job, or a settings
-  # task (which `terminate/2` would stop, non-cancellable ones too) keeps it.
+  # held prompt among them), a running `!cmd`, a settings job, a settings
+  # task (which `terminate/2` would stop, non-cancellable ones too), or a
+  # command whose job or ledger write has not settled (A1) keeps it.
   def handle_call(:retire_facts, _from, state), do: {:reply, retire_facts(state), state}
 
   # pass 89a: `handoff?/3`'s facts, with whether this process holds the

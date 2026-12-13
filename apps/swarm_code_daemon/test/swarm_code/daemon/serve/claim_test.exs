@@ -2159,9 +2159,14 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end
 
     sessions = sessions(c, retirable?: fn _ -> false end, backend_spec: gated)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
     count = Repo.aggregate(Conversation, :count)
 
-    implicit = Task.async(fn -> open(sessions, c, "latest", %{"skip_held" => true}) end)
+    implicit =
+      Task.Supervisor.async_nolink(callers, fn ->
+        open(sessions, c, "latest", %{"skip_held" => true})
+      end)
+
     assert_receive {:spec_gate, gate}, 5_000
 
     assert {:ok, %{"value" => %{"status" => "accepted"}}} =
@@ -2169,7 +2174,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert Claim.holder(newest.id) == switcher
     send(gate, :go)
-    value = Task.await(implicit, 10_000)
+    assert {:ok, value} = Task.yield(implicit, 10_000)
 
     assert {value["status"], value["conversation_id"]} == {"opened", middle.id},
            "expected the next free conversation"
@@ -2387,5 +2392,214 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert GenServer.call(other, resume.("a1-ledger-1"), 5_000) == reply
     assert GenServer.call(other, resume.("a1-ledger-2"), 5_000) == cut_reply
     assert Claim.holder(target.id) == holder
+  end
+
+  # A1 ownership, on sessions of the table: a command a job answers is the
+  # backend's own work from its admission until its ledger row is written.
+  # The client is answered and leaves while that write waits (gated): the
+  # capacity sweep (a limit of two) and a handoff (an open with another read
+  # folder, so no reuse) both find the switcher busy and stop nothing. Once
+  # the write lands, the sweep retires it, and a fresh backend of its
+  # conversation replays the same refusal from the ledger.
+  test "A1: a refusal's pending ledger write keeps its session after the client left", c do
+    test = self()
+
+    gated_write = fn project_id, request_id, reply ->
+      send(test, {:ledger, self(), request_id})
+      receive(do: (:write -> CommandLedger.complete(project_id, request_id, reply)))
+    end
+
+    s = owned_switch!(c, %{ledger_complete: gated_write})
+    request = resume_request(s, "a1-owned-write", 5_000)
+
+    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
+             reply = GenServer.call(s.switcher, request, 10_000)
+
+    assert words == Backend.resume_words(s.target.id, :plain)
+    assert_receive {:ledger, writer, "a1-owned-write"}, 2_000
+    leave!(s)
+
+    fresh = waits_for_owned!(c, s)
+    assert map_size(:sys.get_state(s.switcher).ledger_settles) == 1
+
+    send(writer, :write)
+    assert eventually(fn -> :sys.get_state(s.switcher).ledger_settles == %{} end)
+    retired_and_replayed!(c, s, fresh, request, reply)
+  end
+
+  # A1 ownership, the interval before the write: the refusal's job still
+  # reads the idle holder's facts (gated) when the client leaves. The same
+  # sweep and handoff wait for it; read jobs are not kept this way. Once
+  # answered (the holder's own words, not the cut-short ones), the row is
+  # written, the session retires, and the refusal replays from the ledger.
+  test "A1: a refusal still being decided keeps its session after the client left", c do
+    test = self()
+
+    gated_route = fn backend, conversation_id, timeout ->
+      send(test, {:route, self()})
+      receive(do: (:read -> Backend.resume_route(backend, conversation_id, timeout)))
+    end
+
+    s = owned_switch!(c, %{resume_route: gated_route})
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    request = resume_request(s, "a1-owned-job", 60_000)
+
+    asking =
+      Task.Supervisor.async_nolink(callers, fn -> GenServer.call(s.switcher, request, 70_000) end)
+
+    assert_receive {:route, reader}, 2_000
+    leave!(s)
+
+    fresh = waits_for_owned!(c, s)
+
+    send(reader, :read)
+    assert {:ok, reply} = Task.yield(asking, 5_000)
+
+    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
+             reply
+
+    assert words == Backend.resume_words(s.target.id, :plain)
+    assert eventually(fn -> :sys.get_state(s.switcher).ledger_settles == %{} end)
+    retired_and_replayed!(c, s, fresh, request, reply)
+  end
+
+  # Two sessions of a table limited to two: an idle holder of `target` that
+  # runs a `!cmd` (so neither the sweep nor a handoff may take it) and the
+  # switcher, a session of `own` whose backend runs with `work` (a test's
+  # gates) and whose client stays until `leave!/1`.
+  defp owned_switch!(c, work) do
+    release = Path.join(c.world.root, "release-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.write(release, "") end)
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+    own = conversation!(c)
+
+    spec = fn session, params, epoch, words ->
+      child = Sessions.backend_spec(session, params, epoch, words)
+
+      if session.conversation.id == own.id do
+        %{start: {module, fun, [opts]}} = child
+        %{child | start: {module, fun, [Keyword.put(opts, :work, work)]}}
+      else
+        child
+      end
+    end
+
+    sessions = sessions(c, max_sessions: 2, backend_spec: spec)
+
+    target = conversation!(c)
+    first = open(sessions, c, target.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(target.id)
+    ^holder = visit(sessions, first)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(
+               holder,
+               :shell_run,
+               %{"command" => "while [ ! -e #{release} ]; do sleep 0.05; done"},
+               %Scope{kind: :conversation, id: target.id, generation: 1}
+             )
+
+    assert :sys.get_state(holder).shell != nil
+
+    second = open(sessions, c, own.id)
+    assert second["status"] == "opened", "expected session.open to succeed"
+    {client, switcher} = client!(sessions, second)
+    assert Claim.holder(own.id) == switcher
+
+    %{
+      sessions: sessions,
+      holder: holder,
+      switcher: switcher,
+      monitor: Process.monitor(switcher),
+      client: client,
+      own: own,
+      target: target,
+      extra: extra
+    }
+  end
+
+  # A client admitted with an open's nonce that stays connected until told
+  # to leave. Answers its process and the backend it was admitted to.
+  defp client!(sessions, value) do
+    test = self()
+    ref = make_ref()
+
+    pid =
+      start_supervised!(
+        {Task,
+         fn ->
+           case Sessions.admit(sessions, value["nonce"]) do
+             {:ok, %{backend: backend}} when is_pid(backend) ->
+               send(test, {:client, ref, backend})
+               receive(do: (:leave -> :ok))
+
+             _other ->
+               send(test, {:client, ref, :not_admitted})
+           end
+         end},
+        id: {:client, ref}
+      )
+
+    assert_receive {:client, ^ref, backend}, 2_000
+    assert is_pid(backend), "the client was not admitted"
+    {pid, backend}
+  end
+
+  defp leave!(s) do
+    send(s.client, :leave)
+
+    assert eventually(fn ->
+             match?(%{clients: 0}, :sys.get_state(s.sessions).sessions[s.switcher])
+           end)
+  end
+
+  defp resume_request(s, request_id, timeout_ms) do
+    {:service_request, request_id, %Scope{kind: :conversation, id: s.own.id, generation: 1},
+     %ServiceRequest{
+       operation: :dispatch_send,
+       params: %{
+         "action" => "send",
+         "text" => "/resume #{s.target.id}",
+         "target" => %{"kind" => "main", "id" => nil},
+         "attachment_refs" => []
+       },
+       timeout_ms: timeout_ms
+     }}
+  end
+
+  # The switcher's command is still its own work: a third session finds no
+  # slot (the holder's `!cmd` keeps the holder too), and an open of the
+  # switcher's conversation with another read folder (no reuse) is busy.
+  # Nothing stopped. Answers the conversation the refused open named.
+  defp waits_for_owned!(c, s) do
+    fresh = conversation!(c)
+    no_slot = open(s.sessions, c, fresh.id)
+    assert {no_slot["status"], no_slot["reason"]} == {"refused", "capacity_exceeded"}
+    handoff = open(s.sessions, c, s.own.id, %{"extra_read_roots" => [s.extra]})
+    assert {handoff["status"], handoff["reason"]} == {"refused", "conversation_busy"}
+    monitor = s.monitor
+    switcher = s.switcher
+    refute_received {:DOWN, ^monitor, :process, ^switcher, _}
+    assert Claim.holder(s.own.id) == switcher
+    assert is_map_key(:sys.get_state(s.sessions).sessions, switcher)
+    assert :sys.get_state(s.holder).shell != nil
+    fresh
+  end
+
+  # Its command settled, the switcher is the session the sweep may take: the
+  # refused open now opens, the switcher stopped. A fresh backend of its
+  # conversation replays the refusal from the ledger.
+  defp retired_and_replayed!(c, s, fresh, request, reply) do
+    assert open(s.sessions, c, fresh.id)["status"] == "opened", "the sweep took no slot"
+    monitor = s.monitor
+    switcher = s.switcher
+    assert_receive {:DOWN, ^monitor, :process, ^switcher, _}, 5_000
+    assert Claim.holder(s.target.id) == s.holder
+    assert eventually(fn -> Claim.holder(s.own.id) == nil end)
+
+    {:ok, other} = start_backend(c, s.own)
+    assert GenServer.call(other, request, 5_000) == reply
   end
 end
