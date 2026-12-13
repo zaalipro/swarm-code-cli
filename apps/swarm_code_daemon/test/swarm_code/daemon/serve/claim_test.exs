@@ -2127,4 +2127,148 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert eventually(fn -> :sys.get_state(holder).shell == nil end, 400)
   end
+
+  # E35 (the lost pick): an open that names no conversation picked the
+  # newest, which nobody held when its scan looked. Before its backend
+  # started, another session switched into it (the barrier: the backend's
+  # spec waits for the test). The backend's claim then fails; the open goes
+  # on scanning after its pick, in its own task, and opens the next free
+  # conversation instead of answering conversation_busy. Nothing is created
+  # and the switching session keeps what it took.
+  test "E35: a pick another session takes before the backend starts; the scan goes on", c do
+    {newest, middle} = ordered!(c)
+    test = self()
+
+    # The switching session started on a conversation older than both.
+    start_on = conversation!(c)
+
+    Repo.update_all(from(v in Conversation, where: v.id == ^start_on.id),
+      set: [updated_at: DateTime.add(DateTime.utc_now(), -5 * 3_600, :second)]
+    )
+
+    {:ok, switcher} = start_backend(c, start_on)
+
+    gated = fn session, params, epoch, words ->
+      if session.conversation.id == newest.id do
+        send(test, {:spec_gate, self()})
+        receive(do: (:go -> :ok))
+      end
+
+      Sessions.backend_spec(session, params, epoch, words)
+    end
+
+    sessions = sessions(c, retirable?: fn _ -> false end, backend_spec: gated)
+    count = Repo.aggregate(Conversation, :count)
+
+    implicit = Task.async(fn -> open(sessions, c, "latest", %{"skip_held" => true}) end)
+    assert_receive {:spec_gate, gate}, 5_000
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(switcher, :conversation_open, %{"conversation_id" => newest.id})
+
+    assert Claim.holder(newest.id) == switcher
+    send(gate, :go)
+    value = Task.await(implicit, 10_000)
+
+    assert {value["status"], value["conversation_id"]} == {"opened", middle.id},
+           "expected the next free conversation"
+
+    assert Claim.holder(newest.id) == switcher
+    opened = admitted_backend(sessions, value["nonce"])
+    assert is_pid(opened)
+    assert Claim.holder(middle.id) == opened
+    assert Repo.aggregate(Conversation, :count) == count
+  end
+
+  # A1 with a holder an `ncode --resume ID` could not take as it is: an
+  # idle serve session that holds the conversation with another read folder
+  # and a running `!cmd`. A switch into it from another session, by
+  # conversation.open and by /resume, is refused without asking that holder
+  # in the backend's callback; the words come from the holder's own facts
+  # and name what opens it: once its work has ended, or now with its
+  # folders. Both work, and the words follow the facts (plain once the
+  # command ended). The switching session stays where it was.
+  test "A1: a switch into a holder that cannot hand over names what opens it, which works", c do
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+    release = Path.join(c.world.root, "release-#{System.unique_integer([:positive])}")
+    sessions = sessions(c, retirable?: fn _ -> false end)
+
+    target = conversation!(c)
+    first = open(sessions, c, target.id, %{"extra_read_roots" => [extra]})
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(target.id)
+    ^holder = visit(sessions, first)
+
+    own = conversation!(c)
+    other = open(sessions, c, own.id)
+    assert other["status"] == "opened", "expected session.open to succeed"
+    switcher = Claim.holder(own.id)
+    own_scope = %Scope{kind: :conversation, id: own.id, generation: 1}
+
+    try do
+      command = "while [ ! -e #{release} ]; do sleep 0.05; done"
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               call(
+                 holder,
+                 :shell_run,
+                 %{"command" => command},
+                 %Scope{kind: :conversation, id: target.id, generation: 1}
+               )
+
+      roots = :sys.get_state(holder).extra_read_roots
+      assert roots != []
+      expected = Backend.resume_words(target.id, {:folders, roots})
+
+      switches = [
+        {:conversation_open, %{"conversation_id" => target.id}, @global},
+        {:dispatch_send,
+         %{
+           "action" => "send",
+           "text" => "/resume #{target.id}",
+           "target" => %{"kind" => "main", "id" => nil},
+           "attachment_refs" => []
+         }, own_scope}
+      ]
+
+      for {operation, params, scope} <- switches do
+        assert {:ok, %{"value" => outcome}} = call(switcher, operation, params, scope)
+
+        assert %{"status" => "rejected", "reason" => %{"code" => "busy", "text" => text}} =
+                 outcome
+
+        assert text == expected
+        assert String.starts_with?(text, "Run ncode --resume #{target.id} ")
+      end
+
+      assert :sys.get_state(switcher).opts[:conversation_id] == own.id
+      assert Claim.holder(target.id) == holder
+      assert :sys.get_state(holder).shell != nil
+
+      # What the words say opens it now: the holder's folders (a reuse; its
+      # command goes on).
+      now = open(sessions, c, target.id, %{"extra_read_roots" => [extra]})
+      assert now["status"] == "opened", "expected the open with the folders to succeed"
+      assert ^holder = visit(sessions, now)
+      assert :sys.get_state(holder).shell != nil
+
+      # Once its command has ended, the plain command opens it (a handoff),
+      # and the words say so.
+      File.write!(release, "")
+      assert eventually(fn -> :sys.get_state(holder).shell == nil end, 400)
+
+      assert {:ok, %{"value" => %{"reason" => %{"text" => plain}}}} =
+               call(switcher, :conversation_open, %{"conversation_id" => target.id})
+
+      assert plain == Backend.resume_words(target.id, :plain)
+
+      later = open(sessions, c, target.id)
+      assert later["status"] == "opened", "expected the plain open to succeed"
+      refute Claim.holder(target.id) == holder
+      assert Claim.holder(target.id) == admitted_backend(sessions, later["nonce"])
+    after
+      File.write!(release, "")
+    end
+  end
 end

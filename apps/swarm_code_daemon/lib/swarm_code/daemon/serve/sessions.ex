@@ -39,8 +39,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   not reattachable, so a later open of its conversation is
   `conversation_busy` and an open that names none (`skip_held`) passes it
   over. The reservation ends with the first admission, or with the grace
-  (G5: a client that never comes): after that the session is like any
-  other nobody is connected to.
+  (G5: a client that never comes), and then that open's nonce admits
+  nobody any more: the session is like any other nobody is connected to
+  (reusable with a later open's own nonce, or retired). A client that was
+  admitted once keeps its nonce while the backend lives (it may reconnect).
 
   An open of a conversation held by a backend of this table that no client is
   connected to (a client that left while its runs go on, an `ncode -p` run
@@ -96,8 +98,16 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   `{:error, :max_children}` is the same refusal.
 
   An in-session switch (`conversation.open`, `/resume`) never goes through
-  the table: the backend asks `idle_holder?/2` only to word its refusal
-  (A1), from a table this process owns and writes.
+  the table: the backend asks `idle_holder?/2` (a table this process owns
+  and writes) only to choose its refusal (A1): for an idle holder, a job of
+  the backend asks that holder's own facts and the words name what opens
+  the conversation (`PersistedBackend.resume_words/2`).
+
+  An open that names no conversation (`skip_held`, E35) never answers busy
+  for one it did not name: a pick lost before its backend starts makes the
+  scan go on after it, in the open's task; a pick lost in the table (a
+  client came to its holder) makes the open run again as it came. Both are
+  bounded by the scan's page budget (`@skip_pages`) and the open's deadline.
 
   A holder with a connected client, or one outside this table, is
   `conversation_busy`, before the open's configuration is checked (F120:
@@ -136,6 +146,11 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   @admit_call_ms 1_000
   # An open answers this long before its request's own timeout at most.
   @deadline_margin_ms 250
+  # GB4/E35: an open that names no conversation scans the project's
+  # conversations this many rows a page, at most this many pages (a lost
+  # pick, or a look again from the table, costs a page too).
+  @skip_page 50
+  @skip_pages 20
   @env_prefixes ~w(SWARM_ NCODE_ OPENAI_ ANTHROPIC_)
   @setup_reasons [:provider_required, :model_required, :endpoint_required]
   @refusals [
@@ -471,6 +486,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         # capacity sweep: nil; the session stopped for this open's slot; or
         # :tried (it ran again once, it does not ask again)
         reclaim: nil,
+        # E35: how often an open that names no conversation looked again
+        # after its pick was lost in the table (bounded by `@skip_pages`)
+        rescans: 0,
         deadline: now() + within,
         timer: Process.send_after(self(), {:open_deadline, id}, within),
         epoch: Ecto.UUID.generate(),
@@ -582,10 +600,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     case state.sessions[backend] do
       %{timer: {_timer, ^token}, clients: 0} = session ->
         # G5: an open's reservation ends with its grace (its client never
-        # came); the session is like any other nobody is connected to.
-        state =
-          %{state | sessions: Map.put(state.sessions, backend, %{session | awaiting: false})}
-          |> publish(backend)
+        # came), and so does its nonce: the session is like any other nobody
+        # is connected to (reusable, or retired below).
+        state = state |> expire(backend, session) |> publish(backend)
 
         retirable? = state.retirable?
         # A check that raises answers a refusal, which is not `true`: not yet.
@@ -891,15 +908,23 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       {:held, holder, conversation_id} when not late? and not job.reattached ->
         # F107: the open runs again for the conversation whose holder it
         # stops, whatever `latest` names by then or `new` would create.
-        if match?(%{clients: 0, awaiting: false}, state.sessions[holder]),
-          do:
+        cond do
+          match?(%{clients: 0, awaiting: false}, state.sessions[holder]) ->
             reattach(
               state,
               id,
               %{job | params: Map.put(job.params, "conversation", conversation_id)},
               holder
-            ),
-          else: state |> release_caller(job) |> opened(job, outcome, late?)
+            )
+
+          # E35: an open that names no conversation lost its pick (a client
+          # came to its holder meanwhile): it looks again.
+          rescan?(job) ->
+            rescan(state, id, job)
+
+          true ->
+            state |> release_caller(job) |> opened(job, outcome, late?)
+        end
 
       {:reclaim, backend} when not late? and is_nil(job.reclaim) ->
         reclaim(state, id, job, backend)
@@ -981,23 +1006,44 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
     case state.sessions[backend] do
       %{clients: 0, awaiting: false, admitted: ^stamp} = session ->
-        if admitting?(state, session) do
-          session = cancel(session)
+        cond do
+          admitting?(state, session) ->
+            session = cancel(session)
 
-          %{
-            state
-            | digests: unadmit(state.digests, session),
-              sessions: Map.put(state.sessions, backend, session)
-          }
-          |> push_front(id, %{job | reclaim: backend})
-          |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
-        else
-          push_front(state, id, %{job | reclaim: :tried})
+            %{
+              state
+              | digests: unadmit(state.digests, session),
+                sessions: Map.put(state.sessions, backend, session)
+            }
+            |> push_front(id, %{job | reclaim: backend})
+            |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
+
+          # Its own grace check said yes while this open asked, and queued
+          # its stop behind this open: the open runs again right behind that
+          # stop (moved to the front), counting the slot it frees, instead of
+          # running first and finding the slot still taken.
+          stop = queued_stop(state, backend) ->
+            %{state | jobs: :queue.delete(stop, state.jobs)}
+            |> push_front(id, %{job | reclaim: backend})
+            |> then(&%{&1 | jobs: :queue.in_r(stop, &1.jobs)})
+
+          true ->
+            push_front(state, id, %{job | reclaim: :tried})
         end
 
       _other ->
         push_front(state, id, %{job | reclaim: :tried})
     end
+  end
+
+  # The id of a stop of `backend` waiting in the lane's queue (a retirement's,
+  # or the table's own forced one), else nil.
+  defp queued_stop(state, backend) do
+    state.jobs
+    |> :queue.to_list()
+    |> Enum.find(fn id ->
+      match?(%{kind: kind, backend: ^backend} when kind in [:stop, :force], state.job_table[id])
+    end)
   end
 
   # G2: a late open whose backend took over a conversation that existed
@@ -1094,6 +1140,30 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     arm(state, backend, state.grace_ms)
   end
 
+  # G5: the grace of an answered open whose client never came (a new
+  # backend's or a reuse's). Its reservation ends, and its nonce admits
+  # nobody from now on: the session is rekeyed to a digest no nonce was ever
+  # given for, so it stays admitting (not retiring: a later open may reuse
+  # it, binding its own nonce, `attach/5`, or the capacity sweep may take
+  # it) while the abandoned nonce is released. A session a client joined
+  # keeps its nonce (`awaiting` is false): that client may come back.
+  defp expire(state, backend, %{awaiting: true, key: {_key, epoch}} = session) do
+    if admitting?(state, session) do
+      key = :crypto.strong_rand_bytes(32)
+
+      %{
+        state
+        | digests: state.digests |> unadmit(session) |> Map.put(key, backend),
+          sessions:
+            Map.put(state.sessions, backend, %{session | key: {key, epoch}, awaiting: false})
+      }
+    else
+      %{state | sessions: Map.put(state.sessions, backend, %{session | awaiting: false})}
+    end
+  end
+
+  defp expire(state, _backend, _session), do: state
+
   # The conversation is held by a backend of this table no client is
   # connected to and that owned nothing a stop would end when the open asked
   # (`handoff?`): it admits nobody from here on, the handoff is committed by
@@ -1140,20 +1210,45 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         again(state, id, job, info)
 
       %{} ->
-        state |> release_caller(job) |> opened(job, {:held, holder, nil}, false)
+        if rescan?(job),
+          do: rescan(state, id, job),
+          else: state |> release_caller(job) |> opened(job, {:held, holder, nil}, false)
 
       nil ->
         again(state, id, job, info)
     end
   end
 
-  defp again(state, id, %{reattached: false} = job, info) do
-    params = Map.put(job.params, "conversation", info["conversation_id"])
-    enqueue(state, id, %{job | reattached: true, params: params})
+  # E35: an open that names no conversation never pins the one it picked:
+  # it looks again from the newest (that conversation included, under what
+  # holds now), so an older free one is still found.
+  defp again(state, id, job, info) do
+    cond do
+      rescan?(job) ->
+        rescan(state, id, job)
+
+      not job.reattached ->
+        params = Map.put(job.params, "conversation", info["conversation_id"])
+        enqueue(state, id, %{job | reattached: true, params: params})
+
+      true ->
+        state |> release_caller(job) |> opened(job, {:held, nil, nil}, false)
+    end
   end
 
-  defp again(state, _id, job, _info),
-    do: state |> release_caller(job) |> opened(job, {:held, nil, nil}, false)
+  # E35: an open that names no conversation (Home, the bare `--resume`
+  # picker, `ncode settings`: `skip_held`) and whose pick was lost in the
+  # table (a client came to its holder, or a reuse's look went stale) runs
+  # again, at the back of the lane, as it came: its scan decides anew. At
+  # most `@skip_pages` times, and never past its deadline (`run_lane/1`).
+  # A named conversation (`--resume ID`, Q3) or a committed handoff (F107)
+  # never comes here.
+  defp rescan?(job),
+    do:
+      job.params["skip_held"] == true and job.params["conversation"] == "latest" and
+        job.rescans < @skip_pages
+
+  defp rescan(state, id, job), do: enqueue(state, id, %{job | rescans: job.rescans + 1})
 
   # F117: one session drives a backend. The nonce it admitted goes and this
   # open's takes its place (a switch by two clients would move each other's
@@ -1223,12 +1318,14 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
           {:failed, outcome} ->
             # The open is not handed on: what it created goes, exactly once.
             discard_once(context.discard, session)
-            held(context, outcome)
+            context |> held(outcome) |> skip_on(context, params, epoch, session)
         end
 
       {:held, holder, conversation_id, session}
       when is_pid(holder) and is_binary(conversation_id) ->
-        reuse_or_held(context, holder, conversation_id, session, params)
+        context
+        |> reuse_or_held(holder, conversation_id, session, params)
+        |> skip_on(context, params, epoch, session)
 
       {:held, holder, conversation_id} = outcome
       when is_pid(holder) and is_binary(conversation_id) ->
@@ -1244,6 +1341,21 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         {:refused, :session_unavailable, nil}
     end
   end
+
+  # E35: the conversation an open that names none picked was lost between
+  # the scan and the handover (a session switched into it, or took its
+  # claim, before this backend's start): the open goes on scanning after it,
+  # in this task (the scan's page budget bounds it), instead of answering
+  # busy for a conversation it never named. Only the default opener's picks
+  # carry a cursor (`:skip`).
+  defp skip_on({:refused, :conversation_busy, _detail} = busy, context, params, epoch, session) do
+    case session do
+      %{skip: cursor} -> start_session(context, Map.put(params, :skip_from, cursor), epoch)
+      _named -> busy
+    end
+  end
+
+  defp skip_on(outcome, _context, _params, _epoch, _session), do: outcome
 
   # F103: a holder hands its conversation over only when it is a session of
   # this table nobody is connected to, it still holds that conversation (F112:
@@ -1402,9 +1514,39 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   def open_session(params, env, reattachable \\ MapSet.new()) do
     root = params["project_root"]
 
-    with {:ok, selection} <- selection(root, params["conversation"]),
-         selection = skip_held(selection, root, params, reattachable),
-         {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)) do
+    with {:ok, selection} <- selection(root, params["conversation"]) do
+      selection
+      |> skip_held(root, params, reattachable)
+      |> open_selected(root, params, env, reattachable)
+    end
+  end
+
+  # E35: a conversation the scan picked carries its cursor in the session
+  # (`:skip`), so the open's task can go on after it if the pick is lost
+  # at the handover (`start_session/3`). Lost already here (held, or gone,
+  # since the scan looked), the scan goes on at once.
+  defp open_selected({:skipped, id, cursor}, root, params, env, reattachable) do
+    case open_selected(id, root, params, env, reattachable) do
+      {:ok, session} ->
+        {:ok, Map.put(session, :skip, cursor)}
+
+      {:held, holder, held_id, session} ->
+        {:held, holder, held_id, Map.put(session, :skip, cursor)}
+
+      {:error, reason, _detail} when reason in [:conversation_busy, :conversation_not_found] ->
+        params = Map.put(params, :skip_from, cursor)
+
+        :latest
+        |> skip_held(root, params, reattachable)
+        |> open_selected(root, params, env, reattachable)
+
+      other ->
+        other
+    end
+  end
+
+  defp open_selected(selection, root, params, env, reattachable) do
+    with {:ok, opened} <- opened(SessionSelection.open(root, conversation: selection)) do
       configured(opened, fn -> configure(opened, params, env, reattachable) end)
     end
   end
@@ -1453,15 +1595,20 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # would be available (`skip_free?/3`), else a new one. The configure
   # path re-checks the claim inside the open lane. An unknown project keeps
   # the plain `:latest` path, which creates it.
-  @skip_page 50
-  @skip_pages 20
-
+  #
+  # E35: a pick is `{:skipped, id, cursor}`, where the cursor is the row's
+  # keyset position and the pages left: when the pick is lost before the
+  # session is handed over (held since the scan looked), the scan goes on
+  # after it (`params[:skip_from]`, an atom key no wire request can carry),
+  # each go on costing a page, rather than answering busy for a
+  # conversation the open never named.
   defp skip_held(:latest, root, %{"skip_held" => true} = params, reattachable) do
     with {:ok, real} <- ProjectPath.real_path(root),
          %Project{id: project_id} <-
            SwarmCode.Domain.Repo.one(from(p in Project, where: p.root_path == ^real, limit: 1)) do
       :ok = QueueRecovery.restore()
-      free_conversation(project_id, &skip_free?(&1, params, reattachable), nil, @skip_pages)
+      {after_key, pages} = skip_start(params[:skip_from])
+      free_conversation(project_id, &skip_free?(&1, params, reattachable), after_key, pages)
     else
       _ -> :latest
     end
@@ -1469,14 +1616,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp skip_held(selection, _root, _params, _reattachable), do: selection
 
-  defp free_conversation(_project_id, _free?, _after, 0), do: :new
+  defp skip_start(%{after: after_key, pages: pages}), do: {after_key, pages - 1}
+  defp skip_start(_none), do: {nil, @skip_pages}
+
+  defp free_conversation(_project_id, _free?, _after, pages) when pages <= 0, do: :new
 
   defp free_conversation(project_id, free?, after_key, pages) do
     rows = SwarmCode.Domain.Repo.all(conversation_page(project_id, after_key))
 
     case Enum.find(rows, fn {id, _updated_at} -> free?.(id) end) do
-      {id, _updated_at} ->
-        id
+      {id, updated_at} ->
+        {:skipped, id, %{after: {id, updated_at}, pages: pages}}
 
       nil when length(rows) < @skip_page ->
         :new

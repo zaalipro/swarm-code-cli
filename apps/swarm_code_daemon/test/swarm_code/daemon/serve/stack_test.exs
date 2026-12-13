@@ -1231,10 +1231,13 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   end
 
   # A1: an in-session switch never stops another backend. Into a
-  # conversation whose holder has no client (here with a live run) it stays
-  # refused, with words that name what works (`ncode --resume ID`), and
-  # that works: the lobby's open reattaches the holder while its run goes
-  # on. Once a client is connected there, the switch says so instead.
+  # conversation whose holder has no client (here with a live run and
+  # nothing else of its own) it stays refused, with words that name what
+  # works now (`ncode --resume ID`, first), and that works: the lobby's open
+  # reattaches the holder while its run goes on. Once a client is connected
+  # there, the switch says so instead. (A holder that could not hand over as
+  # it is: `claim_test.exs`, "A1: a switch into a holder that cannot hand
+  # over".)
   test "A1: a switch into an idle session's conversation names ncode --resume, which works", c do
     {conversation, _provider, _server} =
       provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
@@ -1262,7 +1265,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
         assert %{"status" => "rejected", "reason" => %{"code" => "busy", "text" => text}} =
                  outcome
 
-        assert text =~ "ncode --resume #{target.id}"
+        assert text == PersistedBackend.resume_words(target.id, :plain)
+        assert String.starts_with?(text, "Run ncode --resume #{target.id} ")
         refute text =~ "open it there"
       end
 

@@ -163,6 +163,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     unknown_outcome: "previous command outcome is unknown; refresh before retrying"
   }
 
+  # pass 89a (A1): how long a switch's refusal job waits for an idle
+  # holder's facts before it answers the words that hold without them.
+  @resume_facts_ms 1_000
+
   # pass 89a: `ncode serve` holds a conversation in one backend at a time.
   @claim_words %{
     busy:
@@ -241,15 +245,49 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # copy here, so even that conversation must wait. `false` on any exit.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
   def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
-    case GenServer.call(backend, {:handoff_facts, conversation_id}, timeout) do
-      %{holds?: true, owned?: false, retained?: false, queues: queues} ->
-        Enum.all?(queues, &(&1 == conversation_id))
-
-      _owned ->
-        false
-    end
+    backend
+    |> GenServer.call({:handoff_facts, conversation_id}, timeout)
+    |> handoff_ready?(conversation_id)
   catch
     :exit, _ -> false
+  end
+
+  defp handoff_ready?(%{holds?: true, owned?: false, retained?: false, queues: queues}, id),
+    do: Enum.all?(queues, &(&1 == id))
+
+  defp handoff_ready?(_facts, _id), do: false
+
+  @doc false
+  # pass 89a (A1): what a lobby open of `conversation_id` as `ncode --resume
+  # ID` sends it (no --approval, no --add-dir) meets at this idle holder, read
+  # from the holder's own facts in the caller's process (a job's task, never
+  # a backend callback), the same facts `handoff?/3` and `reusable?/4`
+  # decide on:
+  #
+  # - `:plain`: it opens now (the holder hands over, or is reused as it is,
+  #   or no longer holds it);
+  # - `{:folders, roots}`: it opens now only with the holder's own --add-dir
+  #   folders (a reuse), else once the holder's own work has ended;
+  # - `:wait`: it opens once the holder's own work (a `!cmd`, settings work,
+  #   queued prompts) has ended (then the holder hands over);
+  # - `:unknown`: the holder did not answer.
+  @spec resume_route(pid(), String.t(), timeout()) ::
+          :plain | {:folders, [String.t()]} | :wait | :unknown
+  def resume_route(holder, conversation_id, timeout) when is_binary(conversation_id) do
+    case GenServer.call(holder, {:handoff_facts, conversation_id}, timeout) do
+      %{holds?: true} = facts ->
+        cond do
+          handoff_ready?(facts, conversation_id) -> :plain
+          not (facts.shows? and facts.approval_mode == nil) -> :wait
+          facts.extra_read_roots == [] -> :plain
+          true -> {:folders, facts.extra_read_roots}
+        end
+
+      %{} ->
+        :plain
+    end
+  catch
+    :exit, _ -> :unknown
   end
 
   @doc false
@@ -317,7 +355,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       true ->
         case Claim.take(target, own_policy?: state.opts[:approval_mode] != nil) do
           :ok -> :ok
-          {:error, :busy} -> {:busy, busy_words(state, target)}
+          {:error, :busy} -> busy(state, target)
           {:error, why} -> {:busy, Map.fetch!(@claim_words, why)}
         end
     end
@@ -325,16 +363,64 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a (A1): a switch never stops another backend, so a conversation a
   # serve session holds stays refused here. When that holder has no client
-  # (a session that left; its runs may go on), the lobby's open reattaches
-  # it, so the words name that instead of a session that is not there. Read
-  # from the sessions table's own idle set, never by a call.
-  defp busy_words(state, target) do
-    if Sessions.idle_holder?(state.opts[:serve_idle], Claim.holder(target)),
-      do:
-        "No ncode session has that conversation open; ncode serve keeps it for the session " <>
-          "that left, and any runs there go on. Quit, then run ncode --resume #{target} to open it.",
-      else: @claim_words.busy
+  # (a session that left; its runs may go on; read from the sessions table's
+  # own idle set, never by a call), the lobby's open (`ncode --resume ID`)
+  # may reattach it: whether it does now depends on the holder's own work
+  # and folders, so the refusal is answered by a job that asks the holder
+  # (`resume_job/4`), and its words name what opens it.
+  defp busy(state, target) do
+    holder = Claim.holder(target)
+
+    if Sessions.idle_holder?(state.opts[:serve_idle], holder),
+      do: {:ask, holder, target},
+      else: {:busy, @claim_words.busy}
   end
+
+  # A switch's refusal: words now, or (A1) a job that asks the idle holder.
+  defp switch_refused(id, {:busy, words}, op), do: refuse(id, {:busy, words}, "", op)
+
+  defp switch_refused(id, {:ask, holder, target}, op),
+    do: {:job, resume_job(id, holder, target, op)}
+
+  # pass 89a (A1): the refusal's words, from the holder's facts read in the
+  # job's task within `@resume_facts_ms`. A command answered by a job is
+  # ledgered and remembered when it is answered (`admit_request/5`); a job
+  # cut short (its request's timeout, a crash, capacity) answers the words
+  # that hold whatever the holder's facts (`:unknown`).
+  defp resume_job(id, holder, target, op) do
+    %{
+      key: nil,
+      replace: false,
+      work: fn -> resume_route(holder, target, @resume_facts_ms) end,
+      finish: fn route, state ->
+        {refuse(id, {:busy, resume_words(target, route)}, "", op), state}
+      end,
+      fallback: fn -> refuse(id, {:busy, resume_words(target, :unknown)}, "", op) end
+    }
+  end
+
+  @doc false
+  # pass 89a (A1): the words of a switch into a conversation an idle serve
+  # session holds. The command comes first, so a one-line notice shows it
+  # whole at 80 columns, then when it opens: now (`:plain`), or once that
+  # session's own work has ended (handed over then, whatever its folders),
+  # or now with its --add-dir folders (reused as it is).
+  @spec resume_words(String.t(), :plain | {:folders, [String.t()]} | :wait | :unknown) ::
+          String.t()
+  def resume_words(target, :plain),
+    do:
+      "Run ncode --resume #{target} in this project to open it. An earlier ncode session " <>
+        "that left still holds it; its runs go on."
+
+  def resume_words(target, {:folders, roots}),
+    do:
+      resume_words(target, :wait) <>
+        " Or now with its --add-dir folders: " <> Enum.join(roots, ", ") <> "."
+
+  def resume_words(target, _wait),
+    do:
+      "Run ncode --resume #{target} in this project once the earlier ncode session that holds " <>
+        "it has ended its !cmd, settings work and queued prompts."
 
   defp claims?(state), do: state.opts[:claim_conversation] == true
 
@@ -1040,7 +1126,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     {response, next} = job.finish.(result, %{state | jobs: Map.delete(jobs, ref)})
     cancel_job_timer(job)
     GenServer.reply(job.from, response)
-    {:noreply, next}
+    {:noreply, job_settled(job, response, next)}
   end
 
   def handle_info({:job_timeout, ref}, %{jobs: jobs} = state) when is_map_key(jobs, ref),
@@ -1393,6 +1479,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               {:job, job} when not command? ->
                 start_job(next, from, job, request.timeout_ms)
 
+              # pass 89a (A1): a command whose answer waits for a job (a
+              # switch's refusal that asks an idle holder; it changes
+              # nothing here) is ledgered and remembered when it is
+              # answered, however that is (`job_settled/3`).
+              {:job, job} ->
+                project_id = state.opts[:project_id]
+
+                settle = fn reply, settled ->
+                  if durable, do: CommandLedger.complete(project_id, id, reply)
+                  remember_response(settled, id, fingerprint, reply)
+                end
+
+                start_job(next, from, Map.put(job, :settle, settle), request.timeout_ms)
+
               response ->
                 if durable, do: CommandLedger.complete(state.opts[:project_id], id, response)
 
@@ -1652,8 +1752,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> settle_claim(state.opts[:conversation_id])
              |> arm_home_stale()}
 
-          {:busy, words} ->
-            {refuse(id, {:busy, words}, "", "conversation.open"), state}
+          refusal ->
+            {switch_refused(id, refusal, "conversation.open"), state}
         end
 
       _ ->
@@ -1673,8 +1773,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> settle_claim(state.opts[:conversation_id])
              |> arm_home_stale()}
 
-          {:busy, words} ->
-            {refuse(id, {:busy, words}, "", "conversation.new"), state}
+          refusal ->
+            {switch_refused(id, refusal, "conversation.new"), state}
         end
 
       {:error, _} ->
@@ -2548,8 +2648,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> switch_conversation(target)
              |> settle_claim(state.opts[:conversation_id])}
 
-          {:busy, words} ->
-            {refuse(id, {:busy, words}), state}
+          refusal ->
+            {switch_refused(id, refusal, "dispatch"), state}
         end
 
       {:ok, %{type: :navigate, destination: destination}}
@@ -7193,7 +7293,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     state = if job.replace, do: replace_jobs(state, job.key), else: state
 
     if map_size(state.jobs) >= @max_jobs do
-      {:reply, wire_error(:capacity_exceeded), state}
+      reply = job_reply(job, wire_error(:capacity_exceeded))
+      {:reply, reply, job_settled(job, reply, state)}
     else
       task = Task.Supervisor.async_nolink(state.task_supervisor, job.work)
       timer = Process.send_after(self(), {:job_timeout, task.ref}, timeout)
@@ -7203,12 +7304,27 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         from: from,
         key: job.key,
         finish: job.finish,
-        timer: timer
+        timer: timer,
+        settle: Map.get(job, :settle),
+        fallback: Map.get(job, :fallback)
       }
 
       {:noreply, %{state | jobs: Map.put(state.jobs, task.ref, entry)}}
     end
   end
+
+  # pass 89a (A1): a job with its own answer for when its work did not
+  # finish (a command's refusal in words), else the given one; and what its
+  # answer settles (a command's ledger and response cache), else nothing.
+  defp job_reply(%{fallback: fallback}, _response) when is_function(fallback, 0),
+    do: fallback.()
+
+  defp job_reply(_job, response), do: response
+
+  defp job_settled(%{settle: settle}, reply, state) when is_function(settle, 2),
+    do: settle.(reply, state)
+
+  defp job_settled(_job, _reply, state), do: state
 
   defp replace_jobs(state, key) do
     state.jobs
@@ -7231,8 +7347,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         Task.Supervisor.terminate_child(state.task_supervisor, job.pid)
         Process.exit(job.pid, :kill)
         cancel_job_timer(job)
-        GenServer.reply(job.from, response)
-        %{state | jobs: jobs}
+        reply = job_reply(job, response)
+        GenServer.reply(job.from, reply)
+        job_settled(job, reply, %{state | jobs: jobs})
     end
   end
 
@@ -7243,8 +7360,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       {job, jobs} ->
         cancel_job_timer(job)
-        GenServer.reply(job.from, response)
-        %{state | jobs: jobs}
+        reply = job_reply(job, response)
+        GenServer.reply(job.from, reply)
+        job_settled(job, reply, %{state | jobs: jobs})
     end
   end
 

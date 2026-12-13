@@ -9,10 +9,12 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   @moduletag timeout: 120_000
   @moduletag :capture_log
   import ExUnit.CaptureIO
+  import Ecto.Query, only: [from: 2]
 
   alias SwarmCode.Daemon.Serve.{Claim, Sessions, Stack}
   alias SwarmCode.Daemon.Service.{RunProcesses, SessionConfiguration}
-  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers, Repo}
+  alias SwarmCode.Domain.Conversations.Conversation
   alias SwarmCode.Domain.Engine.{Questions, RunServer}
   alias SwarmCode.Protocol.Scope
   alias SwarmCode.Test.C020Backend, as: Fixture
@@ -1244,5 +1246,80 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     own = Headless.one_shot_options(:own, "/tmp", [])
     assert own[:launch_pending?] == (&RunProcesses.pending?/1)
     refute own[:attached?]
+  end
+
+  # pass 89a admission lane (capacity sweep): the launcher's default for -p
+  # (`SWARM_CONVERSATION=new`, here `conversation: "new"`), run again and
+  # again past max_sessions. One slot is reserved by an answered open whose
+  # client has not come yet; the other is the jobs'. Each finished job's
+  # session keeps its slot through its grace, so every job after the first
+  # finds the serve at its limit: the open retires the finished session
+  # (never the reserved one) and opens a new conversation. Every job ends
+  # done in a conversation of its own, the prompt stored once; the open
+  # that met the limit leaves no empty conversation behind.
+  test "capacity: sequential default -p jobs past max_sessions each open their own conversation",
+       c do
+    c = start_stack(c, max_sessions: 2, grace_ms: 30_000)
+    project_id = c.world.project.id
+
+    count = fn ->
+      Repo.aggregate(from(v in Conversation, where: v.project_id == ^project_id), :count)
+    end
+
+    # The reserved slot: an open answered, its client not come.
+    {:ok, lobby, _hello} = ServeClient.connect(c.probe.socket, c.probe.nonce, timeout: 5_000)
+
+    {:ok, reserved} =
+      ServeClient.open_session(lobby, Attach.open_params(c.world.root, c.conversation.id))
+
+    :ok = ServeClient.close(lobby)
+    reserved_backend = Claim.holder(c.conversation.id)
+    assert is_pid(reserved_backend)
+    reserved_ref = Process.monitor(reserved_backend)
+    before = count.()
+
+    conversations =
+      for n <- 1..3 do
+        {code, out} = headless({:prompt, "job #{n}", :json}, opts(c, conversation: "new"))
+        summary = Jason.decode!(out)
+        assert {code, summary["state"]} == {0, "done"}, "job #{n} did not end done"
+        assert summary["text"] =~ "attached-ok"
+        assert Sessions.count(c.info.sessions) <= 2
+
+        # The serve has seen the job's client leave (its session is idle).
+        assert Fixture.eventually(fn ->
+                 Enum.all?(:sys.get_state(c.info.sessions).sessions, fn {backend, session} ->
+                   backend == reserved_backend or session.clients == 0
+                 end)
+               end)
+
+        summary["conversation_id"]
+      end
+
+    assert length(Enum.uniq(conversations)) == 3
+    refute c.conversation.id in conversations
+    # Exactly the three conversations the jobs used: none left empty.
+    assert count.() == before + 3
+
+    for {id, n} <- Enum.with_index(conversations, 1) do
+      prompts =
+        for %{role: "user", content: content} <- Conversations.list_messages(id), do: content
+
+      assert prompts == ["job #{n}"], "job #{n}'s prompt is not stored exactly once"
+    end
+
+    # The reserved slot was never taken: its backend lives, still reserved
+    # for its own client, whose nonce still admits.
+    refute_received {:DOWN, ^reserved_ref, _, _, _}
+    assert Claim.holder(c.conversation.id) == reserved_backend
+    assert %{awaiting: true} = :sys.get_state(c.info.sessions).sessions[reserved_backend]
+    # Only whether it admits: a failed match must not print the binding.
+    admitted? =
+      match?(
+        {:ok, %{backend: ^reserved_backend}},
+        Sessions.admit(c.info.sessions, reserved.nonce)
+      )
+
+    assert admitted?, "the reserved open's nonce no longer admits"
   end
 end
