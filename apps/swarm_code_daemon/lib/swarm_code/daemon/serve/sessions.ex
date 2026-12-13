@@ -85,14 +85,16 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   Capacity (G1): `max_sessions` (`default_max_sessions/0` when absent) bounds the
   backends, counted as the sessions plus the backends of rollbacks still to
   stop, and only an open that would start a new backend is refused
-  `capacity_exceeded` (a reuse or a handoff takes no slot). At the limit the
-  open first asks `retirable?` (in its task) of the sessions nobody is
-  connected to and no open has reserved, oldest client-less first, while
-  its deadline allows; the first that says yes (no live run, chain, held or
-  queued work, nothing it owns) is stopped like a retirement and the open
-  runs again right behind it, once (pass 89a capacity sweep). A session
-  still in its grace is taken that way too: the grace only keeps it for a
-  client that might come back. Opens queued or
+  `capacity_exceeded` (a reuse or a handoff takes no slot). At the limit an
+  open whose wait saw a session's retirement decided (its grace check said
+  yes, its stop queued behind the open) runs again right behind that stop,
+  asking nobody. Otherwise it first asks `retirable?` (in its task) of the
+  sessions nobody is connected to and no open has reserved, oldest
+  client-less first, while its deadline allows; the first that says yes (no
+  live run, chain, held or queued work, nothing it owns) is stopped like a
+  retirement and the open runs again right behind it, once (pass 89a
+  capacity sweep). A session still in its grace is taken that way too: the
+  grace only keeps it for a client that might come back. Opens queued or
   running are bounded apart, at twice `max_sessions`; past that an open is
   refused `capacity_exceeded` at once. The backends supervisor's own
   `{:error, :max_children}` is the same refusal.
@@ -106,8 +108,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   An open that names no conversation (`skip_held`, E35) never answers busy
   for one it did not name: a pick lost before its backend starts makes the
   scan go on after it, in the open's task; a pick lost in the table (a
-  client came to its holder) makes the open run again as it came. Both are
-  bounded by the scan's page budget (`@skip_pages`) and the open's deadline.
+  client came to its holder, or the holder declined the handoff at the
+  commit) makes the open run again as it came. Both are bounded by the
+  scan's page budget (`@skip_pages`) and the open's deadline. Only a
+  committed handoff pins the conversation the scan picked (F107).
 
   A holder with a connected client, or one outside this table, is
   `conversation_busy`, before the open's configuration is checked (F120:
@@ -486,8 +490,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
         # capacity sweep: nil; the session stopped for this open's slot; or
         # :tried (it ran again once, it does not ask again)
         reclaim: nil,
-        # E35: how often an open that names no conversation looked again
-        # after its pick was lost in the table (bounded by `@skip_pages`)
+        # E35: whether it names no conversation (`skip_held`, `latest`), kept
+        # while a reattach names the one it picked, and how often it looked
+        # again after its pick was lost in the table (bounded by `@skip_pages`)
+        implicit: params["skip_held"] == true and params["conversation"] == "latest",
         rescans: 0,
         deadline: now() + within,
         timer: Process.send_after(self(), {:open_deadline, id}, within),
@@ -757,20 +763,31 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # reserved (A2) as it starts, with their admission counts: only those may
   # be reused or handed over, and a reuse is committed only if no admission
   # came since (F118). Those still admitting are the capacity sweep's
-  # candidates, oldest client-less first.
+  # candidates, oldest client-less first; those whose stop is already
+  # decided and waiting in the lane (`retiring`: a grace check said yes
+  # while this open waited) free a slot without asking anybody.
   defp start_job(state, id, %{kind: :open} = job) do
     free =
       for {backend, %{clients: 0, awaiting: false} = session} <- state.sessions,
           do: {backend, session}
 
     idle = Map.new(free, fn {backend, session} -> {backend, session.admitted} end)
+    oldest = Enum.sort_by(free, fn {_backend, session} -> session.since end)
 
-    reclaimable =
-      for {backend, session} <- Enum.sort_by(free, fn {_backend, session} -> session.since end),
-          admitting?(state, session),
+    reclaimable = for {backend, session} <- oldest, admitting?(state, session), do: backend
+
+    retiring =
+      for {backend, session} <- oldest,
+          not admitting?(state, session),
+          queued_stop(state, backend) != nil,
           do: backend
 
-    job = job |> Map.put(:idle, idle) |> Map.put(:reclaimable, reclaimable)
+    job =
+      job
+      |> Map.put(:idle, idle)
+      |> Map.put(:reclaimable, reclaimable)
+      |> Map.put(:retiring, retiring)
+
     run_job(%{state | job_table: Map.put(state.job_table, id, job)}, id, job)
   end
 
@@ -823,8 +840,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       # conversation over.
       idle: job.idle,
       # Capacity sweep: whom to ask, how, until when, and whether it already
-      # ran again for a slot.
+      # ran again for a slot; first, the sessions whose stop is decided.
       reclaimable: job.reclaimable,
+      retiring: job.retiring,
       retirable?: state.retirable?,
       reclaim: job.reclaim,
       deadline: job.deadline
@@ -959,12 +977,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   # Declined, or no answer (the decision's task raised or was killed, before
-  # any stop began): the holder stays; it admits again and its grace runs again.
-  defp finished(state, _id, %{kind: :handoff} = job, outcome) do
+  # any stop began): the holder stays; it admits again and its grace runs
+  # again. An implicit open waiting on it looks again (E35).
+  defp finished(state, _id, %{kind: :handoff, open: open} = job, outcome) do
     unless outcome == :declined,
       do: Logger.warning("ncode serve: a session handoff failed; its backend stays")
 
-    keep(state, job)
+    state |> keep(job) |> look_again(open)
   end
 
   defp finished(state, _id, %{kind: kind, attempt: 1} = job, _failed)
@@ -1018,10 +1037,11 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
             |> push_front(id, %{job | reclaim: backend})
             |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
 
-          # Its own grace check said yes while this open asked, and queued
-          # its stop behind this open: the open runs again right behind that
-          # stop (moved to the front), counting the slot it frees, instead of
-          # running first and finding the slot still taken.
+          # Its own grace check said yes while this open asked or waited
+          # (`retiring`), and queued its stop behind this open: the open runs
+          # again right behind that stop (moved to the front), counting the
+          # slot it frees, instead of running first and finding the slot
+          # still taken.
           stop = queued_stop(state, backend) ->
             %{state | jobs: :queue.delete(stop, state.jobs)}
             |> push_front(id, %{job | reclaim: backend})
@@ -1238,17 +1258,41 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   # E35: an open that names no conversation (Home, the bare `--resume`
   # picker, `ncode settings`: `skip_held`) and whose pick was lost in the
-  # table (a client came to its holder, or a reuse's look went stale) runs
-  # again, at the back of the lane, as it came: its scan decides anew. At
-  # most `@skip_pages` times, and never past its deadline (`run_lane/1`).
-  # A named conversation (`--resume ID`, Q3) or a committed handoff (F107)
-  # never comes here.
+  # table (a client came to its holder, a reuse's look went stale, or the
+  # holder declined the handoff at the commit) runs again as it came
+  # (`latest`, no reattach): its scan decides anew. At most `@skip_pages`
+  # times, and never past its deadline (`run_lane/1`). A named conversation
+  # (`--resume ID`, Q3) or a committed handoff (F107: the open is the
+  # conversation's next drain owner) never comes here.
   defp rescan?(job),
-    do:
-      job.params["skip_held"] == true and job.params["conversation"] == "latest" and
-        job.rescans < @skip_pages
+    do: job.implicit and not job.committed and job.rescans < @skip_pages
 
-  defp rescan(state, id, job), do: enqueue(state, id, %{job | rescans: job.rescans + 1})
+  defp rescan(state, id, job), do: enqueue(state, id, rescanned(job))
+
+  defp rescanned(job),
+    do: %{
+      job
+      | rescans: job.rescans + 1,
+        params: Map.put(job.params, "conversation", "latest"),
+        reattached: false,
+        replaces: nil
+    }
+
+  # E35: the holder an implicit open picked declined the handoff at the
+  # commit (its client came back with work, and left): that open, already
+  # in the lane right behind this decision, looks again instead of running
+  # for the conversation it never named (where it could only hear busy).
+  defp look_again(state, open) do
+    case state.job_table[open] do
+      %{kind: :open} = job ->
+        if rescan?(job),
+          do: %{state | job_table: Map.put(state.job_table, open, rescanned(job))},
+          else: state
+
+      _gone ->
+        state
+    end
+  end
 
   # F117: one session drives a backend. The nonce it admitted goes and this
   # open's takes its place (a switch by two clients would move each other's
@@ -1439,7 +1483,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   # Capacity sweep: only an open that has not run again for a slot asks; a
-  # check that raises or exits is a no.
+  # check that raises or exits is a no. A session whose stop was decided
+  # while this open waited (its own grace check said yes; the stop is queued
+  # behind the open) is taken first, without asking anybody: the open runs
+  # again right behind that stop (`reclaim/4`), so its slot counts as free
+  # (`slots/2`) only after the stop job ran, never while it waits.
+  defp reclaimable(%{reclaim: nil, retiring: [backend | _]}), do: backend
+
   defp reclaimable(%{reclaim: nil, reclaimable: candidates} = context) do
     Enum.find(candidates, fn backend ->
       now() < context.deadline and retirable_now?(context.retirable?, backend)

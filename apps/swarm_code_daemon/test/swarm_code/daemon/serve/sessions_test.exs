@@ -2384,6 +2384,184 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert {:ok, %{backend: ^holder}} = admit(sessions, first["nonce"])
   end
 
+  # E35, a declined handoff (the implicit variant of F112): an open that
+  # names no conversation picks "x", whose idle holder may hand over at the
+  # open's first look. Before the table takes that yes, the holder's client
+  # comes back (it starts a !cmd in real life) and leaves, so the lane's
+  # look at the commit declines. The open never pins "x" (a named open's
+  # F107): it scans again from the newest, passes "x" over and opens the
+  # older free "y"; "x" keeps its holder, its work and its nonce.
+  test "E35: an implicit open whose handoff is declined at the commit looks again" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    answers = start_supervised!({Agent, fn -> [:gate, false, false] end}, id: :answers)
+    picks = start_supervised!({Agent, fn -> "x" end}, id: :picks)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    opener = fn params, _env ->
+      send(test, {:opening, params["conversation"], self()})
+
+      name =
+        if params["conversation"] == "latest",
+          do: Agent.get(picks, & &1),
+          else: params["conversation"]
+
+      case Agent.get(holders, &Map.get(&1, name)) do
+        pid when is_pid(pid) -> {:held, pid, name}
+        nil -> {:ok, put_in(held_session(name), [:conversation, :id], name)}
+      end
+    end
+
+    {sessions, backends} =
+      start(
+        opener: opener,
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn backend, conversation ->
+          send(test, {:handoff?, self(), backend, conversation})
+
+          case Agent.get_and_update(answers, fn [answer | rest] -> {answer, rest} end) do
+            :gate -> receive(do: ({:answer, answer} -> answer))
+            answer -> answer
+          end
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
+    assert_receive {:opening, "x", _}
+
+    implicit =
+      open_async(
+        callers,
+        sessions,
+        Map.put(%{@params | "conversation" => "latest"}, "skip_held", true)
+      )
+
+    assert_receive {:opening, "latest", _}, 2_000
+    assert_receive {:handoff?, worker, ^holder, "x"}, 2_000
+
+    # The holder's client comes back and leaves (with work of its own); the
+    # scan passes "x" over from now on.
+    ^holder = visit(sessions, first)
+    Agent.update(picks, fn _ -> "y" end)
+    send(worker, {:answer, true})
+
+    reply = Task.yield(implicit, 5_000)
+    # The lane's look at the commit said no.
+    assert_received {:handoff?, _lane, ^holder, "x"}
+    assert_received {:opening, "latest", _}
+    refute_received {:opening, "x", _}
+
+    opened_y? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "opened", "conversation_id" => "y"}}}},
+        reply
+      )
+
+    assert opened_y?, "the implicit open did not open the older free conversation"
+    # "x" stays with its holder, which was never stopped and admits its client.
+    assert Agent.get(holders, & &1["x"]) == holder
+    assert {:ok, %{backend: ^holder}} = admit(sessions, first["nonce"])
+    assert DynamicSupervisor.count_children(backends).active == 2
+  end
+
+  # Capacity, an open queued ahead of a decided retirement: at the limit the
+  # lane is busy with another job when a new open is queued; then the only
+  # idle session's own grace check says yes, so its stop is queued behind
+  # that open. When the open starts, the session admits nobody (no sweep
+  # candidate) but still holds its slot: the open runs again right behind
+  # that stop instead of answering capacity_exceeded, its backend starts
+  # only once the retiring one is gone, and nobody else is asked or stopped.
+  test "capacity: an open queued ahead of a decided retirement runs behind its stop" do
+    busy = start_supervised!({Agent, fn -> MapSet.new() end}, id: :busy)
+    watched = start_supervised!({Agent, fn -> nil end}, id: :watched)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    test = self()
+
+    {sessions, backends} =
+      start(
+        max_sessions: 2,
+        grace_ms: 60_000,
+        idle_check_ms: 60_000,
+        opener: fn params, _env ->
+          if params["conversation"] == "hold" do
+            send(test, {:holding, self()})
+            receive(do: (:go -> {:error, :conversation_not_found, nil}))
+          else
+            {:ok, session_map()}
+          end
+        end,
+        backend_spec: fn session, params, epoch, words ->
+          with pid when is_pid(pid) <- Agent.get(watched, & &1),
+               do: send(test, {:starting, Process.alive?(pid)})
+
+          fake_spec(session, params, epoch, words)
+        end,
+        retirable?: fn backend ->
+          send(test, {:retire_asked, self(), backend})
+
+          if MapSet.member?(Agent.get(busy, & &1), backend),
+            do: false,
+            else: receive(do: ({:answer, answer} -> answer))
+        end
+      )
+
+    live = open(sessions)
+    [live_backend] = backends_of(sessions)
+    ^live_backend = visit(sessions, live)
+    Agent.update(busy, &MapSet.put(&1, live_backend))
+    idle = open(sessions)
+    [idle_backend] = backends_of(sessions) -- [live_backend]
+    ^idle_backend = visit(sessions, idle)
+    Agent.update(watched, fn _ -> idle_backend end)
+    idle_ref = Process.monitor(idle_backend)
+    live_ref = Process.monitor(live_backend)
+
+    # Another job holds the lane; the new open waits behind it.
+    holding = open_async(callers, sessions, %{@params | "conversation" => "hold"})
+    assert_receive {:holding, gate}, 2_000
+    opening = open_async(callers, sessions, @params)
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
+
+    # The idle session's grace check says yes first: its stop is queued
+    # behind the waiting open, and it admits nobody from now on.
+    %{timer: {_timer, token}} = :sys.get_state(sessions).sessions[idle_backend]
+    send(sessions, {:retire, idle_backend, token})
+    assert_receive {:retire_asked, checker, ^idle_backend}, 2_000
+    send(checker, {:answer, true})
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 2 end)
+    assert admit(sessions, idle["nonce"]) == :error
+
+    send(gate, :go)
+
+    held_refused? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"reason" => "conversation_not_found"}}}},
+        Task.yield(holding, 5_000)
+      )
+
+    assert held_refused?, "the job holding the lane did not end"
+
+    opened? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "opened"}}}},
+        Task.yield(opening, 5_000)
+      )
+
+    assert opened?, "the open queued ahead of a decided stop was refused"
+    # Its backend started once the retiring one was gone, never before.
+    assert_receive {:starting, false}, 2_000
+    refute_received {:starting, true}
+    assert_receive {:DOWN, ^idle_ref, :process, ^idle_backend, _}, 2_000
+    refute_received {:DOWN, ^live_ref, _, _, _}
+    refute_received {:retire_asked, _, ^live_backend}
+    assert eventually(fn -> Sessions.count(sessions) == 2 end)
+    assert DynamicSupervisor.count_children(backends).active == 2
+  end
+
   # G6/T4-F6: the table answers at least 1 ms before the request's own
   # timeout (a quarter of it, at most 250 ms), so even a 1-3 ms request
   # hears a typed refusal first rather than a transport timeout.

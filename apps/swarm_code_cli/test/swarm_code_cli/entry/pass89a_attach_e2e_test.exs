@@ -16,7 +16,7 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers, Repo}
   alias SwarmCode.Domain.Conversations.Conversation
   alias SwarmCode.Domain.Engine.{Questions, RunServer}
-  alias SwarmCode.Protocol.Scope
+  alias SwarmCode.Protocol.{Scope, ServiceRequest}
   alias SwarmCode.Test.C020Backend, as: Fixture
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
   alias SwarmCode.Test.ServeStackOwner
@@ -1321,5 +1321,131 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       )
 
     assert admitted?, "the reserved open's nonce no longer admits"
+  end
+
+  # A1 (admission lane): a switch into a conversation an idle serve session
+  # holds, opened with long --add-dir folders and running a !cmd, is refused
+  # in words inside the client's refusal bound (`DTO.Refusal`, 500 bytes; the
+  # folders are not listed then). Through the real socket, data source and
+  # decoder, by Home's conversation.open and by /resume ID: each answers the
+  # refusal, and the session stays connected and answers its next request
+  # (words past the bound made the decoder close the data source).
+  test "A1: a refused switch past a holder's long folders leaves the session connected", c do
+    c = start_stack(c, grace_ms: 30_000)
+    test = self()
+    {:ok, target} = Conversations.create(c.world.project.id)
+    release = Path.join(c.world.root, "a1-release-#{System.unique_integer([:positive])}")
+
+    roots =
+      for n <- 1..4 do
+        dir = Path.join(c.world.root, String.duplicate("#{n}", 120))
+        File.mkdir_p!(dir)
+        dir
+      end
+
+    # The holder: opened with the folders; its client came and left.
+    {:ok, lobby, _hello} = ServeClient.connect(c.probe.socket, c.probe.nonce, timeout: 5_000)
+
+    answer =
+      try do
+        ServeClient.open_session(
+          lobby,
+          Attach.open_params(c.world.root, target.id, interactive: true, extra_read_roots: roots)
+        )
+      after
+        ServeClient.close(lobby)
+      end
+
+    assert {:ok, held} = answer
+    holder = Claim.holder(target.id)
+    assert is_pid(holder)
+
+    start_supervised!(
+      Supervisor.child_spec(
+        {Task,
+         fn ->
+           admitted? =
+             match?({:ok, %{backend: ^holder}}, Sessions.admit(c.info.sessions, held.nonce))
+
+           send(test, {:visited, admitted?})
+         end},
+        id: :a1_visit,
+        restart: :temporary
+      )
+    )
+
+    assert_receive {:visited, true}, 5_000
+
+    assert Fixture.eventually(fn ->
+             match?(
+               %{clients: 0, awaiting: false},
+               :sys.get_state(c.info.sessions).sessions[holder]
+             )
+           end)
+
+    try do
+      # ... and a !cmd runs there, so it cannot hand over now.
+      command = "while [ ! -e #{release} ]; do sleep 0.05; done"
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               GenServer.call(
+                 holder,
+                 {:service_request, "a1-shell",
+                  %Scope{kind: :conversation, id: target.id, generation: 1},
+                  %ServiceRequest{
+                    operation: :shell_run,
+                    params: %{"command" => command},
+                    timeout_ms: 5_000
+                  }},
+                 10_000
+               )
+
+      assert length(:sys.get_state(holder).extra_read_roots) == 4
+      source = reopen(c, c.conversation.id)
+      deadline = System.system_time(:millisecond) + 15_000
+
+      switches = [
+        %Request{
+          request_id: "a1-open",
+          kind: {:conversation_open, target.id},
+          scope: %Scope{kind: :global, id: nil, generation: 0},
+          generation: 0,
+          origin: {:conversation, :open},
+          deadline: deadline,
+          expected_response: :outcome
+        },
+        %Request{
+          request_id: "a1-resume",
+          kind: {:dispatch, :send, "/resume #{target.id}", :main, []},
+          scope: reopen_scope(c.conversation.id),
+          generation: 0,
+          origin: {:draft, {c.conversation.id, :main}},
+          deadline: deadline,
+          expected_response: :outcome
+        }
+      ]
+
+      for request <- switches do
+        assert %DTO.Outcome{status: :rejected, reason: %DTO.Refusal{code: "busy", text: text}} =
+                 reopen_call(source, :command, Request.validate!(request))
+
+        assert byte_size(text) <= 500
+
+        assert String.starts_with?(
+                 text,
+                 "After pending work ends: ncode --resume #{target.id}, or now with its " <>
+                   "--add-dir folders"
+               )
+
+        refute text =~ String.duplicate("1", 120)
+      end
+
+      # Still connected: the next request is answered, nothing moved.
+      assert pending_items(source, c.conversation.id) == []
+      assert Claim.holder(target.id) == holder
+      assert :sys.get_state(holder).shell != nil
+    after
+      File.write!(release, "")
+    end
   end
 end

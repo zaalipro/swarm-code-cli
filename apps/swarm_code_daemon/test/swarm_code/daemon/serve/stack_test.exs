@@ -1266,7 +1266,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
                  outcome
 
         assert text == PersistedBackend.resume_words(target.id, :plain)
-        assert String.starts_with?(text, "Run ncode --resume #{target.id} ")
+        # A1: what opens it, and when, come first (a one-line notice at 80 columns).
+        assert String.starts_with?(text, "Open it now: ncode --resume #{target.id} ")
         refute text =~ "open it there"
       end
 

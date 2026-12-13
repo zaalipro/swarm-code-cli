@@ -9,7 +9,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   alias SwarmCode.Daemon.Serve.{Claim, Sessions}
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
-  alias SwarmCode.Daemon.Service.{LiveRuns, QueueRecovery, QueueState, RequestRouter}
+  alias SwarmCode.Daemon.Service.{CommandLedger, LiveRuns, QueueRecovery, QueueState}
+  alias SwarmCode.Daemon.Service.RequestRouter
   alias SwarmCode.Daemon.Service.SessionConfiguration
   alias SwarmCode.Daemon.Service.SessionSelection
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Providers, Repo}
@@ -2239,7 +2240,12 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
                  outcome
 
         assert text == expected
-        assert String.starts_with?(text, "Run ncode --resume #{target.id} ")
+        # A1: the condition and the whole command first, then the folders' way.
+        assert String.starts_with?(
+                 text,
+                 "After pending work ends: ncode --resume #{target.id}, or now with its " <>
+                   "--add-dir folders (#{Enum.join(roots, ", ")})"
+               )
       end
 
       assert :sys.get_state(switcher).opts[:conversation_id] == own.id
@@ -2270,5 +2276,116 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     after
       File.write!(release, "")
     end
+  end
+
+  # A1, the refusal's durable completion: `/resume ID` into an idle holder is
+  # a command, so its refusal is ledgered. The answer, and its replay from
+  # memory, come from the backend at once; the ledger row is written by
+  # owned work (`work.ledger_complete`, gated here), never in a callback of
+  # the backend, which answers while that write waits. Once written, a fresh
+  # backend of the project replays the same refusal from the ledger. A
+  # refusal cut short by a switch away (its job cancelled while it reads the
+  # holder's facts, gated here) answers the words that hold, and its row is
+  # written once too, by the same owned path.
+  test "A1: a switch's refusal is ledgered by owned work, exactly once", c do
+    test = self()
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+
+    target = conversation!(c)
+    first = open(sessions, c, target.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(target.id)
+    ^holder = visit(sessions, first)
+
+    gated_write = fn project_id, request_id, reply ->
+      send(test, {:ledger, self(), request_id})
+      receive(do: (:write -> CommandLedger.complete(project_id, request_id, reply)))
+    end
+
+    gated_route = fn backend, conversation_id, timeout ->
+      send(test, {:route, self()})
+      receive(do: (:read -> Backend.resume_route(backend, conversation_id, timeout)))
+    end
+
+    own = conversation!(c)
+
+    {:ok, switcher} =
+      start_backend(c, own,
+        serve_idle: :sys.get_state(sessions).idle_table,
+        work: %{ledger_complete: gated_write, resume_route: gated_route}
+      )
+
+    scope = %Scope{kind: :conversation, id: own.id, generation: 1}
+
+    resume = fn request_id ->
+      {:service_request, request_id, scope,
+       %ServiceRequest{
+         operation: :dispatch_send,
+         params: %{
+           "action" => "send",
+           "text" => "/resume #{target.id}",
+           "target" => %{"kind" => "main", "id" => nil},
+           "attachment_refs" => []
+         },
+         timeout_ms: 5_000
+       }}
+    end
+
+    ask = fn request_id ->
+      Task.Supervisor.async_nolink(callers, fn ->
+        GenServer.call(switcher, resume.(request_id), 10_000)
+      end)
+    end
+
+    # Answered once the holder's facts are read, before its row is written.
+    asking = ask.("a1-ledger-1")
+    assert_receive {:route, reader}, 2_000
+    send(reader, :read)
+    assert {:ok, reply} = Task.yield(asking, 5_000)
+
+    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
+             reply
+
+    assert words == Backend.resume_words(target.id, :plain)
+
+    # The write waits; meanwhile the backend answers, and the same request
+    # replays from memory (nothing runs or is written again).
+    assert_receive {:ledger, writer, "a1-ledger-1"}, 2_000
+    assert GenServer.call(switcher, resume.("a1-ledger-1"), 2_000) == reply
+    assert :sys.get_state(switcher).opts[:conversation_id] == own.id
+    send(writer, :write)
+    assert eventually(fn -> :sys.get_state(switcher).ledger_settles == %{} end)
+    refute_received {:ledger, _, "a1-ledger-1"}
+
+    # Cut short: a switch away cancels the job while it reads the facts.
+    cut = ask.("a1-ledger-2")
+    assert_receive {:route, stuck}, 2_000
+    stuck_ref = Process.monitor(stuck)
+    free = conversation!(c)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(switcher, :conversation_open, %{"conversation_id" => free.id})
+
+    assert {:ok, cut_reply} = Task.yield(cut, 5_000)
+
+    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => held}}}} =
+             cut_reply
+
+    assert held == Backend.resume_words(target.id, :unknown)
+    assert_receive {:DOWN, ^stuck_ref, :process, ^stuck, _}, 2_000
+    assert_receive {:ledger, writer2, "a1-ledger-2"}, 2_000
+    send(writer2, :write)
+    assert eventually(fn -> :sys.get_state(switcher).ledger_settles == %{} end)
+    refute_received {:ledger, _, "a1-ledger-2"}
+
+    # Both written: a fresh backend of that conversation (the switcher has
+    # left it, so its own scope check refuses that scope now) replays each
+    # refusal from the ledger.
+    assert eventually(fn -> Claim.holder(own.id) == nil end)
+    {:ok, other} = start_backend(c, own)
+    assert GenServer.call(other, resume.("a1-ledger-1"), 5_000) == reply
+    assert GenServer.call(other, resume.("a1-ledger-2"), 5_000) == cut_reply
+    assert Claim.holder(target.id) == holder
   end
 end

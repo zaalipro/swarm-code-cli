@@ -133,6 +133,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :ledger_started_at,
     :ledger_prune_ms,
     :ledger_timer,
+    :ledger_settles,
     :jobs,
     :task_supervisor,
     :work,
@@ -377,21 +378,22 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # A switch's refusal: words now, or (A1) a job that asks the idle holder.
-  defp switch_refused(id, {:busy, words}, op), do: refuse(id, {:busy, words}, "", op)
+  defp switch_refused(_state, id, {:busy, words}, op), do: refuse(id, {:busy, words}, "", op)
 
-  defp switch_refused(id, {:ask, holder, target}, op),
-    do: {:job, resume_job(id, holder, target, op)}
+  defp switch_refused(state, id, {:ask, holder, target}, op),
+    do: {:job, resume_job(state.work.resume_route, id, holder, target, op)}
 
   # pass 89a (A1): the refusal's words, from the holder's facts read in the
-  # job's task within `@resume_facts_ms`. A command answered by a job is
-  # ledgered and remembered when it is answered (`admit_request/5`); a job
-  # cut short (its request's timeout, a crash, capacity) answers the words
-  # that hold whatever the holder's facts (`:unknown`).
-  defp resume_job(id, holder, target, op) do
+  # job's task within `@resume_facts_ms` (`route` is `resume_route/3`, a
+  # test's gate otherwise). A command answered by a job is ledgered and
+  # remembered when it is answered (`admit_request/5`); a job cut short (its
+  # request's timeout, a crash, a cancel, capacity) answers the words that
+  # hold whatever the holder's facts (`:unknown`).
+  defp resume_job(route, id, holder, target, op) do
     %{
       key: nil,
       replace: false,
-      work: fn -> resume_route(holder, target, @resume_facts_ms) end,
+      work: fn -> route.(holder, target, @resume_facts_ms) end,
       finish: fn route, state ->
         {refuse(id, {:busy, resume_words(target, route)}, "", op), state}
       end,
@@ -399,28 +401,42 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     }
   end
 
+  # The client's bound on a refusal's words (`DTO.Refusal`'s `text`): its
+  # decoder refuses a longer reply and closes the session's data source.
+  @refusal_text_bytes 500
+
+  # How the words of every route end (what holds the conversation).
+  @held_until "An earlier ncode session that left holds it until its !cmd, settings work and " <>
+                "queued prompts end; its runs go on."
+
   @doc false
   # pass 89a (A1): the words of a switch into a conversation an idle serve
-  # session holds. The command comes first, so a one-line notice shows it
-  # whole at 80 columns, then when it opens: now (`:plain`), or once that
-  # session's own work has ended (handed over then, whatever its folders),
-  # or now with its --add-dir folders (reused as it is).
+  # session holds. A one-line notice shows them clipped at the terminal's
+  # width, so when it opens and the whole command come first (both inside
+  # 80 columns for a conversation id): now (`:plain`), or once that
+  # session's own work has ended (`:wait`, and `:unknown` when it did not
+  # answer: handed over then, whatever its folders), and with its --add-dir
+  # folders also now (`{:folders, roots}`, a reuse; that way inside 120
+  # columns). The folders are listed only while the words stay inside the
+  # client's bound (`@refusal_text_bytes`); there are up to 8 of up to
+  # 4,096 bytes each.
   @spec resume_words(String.t(), :plain | {:folders, [String.t()]} | :wait | :unknown) ::
           String.t()
   def resume_words(target, :plain),
     do:
-      "Run ncode --resume #{target} in this project to open it. An earlier ncode session " <>
+      "Open it now: ncode --resume #{target} in this project. An earlier ncode session " <>
         "that left still holds it; its runs go on."
 
-  def resume_words(target, {:folders, roots}),
-    do:
-      resume_words(target, :wait) <>
-        " Or now with its --add-dir folders: " <> Enum.join(roots, ", ") <> "."
+  def resume_words(target, {:folders, roots}) do
+    head = "After pending work ends: ncode --resume #{target}, or now with its --add-dir folders"
+    tail = ", in this project. " <> @held_until
+    listed = head <> " (" <> Enum.join(roots, ", ") <> ")" <> tail
+
+    if byte_size(listed) <= @refusal_text_bytes, do: listed, else: head <> tail
+  end
 
   def resume_words(target, _wait),
-    do:
-      "Run ncode --resume #{target} in this project once the earlier ncode session that holds " <>
-        "it has ended its !cmd, settings work and queued prompts."
+    do: "After pending work ends: ncode --resume #{target} in this project. " <> @held_until
 
   defp claims?(state), do: state.opts[:claim_conversation] == true
 
@@ -674,6 +690,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         ledger_started_at: ledger_started_at,
         ledger_prune_ms: ledger_prune_ms,
         ledger_timer: ledger_timer(ledger_prune_ms),
+        # pass 89a (A1): the ledger rows of commands answered by a job, being
+        # written by owned work (task ref => task), never in a callback.
+        ledger_settles: %{},
         # pass71 S2: running read jobs (task ref => job), where they run, and
         # the functions that do the slow work (tests inject blocking fakes).
         jobs: %{},
@@ -1051,6 +1070,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def handle_info({:DOWN, ref, :process, _, _}, %{ledger_prune: %Task{ref: ref}} = state),
     do: {:noreply, %{state | ledger_prune: nil}}
 
+  # pass 89a (A1): a command's ledger row was written (or the write ended).
+  def handle_info({ref, _written}, %{ledger_settles: settles} = state)
+      when is_reference(ref) and is_map_key(settles, ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, %{state | ledger_settles: Map.delete(settles, ref)}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{ledger_settles: settles} = state)
+      when is_map_key(settles, ref),
+      do: {:noreply, %{state | ledger_settles: Map.delete(settles, ref)}}
+
   # pass76: the timer names its own ref, so a cancelled one that still delivers
   # is stale. The next one is armed first: a failed pass is tried again later.
   def handle_info({:timeout, ref, :ledger_prune_due}, %{ledger_timer: ref} = state) do
@@ -1367,7 +1397,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def terminate(_, state) do
     Enum.each(state.queues.entries, fn {_id, entry} -> cancel_queue_effects(entry) end)
     keep_held_prompts(state)
-    cancel_jobs(state, wire_error(:source_unavailable))
+    # pass 89a (A1): a command a cancelled job answers settles here too; its
+    # ledger write (and any still running) gets a short join.
+    state = cancel_jobs(state, wire_error(:source_unavailable))
+    join_ledger_settles(state)
 
     with ref when is_reference(ref) <- state.ledger_timer,
          do: Process.cancel_timer(ref)
@@ -1481,14 +1514,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
               # pass 89a (A1): a command whose answer waits for a job (a
               # switch's refusal that asks an idle holder; it changes
-              # nothing here) is ledgered and remembered when it is
-              # answered, however that is (`job_settled/3`).
+              # nothing here) is remembered when it is answered, however
+              # that is (`job_settled/3`, once: the job leaves `jobs`
+              # there), and its ledger row is written by owned work
+              # (`complete_later/3`), never in this backend's callbacks.
               {:job, job} ->
-                project_id = state.opts[:project_id]
-
                 settle = fn reply, settled ->
-                  if durable, do: CommandLedger.complete(project_id, id, reply)
-                  remember_response(settled, id, fingerprint, reply)
+                  settled = remember_response(settled, id, fingerprint, reply)
+                  if durable, do: complete_later(settled, id, reply), else: settled
                 end
 
                 start_job(next, from, Map.put(job, :settle, settle), request.timeout_ms)
@@ -1753,7 +1786,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> arm_home_stale()}
 
           refusal ->
-            {switch_refused(id, refusal, "conversation.open"), state}
+            {switch_refused(state, id, refusal, "conversation.open"), state}
         end
 
       _ ->
@@ -1774,7 +1807,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> arm_home_stale()}
 
           refusal ->
-            {switch_refused(id, refusal, "conversation.new"), state}
+            {switch_refused(state, id, refusal, "conversation.new"), state}
         end
 
       {:error, _} ->
@@ -2649,7 +2682,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> settle_claim(state.opts[:conversation_id])}
 
           refusal ->
-            {switch_refused(id, refusal, "dispatch"), state}
+            {switch_refused(state, id, refusal, "dispatch"), state}
         end
 
       {:ok, %{type: :navigate, destination: destination}}
@@ -7281,7 +7314,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       summarize: &AgentStatus.summarize/2,
       # orbit S4: `project |> build.(options, month, revision)` answers
       # `{body, [{run_id, pid}]}` (DAEMON-F3: the registry rows it read).
-      home_overview: &HomeOverview.build_watched/4
+      home_overview: &HomeOverview.build_watched/4,
+      # pass 89a (A1): an idle holder's route (read in a switch refusal's
+      # job) and the ledger write of a command a job answers (owned work).
+      resume_route: &__MODULE__.resume_route/3,
+      ledger_complete: &CommandLedger.complete/3
     }
 
     if is_map(overrides),
@@ -7325,6 +7362,64 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: settle.(reply, state)
 
   defp job_settled(_job, _reply, state), do: state
+
+  # pass 89a (A1): the ledger row of a command a job answered is written by
+  # owned work (a task of this backend's supervisor, monitored, joined at
+  # `terminate/2`), so no callback here waits for the database. The answer
+  # is already remembered, so the same request replays from memory meanwhile;
+  # a row not written (the write failed, the backend ended first) stays
+  # `processing`, which the ledger answers as an unknown outcome, never a
+  # second run. It also runs from `terminate/2` (a cancelled job settles
+  # there), so a task supervisor already gone leaves the row unwritten
+  # rather than cutting the rest of the shutdown short.
+  defp complete_later(state, id, reply) do
+    complete = state.work.ledger_complete
+    project_id = state.opts[:project_id]
+
+    task =
+      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+        write_ledger(complete, project_id, id, reply)
+      end)
+
+    %{state | ledger_settles: Map.put(state.ledger_settles, task.ref, task)}
+  catch
+    :exit, _reason ->
+      Logger.warning("cli ledger: a command's row was not completed (no task supervisor)")
+      state
+  end
+
+  # A failed write names its category only (the reply holds the words).
+  defp write_ledger(complete, project_id, id, reply) do
+    complete.(project_id, id, reply)
+    :ok
+  rescue
+    error ->
+      Logger.warning(
+        "cli ledger: a command's row was not completed (#{inspect(error.__struct__)})"
+      )
+
+      :error
+  catch
+    kind, _reason ->
+      Logger.warning("cli ledger: a command's row was not completed (#{kind})")
+      :error
+  end
+
+  # pass 89a (A1): at `terminate/2`, the ledger writes still running get a
+  # short join, then stop with their owner.
+  @ledger_settle_join_ms 1_000
+
+  defp join_ledger_settles(%{ledger_settles: settles}) when map_size(settles) == 0, do: :ok
+
+  defp join_ledger_settles(%{ledger_settles: settles}) do
+    settles
+    |> Map.values()
+    |> Task.yield_many(@ledger_settle_join_ms)
+    |> Enum.each(fn
+      {task, nil} -> Task.shutdown(task, :brutal_kill)
+      _done -> :ok
+    end)
+  end
 
   defp replace_jobs(state, key) do
     state.jobs
