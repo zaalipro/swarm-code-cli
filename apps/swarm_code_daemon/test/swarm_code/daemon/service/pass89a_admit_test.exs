@@ -700,6 +700,34 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     assert client_close?, "expected exactly one client close diagnostic"
   end
 
+  # Gate C (V1): the same full close, but the answer comes while the
+  # connection drains and meets the closed socket: still the one close line
+  # (`reply/5`'s draining clause), not a second "while a reply was written".
+  test "a full close whose answer meets the closed socket during the drain logs one reason", c do
+    {service, path} = start_service(c, "v", [])
+    {socket, {:ok, %Message{type: :hello_ok}}} = connect(path, @lobby)
+    [{_, connection, _, _}] = DynamicSupervisor.which_children(:sys.get_state(service).clients)
+    monitor = Process.monitor(connection)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        :ok = send_request(socket, @lobby, held_pending(5_000))
+        assert_receive {:held, backend}, 2_000
+        :ok = :gen_tcp.close(socket)
+        # The connection drains (it did not stop at the EOF) ...
+        wait_until(fn -> draining?(connection) end)
+        # ... and the answer is written into the closed socket.
+        send(backend, :release)
+        assert_receive {:DOWN, ^monitor, :process, _, :normal}, 3_000
+      end)
+
+    reasons =
+      Regex.scan(~r/the client closed its connection|closed a client connection|timed out/, log)
+
+    client_close? = length(reasons) == 1 and log =~ "the client closed its connection"
+    assert client_close?, "expected exactly one client close diagnostic"
+  end
+
   # Phase gate A (G8): the router's own call timing out is the request's
   # deadline; a backend that dies is still an exit (source_unavailable).
   test "the router's own timeout is :deadline; a backend's death is not", c do

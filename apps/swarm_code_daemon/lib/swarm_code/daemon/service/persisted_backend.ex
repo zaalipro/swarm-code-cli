@@ -122,6 +122,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :stranded,
     :queue_exhausted,
     :queue_unsaved,
+    :queue_journals,
     :desktop_running,
     :vitals,
     :elsewhere,
@@ -263,7 +264,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # or ledgered (A1), and no queue work but that
   # conversation's (stored again and journaled by `terminate/2`, drained by
   # the next backend's start). A failed journal and put-back leaves the only
-  # copy here, so even that conversation must wait. `false` on any exit.
+  # copy here, so even that conversation must wait. Gate C (E30, GA3-L1, S2):
+  # so does a prompt held in memory whose put-back is still being retried
+  # (`QueueState.held/1`): a stop would leave it to a hand-over that can fail
+  # in the same way. `false` on any exit.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
   def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
     backend
@@ -683,11 +687,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     working = if paused?, do: List.delete(queues, shown), else: queues
 
+    # Gate C (E30, GA3-L1, S2): a prompt held in memory (its start and its
+    # put-back failed) is the only copy until a put-back stores it, whether
+    # or not a hand-over already failed for it (`queue_unsaved`).
+    held? = Enum.any?(state.queues.entries, fn {_id, entry} -> QueueState.held(entry) != [] end)
+
     %{
       conversation_id: shown,
       busy?: owned? or working != [],
       owned?: owned?,
-      retained?: MapSet.size(state.queue_unsaved) > 0,
+      retained?: held? or MapSet.size(state.queue_unsaved) > 0,
       queues: queues,
       stuck?: paused? or exhausted?
     }
@@ -698,7 +707,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp idle_paused?(state, conversation_id) do
     MapSet.member?(state.queue_paused, conversation_id) and
       match?(
-        %{held: [], timer: nil, monitors: monitors} when map_size(monitors) == 0,
+        %{held: [], timer: nil, journal: nil, monitors: monitors} when map_size(monitors) == 0,
         QueueState.entry(state.queues, conversation_id)
       )
   end
@@ -707,14 +716,78 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # of it waits to be stored (a switch away whose put-back met a busy
   # database): those prompts were ahead of the stored ones (F101). It hands
   # the journal over first and tries again later if it is still there.
-  defp journal_first(state, conversation_id) do
-    if claims?(state) and QueueRecovery.pending?(conversation_id) do
-      :ok = QueueRecovery.hand_over(conversation_id, [])
-      if QueueRecovery.pending?(conversation_id), do: {:retry, state}, else: {:ok, state}
-    else
-      {:ok, state}
+  #
+  # Gate C (F38): the hand-over takes the conversation's journal lock, writes
+  # the file and stores the prompts, so it runs as owned work (a task under
+  # the backend's task supervisor), never in this callback: the backend still
+  # answers `quiesce/2` meanwhile. Its entry waits on it (`journal:`, no
+  # other drain step runs), and its result re-enters the drain of the same
+  # generation (`journal_done/2`).
+  defp start_journal(state, conversation_id, generation) do
+    task =
+      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+        QueueRecovery.hand_over(conversation_id, [])
+      end)
+
+    %{
+      state
+      | queues: QueueState.put_journal(state.queues, conversation_id, task.ref),
+        queue_journals:
+          Map.put(state.queue_journals, task.ref, {conversation_id, generation, task})
+    }
+  end
+
+  # The journal task ended (its answer, or its exit): a journal still waiting
+  # is tried again later; otherwise the drain goes on, unless the serve is
+  # closing. An entry gone or replaced meanwhile keeps nothing of it.
+  defp journal_done(state, ref) do
+    {{conversation_id, generation, _task}, journals} = Map.pop(state.queue_journals, ref)
+    state = %{state | queue_journals: journals}
+
+    case QueueState.entry(state.queues, conversation_id) do
+      %{generation: ^generation, journal: ^ref} ->
+        state = %{state | queues: QueueState.put_journal(state.queues, conversation_id, nil)}
+
+        cond do
+          closing?(state) ->
+            state
+
+          journal_waits?(state, conversation_id) ->
+            retry_queue(state, conversation_id, generation)
+
+          true ->
+            drain_queue(state, conversation_id, generation)
+        end
+
+      _other ->
+        state
     end
   end
+
+  # pass 89a (F38): at `terminate/2` a journal task gets a short join, then
+  # stops with its owner. A hand-over cut short is the journal's crash case
+  # (`QueueRecovery`): the next start stores what is still on disk.
+  @queue_journal_join_ms 1_000
+
+  defp join_queue_journals(%{queue_journals: journals}) when map_size(journals) == 0, do: :ok
+
+  defp join_queue_journals(%{queue_journals: journals}) do
+    journals
+    |> Enum.map(fn {_ref, {_id, _generation, task}} -> task end)
+    |> Task.yield_many(@queue_journal_join_ms)
+    |> Enum.each(fn
+      {task, nil} -> Task.shutdown(task, :brutal_kill)
+      _done -> :ok
+    end)
+  end
+
+  # pass 89a (T8-F1, gate C F38): closing, by this backend's own `quiesce/2`
+  # answer or by the sessions table's flag. The flag is read again at every
+  # drain step: a drain still inside a slow step (a pop that waited on the
+  # database) when the serve's close set the flag sees it before it starts
+  # anything, though the `:quiesce` call itself waits in the mailbox.
+  defp closing?(%{closing: true}), do: true
+  defp closing?(state), do: serve_closing?(state.opts[:serve_closing])
 
   @impl true
   def init(opts) do
@@ -853,6 +926,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # (`activate_queue/2`) clears the mark.
         queue_exhausted: MapSet.new(),
         queue_unsaved: MapSet.new(),
+        # pass 89a (F38): the owned tasks storing a conversation's journal for
+        # its drain (`start_journal/3`), task ref => {conversation id,
+        # generation, task}; joined, then stopped, at `terminate/2`.
+        queue_journals: %{},
         # cli020 C4 (bugs-6): whether the ncode app is open on this database
         # (`DesktopWatch` tells; the launcher refused to start while it was).
         desktop_running: false,
@@ -1316,6 +1393,31 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
+  # pass 89a (F38): a drain's journal hand-over ended (`start_journal/3`).
+  def handle_info({ref, _handed_over}, %{queue_journals: journals} = state)
+      when is_reference(ref) and is_map_key(journals, ref) do
+    Process.demonitor(ref, [:flush])
+    continue(journal_done(state, ref))
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{queue_journals: journals} = state)
+      when is_map_key(journals, ref),
+      do: continue(journal_done(state, ref))
+
+  # pass 89a (gate C, F115): another process (a restore at another backend's
+  # start or at an open, a hand-over of a backend that lets the conversation
+  # go) stored prompts of the conversation this backend holds and shows,
+  # while its queue had no entry here: its drain takes them now, as at a
+  # start, instead of leaving them stored until the next turn or restart. An
+  # entry that exists drains (or waits paused) on its own.
+  def handle_info({:queue_stored, conversation_id}, state) when is_binary(conversation_id) do
+    if not closing?(state) and conversation_id == state.opts[:conversation_id] and
+         QueueState.entry(state.queues, conversation_id) == nil and
+         drains?(state, conversation_id),
+       do: {:noreply, activate_queue(state, conversation_id)},
+       else: {:noreply, state}
+  end
+
   # orbit int (DAEMON-F3): a live run Home listed is gone; Home hears about it.
   def handle_info({:DOWN, ref, :process, _, _}, %{home_monitors: monitors} = state)
       when is_map_key(monitors, ref),
@@ -1601,6 +1703,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @impl true
   def terminate(_, state) do
     Enum.each(state.queues.entries, fn {_id, entry} -> cancel_queue_effects(entry) end)
+    # Gate C (F38): a journal hand-over in flight holds its conversation's
+    # journal lock; it ends (or is stopped) before the held prompts' own.
+    join_queue_journals(state)
     keep_held_prompts(state)
     # pass 89a (A1): a command a cancelled job answers settles here too; its
     # ledger write (and any still running) gets a short join.
@@ -3069,10 +3174,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # as a chat turn, a command (pass73: `/compact`, or anything sent with
   # /queue) through the dispatcher. While a turn runs it waits for its end;
   # after a command that runs no turn the next item starts at once.
-  defp drain_queue(%{closing: true} = state), do: state
-
   defp drain_queue(state) do
-    activate_queue(state, state.opts[:conversation_id])
+    if closing?(state), do: state, else: activate_queue(state, state.opts[:conversation_id])
   end
 
   defp activate_queue(state, conversation_id) do
@@ -3082,7 +3185,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     # A held prompt (popped, not yet stored again) keeps the queue alive, and
     # so does, in a serve backend, a journaled one the database refused at
     # this backend's start (pass 89a, F115): the drain stores it first
-    # (`journal_first/2`) and keeps trying until it can.
+    # (`start_journal/3`) and keeps trying until it can.
     held? =
       QueueState.held(QueueState.entry(state.queues, conversation_id)) != [] or
         journal_waits?(state, conversation_id)
@@ -3105,20 +3208,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a: a serve backend that does not hold the conversation (a claim it
   # could not keep) leaves its queue to the session that does.
-  defp drain_queue(%{closing: true} = state, _conversation_id, _generation), do: state
-
   defp drain_queue(state, conversation_id, generation) do
-    if drains?(state, conversation_id),
-      do: drain_held_queue(state, conversation_id, generation),
-      else: remove_queue(state, conversation_id)
+    cond do
+      closing?(state) -> state
+      drains?(state, conversation_id) -> drain_held_queue(state, conversation_id, generation)
+      true -> remove_queue(state, conversation_id)
+    end
   end
-
-  defp drain_held_queue(%{closing: true} = state, _conversation_id, _generation), do: state
 
   defp drain_held_queue(state, conversation_id, generation) do
     project_id = state.opts[:project_id]
 
-    with %{generation: ^generation, timer: nil} = entry <-
+    with false <- closing?(state),
+         %{generation: ^generation, timer: nil, journal: nil} = entry <-
            QueueState.entry(state.queues, conversation_id),
          %{project_id: ^project_id, queued: queued} <- Conversations.get(conversation_id) do
       turns = live_turns(conversation_id)
@@ -3134,10 +3236,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # Phase gate A (T4 F101): a paused queue switched away from stays
         # only while its held prompts could not be handed over; it tries
         # again here (`settle_claim/2`).
+        MapSet.member?(state.queue_paused, conversation_id) and claims?(state) and
+            conversation_id != state.opts[:conversation_id] ->
+          settle_claim(state, conversation_id)
+
+        # Gate C (Q3): a paused queue (shown, or outside serve) still holding
+        # prompts stores them again at the head, starting nothing, and stays
+        # paused; while the database refuses, it keeps trying slowly.
         MapSet.member?(state.queue_paused, conversation_id) ->
-          if claims?(state) and conversation_id != state.opts[:conversation_id],
-            do: settle_claim(state, conversation_id),
-            else: state
+          put_back_paused(state, conversation_id, generation, entry)
 
         turns != [] ->
           watch_queue(state, conversation_id, generation, turns)
@@ -3151,12 +3258,29 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  defp pop_and_start(state, conversation_id, generation) do
-    with {:ok, state} <- put_back_held(state, conversation_id),
-         {:ok, state} <- journal_first(state, conversation_id) do
-      pop_head(state, conversation_id, generation)
+  defp put_back_paused(state, conversation_id, generation, entry) do
+    if QueueState.held(entry) == [] do
+      state
     else
-      {:retry, state} -> retry_queue(state, conversation_id, generation)
+      case put_back_held(state, conversation_id) do
+        {:ok, state} -> state
+        {:retry, state} -> keep_held_queue(state, conversation_id, generation)
+      end
+    end
+  end
+
+  # Prompts held in memory go back first. Gate C (F38): a journal still
+  # waiting is then handed over by owned work (`start_journal/3`), whose end
+  # re-enters this drain; only then is anything popped.
+  defp pop_and_start(state, conversation_id, generation) do
+    case put_back_held(state, conversation_id) do
+      {:ok, state} ->
+        if journal_waits?(state, conversation_id),
+          do: start_journal(state, conversation_id, generation),
+          else: pop_head(state, conversation_id, generation)
+
+      {:retry, state} ->
+        retry_queue(state, conversation_id, generation)
     end
   end
 
@@ -3191,22 +3315,46 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
+  # Gate C (F38): the serve's close is checked again before the pop and
+  # after it, right before the start (a pop can wait on a busy database): a
+  # prompt popped once the close began goes back to the head, or is held for
+  # `terminate/2`'s hand-over when the database refuses it.
   defp pop_head(state, conversation_id, generation) do
-    case Conversations.pop_queued(conversation_id) do
-      {:ok, text, conversation} ->
-        answer = start_queued(conversation, text, state)
+    if closing?(state) do
+      state
+    else
+      case Conversations.pop_queued(conversation_id) do
+        {:ok, text, conversation} ->
+          if closing?(state),
+            do: closed_pop(state, conversation_id, text),
+            else: start_popped(state, conversation_id, generation, conversation, text)
 
-        # pass 89a (E29): a queued `/delete` removed the conversation (its
-        # answer, whatever it is, is about a row that is gone).
-        if command_name(text) != nil and Conversations.get(conversation_id) == nil,
-          do: queued_delete(state, conversation_id, answer),
-          else: started_queued(state, conversation_id, generation, text, answer)
+        {:error, _busy} ->
+          retry_queue(state, conversation_id, generation)
 
-      {:error, _busy} ->
-        retry_queue(state, conversation_id, generation)
+        _empty ->
+          remove_queue(state, conversation_id)
+      end
+    end
+  end
 
-      _empty ->
-        remove_queue(state, conversation_id)
+  defp start_popped(state, conversation_id, generation, conversation, text) do
+    answer = start_queued(conversation, text, state)
+
+    # pass 89a (E29): a queued `/delete` removed the conversation (its
+    # answer, whatever it is, is about a row that is gone).
+    if command_name(text) != nil and Conversations.get(conversation_id) == nil,
+      do: queued_delete(state, conversation_id, answer),
+      else: started_queued(state, conversation_id, generation, text, answer)
+  end
+
+  defp closed_pop(state, conversation_id, text) do
+    state = %{state | closing: true}
+
+    case Conversations.requeue_head(conversation_id, text) do
+      {:ok, _} -> state
+      {:error, :not_found} -> state
+      {:error, _busy} -> %{state | queues: QueueState.hold(state.queues, conversation_id, text)}
     end
   end
 
@@ -3461,7 +3609,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  # pass 89a (F115): a serve backend's journaled head (`journal_first/2`) is
+  # pass 89a (F115): a serve backend's journaled head (`start_journal/3`) is
   # the only copy of an accepted prompt, like a held one: past the retry
   # budget its queue stays and tries again slowly, until the journal is stored
   # and the queue drains in order.

@@ -15,7 +15,10 @@ defmodule SwarmCode.Daemon.Service.QueueState do
           retries: 0,
           timer: nil,
           held: [],
-          warned: false
+          warned: false,
+          # pass 89a (F38): the reference of the owned task storing this
+          # conversation's journal (`QueueRecovery.hand_over/2`), while it runs.
+          journal: nil
         }
 
         {%{state | next_generation: generation, entries: Map.put(state.entries, id, entry)},
@@ -67,6 +70,7 @@ defmodule SwarmCode.Daemon.Service.QueueState do
   end
 
   def put_timer(state, id, timer), do: update(state, id, &%{&1 | timer: timer})
+  def put_journal(state, id, ref), do: update(state, id, &%{&1 | journal: ref})
   def reset(state, id), do: update(state, id, &%{&1 | retries: 0, timer: nil})
   def remove(state, id), do: %{state | entries: Map.delete(state.entries, id)}
 

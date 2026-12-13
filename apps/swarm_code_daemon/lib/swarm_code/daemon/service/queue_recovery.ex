@@ -25,10 +25,17 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   caller keeps them (T4 F101). A journal folder that is not a folder, or
   cannot be read, holds no journal: it is logged once per folder (its path
   only) and nothing waits on it (T4 F123).
+
+  Gate C: an unreadable journal whose folder refuses to let it be set aside is
+  tried a few times, then is no journal either, said once per folder (Q4);
+  "once" is an atomic check-and-set (Q5). Whoever stores a conversation's
+  prompts tells the `ncode serve` backend holding it (`{:queue_stored, id}`),
+  so they do not wait stored until its next turn (F115).
   """
   require Logger
 
   alias SwarmCode.Daemon.Files.AtomicReplace
+  alias SwarmCode.Daemon.Serve.Claim
   alias SwarmCode.Domain.Conversations
 
   # The bounds of what is read back: a journal holds a handful of prompts.
@@ -103,12 +110,15 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
       case store(conversation_id, pending) do
         [] ->
           if file, do: remove(conversation_id, file)
+          stored(conversation_id)
           :ok
 
         ^pending ->
           unsaved(written?, pending, journaled)
 
         rest ->
+          stored(conversation_id)
+
           case write(conversation_id, rest) do
             {:ok, _written} ->
               :ok
@@ -119,6 +129,24 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
           end
       end
     end
+  end
+
+  # Gate C (F115): prompts of `conversation_id` were stored. The `ncode serve`
+  # backend holding that conversation (`Claim`), when it is not the caller,
+  # is told (`{:queue_stored, id}`), so its drain takes them now rather than
+  # at its next turn or restart. Outside a serve nothing holds a claim.
+  defp stored(conversation_id) do
+    case Claim.holder(conversation_id) do
+      holder when is_pid(holder) and holder != self() ->
+        send(holder, {:queue_stored, conversation_id})
+        :ok
+
+      _none ->
+        :ok
+    end
+  rescue
+    # No domain registry in this VM: no serve backend to tell.
+    ArgumentError -> :ok
   end
 
   # What the journal on disk does not hold of the unstored prompts `rest` (a
@@ -209,6 +237,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
          :ok <- AtomicReplace.write(path(conversation_id), body, mode: 0o600) do
       # What the file holds now is what this write says; no earlier mark applies.
       unmark(conversation_id)
+      forget_unreadable(conversation_id)
       {:ok, digest(body)}
     else
       {:error, reason} ->
@@ -235,9 +264,10 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
 
   # The test seam (like `Repo`'s `:busy_write_seam`): an arity-1 function called
   # with `:remove` before a journal is removed, with `:write` before one is
-  # written, and (GA2) with `:pending` at the start of `pending?/1`; `{:error,
-  # reason}` fails the `:remove`/`:write` steps (a `:pending` answer is
-  # ignored).
+  # written, (GA2) with `:pending` at the start of `pending?/1`, and (gate C,
+  # Q5) with `:once` between a once-only flag's read and its write; `{:error,
+  # reason}` fails the `:remove`/`:write` steps (a `:pending` or `:once`
+  # answer is ignored).
   defp rm(file), do: with(:ok <- seam(:remove), do: File.rm(file))
 
   defp seam(step) do
@@ -250,11 +280,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   # T4 F123: a journal folder that is not a usable folder holds no journal.
   # Said once per folder (a serve has one), by its path only.
   defp folder_failed(directory) do
-    key = {__MODULE__, :folder_failed, directory}
-
-    if :persistent_term.get(key, false) == false do
-      :persistent_term.put(key, true)
-
+    if once?({__MODULE__, :folder_failed, directory}) do
       Logger.error(
         "queue recovery: the journal folder is not a folder that can be read " <>
           "(#{directory}); no journal is read from it"
@@ -262,6 +288,27 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
 
     :ok
+  end
+
+  # Gate C (Q5): whether this call is the first in this VM to set `key`. The
+  # read and the write of the flag are one step under a local lock (as
+  # `hand_over/2` serializes a conversation's journal), so two callers that
+  # meet the same failure at once cannot both see it unset. Only failure
+  # paths ask, so the lock is rare.
+  defp once?(key) do
+    :global.trans(
+      {{__MODULE__, :once}, self()},
+      fn ->
+        if :persistent_term.get(key, false) do
+          false
+        else
+          _ = seam(:once)
+          :persistent_term.put(key, true)
+          true
+        end
+      end,
+      [node()]
+    )
   end
 
   # Whether the journal folder can be listed (`:enoent`: there is none yet).
@@ -299,11 +346,78 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
         {[], nil}
 
       :unreadable ->
-        Logger.warning("queue recovery: a journal could not be read and was set aside")
-        file = path(conversation_id)
-        _ = File.rename(file, file <> ".unreadable")
+        set_aside(conversation_id, path(conversation_id))
         unmark(conversation_id)
         {[], nil}
+    end
+  end
+
+  # Gate C (Q4): how many hand-overs try to set one unreadable journal aside
+  # before a folder that refuses the move (not writable) makes it no journal:
+  # it would otherwise keep a drain retrying, and its backend, for ever.
+  @set_aside_attempts 3
+
+  defp set_aside(conversation_id, file) do
+    case File.rename(file, file <> ".unreadable") do
+      :ok ->
+        Logger.warning("queue recovery: a journal could not be read and was set aside")
+        forget_unreadable(conversation_id)
+
+      {:error, _reason} ->
+        refused_set_aside(conversation_id, file)
+    end
+  end
+
+  # The file is left as it is (nothing is deleted). Its identity is counted,
+  # so a later journal at the same path (another file) is tried again; at the
+  # limit one line names the folder, once per folder.
+  defp refused_set_aside(conversation_id, file) do
+    key = {__MODULE__, :unreadable, conversation_id}
+    identity = identity(file)
+
+    failures =
+      case :persistent_term.get(key, nil) do
+        {^identity, failures} -> failures + 1
+        _other -> 1
+      end
+
+    :persistent_term.put(key, {identity, failures})
+    directory = dir()
+
+    if failures == @set_aside_attempts and once?({__MODULE__, :set_aside, directory}) do
+      Logger.error(
+        "queue recovery: a journal that could not be read cannot be moved out of its folder " <>
+          "(#{directory}); it is left there and no longer read"
+      )
+    end
+
+    :ok
+  end
+
+  defp forget_unreadable(conversation_id) do
+    key = {__MODULE__, :unreadable, conversation_id}
+    if :persistent_term.get(key, nil) != nil, do: :persistent_term.erase(key)
+    :ok
+  end
+
+  # What tells one file at a path from the next (an atomic replace or a set
+  # aside makes another); a stat that fails is its own identity.
+  defp identity(file) do
+    case File.stat(file, time: :posix) do
+      {:ok, %File.Stat{inode: inode, size: size, mtime: mtime}} -> {inode, size, mtime}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # An unreadable journal, unless this same file was refused its set aside
+  # @set_aside_attempts times: then it is no journal (Q4).
+  defp unreadable(conversation_id, file) do
+    case :persistent_term.get({__MODULE__, :unreadable, conversation_id}, nil) do
+      {identity, failures} when failures >= @set_aside_attempts ->
+        if identity(file) == identity, do: :none, else: :unreadable
+
+      _other ->
+        :unreadable
     end
   end
 
@@ -318,14 +432,17 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
         directory = dir()
 
         if folder_ok?(directory) do
-          :unreadable
+          unreadable(conversation_id, file)
         else
           folder_failed(directory)
           :none
         end
 
       _ ->
-        peek_file(conversation_id, file)
+        case peek_file(conversation_id, file) do
+          :unreadable -> unreadable(conversation_id, file)
+          peeked -> peeked
+        end
     end
   end
 

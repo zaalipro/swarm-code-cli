@@ -66,7 +66,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     would end or lose hands over (`PersistedBackend.handoff?/3`: no `!cmd`,
     no settings job or task, no queue work of another conversation).
     A failed journal and put-back leaves the only copy here, so even that
-    conversation must wait.
+    conversation must wait; so does a prompt held in memory whose put-back is
+    still being retried (gate C, E30).
     The open's task asks first; a lane job asks again once the holder admits
     nobody, and only its yes queues the holder's stop (an ordinary stop job:
     tried again, then forced). A holder that says no there, or whose answer
@@ -1406,7 +1407,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   # not a claim it took for a moment and let go), and it owns nothing a stop
   # would end or lose (a `!cmd`, a settings job or task, another
   # conversation's queue work); its queue work for this conversation passes to
-  # the next backend (stored again at its stop, drained at the next start).
+  # the next backend (stored again at its stop, drained at the next start),
+  # unless a prompt of it is held in memory (gate C, E30: the only copy).
   # Otherwise it stays, busy. The `:handoff` lane job asks again before the
   # stop: this answer is only the first look.
   defp held(context, {:held, holder, conversation_id} = outcome) do
