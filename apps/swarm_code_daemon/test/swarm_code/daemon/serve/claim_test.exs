@@ -2947,6 +2947,229 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert eventually(fn -> Backend.handoff?(a, x.id, 5_000) end)
   end
 
+  # Gate C (F38 round 2): the queue entry a drain leaves when its journal
+  # hand-over met a busy database (`retry_queue/3`): the journal still
+  # waits, nothing is held, and its retry is armed. The timer is the
+  # backend's own and long; the test delivers its message.
+  defp arm_queue_retry!(backend, conversation_id) do
+    :sys.replace_state(backend, fn state ->
+      {queues, generation} = QueueState.activate(state.queues, conversation_id)
+      timer = :erlang.start_timer(60_000, self(), {:queue_retry, conversation_id, generation})
+      %{state | queues: QueueState.put_timer(queues, conversation_id, timer)}
+    end)
+
+    %{timer: timer, generation: generation} = entry(backend, conversation_id)
+    {timer, generation}
+  end
+
+  # The handoff decision of the sessions table with the schedule of the
+  # independent check put at the commit (call 2; the open's first look, call
+  # 1, is real and sees nothing waiting). At the commit the holder's queue
+  # waits on a journal of two accepted prompts nobody has stored yet, its
+  # retry armed; the real answer is read, and that retry reaches the holder
+  # before the answer reaches the table, so it is ahead of any stop in the
+  # holder's mailbox. The journal is stored last first: the second store
+  # (`a`) waits for the test. Later looks keep the holder (`false`).
+  defp retry_at_commit(test, holder, conversation_id) do
+    calls = :atomics.new(1, [])
+
+    fn backend, id ->
+      case :atomics.add_get(calls, 1, 1) do
+        1 ->
+          Backend.handoff?(backend, id, 5_000)
+
+        2 ->
+          stall = hold_nth(test, :storing, 2)
+
+          Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+            :requeue_head -> stall.()
+            _other -> :ok
+          end)
+
+          journal!(conversation_id, ["a", "b"])
+          {timer, generation} = arm_queue_retry!(holder, conversation_id)
+          answer = Backend.handoff?(backend, id, 5_000)
+          _ = Process.cancel_timer(timer)
+          send(holder, {:timeout, timer, {:queue_retry, conversation_id, generation}})
+          send(test, {:decided, answer})
+          answer
+
+        _later ->
+          false
+      end
+    end
+  end
+
+  # Everything queued has run: nothing stored or journaled is left, at least
+  # `turns` user messages exist, and no run of the conversation is live.
+  defp settled?(conversation_id, turns) do
+    Conversations.get(conversation_id).queued in [nil, []] and
+      not QueueRecovery.pending?(conversation_id) and
+      length(user_texts(conversation_id)) >= turns and drained?(conversation_id)
+  end
+
+  @tag capture_log: true
+  test "F38 round 2: a holder whose journal waits is not handed over; a retry ahead of the stop stores nothing twice",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    test = self()
+    tasks = start_supervised!({Task.Supervisor, []}, id: :reopens)
+    decide = start_supervised!({Agent, fn -> &Backend.handoff?(&1, &2, 5_000) end})
+    handoff = fn backend, id -> Agent.get(decide, & &1).(backend, id) end
+    sessions = sessions(c, grace_ms: 60_000, handoff?: handoff)
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(x.id)
+    ref = Process.monitor(holder)
+    # Its client came and left: the holder is idle, with nothing queued.
+    ^holder = visit(sessions, first)
+    Agent.update(decide, fn _ -> retry_at_commit(test, holder, x.id) end)
+
+    # An open of X with another read folder (no reuse): the first look sees
+    # an idle holder that may hand over.
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+
+    reopen =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        open(sessions, c, x.id, %{"extra_read_roots" => [extra]})
+      end)
+
+    # The retry ahead of any stop starts the holder's hand-over of the
+    # journal: `b` is stored, `a` waits, past terminate's join (1 s) of a
+    # hand-over in flight. A stop meanwhile would cut it short and the next
+    # start would store `b` again.
+    assert_receive {:decided, answer}, 5_000
+    assert_receive {:storing, storer}, 5_000
+
+    fate =
+      receive do
+        {:DOWN, ^ref, :process, ^holder, _} -> :stopped
+      after
+        1_500 -> :kept
+      end
+
+    send(storer, :go)
+    reply = Task.await(reopen, 10_000)
+
+    # Every accepted prompt runs exactly once, in order.
+    assert eventually(fn -> settled?(x.id, 2) end, 600)
+    assert user_texts(x.id) == ["a", "b"]
+    refute answer, "the holder handed over while its journal waited to be stored"
+    assert fate == :kept, "the holder was stopped with its journal hand-over in flight"
+    refused? = reply["status"] == "refused" and reply["reason"] == "conversation_busy"
+    assert refused?, "expected conversation_busy"
+    assert Claim.holder(x.id) == holder
+    # The journal stored and drained, the holder may hand over again.
+    assert eventually(fn -> Backend.handoff?(holder, x.id, 5_000) end)
+  end
+
+  @tag capture_log: true
+  test "F38 round 2: a backend stopped with its journal hand-over in flight ends it; the next start stores it once",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :queue_recovery_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    {:ok, a} = start_backend(c, x)
+    # Barrier: its start's drain found nothing.
+    _ = :sys.get_state(a)
+    journal!(x.id, ["a", "b"])
+    stall = hold_once(self(), :writing)
+
+    Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn
+      :write -> stall.()
+      _other -> :ok
+    end)
+
+    # The drain hands the journal over as its own work; the write ahead of
+    # any store is held.
+    send(a, {:drain_queue, x.id})
+    assert_receive {:writing, writer}, 5_000
+    assert match?(%{journal: journal} when is_reference(journal), entry(a, x.id))
+    writer_ref = Process.monitor(writer)
+    a_ref = Process.monitor(a)
+
+    # Its owner stops (a close, a crash's restart): the hand-over ends with
+    # it, within the backend's own shutdown.
+    assert DynamicSupervisor.terminate_child(c.backends, a) == :ok
+    assert_receive {:DOWN, ^a_ref, :process, ^a, _}, 5_000
+    assert_receive {:DOWN, ^writer_ref, :process, ^writer, _}, 5_000
+
+    # Nothing stored after its owner ended, the journal whole, its lock free.
+    assert Conversations.get(x.id).queued in [nil, []]
+    assert QueueRecovery.pending?(x.id)
+
+    assert eventually(fn ->
+             :global.trans({{QueueRecovery, x.id}, self()}, fn -> :free end, [node()], 0) ==
+               :free
+           end)
+
+    # The next start stores the journal and drains it, in order, once.
+    Application.delete_env(:swarm_code_daemon, :queue_recovery_seam)
+    {:ok, b} = start_backend(c, x)
+    assert eventually(fn -> settled?(x.id, 2) end, 600)
+    assert user_texts(x.id) == ["a", "b"]
+    assert Claim.holder(x.id) == b
+  end
+
+  @tag capture_log: true
+  test "F38 round 2: a prompt popped as the close began that the database refuses back is journaled at the stop",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    sessions = sessions(c, grace_ms: 60_000, retirable?: fn _ -> false end)
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(x.id)
+    _ = :sys.get_state(holder)
+    runs_before = length(Conversations.list_runs(x.id))
+    stall = hold_once(self(), :popping)
+
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :pop_queued -> stall.()
+      :requeue_head -> raise DBConnection.ConnectionError, "connection not available"
+      _other -> :ok
+    end)
+
+    {:ok, _} = Conversations.append_queued(x.id, "head")
+    send(holder, {:drain_queue, x.id})
+    assert_receive {:popping, ^holder}, 5_000
+
+    # The close sets the table's flag; the holder, inside its pop, does not
+    # answer within the bound.
+    assert Sessions.quiesce(sessions, 300) == {:error, :timeout}
+
+    # Released: the popped prompt starts nothing; the database refuses it
+    # back, so the holder keeps the only copy.
+    send(holder, :go)
+    assert eventually(fn -> QueueState.held(entry(holder, x.id)) == ["head"] end)
+    assert %{closing: true} = :sys.get_state(holder)
+    assert Conversations.get(x.id).queued in [nil, []]
+    assert user_texts(x.id) == []
+    assert length(Conversations.list_runs(x.id)) == runs_before
+
+    # The close stops the holder: its stop journals the only copy (the
+    # database still refuses it).
+    ref = Process.monitor(holder)
+    assert DynamicSupervisor.terminate_child(c.backends, holder) == :ok
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, 5_000
+    assert QueueRecovery.pending?(x.id)
+    assert Conversations.get(x.id).queued in [nil, []]
+    assert user_texts(x.id) == []
+    assert length(Conversations.list_runs(x.id)) == runs_before
+
+    # The next start (of a closing serve: it drains nothing) stores it, once.
+    Application.delete_env(:swarm_code_daemon, :busy_write_seam)
+    closing = :atomics.new(1, [])
+    :ok = :atomics.put(closing, 1, 1)
+    {:ok, next} = start_backend(c, x, serve_closing: closing)
+    _ = :sys.get_state(next)
+    assert Conversations.get(x.id).queued == ["head"]
+    refute QueueRecovery.pending?(x.id)
+    assert user_texts(x.id) == []
+    assert length(Conversations.list_runs(x.id)) == runs_before
+  end
+
   @tag capture_log: true
   test "Q3: a paused queue switched back to stores its held head at the retry and stays paused",
        c do
@@ -3027,12 +3250,61 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert File.exists?(file)
   end
 
+  test "Q4: a later journal of the conversation sets an unreadable one aside, never replaces it",
+       c do
+    y = conversation!(c)
+    journal!(y.id, ["unread"])
+    dir = QueueRecovery.dir()
+    file = Path.join(dir, y.id <> ".json")
+    aside = file <> ".unreadable"
+    File.chmod!(file, 0o000)
+    File.chmod!(dir, 0o500)
+
+    on_exit(fn ->
+      File.chmod(dir, 0o700)
+      File.chmod(file, 0o600)
+      File.chmod(aside, 0o600)
+    end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      # The folder refuses the set aside: past the bounded retry it is no journal.
+      for _ <- 1..3, do: :ok = QueueRecovery.hand_over(y.id, [])
+      refute QueueRecovery.pending?(y.id)
+      # A stop's hand-over of a held prompt writes a journal of its own (the
+      # write makes the folder the owner's again).
+      :ok = QueueRecovery.hand_over(y.id, ["held"])
+    end)
+
+    assert Conversations.get(y.id).queued == ["held"]
+    refute QueueRecovery.pending?(y.id)
+    # The unreadable journal was set aside whole, not replaced.
+    File.chmod!(dir, 0o700)
+    assert File.exists?(aside), "the unreadable journal was replaced"
+    File.chmod!(aside, 0o600)
+    assert %{"texts" => ["unread"]} = aside |> File.read!() |> Jason.decode!()
+  end
+
+  # A seam step that tells `test` of every call and waits for it on the
+  # first one only.
+  defp hold_first(test, tag) do
+    armed = :atomics.new(1, [])
+
+    fn ->
+      first? = :atomics.compare_exchange(armed, 1, 0, 1) == :ok
+      send(test, {tag, self()})
+      if first?, do: receive(do: (:go -> :ok))
+      :ok
+    end
+  end
+
   test "Q5: the journal folder's diagnostic is said once when two callers meet it at once", _c do
     dir = QueueRecovery.dir()
     File.rm_rf!(dir)
     File.mkdir_p!(Path.dirname(dir))
     File.write!(dir, "not a folder")
-    stall = hold_once(self(), :once)
+    # Every caller that reaches the flag's write unset is told to the test:
+    # under the lock only the first does; the other then finds it set.
+    stall = hold_first(self(), :once)
 
     on_exit(fn ->
       File.rm(dir)

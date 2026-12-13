@@ -234,6 +234,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     with :ok <- seam(:write),
          :ok <- File.mkdir_p(directory),
          :ok <- File.chmod(directory, 0o700),
+         :ok <- set_aside_refused(conversation_id),
          :ok <- AtomicReplace.write(path(conversation_id), body, mode: 0o600) do
       # What the file holds now is what this write says; no earlier mark applies.
       unmark(conversation_id)
@@ -368,9 +369,10 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
   end
 
-  # The file is left as it is (nothing is deleted). Its identity is counted,
-  # so a later journal at the same path (another file) is tried again; at the
-  # limit one line names the folder, once per folder.
+  # The file is left as it is (nothing is deleted; a later journal of the
+  # conversation sets it aside first, `set_aside_refused/1`). Its identity is
+  # counted, so a later journal at the same path (another file) is tried
+  # again; at the limit one line names the folder, once per folder.
   defp refused_set_aside(conversation_id, file) do
     key = {__MODULE__, :unreadable, conversation_id}
     identity = identity(file)
@@ -392,6 +394,32 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
 
     :ok
+  end
+
+  # Gate C (Q4): an unreadable journal whose set aside the folder refused
+  # (this same file) is set aside before a new journal takes its path, now
+  # that `write/2` made the folder the owner's again: a write never replaces
+  # it. While it cannot be moved, the write fails (the caller keeps what it
+  # could not journal) rather than delete it.
+  defp set_aside_refused(conversation_id) do
+    with {identity, _failures} <-
+           :persistent_term.get({__MODULE__, :unreadable, conversation_id}, nil),
+         file = path(conversation_id),
+         ^identity <- identity(file) do
+      case File.rename(file, file <> ".unreadable") do
+        :ok ->
+          Logger.warning("queue recovery: a journal could not be read and was set aside")
+          :ok
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      _none -> :ok
+    end
   end
 
   defp forget_unreadable(conversation_id) do

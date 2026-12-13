@@ -269,6 +269,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (`QueueState.held/1`): a stop would leave it to a hand-over that can fail
   # in the same way. Gate C (F38): a journal hand-over still under way is the
   # backend's own work too (`retire_facts/1`). `false` on any exit.
+  #
+  # Gate C (F38 round 2): so is a journal of that conversation still waiting
+  # to be stored (`QueueRecovery.pending?/1`, read here in the caller, after
+  # the holder's facts): its drain hands it over (`start_journal/3`) at its
+  # next step, which may already sit in its mailbox ahead of the stop, and a
+  # stop would cut that hand-over short (`terminate/2`'s join), so the next
+  # start would store its stored prompts again. Only the holder writes its
+  # conversation's journal (at its own stop, `keep_held_prompts/1`), so after
+  # a `true` no hand-over of it can start before the stop.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
   def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
     backend
@@ -279,7 +288,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp handoff_ready?(%{holds?: true, owned?: false, retained?: false, queues: queues}, id),
-    do: Enum.all?(queues, &(&1 == id))
+    do: Enum.all?(queues, &(&1 == id)) and not QueueRecovery.pending?(id)
 
   defp handoff_ready?(_facts, _id), do: false
 
@@ -773,7 +782,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass 89a (F38): at `terminate/2` a journal task gets a short join, then
   # stops with its owner. A hand-over cut short is the journal's crash case
-  # (`QueueRecovery`): the next start stores what is still on disk.
+  # (`QueueRecovery`): the next start stores what is still on disk, so a
+  # prompt it had stored already is stored again (at-least-once). A handoff
+  # or a retirement never stops a backend with one in flight or due
+  # (`handoff?/3`, `retirable?/2`); only the serve's close or a crash can.
   @queue_journal_join_ms 1_000
 
   defp join_queue_journals(%{queue_journals: journals}) when map_size(journals) == 0, do: :ok
