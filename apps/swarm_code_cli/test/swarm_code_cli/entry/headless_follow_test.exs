@@ -711,4 +711,87 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
       assert Enum.sort(run_states(c)) == ["done", "done", "failed"]
     end
   end
+
+  # pass 89a (E36): the conversation asked for an automatic compaction, so a
+  # prompt's own turn is chained onto one: the send answers the compaction's
+  # run, and the turn starts from the chain, with no launcher, once it ends.
+  describe "a prompt whose turn waits for an automatic compaction" do
+    # The compaction answers at once; the turn (its prompt holds HOLD) waits
+    # for the test, which is told `{:turn_held, pid}`.
+    defp chained_provider(c) do
+      test = self()
+
+      server =
+        HTTP.start(fn socket, request, _turn ->
+          last = request.body |> Jason.decode!() |> Map.fetch!("messages") |> List.last()
+          text = Jason.encode!(last)
+
+          cond do
+            String.contains?(text, "Compact this conversation") ->
+              compactor_answers(socket)
+
+            String.contains?(text, "HOLD-NEXT") ->
+              send(test, {:turn_held, self()})
+              receive(do: (:release -> :ok))
+              sse(socket, %{"content" => "the chained answer"}, "stop")
+
+            true ->
+              sse(socket, %{"content" => "first answer"}, "stop")
+          end
+        end)
+
+      on_exit(fn -> HTTP.stop(server) end)
+
+      {:ok, provider} =
+        SwarmCode.Domain.Providers.create(%{
+          name: "chained-#{System.unique_integer([:positive])}",
+          kind: "openai_compatible",
+          base_url: server.url <> "/v1",
+          models: ["fixture"],
+          default_model: "fixture"
+        })
+
+      {:ok, conversation} =
+        Conversations.update(c.conversation, %{
+          chat_provider_id: provider.id,
+          chat_model: "fixture"
+        })
+
+      %{c | conversation: conversation}
+    end
+
+    test "waits for the turn and answers with it, not with the compaction", c do
+      c = chained_provider(c)
+
+      {code, first, _stderr} =
+        c |> start_one_shot([], :json, prompt: "first") |> finish_one_shot()
+
+      assert code == 0 and first["text"] =~ "first answer"
+      :ok = Conversations.mark_compact_due(c.conversation.id)
+      running = start_one_shot(c, [], :json, prompt: "HOLD-NEXT")
+      assert_receive {:turn_held, handler}, 60_000
+
+      try do
+        # The compaction is done and the turn is held: the one-shot waits.
+        [compaction] = runs_of(c, "compact")
+        assert Fixture.eventually(fn -> Conversations.get_run(compaction.id).status == "done" end)
+        refute Task.yield(running.task, 1_500)
+      after
+        send(handler, :release)
+      end
+
+      {code, json, stderr} = finish_one_shot(running)
+      [compaction] = runs_of(c, "compact")
+      assert code == 0
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil, "runs" => runs} = json
+      assert json["text"] =~ "the chained answer"
+      assert [%{"id" => compaction_id, "launched" => false}, turn] = runs
+      assert compaction_id == compaction.id
+      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"]
+      assert turn["parent_run_id"] == nil
+      assert Conversations.get_run(turn["id"]).launched_by_run_id == nil
+      assert stderr =~ ~s(ncode: the chat "HOLD-NEXT" finished.)
+      assert run_states(c) == ["done", "done", "done"]
+    end
+  end
 end

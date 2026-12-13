@@ -213,7 +213,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :rounds,
       :verdict,
       :retry_detail,
-      :plan
+      :plan,
+      # pass 89a (E36): sent only when set (a compaction, a chat turn chained onto one).
+      :continues_run_id,
+      :compaction
     ],
     DTO.ToolCall => [
       :title,
@@ -454,7 +457,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
   defp scoped_delta?(%{kind: :conversation, id: id}, delta), do: delta.conversation_id == id
   defp scoped_delta?(%{kind: :run, id: id}, delta), do: delta.run_id == id
 
-  def request(request, wire_id, nonce, now) do
+  # pass 89a (E33): `dispatch_queue: false` (a source opened for `ncode -p`)
+  # marks every send it encodes `"queue" => false`: the service refuses one
+  # that would wait on the conversation's queue instead of queueing it.
+  def request(request, wire_id, nonce, now, opts \\ []) do
     with {:ok, request} <- Request.validate(request),
          true <- is_integer(now),
          :ok <- not_expired(request.deadline, now),
@@ -462,6 +468,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
          body =
            body
            |> wire_request_slot(request.scope)
+           |> no_queue(Keyword.get(opts, :dispatch_queue, true))
            |> Map.put("timeout_ms", min(request.deadline - now, 600_000)),
          {:ok, _} <- ServiceRequest.decode(body, request.scope),
          message = %Message{
@@ -500,6 +507,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
        do: Map.put(body, "slot", "inspector")
 
   defp wire_request_slot(body, _), do: body
+
+  defp no_queue(%{"op" => "dispatch", "action" => "send"} = body, false),
+    do: Map.put(body, "queue", false)
+
+  defp no_queue(body, _dispatch_queue), do: body
 
   defp request_body({:query, slot, cursor, direction, size, bytes}) do
     {:ok,

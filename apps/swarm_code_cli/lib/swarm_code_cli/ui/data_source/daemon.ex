@@ -75,6 +75,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          epoch: opts[:source_epoch],
          timeout: Keyword.get(opts, :timeout, @default_timeout),
          clock: Keyword.get(opts, :clock, &default_clock/1),
+         # pass 89a (E33): false for `ncode -p`: its sends never wait on the
+         # conversation's queue (`Codec.request/5`); true for every other client.
+         dispatch_queue: Keyword.get(opts, :dispatch_queue, true),
          socket: nil,
          owner: nil,
          owner_monitor: nil,
@@ -260,7 +263,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          :ok <- admit_check(map_size(state.requests) < @max_requests, :capacity_exceeded),
          wall = state.clock.(:system),
          {:ok, message} <-
-           Codec.request(request, wire_id(state.epoch, request.request_id), state.nonce, wall),
+           Codec.request(request, wire_id(state.epoch, request.request_id), state.nonce, wall,
+             dispatch_queue: state.dispatch_queue
+           ),
          :ok <- capability_check(request_capability(message.body), state.capabilities) do
       # pass71 S1: the wall-clock deadline becomes a monotonic one here, with
       # the same budget the wire request carries (`timeout_ms`).
@@ -1151,8 +1156,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     Keyword.keyword?(opts) and
       MapSet.subset?(
         MapSet.new(Keyword.keys(opts)),
-        MapSet.new([:socket_path, :nonce, :source_epoch, :timeout, :clock])
+        MapSet.new([:socket_path, :nonce, :source_epoch, :timeout, :clock, :dispatch_queue])
       ) and Enum.all?([:socket_path, :nonce, :source_epoch], &Keyword.has_key?(opts, &1)) and
+      is_boolean(Keyword.get(opts, :dispatch_queue, true)) and
       length(Keyword.keys(opts)) == length(Enum.uniq(Keyword.keys(opts))) and
       is_function(Keyword.get(opts, :clock, &default_clock/1), 1) and
       is_binary(opts[:socket_path]) and byte_size(opts[:socket_path]) in 1..1_024 and

@@ -148,7 +148,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :home_revision,
     :home_timer,
     :home_monitors,
-    :slash_extras
+    :slash_extras,
+    :started_runs,
+    :chain_links
   ]
 
   @errors %{
@@ -168,6 +170,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     queued:
       "That conversation has queued prompts that would run under this session's --approval; open it without --approval first."
   }
+
+  # pass 89a (E31, E33): the two refusals an `ncode -p` send meets
+  # (`foreign_turn?/2`, `enqueue_or_refuse/3`).
+  @approval_mismatch "A turn another ncode session started is running in this conversation, " <>
+                       "and --approval does not apply to it. Wait for it to end, leave " <>
+                       "--approval out to add to it, or use --new."
+  @would_queue "A turn or a compaction is still running in this conversation, and " <>
+                 "ncode -p does not wait on the queue. Send it again once it ends, or use --new."
 
   def start_link(opts) do
     if Keyword.keyword?(opts) and opts[:mode] == :persisted and opts[:repo] == Repo and
@@ -594,7 +604,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         home_timer: nil,
         # orbit int (DAEMON-F3): `%{monitor ref => {run id, pid}}` of the live
         # runs the last overview listed (at most 64).
-        home_monitors: %{}
+        home_monitors: %{},
+        # pass 89a (E31): the runs this backend started (newest first, at most
+        # @started_runs): a session with its own `--approval` adds only to those.
+        started_runs: [],
+        # pass 89a (E36): the automatic compactions a send of this backend
+        # started, each with the user message the engine stored for the turn it
+        # chained onto it and, once that turn exists, its run (newest first, at
+        # most @chain_links).
+        chain_links: []
       }
 
       # cli020 C1 (bugs-7): a prompt queued before a restart drains now (after
@@ -1450,7 +1468,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         add_read_root(state, id, text)
 
       command in @waits_for_turn and turn_runs(conversation_id) != [] ->
-        enqueue(state, id, text)
+        enqueue_or_refuse(state, id, params)
 
       command != nil ->
         send_command(state, id, params)
@@ -1461,7 +1479,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       turn_runs(conversation_id) != [] and params["attachment_refs"] == [] and
           state.attachment_ids == [] ->
         # A compaction is running: the message waits for its summary.
-        enqueue(state, id, text)
+        enqueue_or_refuse(state, id, params)
 
       true ->
         start_turn(state, id, params)
@@ -2041,6 +2059,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       is_nil(run) or not run_member?(run, scope, state) ->
         {refuse(id, :run_not_found, "", op), state}
 
+      # pass 89a (E31): an explicit steer is the same message as a plain send's.
+      operation == :run_steer and foreign_turn?(state, run.id) ->
+        {refuse(id, {:approval_mismatch, @approval_mismatch}, "", op), state}
+
       # pass70 C2 (rel F2): an approval waits on the **op** node, never on an
       # agent; the nodes a run is waiting on are admitted beside its agents.
       params["node_id"] != nil and params["node_id"] not in admitted_nodes(run) ->
@@ -2126,34 +2148,147 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     text = params["text"]
     refs = Enum.uniq(state.attachment_ids ++ params["attachment_refs"])
 
-    case attachment_payloads(refs) do
-      {:ok, attachments} ->
-        target = newest_run(chat_runs(conversation_id))
+    with {:ok, attachments} <- attachment_payloads(refs),
+         target = newest_run(chat_runs(conversation_id)),
+         false <- foreign_turn?(state, target) do
+      case Engine.steer(conversation_id, text, attachments, run_id: target) do
+        :ok ->
+          consume_staged(state, state.attachment_ids)
 
-        case Engine.steer(conversation_id, text, attachments, run_id: target) do
-          :ok ->
-            consume_staged(state, state.attachment_ids)
+          {accepted(
+             id,
+             [target],
+             removed_notice(state) || notice("Steer", "Sent to the running turn."),
+             "steered"
+           ), refresh(%{state | attachment_ids: []})}
 
-            {accepted(
-               id,
-               [target],
-               removed_notice(state) || notice("Steer", "Sent to the running turn."),
-               "steered"
-             ), refresh(%{state | attachment_ids: []})}
-
-          {:error, _not_running} ->
-            # The turn finished between the check and the steer: the message
-            # waits for the turn's end, or (with images, which cannot wait)
-            # starts its own turn.
-            if refs == [] and turn_runs(conversation_id) != [],
-              do: enqueue(state, id, text),
-              else: start_turn(state, id, params)
-        end
-
-      {:error, reason} ->
-        {refuse(id, reason, text), state}
+        {:error, _not_running} ->
+          # The turn finished between the check and the steer: the message
+          # waits for the turn's end, or (with images, which cannot wait)
+          # starts its own turn.
+          if refs == [] and turn_runs(conversation_id) != [],
+            do: enqueue_or_refuse(state, id, params),
+            else: start_turn(state, id, params)
+      end
+    else
+      true -> {refuse(id, {:approval_mismatch, @approval_mismatch}, text), state}
+      {:error, reason} -> {refuse(id, reason, text), state}
     end
   end
+
+  # pass 89a (E31): a session opened with its own `--approval` (`ncode -p
+  # --approval`) adds a message only to a turn it started itself. Any other
+  # turn keeps the approval mode it was started with, which this session can
+  # neither read nor change, so the message would run under another mode.
+  defp foreign_turn?(state, run_id),
+    do: state.opts[:approval_mode] != nil and run_id not in state.started_runs
+
+  # pass 89a (E33): a send that asked never to wait (`"queue" => false`, sent
+  # by `ncode -p`) is refused where it would have joined the conversation's
+  # queue: nothing would follow it there, and it would start after the
+  # command had already ended.
+  defp enqueue_or_refuse(state, id, %{"queue" => false} = params),
+    do: {refuse(id, {:would_queue, @would_queue}, params["text"]), state}
+
+  defp enqueue_or_refuse(state, id, params), do: enqueue(state, id, params["text"])
+
+  # pass 89a (E31): the runs a send of this backend started, newest first.
+  @started_runs 64
+
+  defp note_started(state, answer) do
+    case started_id(answer) do
+      nil -> state
+      run_id -> remember_started(state, [run_id])
+    end
+  end
+
+  defp remember_started(state, ids),
+    do: %{state | started_runs: Enum.take(Enum.uniq(ids ++ state.started_runs), @started_runs)}
+
+  defp started_id({:ok, run_id}) when is_binary(run_id), do: run_id
+
+  defp started_id({:ok, %{type: type, run_id: run_id}})
+       when type in [:started, :resumed] and is_binary(run_id),
+       do: run_id
+
+  defp started_id(_answer), do: nil
+
+  # pass 89a (E36): a send whose turn the engine chained onto an automatic
+  # compaction answers the compaction's run; the turn itself starts later,
+  # from the chain, with no launcher (`Engine.compact_then_turn/4`). The user
+  # message the engine stored for it at once (`store_user_now/4`, the newest
+  # user row with this text) is linked to the turn's run when the chain starts
+  # it, so that link names the turn (`resolve_chain_links/1`).
+  @chain_links 16
+
+  defp note_chain(state, {:ok, run_id}, conversation_id, text)
+       when is_binary(run_id) and is_binary(text) do
+    alias SwarmCode.Domain.Conversations.{Message, Run}
+
+    with "compact" <- Repo.one(from(r in Run, where: r.id == ^run_id, select: r.kind)),
+         message when is_binary(message) <-
+           Repo.one(
+             from(m in Message,
+               where:
+                 m.conversation_id == ^conversation_id and m.role == "user" and
+                   m.content == ^text,
+               order_by: [desc: m.position],
+               limit: 1,
+               select: m.id
+             )
+           ) do
+      link = %{compact: run_id, message: message, chat: nil}
+      %{state | chain_links: Enum.take([link | state.chain_links], @chain_links)}
+    else
+      _ -> state
+    end
+  rescue
+    _ -> state
+  end
+
+  defp note_chain(state, _answer, _conversation_id, _text), do: state
+
+  # A link whose turn is not known yet asks which run its message belongs to
+  # now; one still unlinked is asked again at the next projection. The turn
+  # joins `started_runs`: it runs with this backend's options.
+  defp resolve_chain_links(%{chain_links: links} = state) do
+    case for(%{chat: nil, message: id} <- links, do: id) do
+      [] ->
+        state
+
+      waiting ->
+        alias SwarmCode.Domain.Conversations.Message
+
+        found =
+          Repo.all(
+            from(m in Message,
+              where: m.id in ^waiting and not is_nil(m.run_id),
+              select: {m.id, m.run_id}
+            )
+          )
+          |> Map.new()
+
+        links =
+          Enum.map(links, fn
+            %{chat: nil, message: id} = link -> %{link | chat: Map.get(found, id)}
+            link -> link
+          end)
+
+        remember_started(%{state | chain_links: links}, Map.values(found))
+    end
+  rescue
+    _ -> state
+  end
+
+  # chat turn id => the compaction it waited for.
+  defp chain_continues(links),
+    do:
+      for(
+        %{chat: chat, compact: compact} <- links,
+        is_binary(chat),
+        into: %{},
+        do: {chat, compact}
+      )
 
   defp start_turn(state, id, params) do
     text = params["text"]
@@ -2170,6 +2305,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         )
       end
 
+    state = note_chain(state, answer, state.opts[:conversation_id], text)
     settle_send(answer, id, text, state)
   end
 
@@ -2255,6 +2391,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
            match?({:ok, %{type: :started}}, answer),
          do: resume_pause(state),
          else: state
+
+    state = note_started(state, answer)
 
     case answer do
       {:ok, run_id} when is_binary(run_id) ->
@@ -2623,9 +2761,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     case Conversations.pop_queued(conversation_id) do
       {:ok, text, conversation} ->
         case start_queued(conversation, text, state) do
-          {:ok, _} ->
+          {:ok, _} = answer ->
             queues = QueueState.reset(state.queues, conversation_id)
-            state = refresh_queue(%{state | queues: queues}, conversation_id)
+
+            state =
+              %{state | queues: queues}
+              |> note_chain(answer, conversation_id, text)
+              |> note_started(answer)
+              |> refresh_queue(conversation_id)
+
             drain_queue(state, conversation_id, generation)
 
           {:error, reason} when reason in [:database_busy, :operation_failed] ->
@@ -4762,6 +4906,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp build_projection(state, rows, records, agents, mode \\ :page) do
     conv = state.opts[:conversation_id]
     ids = Enum.map(rows, & &1.id)
+    # pass 89a (E36): the turns chained onto a compaction a send of this backend started.
+    state = resolve_chain_links(state)
+    continues = chain_continues(state.chain_links)
     pending = Questions.list(conv) |> Enum.take(200)
     grouped_records = Enum.group_by(records, & &1.run_id)
     grouped_agents = Enum.group_by(agents, & &1.run_id)
@@ -4814,6 +4961,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           user_id: row.id,
           kind: presentation_kind(row),
           parent_run_id: row.launched_by_run_id,
+          # pass 89a (E36): for `ncode -p` only; `parent_run_id` stays the launcher.
+          continues_run_id: Map.get(continues, row.id),
+          compaction: row.kind == "compact",
           prompt: row.label || row.prompt || "",
           status: runtime_status(row.status),
           created: stamp(row.inserted_at),
@@ -5667,6 +5817,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       }
       |> Map.merge(run.stop)
       |> Map.merge(Map.get(run, :panel, %{}))
+      |> Map.merge(chain_facts(run))
+
+  # pass 89a (E36): sent only when set, so every other summary keeps its keys.
+  defp chain_facts(run) do
+    %{
+      "continues_run_id" => Map.get(run, :continues_run_id),
+      "compaction" => Map.get(run, :compaction)
+    }
+    |> Map.reject(fn {_key, value} -> value in [nil, false] end)
+  end
 
   defp member?(_, %{kind: :global, id: nil}), do: true
   defp member?(state, %{kind: :project, id: id}), do: id == state.opts[:project_id]

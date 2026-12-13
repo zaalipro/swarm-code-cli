@@ -71,7 +71,7 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
     test "include the ones the contract names" do
       for word <- ~w(data_lease_held desktop_open untrusted_approval no_provider
                      schema_incompatible database_mode startup_failed run_failed
-                     max_turns max_budget denied paused_workflow) do
+                     max_turns max_budget denied paused_workflow turn_waiting) do
         assert word in Reasons.all()
       end
     end

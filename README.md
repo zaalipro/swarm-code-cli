@@ -302,7 +302,7 @@ Exit `2`, usage:
 
 | Reason | Meaning |
 | --- | --- |
-| `usage` | A bad flag, a missing value or an empty prompt on stdin; while ncode serve runs, also an attached `--model` or `--plain`, a valid effort level other than the serve's, session options the serve does not accept (a `--resume` title over 120 characters, say) and a prompt to `ncode acp` that would otherwise attach. |
+| `usage` | A bad flag, a missing value or an empty prompt on stdin; while ncode serve runs, also an attached `--model` or `--plain`, an attached `-p` with `--max-turns` or `--max-budget-usd`, a valid effort level other than the serve's, session options the serve does not accept (a `--resume` title over 120 characters, say) and a prompt to `ncode acp` that would otherwise attach. |
 | `unknown_model` | `--model` names a model no provider has. |
 | `conversation_not_found` | `--resume` names no conversation of this project. |
 | `conversation_ambiguous` | `--resume` matches several conversations. |
@@ -315,7 +315,7 @@ Exit `1`, the session or the run failed:
 | `unexpected_error` | `ncode` stopped on an error it did not expect. |
 | `session_unavailable` | The saved session or the conversation could not be opened (attached to ncode serve: the serve did not answer or closed the connection while the session opened, is at capacity, the conversation is open in another session or has queued prompts an `--approval` would take over, or the serve stopped answering about a workflow's next turn; a connection lost during a turn is `session_closed`). |
 | `session_closed` | The session closed before the run finished. |
-| `prompt_not_sent` | The prompt was refused (for example `/settings` needs the full-screen view). |
+| `prompt_not_sent` | The prompt was refused (for example `/settings` needs the full-screen view; attached to ncode serve, also a prompt that would wait on the conversation's queue behind a running compaction or turn, and a prompt with `--approval` that would join a turn another ncode session started). |
 | `conversation_busy` | The conversation still has a turn running; use `--new`. |
 | `run_not_started` | The prompt started no run. |
 | `answer_incomplete` | The run finished, but its answer could not be read in full (the partial text is printed). |
@@ -330,6 +330,7 @@ Exit `1`, the session or the run failed:
 | `denied` | `--fail-on-denied` and a tool call was denied, or eight approvals were denied. |
 | `approval_required` | An approval nobody could give stopped the run. |
 | `question_asked` | The run asked a question and nobody could answer; `question` holds it. |
+| `turn_waiting` | Attached to ncode serve, the prompt joined a turn another ncode session started, and that turn waits for an approval or a question (`question` holds it); it keeps waiting there: answer it with `ncode --resume ID`. |
 
 Exit `129` and `143`, closed by a signal:
 
@@ -485,7 +486,8 @@ While it runs, the serve holds your conversations database:
 
 - A local `ncode` or `ncode -p` attaches to it instead of being refused.
 - While the serve is starting or stopping, it holds the database without answering yet: `ncode` and `ncode -p` say "ncode serve (process N) is using your conversations; it is starting or stopping." and "Wait a moment, then run ncode again." (exit 3, `data_lease_held`).
-- When an attached `ncode -p` message joins a turn another ncode session started, `-p` says so on stderr: "ncode: your message joined a turn another ncode session started; --max-turns and --max-budget-usd do not apply to it." when you gave a limit, and "ncode: that turn is waiting for an answer in the ncode session that started it." when that turn waits for an approval or a question there.
+- An attached `ncode -p` never waits on the conversation's queue: a prompt sent while a compaction is still running there, or a `/compact` while a turn runs, is refused (exit 1, `prompt_not_sent`) and not stored. It joins a turn another ncode session started only without `--approval`; with it, the prompt is refused the same way, since that turn keeps its own approval mode. `--max-turns` and `--max-budget-usd` cannot limit runs in the serve, so an attached `-p` with either is refused before it opens a session (exit 2, `usage`).
+- When an attached `ncode -p` message joins a turn another ncode session started and that turn waits for an approval or a question, `-p` neither answers nor stops it: it leaves the turn waiting in the serve and exits 1 (`turn_waiting`), saying what the turn waits for and to answer it with `ncode --resume ID`.
 - An attached full-screen `ncode` does not hand off to the plain presenter (`P`); it says "The plain presenter cannot attach to ncode serve; use ncode -p." Settings → Import/Export resolve a relative path against your terminal's folder.
 - `ncode --plain` does not attach; it is refused (exit 2) until `ncode serve stop`, also when ncode picks it because stdin or stdout is not a terminal.
 - `ncode acp` does not attach yet: a prompt that would attach is refused (exit 2, `usage`) with "ncode acp cannot attach to ncode serve yet. Stop ncode serve (ncode serve stop) to use ncode acp."; a serve that does not answer or speaks another protocol fails the prompt as it fails `-p`.

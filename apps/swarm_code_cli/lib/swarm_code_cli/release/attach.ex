@@ -430,6 +430,21 @@ defmodule SwarmCodeCLI.Release.Attach do
         :usage
       )
 
+  @doc """
+  pass 89a (B6): `--max-turns` and `--max-budget-usd` are enforced by the
+  `ncode -p` process itself, and an attached one's runs outlive it in the
+  serve, which knows no limit; such a `-p` is refused before it connects.
+  """
+  @spec limits_refusal() :: map()
+  def limits_refusal,
+    do:
+      Words.failure(
+        2,
+        "--max-turns and --max-budget-usd cannot limit runs in the ncode serve running on this machine.",
+        "Leave them out, or stop ncode serve (ncode serve stop) first.",
+        :usage
+      )
+
   @spec model_refusal() :: map()
   def model_refusal,
     do:

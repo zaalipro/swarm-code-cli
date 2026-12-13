@@ -34,7 +34,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       rounds: nil,
       verdict: nil,
       retry_detail: nil,
-      plan: nil
+      plan: nil,
+      continues_run_id: nil,
+      compaction: false
     ],
     fields: [
       tokens_in: :count,
@@ -78,6 +80,12 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       retry_detail: {:optional, {:text, 200}},
       # cli020 C23: the lead's live plan, or nil.
       plan: {:optional, {:list, {:dto, SwarmCodeCLI.UI.DataSource.DTO.PlanItem}, 30}},
+      # pass 89a (E36): a run that is an automatic or manual compaction, and the
+      # compaction a chat turn waited for when the engine chained it onto one
+      # (the send's own turn; its launcher stays nil, so `parent_run_id` and
+      # every screen that reads it are unchanged). Only `ncode -p` reads them.
+      continues_run_id: {:optional, :id},
+      compaction: :boolean,
       created_sequence: :revision,
       parent_run_id: {:optional, :id},
       seen_revision: :revision,
@@ -136,6 +144,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       verdict: nil,
       retry_detail: nil,
       plan: nil,
+      continues_run_id: nil,
+      compaction: false,
       created_sequence: 0,
       parent_run_id: nil,
       seen_revision: 0,

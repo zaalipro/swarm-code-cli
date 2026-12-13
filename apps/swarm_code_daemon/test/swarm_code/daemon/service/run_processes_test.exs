@@ -72,15 +72,35 @@ defmodule SwarmCode.Daemon.Service.RunProcessesTest do
       refute RunProcesses.pending?(owner)
     end
 
-    test "is not pending for another run, or for a user's own send (no owner)" do
+    test "is not pending for another run, or for a nil owner" do
       owner = Ecto.UUID.generate()
-      compaction = Ecto.UUID.generate()
-      register({:chain, Ecto.UUID.generate(), compaction}, owner)
+      register({:chain, Ecto.UUID.generate(), Ecto.UUID.generate()}, owner)
       register({:chain, Ecto.UUID.generate(), Ecto.UUID.generate()}, nil)
 
       refute RunProcesses.pending?(Ecto.UUID.generate())
-      refute RunProcesses.pending?(compaction)
       refute RunProcesses.chained?(nil)
+      refute RunProcesses.pending?(nil)
+    end
+
+    # pass 89a E36: a user's own send whose turn waits for an automatic
+    # compaction answers the compaction's run and has no launcher, so the chain
+    # key's compaction is what `-p` asks about; the launcher still counts too.
+    test "is pending for the compaction it waits on, with or without an owner" do
+      owner = Ecto.UUID.generate()
+      compaction = Ecto.UUID.generate()
+      own = Ecto.UUID.generate()
+      chain = register({:chain, Ecto.UUID.generate(), compaction}, owner)
+      own_chain = register({:chain, Ecto.UUID.generate(), own}, nil)
+
+      assert RunProcesses.chained?(compaction) and RunProcesses.pending?(compaction)
+      assert RunProcesses.chained?(own) and RunProcesses.pending?(own)
+      assert RunProcesses.pending?(owner)
+
+      finish(chain)
+      finish(own_chain)
+      refute RunProcesses.pending?(compaction)
+      refute RunProcesses.pending?(own)
+      refute RunProcesses.pending?(owner)
     end
   end
 end

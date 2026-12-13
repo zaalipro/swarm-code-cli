@@ -13,8 +13,12 @@ defmodule SwarmCode.Daemon.Service.RunProcesses do
   A headless `-p` that concluded on the rows alone would close the session on a
   turn that does not exist yet.
 
+  A user's own send can begin the same way (pass 89a E36): the conversation
+  asked for a compaction, so the send answers the compaction's run and the
+  turn waits in a chain task registered under that run's id, with no launcher.
+
   `pending?/1` is that fact, read from the registry: the run's server lives, or
-  a chain task waits on its behalf. The registry drops an entry only after its
+  a chain task waits on its behalf or on it. The registry drops an entry only after its
   process is gone, so an entry whose pid is dead counts as gone. A server stops
   right after it has started its continuation, and a chain task ends when its
   turn's row is written (or after the chain's own wait for the compaction), so
@@ -33,11 +37,19 @@ defmodule SwarmCode.Daemon.Service.RunProcesses do
 
   def alive?(_run_id), do: false
 
-  @doc "True while a turn is chained onto a compaction on behalf of the run."
+  @doc """
+  True while a turn is chained onto a compaction on behalf of the run (the
+  chain's value), or onto the run itself when it is that compaction (the
+  key's third element, pass 89a E36: a user's own send whose turn waits for an
+  automatic compaction carries no launcher, so only the key names it).
+  """
   @spec chained?(term()) :: boolean()
   def chained?(run_id) when is_binary(run_id) do
     SwarmCode.Domain.Registry
-    |> Registry.select([{{{:chain, :_, :_}, :"$1", run_id}, [], [:"$1"]}])
+    |> Registry.select([
+      {{{:chain, :_, :_}, :"$1", run_id}, [], [:"$1"]},
+      {{{:chain, :_, run_id}, :"$1", :_}, [], [:"$1"]}
+    ])
     |> Enum.any?(&Process.alive?/1)
   rescue
     ArgumentError -> false

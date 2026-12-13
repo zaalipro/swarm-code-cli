@@ -108,6 +108,52 @@ defmodule SwarmCode.Protocol.Pass89aServeRequestTest do
     end
   end
 
+  # E33: `queue` is an optional boolean on a dispatch; absent is accepted, and
+  # an explicit queue request that refuses the queue is invalid.
+  test "dispatch takes an optional boolean queue" do
+    send = %{
+      "op" => "dispatch",
+      "timeout_ms" => 30_000,
+      "action" => "send",
+      "text" => "hello",
+      "target" => %{"kind" => "main", "id" => nil},
+      "attachment_refs" => []
+    }
+
+    assert {:ok, %ServiceRequest{operation: :dispatch_send, params: params}} =
+             ServiceRequest.decode(send, @conversation)
+
+    refute Map.has_key?(params, "queue")
+
+    for value <- [true, false, nil] do
+      assert {:ok, %ServiceRequest{params: params}} =
+               ServiceRequest.decode(Map.put(send, "queue", value), @conversation)
+
+      assert params["queue"] == value
+    end
+
+    for bad <- ["false", 0, "no", []] do
+      assert {:error, _} =
+               ServiceRequest.decode(Map.put(send, "queue", bad), @conversation),
+             inspect(bad)
+    end
+
+    queue = %{send | "action" => "queue"}
+    assert {:ok, _} = ServiceRequest.decode(Map.put(queue, "queue", true), @conversation)
+    assert {:error, _} = ServiceRequest.decode(Map.put(queue, "queue", false), @conversation)
+    # Another unknown key is still refused.
+    assert {:error, _} = ServiceRequest.decode(Map.put(send, "wait", false), @conversation)
+
+    request = %ServiceRequest{
+      operation: :dispatch_send,
+      params: send |> Map.drop(["op", "timeout_ms"]) |> Map.put("queue", false),
+      timeout_ms: 30_000
+    }
+
+    assert {:ok, %{"op" => "dispatch", "queue" => false}} =
+             ServiceRequest.encode(request, @conversation)
+  end
+
   test "run.pending takes one run id in the global scope" do
     body = %{"op" => "run.pending", "timeout_ms" => 5_000, "run_id" => @run}
     assert {:ok, %ServiceRequest{operation: :run_pending}} = ServiceRequest.decode(body, @global)

@@ -48,7 +48,8 @@ defmodule SwarmCodeCLI.Release.Headless do
   pass 89a: when an `ncode serve` runs on this machine, the session runs in
   it (attached) instead of opening its own storage. `attach` (default
   `&Attach.detect/1`) answers `:own`, `{:attach, probe}` or
-  `{:error, failure}`; attached, `--plain` and `--model` are usage errors.
+  `{:error, failure}`; attached, `--plain`, `--model`, `--max-turns` and
+  `--max-budget-usd` are usage errors, refused before any connection.
   `route_logs` (default true; tests pass false) routes Logger to cli.log on
   the attached path. `serve_refusal` (a failure map; default nil) turns a
   detected serve into that failure instead of attaching (`ncode acp`, which
@@ -76,6 +77,11 @@ defmodule SwarmCodeCLI.Release.Headless do
 
           model_override?(options) ->
             failed(mode, Attach.model_refusal())
+
+          # pass 89a (B6): a limit only this process enforces would end with it,
+          # while the runs go on in the serve; refused before any connection.
+          limits?(options) ->
+            failed(mode, Attach.limits_refusal())
 
           true ->
             run_attached(probe, mode, root, conversation, options)
@@ -105,6 +111,9 @@ defmodule SwarmCodeCLI.Release.Headless do
     do:
       Keyword.get(options, :model) not in [nil, ""] or
         System.get_env("SWARM_MODEL_OVERRIDE") not in [nil, ""]
+
+  defp limits?(options),
+    do: Keyword.get(options, :max_turns) != nil or Keyword.get(options, :max_budget_usd) != nil
 
   defp run_own(mode, root, conversation, options) do
     if model = Keyword.get(options, :model), do: System.put_env("SWARM_MODEL_OVERRIDE", model)
@@ -211,10 +220,14 @@ defmodule SwarmCodeCLI.Release.Headless do
     Process.unlink(supervisor)
 
     try do
-      case child(supervisor, Daemon,
-             socket_path: probe.socket,
-             nonce: opened.nonce,
-             source_epoch: opened.source_epoch
+      case child(
+             supervisor,
+             Daemon,
+             [
+               socket_path: probe.socket,
+               nonce: opened.nonce,
+               source_epoch: opened.source_epoch
+             ] ++ source_options(mode)
            ) do
         {:ok, source} ->
           present(
@@ -236,6 +249,14 @@ defmodule SwarmCodeCLI.Release.Headless do
       if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :normal, 15_000)
     end
   end
+
+  @doc false
+  # pass 89a (E33): a one-shot follows only the runs its prompt starts, so its
+  # sends never wait on the conversation's queue (the service refuses one that
+  # would, `"queue" => false`); `--plain` keeps the queue, like the screen.
+  @spec source_options(mode()) :: keyword()
+  def source_options({:prompt, _prompt, _format}), do: [dispatch_queue: false]
+  def source_options(_mode), do: []
 
   # pass 89a (C19, T11-OOS): stops a session's client supervisor (attached or
   # own) when its caller dies; ends as soon as either is gone.
@@ -371,10 +392,11 @@ defmodule SwarmCodeCLI.Release.Headless do
                backend: backend
              ),
            {:ok, source} <-
-             child(supervisor, Daemon,
-               socket_path: socket,
-               nonce: nonce,
-               source_epoch: source_epoch
+             child(
+               supervisor,
+               Daemon,
+               [socket_path: socket, nonce: nonce, source_epoch: source_epoch] ++
+                 source_options(mode)
              ) do
         present(
           mode,

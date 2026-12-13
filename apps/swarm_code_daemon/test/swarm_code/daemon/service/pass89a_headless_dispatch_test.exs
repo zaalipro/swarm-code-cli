@@ -1,0 +1,345 @@
+defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
+  @moduledoc """
+  pass 89a (lane headless): what the persisted backend does with an
+  `ncode -p` send.
+
+  - E33: a send with `"queue" => false` is refused where it would wait on the
+    conversation's queue (behind a compaction, or a `/compact` behind a running
+    turn), and the queue stays as it was; the screen's send (no key) queues as
+    before.
+  - E31: a backend opened with its own `--approval` adds a message only to a
+    turn it started; another turn is refused before any steer (a plain send and
+    an explicit `run.steer`), and a backend without `--approval` steers it as
+    before.
+  - E36: a send whose turn the engine chains onto an automatic compaction: the
+    compaction's summary carries `compaction`, the turn's `continues_run_id`
+    (its `parent_run_id` stays nil, so every screen that reads it is
+    unchanged), and `RunProcesses.pending?/1` answers for the compaction while
+    its chain waits.
+  """
+  use ExUnit.Case, async: false
+  @moduletag timeout: 120_000
+  @moduletag :capture_log
+
+  alias SwarmCode.Daemon.Service.RunProcesses
+  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers}
+  alias SwarmCode.Test.C020Backend, as: Fixture
+  alias SwarmCode.Test.LoopbackHTTP, as: HTTP
+
+  setup do
+    world = Fixture.setup_world("headless-dispatch")
+    {:ok, project} = Projects.trust(world.project)
+    world = %{world | project: project}
+    {:ok, conversation} = Conversations.create(project.id)
+    on_exit(fn -> Engine.stop_all(conversation.id) end)
+    %{world: world, conversation: conversation, scope: Fixture.scope(conversation)}
+  end
+
+  # Answers by what the request asks. A compaction (when `:compaction` is in
+  # `hold`) and a message containing HOLD (when `:turn` is) tell the test
+  # `{:held, tag, pid}` and wait for `:release`; everything else answers at once.
+  defp provider!(c, hold) do
+    test = self()
+
+    server =
+      HTTP.start(fn socket, request, _turn ->
+        last =
+          request.body
+          |> Jason.decode!()
+          |> Map.fetch!("messages")
+          |> List.last()
+          |> Jason.encode!()
+
+        cond do
+          String.contains?(last, "Compact this conversation") ->
+            held(test, :compaction in hold, :compaction)
+            sse(socket, "## Goal\nsummary")
+
+          String.contains?(last, "HOLD") ->
+            held(test, :turn in hold, :turn)
+            sse(socket, "held-ok")
+
+          true ->
+            sse(socket, "plain-ok")
+        end
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+
+    {:ok, provider} =
+      Providers.create(%{
+        name: "headless-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: server.url <> "/v1",
+        models: ["fixture"],
+        default_model: "fixture"
+      })
+
+    {:ok, conversation} =
+      Conversations.update(c.conversation, %{chat_provider_id: provider.id, chat_model: "fixture"})
+
+    %{c | conversation: conversation}
+  end
+
+  defp held(test, true, tag) do
+    send(test, {:held, tag, self()})
+    receive(do: (:release -> :ok))
+  end
+
+  defp held(_test, false, _tag), do: :ok
+
+  defp sse(socket, text) do
+    HTTP.stream(socket, [
+      HTTP.sse(%{
+        "choices" => [%{"index" => 0, "delta" => %{"content" => text}, "finish_reason" => "stop"}]
+      })
+    ])
+  end
+
+  # A plain send, with `extra` dispatch params (the `queue` key).
+  defp send_text(backend, scope, text, extra \\ %{}) do
+    params =
+      Map.merge(
+        %{
+          "action" => "send",
+          "text" => text,
+          "target" => %{"kind" => "main", "id" => nil},
+          "attachment_refs" => []
+        },
+        extra
+      )
+
+    {:ok, %{"value" => value}} = Fixture.command(backend, "send", scope, :dispatch_send, params)
+    value
+  end
+
+  defp queued(c), do: Conversations.get(c.conversation.id).queued || []
+
+  defp all_done?(c),
+    do: Enum.all?(Conversations.list_runs(c.conversation.id), &(&1.status == "done"))
+
+  defp first_turn(c, backend) do
+    assert %{"status" => "accepted", "disposition" => "started"} =
+             send_text(backend, c.scope, "first")
+
+    assert Fixture.eventually(fn -> all_done?(c) end)
+  end
+
+  defp summaries(backend, scope), do: Fixture.workspace(backend, scope)["runs"]
+
+  # Every run of the conversation has ended, its process and chain too, once
+  # `drained` holds (a queued prompt has started): nothing writes after the
+  # test's Repo stops.
+  defp settle(c, drained \\ fn -> true end) do
+    assert Fixture.eventually(fn ->
+             drained.() and
+               Enum.all?(
+                 Conversations.list_runs(c.conversation.id),
+                 &(&1.status != "running" and not RunProcesses.pending?(&1.id))
+               )
+           end)
+  end
+
+  defp started?(c, text),
+    do:
+      Enum.any?(
+        Conversations.list_messages(c.conversation.id),
+        &(&1.content == text and is_binary(&1.run_id))
+      )
+
+  describe "E33: a send that asked never to wait" do
+    test "is refused behind a compaction, and the screen's send still queues", c do
+      c = provider!(c, [:compaction])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      {:ok, _compact} = Engine.start_compact(c.conversation, "")
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      try do
+        refused = send_text(backend, c.scope, "second", %{"queue" => false})
+
+        assert %{
+                 "status" => "rejected",
+                 "identifiers" => [],
+                 "reason" => %{"code" => "would_queue", "text" => words}
+               } = refused
+
+        assert words =~ "ncode -p does not wait on the queue"
+        assert queued(c) == []
+
+        # Absent or true, the queue takes it as before (the screen, `--plain`).
+        assert %{"status" => "accepted", "disposition" => "queued"} =
+                 send_text(backend, c.scope, "third", %{"queue" => true})
+
+        assert queued(c) == ["third"]
+      after
+        send(compactor, :release)
+      end
+
+      settle(c, fn -> queued(c) == [] and started?(c, "third") end)
+    end
+
+    test "a /compact behind a running turn is refused, and nothing is queued", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      assert %{"disposition" => "started", "identifiers" => [run_id]} =
+               send_text(backend, c.scope, "HOLD on")
+
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        assert %{"status" => "rejected", "reason" => %{"code" => "would_queue"}} =
+                 send_text(backend, c.scope, "/compact", %{"queue" => false})
+
+        assert queued(c) == []
+        assert RunProcesses.alive?(run_id)
+
+        assert %{"status" => "accepted", "disposition" => "queued"} =
+                 send_text(backend, c.scope, "/compact")
+
+        assert queued(c) == ["/compact"]
+      after
+        send(handler, :release)
+      end
+
+      settle(c, fn ->
+        queued(c) == [] and
+          Enum.any?(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
+      end)
+    end
+  end
+
+  describe "E31: a backend with its own --approval" do
+    test "does not add to a turn it did not start, while the screen's backend does", c do
+      c = provider!(c, [:turn])
+
+      {:ok, run_id} =
+        Engine.start_chat_turn(c.conversation, "HOLD elsewhere", [], approval_mode: "full_access")
+
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+
+        assert %{
+                 "status" => "rejected",
+                 "identifiers" => [],
+                 "reason" => %{"code" => "approval_mismatch", "text" => words}
+               } = send_text(backend, c.scope, "MISMATCH-MARK")
+
+        assert words =~ "--approval does not apply to it"
+
+        assert {:ok,
+                %{
+                  "value" => %{
+                    "status" => "rejected",
+                    "reason" => %{"code" => "approval_mismatch"}
+                  }
+                }} =
+                 Fixture.command(backend, "steer", c.scope, :run_steer, %{
+                   "run_id" => run_id,
+                   "node_id" => nil,
+                   "text" => "MISMATCH-MARK",
+                   "attachment_refs" => []
+                 })
+
+        refute Enum.any?(
+                 Conversations.list_messages(c.conversation.id),
+                 &(&1.content == "MISMATCH-MARK")
+               )
+
+        assert queued(c) == []
+
+        # Without --approval (the screen) the same send joins the turn.
+        screen = Fixture.start_backend(c.world, c.conversation)
+
+        assert %{"status" => "accepted", "disposition" => "steered", "identifiers" => [^run_id]} =
+                 send_text(screen, c.scope, "JOINED-MARK")
+      after
+        send(handler, :release)
+      end
+
+      settle(c)
+    end
+
+    test "adds to the turn it started itself", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+
+      assert %{"disposition" => "started", "identifiers" => [run_id]} =
+               send_text(backend, c.scope, "HOLD mine")
+
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        assert %{"status" => "accepted", "disposition" => "steered", "identifiers" => [^run_id]} =
+                 send_text(backend, c.scope, "and this")
+      after
+        send(handler, :release)
+      end
+
+      settle(c)
+    end
+  end
+
+  describe "E36: a send chained onto an automatic compaction" do
+    test "names the compaction, and the turn names what it continues; no launcher", c do
+      c = provider!(c, [:compaction, :turn])
+      backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+      first_turn(c, backend)
+      [first] = Conversations.list_runs(c.conversation.id)
+      :ok = Conversations.mark_compact_due(c.conversation.id)
+
+      assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [compact_id]} =
+               send_text(backend, c.scope, "HOLD next")
+
+      assert Conversations.get_run(compact_id).kind == "compact"
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      # While the compaction runs, its chain waits under its id: the send's
+      # turn exists nowhere else.
+      assert RunProcesses.chained?(compact_id) and RunProcesses.pending?(compact_id)
+      send(compactor, :release)
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        [chat] =
+          Enum.filter(
+            Conversations.list_runs(c.conversation.id),
+            &(&1.kind == "chat" and &1.id not in [first.id, compact_id])
+          )
+
+        assert chat.launched_by_run_id == nil
+
+        assert Fixture.eventually(fn ->
+                 Enum.any?(summaries(backend, c.scope), &(&1["continues_run_id"] == compact_id))
+               end)
+
+        by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+        assert by_id[chat.id]["continues_run_id"] == compact_id
+        assert by_id[chat.id]["parent_run_id"] == nil
+        refute Map.has_key?(by_id[chat.id], "compaction")
+        assert by_id[compact_id]["compaction"] == true
+        refute Map.has_key?(by_id[compact_id], "continues_run_id")
+        # Every other summary keeps its keys.
+        refute Map.has_key?(by_id[first.id], "continues_run_id")
+        refute Map.has_key?(by_id[first.id], "compaction")
+
+        # The turn is this backend's: a message joins it under its --approval.
+        assert %{"disposition" => "steered", "identifiers" => [chat_id]} =
+                 send_text(backend, c.scope, "also")
+
+        assert chat_id == chat.id
+      after
+        send(handler, :release)
+      end
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+      settle(c)
+      refute RunProcesses.chained?(compact_id)
+    end
+  end
+end

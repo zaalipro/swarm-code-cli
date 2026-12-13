@@ -62,6 +62,9 @@ defmodule SwarmCodeCLI.Release.Reasons do
     denied: "denied",
     approval_required: "approval_required",
     question_asked: "question_asked",
+    # pass 89a (A3): attached, the message joined another session's turn,
+    # which waits for an approval or a question; it was left waiting.
+    turn_waiting: "turn_waiting",
     sigterm: "sigterm",
     sighup: "sighup"
   }

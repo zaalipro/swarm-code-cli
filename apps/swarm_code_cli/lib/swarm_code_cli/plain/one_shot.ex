@@ -33,6 +33,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   to the cost of all of them together; a limit stops every live run, and one
   that is first heard of after the limit fired.
 
+  A prompt whose turn the engine chains onto an automatic compaction (the
+  conversation asked for one) answers the compaction's run; the turn starts
+  from the chain when it ends and names it in `continues_run_id` (pass 89a
+  E36). The compaction is asked about like a finished workflow, and the turn
+  is followed like a launched run, so the answer is the turn's.
+
   A run that parks as `paused` (a workflow whose provider stayed down, or one
   paused by hand) does not end by itself here, because nothing resumes it. The
   session ends once nothing else is live, says why it paused and how to
@@ -62,10 +68,6 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # Nothing more happens to a paused run without a person.
   @settled [:paused | @terminal]
 
-  # pass 89a (T11-F7): a message that joined another ncode session's turn.
-  @foreign_limits "your message joined a turn another ncode session started; " <>
-                    "--max-turns and --max-budget-usd do not apply to it."
-  @foreign_wait "that turn is waiting for an answer in the ncode session that started it."
   # How often a pending launch is asked about again.
   @recheck_ms 25
   # pass 89a: an attached one-shot whose serve did not say whether a finished
@@ -93,7 +95,9 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   make; none by default), `recheck_ms` (how often that is asked again),
   `attached?` (pass 89a: a client of `ncode serve`; `launch_pending?` may then
   answer `:unavailable`, its checks run in an owned job, a signal stops no run
-  and a run this one-shot only steered is left to its own client) and
+  and a run this one-shot only steered is left to its own client: when it
+  waits for an approval or a question, the one-shot ends with `turn_waiting`
+  and leaves the wait as it is) and
   `tracked_hook` (tests: an arity-1 function called with
   `{disposition, run_ids}` once the prompt's outcome is tracked).
   """
@@ -194,8 +198,6 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # and a run this one-shot only steered is another client's (foreign).
         attached?: Keyword.get(options, :attached?, false) == true,
         foreign?: false,
-        # pass 89a (T11-F7): the foreign turn's wait has been said on stderr.
-        foreign_wait_said?: false,
         # pass 89a (R3-11.1): an attached one-shot asks `ncode serve` about
         # pending launches in one owned job at a time, under `check_sup` (a
         # Task.Supervisor linked to this process, so it ends with it).
@@ -451,7 +453,20 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         if is_function(state.tracked_hook, 1),
           do: safely(fn -> state.tracked_hook.({disposition, runs}) end)
 
-        say_foreign_limits(state)
+        state
+
+      # pass 89a (E33): a prompt that went to the conversation's queue starts
+      # only after this command has ended, so nothing here would see its
+      # answer. The service refuses that for a one-shot (`"queue" => false`);
+      # one queued anyway is said, never sent again, and is not a success.
+      %{status: :accepted, disposition: :queued} ->
+        finish_with(
+          state,
+          :run_not_started,
+          1,
+          "the prompt was queued behind a turn that is still running, and ncode -p " <>
+            "does not follow it; it starts when that turn ends."
+        )
 
       %{status: :accepted} ->
         # A slash command answers at once and starts nothing.
@@ -546,16 +561,9 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     end
   end
 
-  # pass 89a (T11-F7): the limits a foreign turn drops are said once, when
-  # the message joins it (`observe_outcome/2` sets `foreign?` only there).
-  defp say_foreign_limits(%{foreign?: true} = state)
-       when state.max_turns != nil or state.max_budget_usd != nil,
-       do: say(state, @foreign_limits)
-
-  defp say_foreign_limits(state), do: state
-
   defp enforce_limits(%{phase: :finished} = state), do: state
-  # pass 89a: a steered run of another client of `ncode serve` is not limited here.
+  # pass 89a: a steered run of another client of `ncode serve` is not limited
+  # here (an attached `-p` with a limit is refused before it opens, B6).
   defp enforce_limits(%{foreign?: true} = state), do: state
 
   # A fired limit stays fired: the update of a run launched before it can
@@ -657,8 +665,17 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # launched in turn, oldest first. None is left out: a run that is not
   # followed would be neither waited for nor reported, and the session's close
   # would stop it.
+  # pass 89a (E36): a chat turn the engine chained onto a compaction this
+  # prompt started (`continues_run_id`) is followed like a launched run.
   defp follow(state, runs) do
-    by_parent = Enum.group_by(runs, & &1.parent_run_id)
+    by_parent =
+      Enum.reduce(runs, %{}, fn run, acc ->
+        [run.parent_run_id, run.continues_run_id]
+        |> Enum.reject(&is_nil/1)
+        |> Enum.uniq()
+        |> Enum.reduce(acc, &Map.update(&2, &1, [run], fn list -> [run | list] end))
+      end)
+
     follow_children(state, by_parent, MapSet.to_list(state.known))
   end
 
@@ -904,19 +921,22 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   # -- approvals and questions ------------------------------------------------
 
-  # pass 89a: a steered run of another client of `ncode serve` is that
-  # client's to answer. T11-F7: its first wait is said once, on stderr.
-  defp answer_interactions(%{foreign?: true, foreign_wait_said?: true} = state), do: state
-
+  # pass 89a (A3): a run this one-shot only steered belongs to another client
+  # of `ncode serve`, which may have left: it is never answered or stopped
+  # here. Waiting for it would hold the only connection that conversation
+  # admits, so nobody could open it to answer; the one-shot ends instead,
+  # leaves the wait as it is and says how to answer it.
   defp answer_interactions(%{foreign?: true} = state) do
-    waiting? =
+    waiting =
       state.ui.read_model.interactions
       |> Map.values()
-      |> Enum.any?(&(&1.state == :pending and MapSet.member?(state.known, &1.run_id)))
+      |> Enum.filter(&(&1.state == :pending and MapSet.member?(state.known, &1.run_id)))
+      |> Enum.sort_by(&{&1.created_at, &1.id})
 
-    if waiting?,
-      do: say(%{state | foreign_wait_said?: true}, @foreign_wait),
-      else: state
+    case waiting do
+      [] -> state
+      [first | _] -> leave_waiting(state, first)
+    end
   end
 
   defp answer_interactions(state) do
@@ -993,6 +1013,31 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp answer(state, _), do: state
+
+  defp leave_waiting(state, %DTO.PendingInteraction{kind: :question} = item) do
+    prompt = if item.question, do: first_line(item.question.prompt), else: "a question"
+
+    finish_with(
+      %{state | question: prompt},
+      :turn_waiting,
+      1,
+      "your message joined a turn another ncode session started, and that turn asks " <>
+        "\"#{prompt}\". " <> resume_words(state)
+    )
+  end
+
+  defp leave_waiting(state, item) do
+    finish_with(
+      state,
+      :turn_waiting,
+      1,
+      "your message joined a turn another ncode session started, and that turn waits " <>
+        "for an approval (#{describe(item).label}). " <> resume_words(state)
+    )
+  end
+
+  defp resume_words(state),
+    do: "It keeps waiting in ncode serve; answer it with ncode --resume #{state.conversation}."
 
   @doc """
   What the denial line suggests, from the project's approval mode (pass70 Q8):
@@ -1143,13 +1188,14 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # has a launch to make. The answer is a fact of the run's own lifecycle, so
   # waiting for it needs no time limit, and it never turns back to true: once
   # it is false the launch's row exists, and a completion query sent after
-  # that reads it. Only a workflow starts anything after its row is terminal;
-  # a chat or swarm that lingers is the session close's to wait for.
+  # that reads it. Only a workflow, and a compaction a turn was chained onto
+  # (pass 89a E36), start anything after their row is terminal; a chat or
+  # swarm that lingers is the session close's to wait for.
   # pass 89a: the own path asks here, in this process (a local registry
   # lookup); an attached one-shot asks `ncode serve` from `ask_launch/3`.
   defp launch_state(state, runs) do
     answers =
-      for run <- runs, ended_workflow?(run), do: safely(fn -> state.launch_pending?.(run.id) end)
+      for run <- runs, ended_launcher?(run), do: safely(fn -> state.launch_pending?.(run.id) end)
 
     launch_verdict(answers, false)
   end
@@ -1165,14 +1211,14 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     end
   end
 
-  defp ended_workflow_ids(runs), do: for(run <- runs, ended_workflow?(run), do: run.id)
+  defp ended_launcher_ids(runs), do: for(run <- runs, ended_launcher?(run), do: run.id)
 
   # pass 89a (C16, R3-11.1): the attached check runs in one owned job; this
   # process keeps handling deliveries, signals and closes meanwhile, and
   # `site` resumes on the answer (`launch_answered/2`). With no ended
   # workflow there is nothing to ask.
   defp ask_launch(state, runs, site) do
-    case ended_workflow_ids(runs) do
+    case ended_launcher_ids(runs) do
       [] ->
         resume_launch(state, site, :none)
 
@@ -1268,7 +1314,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # A workflow first seen in this snapshot was not asked about before it was
   # read, and may have launched something since.
   defp resume_launch(state, {:completion, snapshot, runs, known}, :none) do
-    if Enum.any?(runs, &(ended_workflow?(&1) and not MapSet.member?(known, &1.id))),
+    if Enum.any?(runs, &(ended_launcher?(&1) and not MapSet.member?(known, &1.id))),
       do: query_completion(%{state | phase: :running}),
       else: read_answers(state, snapshot, runs)
   end
@@ -1281,7 +1327,11 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     %{state | check_job: nil}
   end
 
-  defp ended_workflow?(run), do: run.kind == :workflow and run.state in @terminal
+  # pass 89a (E36): a compaction is asked too: the turn a send chained onto it
+  # starts from the chain task once its row is terminal (`RunProcesses.chained?/1`
+  # names that chain by the compaction's id).
+  defp ended_launcher?(run),
+    do: (run.kind == :workflow or run.compaction) and run.state in @terminal
 
   defp await_launch(%{launch_timer: nil, recheck_ms: ms} = state),
     do: %{state | launch_timer: :erlang.start_timer(ms, self(), :launch_recheck)}
@@ -1714,6 +1764,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     |> hd()
     |> String.slice(0, 200)
   end
+
+  # pass 89a (E31, E33): the service's own sentence, when it gave one, says
+  # why and what to do; the closed error code's message is the fallback.
+  defp outcome_words(%DTO.Outcome{reason: %DTO.Refusal{text: text}})
+       when is_binary(text) and text != "",
+       do: String.trim_trailing(text, ".")
 
   defp outcome_words(%DTO.Outcome{error: %{message: message}}) when is_binary(message),
     do: message

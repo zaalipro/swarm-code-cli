@@ -335,6 +335,10 @@ defmodule SwarmCode.Protocol.ServiceRequest do
 
   # GB4 (B07): keys a request may leave out (absent = the default).
   defp optional_param_keys(:session_open), do: ~w(skip_held)
+  # pass 89a (E33): `queue` false asks that a send never wait on the
+  # conversation's queue (`ncode -p`, which follows only what it starts): one
+  # that would is refused instead. Absent, nil or true: the queue may take it.
+  defp optional_param_keys(:dispatch_send), do: ~w(queue)
   defp optional_param_keys(_operation), do: []
 
   defp valid_params?(:query, params, scope) do
@@ -392,10 +396,13 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   end
 
   defp valid_params?(:dispatch_send, params, scope) do
+    # An explicit queue request that also refuses the queue says nothing.
     scope.kind == :conversation and params["action"] in ["send", "queue"] and
       text?(params["text"], 262_144) and
       params["target"] == %{"kind" => "main", "id" => nil} and
-      attachment_refs?(params["attachment_refs"])
+      attachment_refs?(params["attachment_refs"]) and
+      params["queue"] in [nil, true, false] and
+      not (params["action"] == "queue" and params["queue"] == false)
   end
 
   defp valid_params?(:run_control, params, scope) do

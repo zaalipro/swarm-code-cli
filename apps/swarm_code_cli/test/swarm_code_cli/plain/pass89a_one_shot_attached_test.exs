@@ -4,7 +4,10 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
   on the harness source. The launch checks run in one owned job, and an answer
   the serve could not give ends the one-shot with `session_unavailable`
   (addendum C15/C47, C16, C17, R3-11.1); a signal stops nothing (C22); a
-  steered run of another client is neither answered nor limited (C21).
+  steered run of another client is neither answered nor limited (C21), and
+  when it waits on an approval or a question the one-shot ends with
+  `turn_waiting` instead of holding the conversation (A3); a queued prompt is
+  not a success (E33).
   """
   use ExUnit.Case, async: true
 
@@ -214,52 +217,68 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     do: signal_case(context, :sigterm, 143, "sigterm")
   )
 
-  # (10) C21: a run this one-shot only steered: no deny, no limit, no stop.
-  test "a steered run of another client is neither answered, limited nor stopped", context do
-    approval = %DTO.PendingInteraction{
+  # (10) C21, A3 (B7/E32): a run this one-shot only steered is another
+  # client's: its approval is neither answered nor stopped, and no limit
+  # applies; the one-shot ends by itself (exit 1, `turn_waiting`) so the
+  # conversation can be opened to answer it, and says how.
+  test "a steered run of another client that waits on an approval ends the one-shot, untouched",
+       context do
+    session =
+      steered(context, max_turns: 1)
+      |> run_update(:waiting_approval)
+      |> agent_update(2)
+      |> interaction(approval(H.run_id(), 1))
+
+    assert code(session) == 1
+
+    assert %{
+             "exit_code" => 1,
+             "reason" => "turn_waiting",
+             "state" => "waiting_approval",
+             "question" => nil
+           } = json(context)
+
+    error = text(context.error)
+    assert error =~ "that turn waits for an approval (run_command touch marker)"
+    assert error =~ "ncode --resume #{H.conversation()}"
+    refute error =~ "was stopped"
+    refute text(context.output) =~ "ncode:"
+    # Nothing was denied, answered or stopped: the one-shot sent no command.
+    refute_received {:source, {:request, :command, _}}
+    assert_received {:source, :close}
+  end
+
+  test "a steered run of another client that asks a question ends the one-shot, untouched",
+       context do
+    question = %DTO.PendingInteraction{
       id: @interaction,
       run_id: H.run_id(),
       node_id: H.root(),
       conversation_id: H.conversation(),
-      kind: :approval,
+      kind: :question,
       expected_revision: 1,
-      allowed_actions: [:approve, :deny],
-      approval: %DTO.Approval{
-        tool: "run_command",
-        command: "touch marker",
-        arguments_preview: "{}"
+      allowed_actions: [:answer_question],
+      question: %DTO.Question{
+        prompt: "Which colour?\nPick one.",
+        options: [
+          %DTO.QuestionOption{id: "red", label: "Red"},
+          %DTO.QuestionOption{id: "blue", label: "Blue"}
+        ],
+        total: 1
       }
     }
 
-    session = attached(context, max_turns: 1)
-
     session =
-      session
-      |> respond(session.dispatch, %DTO.Outcome{
-        status: :accepted,
-        identifiers: [H.run_id()],
-        disposition: :steered
-      })
-      |> run_update(:waiting_approval)
-      |> agent_update(2)
-      |> interaction(approval)
+      steered(context, [])
+      |> run_update(:waiting_question)
+      |> interaction(question)
 
-    state = :sys.get_state(session.owner)
-    assert state.foreign?
+    assert code(session) == 1
 
-    assert Enum.any?(
-             Map.values(state.ui.read_model.interactions),
-             &(&1.id == @interaction and &1.state == :pending)
-           )
+    assert %{"exit_code" => 1, "reason" => "turn_waiting", "question" => "Which colour?"} =
+             json(context)
 
-    assert Enum.any?(
-             Map.values(state.ui.read_model.agents),
-             &(&1.run_id == H.run_id() and &1.turn == 2)
-           )
-
-    assert MapSet.size(state.handled) == 0
-    send(session.task.pid, {:shutdown_signal, :sighup})
-    assert code(session) == 129
+    assert text(context.error) =~ ~s(that turn asks "Which colour?")
     refute_received {:source, {:request, :command, _}}
   end
 
@@ -375,12 +394,6 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     })
   end
 
-  @foreign_limits "ncode: your message joined a turn another ncode session started; " <>
-                    "--max-turns and --max-budget-usd do not apply to it."
-  @foreign_wait "ncode: that turn is waiting for an answer in the ncode session that started it."
-
-  defp occurrences(text, line), do: length(String.split(text, line)) - 1
-
   # (14) GB5a-B11: an approval that arrived while the completion query was
   # out is answered when the snapshot comes back unsettled, with no further
   # delivery.
@@ -434,45 +447,26 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
     assert text(context.error) =~ "stopped at --max-budget-usd 0.05"
   end
 
-  # (16) GB5a-T11-F7: the limits a foreign turn drops, and its wait, are each
-  # said once on stderr, never on stdout.
-  test "a foreign turn says once that the limits do not apply and once that it waits",
-       context do
-    session =
-      steered(context, max_turns: 1, max_budget_usd: 0.05)
-      |> run_update(:waiting_approval, cost_usd: 1.0)
-      |> agent_update(2)
-      |> interaction(approval(H.run_id(), 1))
-      |> upsert(message("still waiting"))
-      |> interaction(%{approval(H.run_id(), 1) | expected_revision: 2})
-
-    _ = :sys.get_state(session.owner)
-    error = text(context.error)
-    assert occurrences(error, @foreign_limits) == 1
-    assert occurrences(error, @foreign_wait) == 1
-    refute text(context.output) =~ "ncode:"
-    send(session.task.pid, {:shutdown_signal, :sighup})
-    assert code(session) == 129
-    refute_received {:source, {:request, :command, _}}
-    assert %{"exit_code" => 129} = json(context)
-  end
-
-  test "a foreign turn without limits says nothing about them", context do
+  # (16) A3: a foreign turn that does not wait on anybody is followed to its
+  # end like any steered run, and nothing is said about it.
+  test "a foreign turn that waits on nobody is followed to its end", context do
     session =
       steered(context, [])
       |> run_update(:running)
+      |> upsert(message("joined"))
 
     _ = :sys.get_state(session.owner)
-    error = text(context.error)
-    refute error =~ "joined a turn"
-    refute error =~ "waiting for an answer"
-    send(session.task.pid, {:shutdown_signal, :sighup})
-    assert code(session) == 129
+    refute text(context.error) =~ "joined a turn"
+    session = run_update(session, :done)
+    complete(session, [run(:done)], [message("joined")])
+    assert code(session) == 0
+    assert %{"exit_code" => 0, "reason" => nil, "text" => "joined"} = json(context)
+    refute_received {:source, {:request, :command, _}}
   end
 
-  test "an own turn says neither foreign line", context do
+  test "an own turn's approval is denied as before, with no foreign words", context do
     session =
-      attached(context, max_turns: 5, max_budget_usd: 1.0)
+      attached(context, [])
       |> accept()
       |> run_update(:waiting_approval)
       |> interaction(approval(H.run_id(), 1))
@@ -482,10 +476,43 @@ defmodule SwarmCodeCLI.Plain.Pass89aOneShotAttachedTest do
                    5_000
 
     _ = :sys.get_state(session.owner)
-    error = text(context.error)
-    refute error =~ "joined a turn"
-    refute error =~ "waiting for an answer in the ncode session"
+    refute text(context.error) =~ "joined a turn"
     send(session.task.pid, {:shutdown_signal, :sighup})
     assert code(session) == 129
+  end
+
+  # E33: a prompt the service queued anyway (an older service, or a key it
+  # ignored) is not a success: nothing here would see its answer.
+  test "a queued prompt ends with run_not_started and is not sent again", context do
+    session = attached(context, [])
+
+    respond(session, session.dispatch, %DTO.Outcome{
+      status: :accepted,
+      identifiers: [],
+      disposition: :queued
+    })
+
+    assert code(session) == 1
+
+    assert %{"exit_code" => 1, "reason" => "run_not_started", "state" => "not_started"} =
+             json(context)
+
+    assert text(context.error) =~ "does not follow it"
+    refute_received {:source, {:request, :command, _}}
+  end
+
+  # E31/E33: the service's own sentence says why a prompt was refused.
+  test "a refused prompt says the service's words", context do
+    session = attached(context, [])
+
+    respond(session, session.dispatch, %DTO.Outcome{
+      status: :rejected,
+      error: SwarmCodeCLI.UI.DataSource.AdmissionError.new(:not_allowed),
+      reason: %DTO.Refusal{code: "would_queue", text: "It would wait on the queue."}
+    })
+
+    assert code(session) == 1
+    assert %{"reason" => "prompt_not_sent", "error" => error} = json(context)
+    assert error == "the prompt was not sent: It would wait on the queue."
   end
 end

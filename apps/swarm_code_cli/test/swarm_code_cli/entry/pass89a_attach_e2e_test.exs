@@ -12,12 +12,16 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
   alias SwarmCode.Daemon.Serve.{Claim, Sessions, Stack}
   alias SwarmCode.Daemon.Service.{RunProcesses, SessionConfiguration}
-  alias SwarmCode.Domain.{Conversations, Engine, Projects}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers}
   alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Protocol.Scope
   alias SwarmCode.Test.C020Backend, as: Fixture
+  alias SwarmCode.Test.LoopbackHTTP, as: HTTP
   alias SwarmCode.Test.ServeStackOwner
-  alias SwarmCodeCLI.Release.{Acp, Headless, ServeClient}
+  alias SwarmCodeCLI.Release.{Acp, Attach, Headless, ServeClient}
   alias SwarmCodeCLI.Test.{AcpPipe, FakeServe}
+  alias SwarmCodeCLI.UI.DataSource
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, DTO, Request}
 
   # What an attached -p reads from this process's env (C25, C54).
   @env_names ~w(SWARM_MODEL_OVERRIDE NCODE_EFFORT SWARM_EFFORT)
@@ -579,58 +583,454 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     end
   end
 
-  # C21 (U35): the one-shot saw the steer before the checks below; the
-  # deterministic no-deny/no-limit proof is in pass89a_one_shot_attached_test.exs.
-  test "a run another client started is steered, and its approval is left alone", c do
+  # C21, A3 (B7/E32): the -p's message joins a turn another client started
+  # and left waiting. The -p ends by itself (exit 1, `turn_waiting`, no
+  # signal) without answering or stopping that turn and releases the
+  # conversation; an interactive open of it then answers the same wait.
+  # `add_dir?`: the -p opened with --add-dir, so the interactive open (without
+  # it) takes the conversation over instead of reusing the -p's backend.
+  defp foreign_wait_case(c, kind, add_dir?) do
     c = start_stack(c)
     test = self()
     {:ok, other} = Conversations.create(c.world.project.id)
+    marker = Path.join(c.world.root, "foreign-marker")
 
-    {other, _provider, _server} =
-      Fixture.provider!(c.world, other, Fixture.command_then_text("touch foreign-marker"))
+    reply =
+      case kind do
+        :approval ->
+          Fixture.command_then_text("touch foreign-marker")
+
+        :question ->
+          fn
+            1 ->
+              {:tool, "ask_user",
+               %{
+                 "questions" => [
+                   %{
+                     "question" => "Which colour?",
+                     "options" => [%{"label" => "Red"}, %{"label" => "Blue"}]
+                   }
+                 ]
+               }}
+
+            _turn ->
+              {:text, "Answered."}
+          end
+      end
+
+    {other, _provider, _server} = Fixture.provider!(c.world, other, reply)
+    extra = if add_dir?, do: [extra_read_roots: [c.world.path]], else: []
 
     try do
       {:ok, run_id} = Engine.start_chat_turn(other, "run the marker")
       assert Fixture.eventually(fn -> RunServer.pending_interactions(run_id) != [] end)
-      # U31: the identity of the approval that waits (its op node and kind).
-      [%{node_id: approval_node, kind: :approval}] = RunServer.pending_interactions(run_id)
+      # U31: the identity of the wait (its node and kind).
+      [%{node_id: waiting_node, kind: ^kind}] = RunServer.pending_interactions(run_id)
 
-      same_approval? = fn ->
-        Enum.any?(
-          RunServer.pending_interactions(run_id),
-          &(&1.node_id == approval_node and &1.kind == :approval)
+      start_supervised!(
+        {Task,
+         fn ->
+           result =
+             headless_with_stderr(
+               {:prompt, "and also this", :json},
+               opts(c, [conversation: other.id, tracked_hook: hook(test)] ++ extra)
+             )
+
+           send(test, {:done, result})
+         end},
+        id: :foreign_one_shot
+      )
+
+      assert_receive {:tracked, _pid, {:steered, ids}}, 30_000
+      assert run_id in ids
+      # No signal: the -p ends by itself.
+      assert_receive {:done, {1, stdout, stderr}}, 30_000
+      summary = Jason.decode!(stdout)
+      assert %{"exit_code" => 1, "reason" => "turn_waiting"} = summary
+      if kind == :question, do: assert(summary["question"] == "Which colour?")
+      assert stderr =~ "ncode --resume #{other.id}"
+      refute stderr =~ "was stopped"
+
+      # Nothing was answered or stopped: the same wait is there.
+      assert [%{node_id: ^waiting_node, kind: ^kind}] = RunServer.pending_interactions(run_id)
+      assert RunProcesses.alive?(run_id)
+      refute File.exists?(marker)
+
+      # The serve has seen the -p leave (the reuse test's barrier) ...
+      assert Fixture.eventually(fn ->
+               Enum.all?(:sys.get_state(c.info.sessions).sessions, fn {_backend, session} ->
+                 session.clients == 0
+               end)
+             end)
+
+      # ... so an interactive open of the conversation is not refused, and it
+      # answers the same wait at the revision the -p left it at.
+      source = reopen(c, other.id)
+      [item] = pending_items(source, other.id)
+      assert item.run_id == run_id and item.node_id == waiting_node and item.kind == kind
+      assert %DTO.Outcome{status: :accepted} = answer(source, other.id, item)
+
+      assert Fixture.eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(other.id),
+                 &(&1.id == run_id and &1.status == "done")
+               )
+             end)
+
+      if kind == :approval, do: assert(File.exists?(marker))
+    after
+      Engine.stop_all(other.id)
+    end
+  end
+
+  test("a run another client left waiting for an approval: -p ends, an open answers it", c,
+    do: foreign_wait_case(c, :approval, false)
+  )
+
+  test("the same with --add-dir, whose open takes the conversation over", c,
+    do: foreign_wait_case(c, :approval, true)
+  )
+
+  test("a run another client left waiting on a question: -p ends, an open answers it", c,
+    do: foreign_wait_case(c, :question, false)
+  )
+
+  test("the question case with --add-dir", c, do: foreign_wait_case(c, :question, true))
+
+  # An interactive client (the screen's open: interactive, no --approval, no
+  # --add-dir) of `conversation_id`, bound to this process.
+  defp reopen(c, conversation_id) do
+    assert {:ok, lobby, _hello} =
+             ServeClient.connect(c.probe.socket, c.probe.nonce, timeout: 5_000)
+
+    answer =
+      try do
+        ServeClient.open_session(
+          lobby,
+          Attach.open_params(c.world.root, conversation_id, interactive: true)
         )
+      after
+        ServeClient.close(lobby)
       end
 
-      one_shot =
+    assert {:ok, opened} = answer
+    assert opened.conversation_id == conversation_id
+
+    source =
+      start_supervised!(
+        Supervisor.child_spec(
+          {DataSource.Daemon,
+           socket_path: c.probe.socket, nonce: opened.nonce, source_epoch: opened.source_epoch},
+          id: :reopened_source
+        )
+      )
+
+    assert {:ok, "reopen"} = DataSource.bind_owner(source, self(), "reopen")
+    source
+  end
+
+  defp reopen_scope(conversation_id),
+    do: %Scope{kind: :conversation, id: conversation_id, generation: 0}
+
+  defp reopen_call(source, function, %Request{request_id: id} = request) do
+    assert :ok = apply(DataSource, function, [source, request])
+
+    assert_receive {:swarm_code_ui_data, _epoch, token,
+                    %Delivery{kind: :response, request_id: ^id, body: body}},
+                   15_000
+
+    :ok = DataSource.consume(source, token, :applied)
+    body
+  end
+
+  defp pending_items(source, conversation_id) do
+    window =
+      reopen_call(source, :query, %Request{
+        request_id: "reopen-pending",
+        kind: {:query, :pending, nil, :before, 50, 65_536},
+        scope: reopen_scope(conversation_id),
+        generation: 0,
+        origin: {:query, :pending},
+        deadline: System.system_time(:millisecond) + 15_000,
+        expected_response: :pending_interactions
+      })
+
+    Enum.filter(window.items, &(&1.state == :pending))
+  end
+
+  defp answer(source, conversation_id, %DTO.PendingInteraction{} = item) do
+    kind =
+      case item.kind do
+        :approval ->
+          {:resolve_approval, item.run_id, item.node_id, item.id, item.expected_revision,
+           :approve}
+
+        :question ->
+          [option | _] = item.question.options
+
+          {:answer_question, item.run_id, item.node_id, item.id, item.expected_revision,
+           [option.id]}
+      end
+
+    reopen_call(source, :command, %Request{
+      request_id: "reopen-answer",
+      kind: kind,
+      scope: reopen_scope(conversation_id),
+      generation: 0,
+      origin: {:interaction, item.id, item.expected_revision},
+      deadline: System.system_time(:millisecond) + 15_000,
+      expected_response: :outcome
+    })
+  end
+
+  # B6 (C16): an attached -p with a limit only it could enforce is refused
+  # before it connects at all, so no session.open (and no run) ever happens.
+  test "--max-turns or --max-budget-usd are refused while attached, before any connection", c do
+    fake = FakeServe.start(fn _request -> :close end, events: self())
+
+    probe = %{
+      socket: fake.socket,
+      nonce: fake.nonce,
+      source_epoch: fake.source_epoch,
+      version: "1.0.0",
+      pid: 1,
+      body_version: 1,
+      started_at: "2026-12-11T10:00:00Z"
+    }
+
+    for limits <- [[max_turns: 3], [max_budget_usd: 0.5], [max_turns: 3, max_budget_usd: 0.5]] do
+      {code, stdout, stderr} =
+        headless_with_stderr(
+          {:prompt, "x", :json},
+          opts(c, [attach: fn nil -> {:attach, probe} end] ++ limits)
+        )
+
+      assert code == 2
+
+      assert %{"exit_code" => 2, "reason" => "usage", "state" => "not_started"} =
+               Jason.decode!(stdout)
+
+      assert stderr =~
+               "ncode: --max-turns and --max-budget-usd cannot limit runs in the ncode serve running on this machine."
+
+      assert stderr =~ "ncode serve stop"
+    end
+
+    refute_received {:fake_serve, :accepted}
+    refute_received {:fake_serve, :hello}
+  end
+
+  # E31: an attached -p with its own --approval never adds its message to a
+  # turn another session started (that turn keeps its own mode); refused
+  # before any steer, both ways round.
+  defp approval_mismatch_case(c, run_mode, asked) do
+    c = start_stack(c)
+    test = self()
+    {:ok, other} = Conversations.create(c.world.project.id)
+    {other, _provider, _server} = Fixture.provider!(c.world, other, held_reply(test))
+    {:ok, run_id} = Engine.start_chat_turn(other, "held turn", [], approval_mode: run_mode)
+
+    try do
+      assert_receive {:held, handler}, 30_000
+
+      try do
         start_supervised!(
           {Task,
            fn ->
-             {status, out} =
-               headless(
-                 {:prompt, "and also this", :json},
-                 opts(c, conversation: other.id, tracked_hook: hook(test))
+             result =
+               headless_with_stderr(
+                 {:prompt, "MISMATCH-MARK", :json},
+                 opts(c, conversation: other.id, approval_mode: asked, tracked_hook: hook(test))
                )
 
-             send(test, {:done, status, out})
+             send(test, {:done, result})
            end},
-          id: :foreign_one_shot
+          id: :mismatch_one_shot
         )
 
-      assert_receive {:tracked, pid, {:steered, ids}}, 30_000
-      assert run_id in ids
-      # A barrier: every delivery that came with or before the steer is handled.
-      _ = :sys.get_state(pid)
-      assert same_approval?.()
-      refute File.exists?(Path.join(c.world.root, "foreign-marker"))
-      caller_ref = Process.monitor(one_shot)
-      send(one_shot, {:shutdown_signal, :sighup})
-      assert_receive {:done, 129, _out}, 30_000
-      # After the attached caller has exited, the same approval still waits.
-      assert_receive {:DOWN, ^caller_ref, :process, ^one_shot, _}, 5_000
-      assert same_approval?.()
+        assert_receive {:done, {1, stdout, stderr}}, 20_000
+        assert %{"exit_code" => 1, "reason" => "prompt_not_sent"} = Jason.decode!(stdout)
+        assert stderr =~ "--approval does not apply to it"
+        refute_received {:tracked, _, _}
+        refute Enum.any?(Conversations.list_messages(other.id), &(&1.content == "MISMATCH-MARK"))
+        assert RunProcesses.alive?(run_id)
+      after
+        send(handler, :release)
+      end
+
+      assert Fixture.eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(other.id),
+                 &(&1.id == run_id and &1.status == "done")
+               )
+             end)
+
+      # No steer reached the run, before or after it ended.
+      refute Enum.any?(Conversations.list_messages(other.id), &(&1.content == "MISMATCH-MARK"))
     after
       Engine.stop_all(other.id)
+    end
+  end
+
+  test("--approval read-only does not join a full-access turn another session started", c,
+    do: approval_mismatch_case(c, "full_access", "read_only")
+  )
+
+  test("--approval full does not join a read-only turn another session started", c,
+    do: approval_mismatch_case(c, "read_only", "full_access")
+  )
+
+  # A loopback model that answers by what it is asked: a compaction ("Compact
+  # this conversation", held when :compaction is in `hold`), a message with
+  # HOLD (held when :turn is), anything else at once. A held call tells the
+  # test `{:held, tag, pid}` and waits for `:release`.
+  defp content_provider!(c, conversation, hold) do
+    test = self()
+
+    server =
+      HTTP.start(fn socket, request, _turn ->
+        last =
+          request.body
+          |> Jason.decode!()
+          |> Map.fetch!("messages")
+          |> List.last()
+          |> Jason.encode!()
+
+        cond do
+          String.contains?(last, "Compact this conversation") ->
+            hold_call(test, :compaction in hold, :compaction)
+            sse(socket, "## Goal\nsummary")
+
+          String.contains?(last, "HOLD") ->
+            hold_call(test, :turn in hold, :turn)
+            sse(socket, "held-ok")
+
+          true ->
+            sse(socket, "plain-ok")
+        end
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+
+    {:ok, provider} =
+      Providers.create(%{
+        name: "content-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: server.url <> "/v1",
+        models: ["fixture"],
+        default_model: "fixture"
+      })
+
+    {:ok, conversation} =
+      Conversations.update(conversation, %{chat_provider_id: provider.id, chat_model: "fixture"})
+
+    _ = c
+    conversation
+  end
+
+  defp hold_call(test, true, tag) do
+    send(test, {:held, tag, self()})
+    receive(do: (:release -> :ok))
+  end
+
+  defp hold_call(_test, false, _tag), do: :ok
+
+  defp sse(socket, text) do
+    HTTP.stream(socket, [
+      HTTP.sse(%{
+        "choices" => [%{"index" => 0, "delta" => %{"content" => text}, "finish_reason" => "stop"}]
+      })
+    ])
+  end
+
+  # E33: an attached -p meets a compaction it did not start. Its prompt is
+  # refused (exit 1, prompt_not_sent) instead of being queued and reported as
+  # done; the conversation's queue is unchanged.
+  test "an attached -p during a held /compact is refused, and the queue stays empty", c do
+    c = start_stack(c, grace_ms: 10_000)
+    conversation = content_provider!(c, c.conversation, [:compaction])
+
+    {code, out} = headless({:prompt, "first", :json}, opts(c, conversation: conversation.id))
+    assert code == 0 and Jason.decode!(out)["text"] =~ "plain-ok"
+
+    {:ok, compact_id} = Engine.start_compact(conversation, "")
+
+    try do
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      try do
+        {code, stdout, stderr} =
+          headless_with_stderr(
+            {:prompt, "second", :json},
+            opts(c, conversation: conversation.id)
+          )
+
+        assert code == 1
+        assert %{"exit_code" => 1, "reason" => "prompt_not_sent"} = Jason.decode!(stdout)
+        assert stderr =~ "ncode -p does not wait on the queue"
+        assert (Conversations.get(conversation.id).queued || []) == []
+        assert RunProcesses.alive?(compact_id)
+      after
+        send(compactor, :release)
+      end
+
+      assert Fixture.eventually(fn -> Conversations.get_run(compact_id).status == "done" end)
+      assert (Conversations.get(conversation.id).queued || []) == []
+      refute Enum.any?(Conversations.list_messages(conversation.id), &(&1.content == "second"))
+    after
+      Engine.stop_all(conversation.id)
+    end
+  end
+
+  # E36: the conversation asked for an automatic compaction, so the prompt's
+  # turn is chained onto one. The -p answers with that turn, not with the
+  # compaction, and waits for it.
+  test "an attached -p whose turn waits for an automatic compaction answers with the turn", c do
+    c = start_stack(c, grace_ms: 10_000)
+    test = self()
+    conversation = content_provider!(c, c.conversation, [:turn])
+
+    {code, out} = headless({:prompt, "first", :json}, opts(c, conversation: conversation.id))
+    assert code == 0 and Jason.decode!(out)["text"] =~ "plain-ok"
+    :ok = Conversations.mark_compact_due(conversation.id)
+
+    try do
+      start_supervised!(
+        {Task,
+         fn ->
+           send(
+             test,
+             {:done,
+              headless(
+                {:prompt, "HOLD-NEXT", :json},
+                opts(c, conversation: conversation.id, tracked_hook: hook(test))
+              )}
+           )
+         end},
+        id: :chained_one_shot
+      )
+
+      assert_receive {:tracked, _pid, {:started, [compact_id]}}, 30_000
+      assert Conversations.get_run(compact_id).kind == "compact"
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        # The compaction is done and its turn is held: the -p waits for it.
+        refute_receive {:done, _}, 1_500
+      after
+        send(handler, :release)
+      end
+
+      assert_receive {:done, {0, out}}, 30_000
+      summary = Jason.decode!(out)
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil} = summary
+      assert summary["text"] =~ "held-ok"
+      assert [%{"id" => ^compact_id, "launched" => false}, turn] = summary["runs"]
+      assert turn["kind"] == "chat" and turn["state"] == "done" and turn["launched"]
+      assert turn["parent_run_id"] == nil
+      assert Conversations.get_run(turn["id"]).launched_by_run_id == nil
+    after
+      Engine.stop_all(conversation.id)
     end
   end
 

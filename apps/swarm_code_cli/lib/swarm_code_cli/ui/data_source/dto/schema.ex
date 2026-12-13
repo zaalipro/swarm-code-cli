@@ -120,7 +120,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.Schema do
 
     Enum.all?(run.allowed_actions, &(&1 in actions)) and
       (:retry not in run.allowed_actions or run.state in [:failed, :stopped]) and
-      run.seen_revision <= run.revision and run.parent_run_id != run.id
+      run.seen_revision <= run.revision and run.parent_run_id != run.id and
+      run.continues_run_id != run.id
   end
 
   def relations?(%{__struct__: DTO.DetailRef} = ref), do: ref.total_bytes in 1..16_777_216
