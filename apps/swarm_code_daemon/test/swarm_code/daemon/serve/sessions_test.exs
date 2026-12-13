@@ -190,6 +190,31 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     end
   end
 
+  # pass 89a admission lane (A2): an answered open reserves its session for
+  # its own client until that client's first hello. A test that models a
+  # client that came and left runs one: admitted (by a process of its own),
+  # gone, and the table has seen it go. Answers the backend.
+  defp visit(sessions, value) do
+    test = self()
+    ref = make_ref()
+
+    start_supervised!(
+      {Task, fn -> send(test, {:visited, ref, admit(sessions, value["nonce"])}) end},
+      id: {:visit, ref}
+    )
+
+    backend =
+      receive do
+        {:visited, ^ref, {:ok, %{backend: backend}}} -> backend
+        {:visited, ^ref, _other} -> flunk("the visiting client was not admitted")
+      after
+        2_000 -> flunk("the visiting client did not answer")
+      end
+
+    assert eventually(fn -> match?(%{clients: 0}, :sys.get_state(sessions).sessions[backend]) end)
+    backend
+  end
+
   # An opener that says it started and waits for the test's go.
   defp gated_opener(test) do
     fn params, _env ->
@@ -883,6 +908,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert first["status"] == "opened", "expected session.open to succeed"
     [old] = backends_of(sessions)
     ref = Process.monitor(old)
+    # Its client came and left (A2: until then the session is reserved).
+    ^old = visit(sessions, first)
 
     second = open(sessions, %{@params | "conversation" => "x"})
     assert second["status"] == "opened", "expected session.open to succeed"
@@ -998,12 +1025,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {sessions, backends} =
       start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
 
-    assert open(sessions, %{@params | "conversation" => "x"})["status"] == "opened",
-           "expected session.open to succeed"
+    first = open(sessions, %{@params | "conversation" => "x"})
+    assert first["status"] == "opened", "expected session.open to succeed"
 
     assert_receive {:resolved, "x", "x"}
     old = Agent.get(holders, & &1["x"])
     ref = Process.monitor(old)
+    ^old = visit(sessions, first)
 
     assert open(sessions, %{@params | "conversation" => "latest"})["status"] == "opened",
            "expected session.open to succeed"
@@ -1036,6 +1064,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
 
     expected? =
       match?(
@@ -1078,6 +1107,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
 
     expected? =
       match?(
@@ -1258,6 +1288,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     first = open(sessions, %{@params | "conversation" => "x"})
     assert_receive {:opening, "x", _}
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
 
     log =
       capture_log(fn ->
@@ -1325,6 +1356,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
 
     log =
       capture_log(fn ->
@@ -1387,6 +1419,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
     second = open(sessions, %{@params | "conversation" => "x"})
 
     # The same backend, nothing stopped, a nonce and an epoch of its own.
@@ -1411,7 +1444,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
   # -- fix round 5 ------------------------------------------------------------
 
-  test "F117: opens made before any client connects never share a backend; a client makes it busy" do
+  # pass 89a admission lane (A2 = B8 = E34, F110; owner decision Q3: the
+  # newest opener is refused). This test pinned newest-wins before: a second
+  # and a third open before the first client's hello took the backend and
+  # revoked the first nonce. Now the first open's session is reserved until
+  # its client is admitted (or its grace passes, G5 below): later opens are
+  # conversation_busy and the first nonce admits.
+  test "F117/A2: opens before the first client's hello are busy; the first nonce admits" do
     holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
     test = self()
     {_opener, spec} = holder_fakes(holders, test)
@@ -1421,28 +1460,47 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
         opener: reusing_opener(holders, test),
         backend_spec: spec,
         retirable?: fn _ -> false end,
-        reuse?: fn _backend, _conversation, _params -> true end
+        reuse?: fn backend, _conversation, _params ->
+          send(test, {:reuse?, backend})
+          true
+        end
       )
 
-    # Three opens of X before anyone connects: one backend, and only the
-    # newest open's nonce reaches it.
-    [first, second, third] = for _ <- 1..3, do: open(sessions, %{@params | "conversation" => "x"})
+    first = open(sessions, %{@params | "conversation" => "x"})
+    assert first["status"] == "opened", "expected session.open to succeed"
     [holder] = backends_of(sessions)
-    assert admit(sessions, first["nonce"]) == :error
-    assert admit(sessions, second["nonce"]) == :error
+
+    # The second and the third open come before the first client's hello.
+    for _ <- 1..2 do
+      busy? =
+        match?(
+          %{
+            "status" => "refused",
+            "reason" => "conversation_busy",
+            "detail" => %{"why" => "open"}
+          },
+          open(sessions, %{@params | "conversation" => "x"})
+        )
+
+      assert busy?, "a later open took a reserved session"
+    end
+
+    # Nobody asked the reserved holder to be reused; the first nonce admits.
+    refute_received {:reuse?, _}
+    assert backends_of(sessions) == [holder]
     assert map_size(:sys.get_state(sessions).digests) == 1
 
     client =
       start_supervised!(
         {Task,
          fn ->
-           send(test, {:admitted, admit(sessions, third["nonce"])})
+           send(test, {:admitted, admit(sessions, first["nonce"])})
            receive(do: (:leave -> :ok))
          end},
         id: :client
       )
 
-    epoch = third["source_epoch"]
+    epoch = first["source_epoch"]
     assert_receive {:admitted, {:ok, %{backend: ^holder, source_epoch: ^epoch}}}
 
     expected? =
@@ -1453,16 +1511,29 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     assert expected?, "unexpected session.open result"
 
-    # The client leaves: the next open is reused, and the client's nonce is
-    # no longer one that reaches the backend.
+    # The client leaves: the next open is reused (one session drives a
+    # backend, F117), and the client's nonce no longer reaches it.
     ref = Process.monitor(client)
     send(client, :leave)
     assert_receive {:DOWN, ^ref, :process, ^client, _}
     assert eventually(fn -> :sys.get_state(sessions).sessions[holder].clients == 0 end)
     fourth = open(sessions, %{@params | "conversation" => "x"})
     assert fourth["status"] == "opened", "expected session.open to succeed"
+    assert_received {:reuse?, ^holder}
     assert backends_of(sessions) == [holder]
-    assert admit(sessions, third["nonce"]) == :error
+    assert admit(sessions, first["nonce"]) == :error
+
+    # The reuse is reserved for its own opener too: a fifth open before the
+    # fourth's hello is busy, and the fourth nonce admits.
+    busy? =
+      match?(
+        %{"status" => "refused", "reason" => "conversation_busy"},
+        open(sessions, %{@params | "conversation" => "x"})
+      )
+
+    assert busy?, "a later open took a reserved reuse"
+    epoch = fourth["source_epoch"]
+    assert {:ok, %{backend: ^holder, source_epoch: ^epoch}} = admit(sessions, fourth["nonce"])
   end
 
   test "F118: a reuse decided before an admission came and went is not committed; the open looks again" do
@@ -1487,6 +1558,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    # Its client came and left once (A2: until then the session is reserved).
+    ^holder = visit(sessions, first)
     second = open_async(callers, sessions, %{@params | "conversation" => "x"})
     assert_receive {:reuse_read, worker, ^holder}, 2_000
 
@@ -1594,6 +1667,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
     _holder_ref = Process.monitor(holder)
+    ^holder = visit(sessions, first)
 
     second = open_async(callers, sessions, %{@params | "conversation" => "x"}, 30_000)
     assert_receive {:reuse_read, worker, ^holder}, 2_000
@@ -1634,6 +1708,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     first = open(sessions, %{@params | "conversation" => "x"})
     [old] = backends_of(sessions)
     ref = Process.monitor(old)
+    ^old = visit(sessions, first)
     second = open(sessions, %{@params | "conversation" => "x"})
     assert second["status"] == "opened", "expected session.open to succeed"
     assert_receive {:DOWN, ^ref, :process, ^old, _}, 2_000
@@ -1662,6 +1737,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     first = open(sessions, %{@params | "conversation" => "x"})
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
 
     # A reuse takes no slot.
     second = open(sessions, %{@params | "conversation" => "x"})
@@ -1669,6 +1745,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert backends_of(sessions) == [holder]
     same_nonce? = second["nonce"] == first["nonce"]
     refute same_nonce?, "expected different session nonces"
+    ^holder = visit(sessions, second)
 
     # Nor does a handoff: the holder goes, a new backend takes its slot.
     Agent.update(reuse, fn _ -> false end)
@@ -1699,13 +1776,23 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     session = held_session("x")
     Agent.update(answers, fn _ -> [{:ok, session}] end)
 
+    # pass 89a capacity sweep: a holder that declines its handoff owns work,
+    # so it is not retirable either (this test's start/1 default said it
+    # was, which the sweep would now act on).
     {sessions, backends} =
-      start(max_sessions: 1, opener: fn _, _ -> next.() end, handoff?: fn _, _ -> next.() end)
+      start(
+        max_sessions: 1,
+        opener: fn _, _ -> next.() end,
+        handoff?: fn _, _ -> next.() end,
+        retirable?: fn _ -> false end
+      )
 
     params = %{@params | "conversation" => "x"}
-    expected? = match?(%{"status" => "opened"}, open(sessions, params))
+    first = open(sessions, params)
+    expected? = match?(%{"status" => "opened"}, first)
     assert expected?, "unexpected session.open result"
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
     Agent.update(answers, fn _ -> [{:held, holder, "x"}, true, false, {:ok, session}] end)
     expected? = match?(%{"reason" => "capacity_exceeded"}, open(sessions, params))
     assert expected?, "unexpected session.open result"
@@ -1837,6 +1924,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert_receive {:opening, "x", _}
     [holder] = backends_of(sessions)
     ref = Process.monitor(holder)
+    ^holder = visit(sessions, first)
     second = open_async(callers, sessions, %{@params | "conversation" => "x"})
     assert_receive {:opening, "x", _}, 2_000
     assert_receive {:deciding, decider}, 2_000
@@ -1892,9 +1980,10 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     {sessions, backends} =
       start(opener: opener, backend_spec: spec, retirable?: fn _ -> false end)
 
-    _first = open(sessions, %{@params | "conversation" => "x"})
+    first = open(sessions, %{@params | "conversation" => "x"})
     assert_receive {:opening, "x", _}
     [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
     second = open_async(callers, sessions, %{@params | "conversation" => "x"})
     assert_receive {:opening, "x", _}, 2_000
     # The stop is decided and under way; the open waits behind it.
@@ -1913,6 +2002,187 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert Agent.get(holders, & &1["x"]) == new
     refute_received {:discarded, _}
     assert DynamicSupervisor.count_children(backends).active == 1
+  end
+
+  # -- pass 89a admission lane ------------------------------------------------
+
+  # F122: three clients reconnect to one conversation. B's reuse is decided
+  # on a stale stamp (A's client came and left meanwhile), so B runs again
+  # behind C; C reuses the session first. B, the earlier open that ran again,
+  # must not revoke C's later nonce: B is refused, C's nonce admits.
+  test "F122: in a three-way reconnect an earlier open never revokes a later nonce" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+    looks = start_supervised!({Agent, fn -> 0 end}, id: :looks)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        retirable?: fn _ -> false end,
+        handoff?: fn _backend, _conversation -> false end,
+        # The first look (B's) waits for the test; every later one says yes.
+        reuse?: fn backend, _conversation, _params ->
+          if Agent.get_and_update(looks, &{&1, &1 + 1}) == 0 do
+            send(test, {:reuse_read, self(), backend})
+            receive(do: ({:answer, answer} -> answer))
+          else
+            true
+          end
+        end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+    ^holder = visit(sessions, first)
+
+    b = open_async(callers, sessions, %{@params | "conversation" => "x"})
+    assert_receive {:reuse_read, worker, ^holder}, 2_000
+    c = open_async(callers, sessions, %{@params | "conversation" => "x"})
+    assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
+
+    # A's client comes and leaves again: B's yes is stale and B runs again,
+    # now behind C.
+    ^holder = visit(sessions, first)
+    send(worker, {:answer, true})
+
+    c_nonce =
+      case Task.yield(c, 5_000) do
+        {:ok, {:ok, %{"value" => %{"status" => "opened", "nonce" => nonce}}}} -> nonce
+        _other -> flunk("C did not answer opened")
+      end
+
+    busy? =
+      match?(
+        {:ok, {:ok, %{"value" => %{"status" => "refused", "reason" => "conversation_busy"}}}},
+        Task.yield(b, 5_000)
+      )
+
+    assert busy?, "B, run again, was not refused with conversation_busy"
+    assert backends_of(sessions) == [holder]
+    assert admit(sessions, first["nonce"]) == :error
+    assert {:ok, %{backend: ^holder}} = admit(sessions, c_nonce)
+  end
+
+  # G5: a reservation whose client never comes ends with its grace; the
+  # session then is like any other nobody is connected to (here: reused).
+  test "G5: an answered open nobody joins is reserved until its grace, then reusable" do
+    holders = start_supervised!({Agent, fn -> %{} end}, id: :holders)
+    test = self()
+    {_opener, spec} = holder_fakes(holders, test)
+
+    {sessions, _} =
+      start(
+        opener: reusing_opener(holders, test),
+        backend_spec: spec,
+        grace_ms: 1_000,
+        retirable?: fn backend ->
+          send(test, {:retire_asked, backend})
+          false
+        end,
+        reuse?: fn _backend, _conversation, _params -> true end
+      )
+
+    first = open(sessions, %{@params | "conversation" => "x"})
+    [holder] = backends_of(sessions)
+
+    # Within the grace the session waits for its own client.
+    busy? =
+      match?(
+        %{"status" => "refused", "reason" => "conversation_busy"},
+        open(sessions, %{@params | "conversation" => "x"})
+      )
+
+    assert busy?, "a later open took a reserved session"
+    refute_received {:retire_asked, _}
+
+    # The grace passes (the retirement check is its barrier): not retirable,
+    # so it stays, but no longer reserved; the next open reuses it.
+    assert_receive {:retire_asked, ^holder}, 3_000
+    second = open(sessions, %{@params | "conversation" => "x"})
+    assert second["status"] == "opened", "expected session.open to succeed"
+    assert backends_of(sessions) == [holder]
+    assert admit(sessions, first["nonce"]) == :error
+    assert {:ok, %{backend: ^holder}} = admit(sessions, second["nonce"])
+  end
+
+  # Capacity sweep: at the limit an open asks the sessions nobody is
+  # connected to, oldest first, whether one may retire; the first yes is
+  # stopped and the open takes its slot. A session with work (no) and a
+  # reserved one (never asked) stay.
+  test "capacity: at the limit the oldest retirable idle session gives its slot" do
+    busy = start_supervised!({Agent, fn -> MapSet.new() end}, id: :busy)
+    test = self()
+
+    {sessions, backends} =
+      start(
+        max_sessions: 3,
+        retirable?: fn backend ->
+          send(test, {:retire_asked, backend})
+          not MapSet.member?(Agent.get(busy, & &1), backend)
+        end
+      )
+
+    a = open(sessions)
+    [a_backend] = backends_of(sessions)
+    ^a_backend = visit(sessions, a)
+    b = open(sessions)
+    [b_backend] = backends_of(sessions) -- [a_backend]
+    ^b_backend = visit(sessions, b)
+    # C is answered and its client has not come yet (reserved).
+    _c = open(sessions)
+    [c_backend] = backends_of(sessions) -- [a_backend, b_backend]
+
+    # A, the oldest, has a live run: it says no; B says yes and goes.
+    Agent.update(busy, &MapSet.put(&1, a_backend))
+    b_ref = Process.monitor(b_backend)
+    d = open(sessions)
+    assert d["status"] == "opened", "expected session.open to succeed"
+    assert_received {:retire_asked, ^a_backend}
+    assert_received {:retire_asked, ^b_backend}
+    refute_received {:retire_asked, ^c_backend}
+    # The first run's creation went; the run behind the stop made its own.
+    assert_received {:discarded, _}
+    assert_receive {:DOWN, ^b_ref, :process, ^b_backend, _}, 2_000
+    assert admit(sessions, b["nonce"]) == :error
+    assert Process.alive?(a_backend) and Process.alive?(c_backend)
+    assert eventually(fn -> Sessions.count(sessions) == 3 end)
+    assert DynamicSupervisor.count_children(backends).active == 3
+
+    # Nothing else may retire: the next new open is refused, nothing stops.
+    [d_backend] = backends_of(sessions) -- [a_backend, c_backend]
+    ^d_backend = visit(sessions, d)
+    Agent.update(busy, &MapSet.put(&1, d_backend))
+
+    refused? =
+      match?(%{"status" => "refused", "reason" => "capacity_exceeded"}, open(sessions))
+
+    assert refused?, "expected capacity_exceeded"
+    assert_receive {:discarded, _}
+    assert DynamicSupervisor.count_children(backends).active == 3
+  end
+
+  # G6/T4-F6: the table answers at least 1 ms before the request's own
+  # timeout (a quarter of it, at most 250 ms), so even a 1-3 ms request
+  # hears a typed refusal first rather than a transport timeout.
+  test "G6: the open's answer comes at least 1 ms before its request's timeout" do
+    for {timeout, within} <- [
+          {1, 0},
+          {2, 1},
+          {3, 2},
+          {4, 3},
+          {8, 6},
+          {1_000, 750},
+          {2_000, 1_750},
+          {600_000, 599_750}
+        ] do
+      assert Sessions.answer_within(timeout) == within
+    end
+
+    assert Sessions.answer_within(0) == 0
+    assert Sessions.answer_within(nil) == 0
   end
 
   test "max_connections leaves room for a lobby and a session connection each" do

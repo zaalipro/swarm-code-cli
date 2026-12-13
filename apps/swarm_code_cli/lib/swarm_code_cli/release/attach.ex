@@ -332,7 +332,7 @@ defmodule SwarmCodeCLI.Release.Attach do
       Words.failure(
         1,
         "ncode serve is at capacity for opening sessions.",
-        "Try again shortly, or close another attached session.",
+        "Try again once a running turn or another open ncode session has ended.",
         :session_unavailable
       )
 

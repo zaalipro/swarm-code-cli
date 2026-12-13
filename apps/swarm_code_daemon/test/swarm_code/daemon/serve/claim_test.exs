@@ -145,6 +145,35 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end
   end
 
+  # pass 89a admission lane (A2): an answered open reserves its session for
+  # its own client until that client's first hello. A test that models a
+  # client that came and left runs one (a process of its own, admitted, then
+  # gone) and waits for the table to see it go. Answers the backend.
+  defp visit(sessions, value) do
+    test = self()
+    ref = make_ref()
+
+    start_supervised!(
+      {Task,
+       fn ->
+         case Sessions.admit(sessions, value["nonce"]) do
+           {:ok, %{backend: backend}} when is_pid(backend) -> send(test, {:visited, ref, backend})
+           _other -> send(test, {:visited, ref, :not_admitted})
+         end
+       end},
+      id: {:visit, ref}
+    )
+
+    assert_receive {:visited, ^ref, backend}, 2_000
+    assert is_pid(backend), "the visiting client was not admitted"
+
+    assert eventually(fn ->
+             match?(%{clients: 0}, :sys.get_state(sessions).sessions[backend])
+           end)
+
+    backend
+  end
+
   # GA2 (GA-14): a holder that ends while its registry partition is
   # suspended leaves a stale entry in ETS: `Registry.lookup` still names the
   # dead pid, but `holder/1` and `check/2` count it as none. Removing the
@@ -620,6 +649,8 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert first["status"] == "opened", "expected session.open to succeed"
     old = Claim.holder(c.x.id)
     ref = Process.monitor(old)
+    # Its client came and left (A2: until then the session is reserved).
+    ^old = visit(sessions, first)
 
     # Opened otherwise than its holder (an own approval mode): not reused,
     # retired (fix round 4, F103).
@@ -799,8 +830,10 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
   test "F103: a held conversation whose backend owns work stays busy, its work untouched", c do
     sessions = sessions(c, retirable?: fn _ -> false end)
-    assert open(sessions, c, c.x.id)["status"] == "opened", "expected session.open to succeed"
+    first = open(sessions, c, c.x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(c.x.id)
+    ^holder = visit(sessions, first)
     # Opened otherwise than the holder: it cannot be reused (fix round 4).
     other = %{"approval_mode" => "read_only"}
 
@@ -848,6 +881,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     sessions = sessions(c, retirable?: fn _ -> false end)
     first = open(sessions, c, c.x.id)
     holder = Claim.holder(c.x.id)
+    ^holder = visit(sessions, first)
     w = conversation!(c)
 
     # Work a stop would end: a settings task, and the drain of another conversation.
@@ -1144,6 +1178,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     first = open(sessions, c, c.x.id, own)
     assert first["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(c.x.id)
+    ^holder = visit(sessions, first)
 
     # Its client left a stored prompt behind a paused queue.
     {:ok, _} = Conversations.append_queued(c.x.id, "tail")
@@ -1657,9 +1692,11 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         reuse?: fn _backend, _conversation, _params -> false end
       )
 
-    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
+    ^holder = visit(sessions, first)
     # Its client left a stored prompt behind a paused queue.
     {:ok, _} = Conversations.append_queued(x.id, "queued")
     hold_paused!(holder, x.id, [])
@@ -1726,9 +1763,11 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
         reuse?: fn _backend, _conversation, _params -> false end
       )
 
-    assert open(sessions, c, x.id)["status"] == "opened", "expected session.open to succeed"
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
+    ^holder = visit(sessions, first)
     hold_paused!(holder, x.id, [])
     {:ok, _} = Conversations.append_queued(x.id, "queued")
     runs_before = length(Conversations.list_runs(x.id))
@@ -1976,5 +2015,116 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert {third["status"], third["reason"]} == {"refused", "conversation_busy"},
            "expected a busy refusal"
+  end
+
+  # -- pass 89a admission lane ------------------------------------------------
+
+  # A2 (Q3): two opens that name no conversation, both before either
+  # client's hello, take different conversations: the first answered open
+  # reserves its session, so the second passes it over instead of taking it
+  # (and revoking the first nonce). A named open of the reserved one is busy.
+  test "A2: two skip_held opens before any hello take different conversations", c do
+    {newest, middle} = ordered!(c)
+    sessions = sessions(c, retirable?: fn _ -> false end)
+
+    first = open(sessions, c, "latest", %{"skip_held" => true})
+
+    assert {first["status"], first["conversation_id"]} == {"opened", newest.id},
+           "expected the newest conversation"
+
+    second = open(sessions, c, "latest", %{"skip_held" => true})
+
+    assert {second["status"], second["conversation_id"]} == {"opened", middle.id},
+           "expected the next newest conversation"
+
+    named = open(sessions, c, newest.id)
+
+    assert {named["status"], named["reason"]} == {"refused", "conversation_busy"},
+           "expected a busy refusal"
+
+    # Both nonces admit their own backend.
+    holder = Claim.holder(newest.id)
+    assert ^holder = admitted_backend(sessions, first["nonce"])
+    other = Claim.holder(middle.id)
+    assert ^other = admitted_backend(sessions, second["nonce"])
+    refute holder == other
+  end
+
+  # E35 (+ OOS11): an open that names no conversation passes over one whose
+  # idle holder it could neither reuse (another read folder) nor take over
+  # (a `!cmd` runs there), and keeps paging: the first free conversation is
+  # on the second page. A named open of the held one stays busy (Q3), and
+  # nothing the holder owns stops. With the holder's own read folder the
+  # same open reuses it, its command still running.
+  test "E35: skip_held passes over an idle holder it cannot take, onto the next page", c do
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+    release = Path.join(c.world.root, "release-#{System.unique_integer([:positive])}")
+    sessions = sessions(c, retirable?: fn _ -> false end)
+    test = self()
+
+    newest = conversation!(c)
+    first = open(sessions, c, newest.id, %{"extra_read_roots" => [extra]})
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(newest.id)
+    ^holder = visit(sessions, first)
+
+    try do
+      scope = %Scope{kind: :conversation, id: newest.id, generation: 1}
+      command = "while [ ! -e #{release} ]; do sleep 0.05; done"
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               call(holder, :shell_run, %{"command" => command}, scope)
+
+      # The next 49 are held outside the table; `c.x` is free and older.
+      others = for _ <- 1..49, do: conversation!(c)
+
+      start_supervised!(
+        {Task,
+         fn ->
+           for other <- others, do: :ok = Claim.take(other.id)
+           send(test, :claimed)
+           receive(do: (:never -> :ok))
+         end},
+        id: :outside_holder
+      )
+
+      assert_receive :claimed, 5_000
+      now = DateTime.utc_now()
+      order = [{newest, 1} | Enum.with_index(others, 2)] ++ [{c.x, 3_600}]
+
+      for {conversation, seconds} <- order do
+        Repo.update_all(from(v in Conversation, where: v.id == ^conversation.id),
+          set: [updated_at: DateTime.add(now, -seconds, :second)]
+        )
+      end
+
+      implicit = open(sessions, c, "latest", %{"skip_held" => true})
+
+      assert {implicit["status"], implicit["conversation_id"]} == {"opened", c.x.id},
+             "expected the free conversation on the second page"
+
+      named = open(sessions, c, newest.id)
+
+      assert {named["status"], named["reason"]} == {"refused", "conversation_busy"},
+             "expected a busy refusal"
+
+      assert Claim.holder(newest.id) == holder
+      assert :sys.get_state(holder).shell != nil
+
+      # Opened like the holder: the same implicit open reuses it, and its
+      # command goes on.
+      reused = open(sessions, c, "latest", %{"skip_held" => true, "extra_read_roots" => [extra]})
+
+      assert {reused["status"], reused["conversation_id"]} == {"opened", newest.id},
+             "expected the reusable holder's conversation"
+
+      assert ^holder = admitted_backend(sessions, reused["nonce"])
+      assert :sys.get_state(holder).shell != nil
+    after
+      File.write!(release, "")
+    end
+
+    assert eventually(fn -> :sys.get_state(holder).shell == nil end, 400)
   end
 end

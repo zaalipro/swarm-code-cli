@@ -1139,4 +1139,154 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert Stack.quiesce(owner) == {:error, :timeout}
     assert System.monotonic_time(:millisecond) - started < 5_000 + 750
   end
+
+  # -- pass 89a admission lane ------------------------------------------------
+
+  defp send_params(text),
+    do: %{
+      "action" => "send",
+      "text" => text,
+      "target" => %{"kind" => "main", "id" => nil},
+      "attachment_refs" => []
+    }
+
+  # One attached job on `conversation`: the lobby's open, the session's
+  # hello, one prompt; then (for a finished job) its run is done and the
+  # backend may retire; then the client leaves and the table has seen it.
+  defp job!(c, info, conversation, finished?) do
+    {lobby, value} = open!(c, info, conversation.id)
+
+    assert {value["status"], value["conversation_id"]} == {"opened", conversation.id},
+           "expected the job's session to open"
+
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+
+    assert {:ok,
+            %Message{
+              type: :response,
+              body: %{"value" => %{"status" => "accepted", "identifiers" => [run_id]}}
+            }} = call(session, value["nonce"], :dispatch_send, send_params("go"), scope)
+
+    if finished? do
+      assert eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(conversation.id),
+                 &(&1.id == run_id and &1.status == "done")
+               )
+             end)
+
+      # The run's processes are gone too (the barrier the sweep's check needs).
+      assert eventually(fn -> PersistedBackend.retirable?(backend, 5_000) end)
+    else
+      assert eventually(fn -> run_id in Enum.map(LiveRuns.all(), & &1.run_id) end)
+    end
+
+    :gen_tcp.close(session)
+    :gen_tcp.close(lobby)
+
+    assert eventually(fn ->
+             match?(%{clients: 0}, :sys.get_state(info.sessions).sessions[backend])
+           end)
+
+    {backend, run_id}
+  end
+
+  # Capacity sweep: sequential short jobs (an attached `ncode -p` each)
+  # past max_sessions. Each finished job's session keeps its slot through
+  # its grace; at the limit the next open retires the oldest session that
+  # may retire, never one whose run is live, and opens.
+  test "capacity: sequential short jobs past max_sessions open; a live run's session stays", c do
+    {live, _provider, _server} = provider!(c.world, c.conversation, fn _ -> :hang end)
+
+    jobs =
+      for _ <- 1..3 do
+        {:ok, conversation} = Conversations.create(c.world.project.id)
+
+        {conversation, _provider, _server} =
+          provider!(c.world, conversation, fn _ -> {:text, "ok"} end)
+
+        conversation
+      end
+
+    {_stack, info} = start_stack(c, max_sessions: 2, grace_ms: 30_000)
+
+    try do
+      {live_backend, live_run} = job!(c, info, live, false)
+      live_ref = Process.monitor(live_backend)
+
+      for conversation <- jobs do
+        {_backend, _run} = job!(c, info, conversation, true)
+        assert eventually(fn -> Sessions.count(info.sessions) <= 2 end)
+      end
+
+      # The live run's session was never taken, and its run goes on.
+      refute_received {:DOWN, ^live_ref, _, _, _}
+      assert live_run in Enum.map(LiveRuns.all(), & &1.run_id)
+      assert Claim.holder(live.id) == live_backend
+    after
+      Engine.stop_all(live.id)
+    end
+  end
+
+  # A1: an in-session switch never stops another backend. Into a
+  # conversation whose holder has no client (here with a live run) it stays
+  # refused, with words that name what works (`ncode --resume ID`), and
+  # that works: the lobby's open reattaches the holder while its run goes
+  # on. Once a client is connected there, the switch says so instead.
+  test "A1: a switch into an idle session's conversation names ncode --resume, which works", c do
+    {conversation, _provider, _server} =
+      provider!(c.world, c.conversation, fn _ -> {:text, "ok"} end)
+
+    {:ok, target} = Conversations.create(c.world.project.id)
+    {target, _provider2, _server2} = provider!(c.world, target, fn _ -> :hang end)
+    {_stack, info} = start_stack(c, grace_ms: 30_000)
+
+    {_lobby, a} = open!(c, info, conversation.id)
+    a_session = hello!(c.socket, a["nonce"], a["source_epoch"])
+    a_scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+
+    switches = [
+      {:conversation_open, %{"conversation_id" => target.id}, @global},
+      {:dispatch_send, send_params("/resume #{target.id}"), a_scope}
+    ]
+
+    try do
+      {holder, run_id} = job!(c, info, target, false)
+
+      for {operation, params, scope} <- switches do
+        assert {:ok, %Message{type: :response, body: %{"value" => outcome}}} =
+                 call(a_session, a["nonce"], operation, params, scope)
+
+        assert %{"status" => "rejected", "reason" => %{"code" => "busy", "text" => text}} =
+                 outcome
+
+        assert text =~ "ncode --resume #{target.id}"
+        refute text =~ "open it there"
+      end
+
+      # What the words name works: the lobby's open of the conversation
+      # reattaches its holder, and the run goes on.
+      {_lobby2, resumed} = open!(c, info, target.id, %{"interactive" => true})
+
+      assert {resumed["status"], resumed["conversation_id"]} == {"opened", target.id},
+             "expected ncode --resume to open the conversation"
+
+      _resumed_session = hello!(c.socket, resumed["nonce"], resumed["source_epoch"])
+      assert run_id in Enum.map(LiveRuns.all(), & &1.run_id)
+      assert is_pid(Claim.holder(target.id))
+      _ = holder
+
+      # Now a client is connected there: the switch says so.
+      assert {:ok, %Message{type: :response, body: %{"value" => outcome}}} =
+               call(a_session, a["nonce"], :conversation_open, %{"conversation_id" => target.id})
+
+      assert %{"status" => "rejected", "reason" => %{"code" => "busy", "text" => text}} = outcome
+      assert text =~ "open in another ncode session"
+      assert :sys.get_state(holder!(conversation.id)).opts[:conversation_id] == conversation.id
+    after
+      Engine.stop_all(target.id)
+    end
+  end
 end

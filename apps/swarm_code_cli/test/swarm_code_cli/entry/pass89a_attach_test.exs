@@ -558,10 +558,13 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     assert Attach.plain_refusal().status == 2
     assert Reasons.for_failure(Attach.plain_refusal()) == "usage"
 
+    # pass 89a capacity sweep: finished sessions no longer hold their slot
+    # at the limit (the serve retires one), so the words do not ask to close
+    # an attached session.
     assert Attach.refusal(:capacity_exceeded, nil, :latest) == %{
              status: 1,
              message: "ncode serve is at capacity for opening sessions.",
-             action: "Try again shortly, or close another attached session.",
+             action: "Try again once a running turn or another open ncode session has ended.",
              reason: :session_unavailable
            }
 

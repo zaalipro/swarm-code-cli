@@ -56,7 +56,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   alias SwarmCode.Daemon.Service.Settings.Deltas, as: SettingsDeltas
   alias SwarmCode.Daemon.Service.Settings.Jobs, as: SettingsJobs
   alias SwarmCode.Daemon.Service.Settings.Tasks, as: SettingsTasks
-  alias SwarmCode.Daemon.Serve.Claim
+  alias SwarmCode.Daemon.Serve.{Claim, Sessions}
 
   alias SwarmCode.Daemon.Service.{
     ApprovalPick,
@@ -317,9 +317,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       true ->
         case Claim.take(target, own_policy?: state.opts[:approval_mode] != nil) do
           :ok -> :ok
+          {:error, :busy} -> {:busy, busy_words(state, target)}
           {:error, why} -> {:busy, Map.fetch!(@claim_words, why)}
         end
     end
+  end
+
+  # pass 89a (A1): a switch never stops another backend, so a conversation a
+  # serve session holds stays refused here. When that holder has no client
+  # (a session that left; its runs may go on), the lobby's open reattaches
+  # it, so the words name that instead of a session that is not there. Read
+  # from the sessions table's own idle set, never by a call.
+  defp busy_words(state, target) do
+    if Sessions.idle_holder?(state.opts[:serve_idle], Claim.holder(target)),
+      do:
+        "No ncode session has that conversation open; ncode serve keeps it for the session " <>
+          "that left, and any runs there go on. Quit, then run ncode --resume #{target} to open it.",
+      else: @claim_words.busy
   end
 
   defp claims?(state), do: state.opts[:claim_conversation] == true
