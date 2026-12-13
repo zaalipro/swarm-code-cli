@@ -107,7 +107,7 @@ TUI):
 | Ctrl-O, Ctrl-J, Shift-Enter | new line |
 | Ctrl-X | edit the draft in `$VISUAL` / `$EDITOR` (else `vi`) |
 | Esc | stop the turn that is streaming (or was just sent); close the top dialog or list first |
-| Ctrl-C | close a dialog, else clear the draft (Ctrl-Z brings it back), else stop the turn (also the one Enter has just sent); a press that did one of these never quits. With nothing left to do, twice in 1.5 s quits (it asks when runs are live) |
+| Ctrl-C | close a dialog, else clear the draft (Ctrl-Z brings it back), else stop the turn (also the one Enter has just sent); a press that did one of these never quits. With nothing left to do, twice in 1.5 s quits (it asks when runs are live; attached to ncode serve it asks only about unsent work) |
 | Tab | complete a `/command` or an `@path`; while a turn runs, queue the draft |
 | Up / Down on an empty draft | walk the prompts sent in this conversation |
 | PgUp / PgDn, Ctrl-U / Ctrl-D (empty draft) | scroll the transcript |
@@ -151,13 +151,13 @@ safe commands (`ls`, `git status`) run by themselves and other commands ask (an
 unquoted `~` or glob character also asks). A request that waits in another
 conversation of the session rings or notifies while the terminal is unfocused,
 naming the conversation.
-Quitting stops the runs of every conversation of the session (the confirmation counts them
+Without ncode serve, quitting stops the runs of every conversation of the session (the confirmation counts them
 all and says how many are in other conversations) and prints a short summary that lists the
 runs it stopped, naming the conversation of those from other conversations, and a
 `ncode --resume <id>` hint for the conversation. Logs go to `~/Library/Logs/SwarmCode/cli.log`, never
-to the terminal; a session that closes on "the daemon connection closed" says why there. A second `ncode` on the same database exits with status 3
+to the terminal; a session that closes on "the daemon connection closed" says why there. Without ncode serve, a second `ncode` on the same database exits with status 3
 and one sentence naming the first one's process; a Ctrl-C outside the full-screen
-view (while it starts, during `-p`, after the summary) simply ends the program.
+view (while it starts, during `-p`, after the summary) simply ends the program. Attached to ncode serve, quitting stops no run: it prints "Left ncode serve; its runs keep going there." and a `Resume:` command for the conversation on screen; when the connection to the serve is lost it prints "The connection to ncode serve closed." and a reconnect command instead.
 The saved launcher performs guarded admission before accessing shared storage.
 
 To assemble a checked BEAM release, including the native terminal-port gate:
@@ -208,7 +208,7 @@ ncode acp
   it). `--new` starts a conversation, `--continue` (`-c`) opens the latest and
   skips Home, `--resume ID` a given one; `/resume` in the TUI picks one by title.
 - `--model M` (or `provider/model`) answers with another model for this session
-  only; nothing is written to the providers or the conversation.
+  only; nothing is written to the providers or the conversation. While ncode serve runs, an attached `--model` is refused (exit 2, `usage`); pick the model with `/model`.
 - `-p PROMPT` runs one turn in a new conversation (add `-c` or `--resume ID` to
   continue one) without the full-screen view and prints the answer
   as it streams (`-p -` reads the prompt from stdin). The project's approval mode
@@ -244,7 +244,7 @@ ncode acp
 - Closing the terminal (SIGHUP) with runs still going does not stop them: they
   keep going without a screen until they finish, wait for you (an approval or a
   question) or are paused, and then ncode quits. Ctrl-C still asks "Stop N live runs?" and
-  SIGTERM still stops them. Attached to ncode serve, an attached `-p` stops no run on SIGHUP or SIGTERM: the runs keep going in the serve.
+  SIGTERM still stops them. Attached to ncode serve, neither the full-screen view nor `-p` stops a run on SIGHUP or SIGTERM: the runs keep going in the serve.
 - A workflow's `await_user` gate shows as a question card in the full-screen view
   and can be answered there and with the feature commands; under `-p` it ends the
   run with exit `1` and the reason `question_asked` (the question is in the
@@ -254,13 +254,13 @@ ncode acp
   quoted phrase is one word, a missing one is empty).
 - `--plain` is the line presenter for pipes, CI and SSH (one command per line,
   `help` lists them); it is chosen by itself when stdin or stdout is not a
-  terminal. `--ndjson` prints one JSON record per line.
+  terminal. `--ndjson` prints one JSON record per line. While ncode serve runs, `--plain` is refused (exit 2, `usage`), also when ncode picks it because stdin or stdout is not a terminal.
 - Exit codes: `0` done, `1` the run (or one it launched) failed or was stopped,
   or a workflow is paused, `2` usage, `3` startup refused (another instance holds
   the database, no provider, an incompatible schema: one line says which), `129`
   and `143` closed by SIGHUP or SIGTERM (SIGTERM stops the live runs and the session
   closes first; SIGHUP lets them finish first, as above; a second signal a second or
-  more later halts at once). Attached to ncode serve, `143` and `129` stop no run.
+  more later halts at once). Attached to ncode serve, SIGHUP and SIGTERM end the full-screen view and `-p` with these codes and stop no run.
 
 ```sh
 ncode -p "summarise the open TODOs in lib/" > todos.md
@@ -302,7 +302,7 @@ Exit `2`, usage:
 
 | Reason | Meaning |
 | --- | --- |
-| `usage` | A bad flag, a missing value or an empty prompt on stdin. |
+| `usage` | A bad flag, a missing value or an empty prompt on stdin; while ncode serve runs, also an attached `--model` or `--plain`, a valid effort level other than the serve's, session options the serve does not accept (a `--resume` title over 120 characters, say) and a prompt to `ncode acp` that would otherwise attach. |
 | `unknown_model` | `--model` names a model no provider has. |
 | `conversation_not_found` | `--resume` names no conversation of this project. |
 | `conversation_ambiguous` | `--resume` matches several conversations. |
@@ -313,7 +313,7 @@ Exit `1`, the session or the run failed:
 | Reason | Meaning |
 | --- | --- |
 | `unexpected_error` | `ncode` stopped on an error it did not expect. |
-| `session_unavailable` | The saved session or the conversation could not be opened. |
+| `session_unavailable` | The saved session or the conversation could not be opened (attached to ncode serve: the serve did not answer or closed the connection while the session opened, is at capacity, the conversation is open in another session or has queued prompts an `--approval` would take over, or the serve stopped answering about a workflow's next turn; a connection lost during a turn is `session_closed`). |
 | `session_closed` | The session closed before the run finished. |
 | `prompt_not_sent` | The prompt was refused (for example `/settings` needs the full-screen view). |
 | `conversation_busy` | The conversation still has a turn running; use `--new`. |
@@ -470,6 +470,59 @@ so). While a `ncode` session is open, settings stored in the database are change
 in that session (`config set` exits 3 and says which process holds it); terminal
 settings (`cli.json`) can always be set. Exit codes: 0 done, 1 failed, 2 usage or an
 invalid value, 3 startup refused, 4 changed elsewhere (`--expect`).
+
+## ncode serve (one ncode, many clients)
+
+`ncode serve` keeps one ncode running on a machine and lets clients come and go:
+
+- a full-screen `ncode` started in a terminal on the same machine;
+- `ncode -p`;
+- later, the desktop app over ssh.
+
+Each client gets its own session, and one conversation is open in one session at a time. A client leaving stops nothing: the runs keep going in the serve, and the next `ncode --resume ID` picks them up. Run it from the same project; while another client still has that conversation open, the open is refused (exit 1, `session_unavailable`): use `ncode --new` or pick another conversation. Home, the bare `ncode --resume` picker and `ncode settings` open the newest conversation of the project that no other session has open (else a new one); naming a conversation another session has open (`--resume ID`, `-c`) is refused as above.
+
+While it runs, the serve holds your conversations database:
+
+- A local `ncode` or `ncode -p` attaches to it instead of being refused.
+- While the serve is starting or stopping, it holds the database without answering yet: `ncode` and `ncode -p` say "ncode serve (process N) is using your conversations; it is starting or stopping." and "Wait a moment, then run ncode again." (exit 3, `data_lease_held`).
+- When an attached `ncode -p` message joins a turn another ncode session started, `-p` says so on stderr: "ncode: your message joined a turn another ncode session started; --max-turns and --max-budget-usd do not apply to it." when you gave a limit, and "ncode: that turn is waiting for an answer in the ncode session that started it." when that turn waits for an approval or a question there.
+- An attached full-screen `ncode` does not hand off to the plain presenter (`P`); it says "The plain presenter cannot attach to ncode serve; use ncode -p." Settings → Import/Export resolve a relative path against your terminal's folder.
+- `ncode --plain` does not attach; it is refused (exit 2) until `ncode serve stop`, also when ncode picks it because stdin or stdout is not a terminal.
+- `ncode acp` does not attach yet: a prompt that would attach is refused (exit 2, `usage`) with "ncode acp cannot attach to ncode serve yet. Stop ncode serve (ncode serve stop) to use ncode acp."; a serve that does not answer or speaks another protocol fails the prompt as it fails `-p`.
+- `ncode config` commands that need the database are refused with exit 3, because the serve holds the data lease as any open session does: `config list` still prints the `cli.json` rows before it exits 3, and `config doctor` skips the database checks and exits 0 if its other checks pass. The `cli.json` settings (theme, keys, mouse, panel) still work; change the others in an attached `ncode` with `/settings`.
+- `ncode update` refuses while ncode serve runs (exit 3): "ncode serve is running (pid P). Run ncode serve stop, then ncode update, then start ncode serve again." It also refuses when the serve does not answer, speaks another protocol, or ncode cannot tell whether it runs. The hosted installer run directly (`curl -fsSL https://code.llmotions.com/install.sh | sh`) does not check, so stop ncode serve first.
+
+```
+ncode serve                     Linux: start it in the background; macOS: run it here
+ncode serve --foreground        run it here, on Linux and on macOS
+ncode serve install             Linux: a systemd user service (linger on), else nohup + @reboot
+ncode serve status              running or not, the pid, how it was installed, who runs it
+ncode serve stop                request an orderly shutdown and wait for the process to exit
+ncode serve logs [--lines N]    up to N lines (1-5000, default 200) of the last 4 MiB of serve.log
+ncode bridge                    stdin and stdout to the local ncode serve socket (ssh)
+```
+
+- The socket is `<runtime>/daemon.sock`, beside `daemon.json` (mode 0600; its nonce is new on every start). The runtime folder is `~/.local/state/swarm-code/run` on Linux and `~/Library/Caches/swarm-code` on macOS, whatever `XDG_*` (Linux) or `TMPDIR` (macOS) says.
+- `ncode bridge` dials only into a private runtime folder (a 0700 folder owned by you); otherwise it exits 3 with "ncode: ncode serve's folder on this machine is not private (a 0700 folder owned by you), so ncode bridge did not connect."
+- `ncode serve stop` exits 0 once the serve's process is gone (or when none runs) and 1 when it could not stop it.
+  - A serve that does not answer is stopped only after ncode has confirmed that its process is this ncode's serve; otherwise it changes nothing and says "ncode serve (pid P) does not answer, and ncode could not confirm that process is it." and how to check and end it yourself.
+  - A serve of another protocol body version is never stopped by this one: "ncode serve version V (pid P) speaks another protocol, so this ncode cannot stop it. Stop it with the ncode that started it." (V or P reads `unknown` when that serve did not say.)
+- On Linux, stop a running serve before `ncode serve install` (install refuses while one runs). With a systemd user manager, `install` writes `~/.config/systemd/user/ncode.service`, turns on linger, runs `systemctl --user enable --now ncode.service` and waits until the serve answers. If it does not answer, the last lines of its log are shown; if it does not answer or enabling fails (see `journalctl --user -u ncode.service`), ncode tries to put the previous unit and its enablement back.
+  - Without systemd or a user manager, or when linger is refused, ncode serve starts under `nohup` (with `setsid` when the system has it) and ncode tries to add an `@reboot` line to your crontab. It puts that line first, so the `PATH=`, `HOME=` or `SHELL=` lines of your crontab do not apply to it, and leaves your other lines as they are. When the crontab cannot be read or changed, the serve still starts but will not start again after a reboot; install says so.
+  - ncode never replaces a `ncode.service` it did not write (install refuses: move that file away first), and switching methods tries to remove only ncode's own unit or line.
+  - `status` says which one is in use and whether systemd or another process runs the serve now.
+  - The generated systemd unit and `@reboot` line do not copy the exports or the `PATH` of the shell that ran `ncode serve install`, so the commands the model runs may not find tools in `~/.local/bin` or from mise. Set the Shell setting (`shell.path`, in `/settings`) to your shell, keep Login shell (`shell.login`) on, and add those folders to `PATH` in that shell's login profile: ncode never runs `sh` as a login shell, and cron starts the serve with `SHELL=/bin/sh`.
+  - A `systemctl --user stop ncode.service` while the serve is still opening the database (a backup or a migration, up to 120 s after a start) can end in SIGKILL when the unit's `TimeoutStopSec` passes; wait until `ncode serve status` says it runs.
+  - Before you uninstall ncode on Linux, run `ncode serve status` and `ncode serve stop`. If `~/.config/systemd/user/ncode.service` starts with the line `# Written by ncode serve install; ncode replaces it.` and its `ExecStart=` names your ncode, run `systemctl --user disable --now ncode.service`, remove the file and run `systemctl --user daemon-reload`. With `crontab -e`, remove only ncode's own line, `@reboot <your ncode> serve --foreground >><its serve.out> 2>&1 # ncode serve` with the full paths ncode wrote; a line that only ends in `# ncode serve` is not enough. Leave linger and your other crontab lines as they are.
+- On macOS, `ncode serve` stays in the foreground; `install` is refused. If the Mac app says ncode is open in a terminal while `ncode serve` is running, run `ncode serve stop` in another terminal, then reopen the app.
+- Ctrl-C ends a foreground serve at once (its runs are marked interrupted at the next start). Use `ncode serve stop`. SIGTERM (what `ncode serve stop` sends) closes the serve in order; SIGHUP does too, but only when both its input and its output are the terminal; under nohup, cron, systemd or with stdout redirected, SIGHUP is ignored.
+- A serve that cannot finish recovering its data in time while it starts exits 1 with "ncode serve could not finish recovering its data in time." and "Run ncode serve again; if this repeats, check serve.log."
+- The serve's provider settings are its own. The generated systemd unit and `@reboot` line do not copy your interactive shell's exports. The serve uses its own launch environment and, for names it lacks, loads `~/.secrets` by default or the file selected by `NCODE_ENV_FILE` or `SWARM_ENV_FILE`. An attached client's provider variables are not used.
+- An attached `ncode` or `ncode -p` with `--model M` is refused (exit 2, `usage`): the serve applies no per-client model override. Pick the model with `/model`.
+- An attached client's effort (`NCODE_EFFORT`, else `SWARM_EFFORT` when `NCODE_EFFORT` is blank) is compared only when it is a valid level: a valid level other than the serve's own is refused (exit 2, `usage`); an invalid value is ignored, as without a serve. Unset both, or pick the effort with `/effort`.
+- A folder named `serve` or `bridge` opens with `./serve` or `./bridge`.
+
+Linux builds target x86_64 and arm64 with glibc 2.35 or later (Ubuntu 22.04+, Debian 12+); musl and Alpine are not supported. The hosted installer does not offer Linux until those releases and their checksums are published.
 
 ## Visual companion
 
