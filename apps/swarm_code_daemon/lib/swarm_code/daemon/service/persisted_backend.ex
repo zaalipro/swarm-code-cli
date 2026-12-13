@@ -267,7 +267,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # copy here, so even that conversation must wait. Gate C (E30, GA3-L1, S2):
   # so does a prompt held in memory whose put-back is still being retried
   # (`QueueState.held/1`): a stop would leave it to a hand-over that can fail
-  # in the same way. `false` on any exit.
+  # in the same way. Gate C (F38): a journal hand-over still under way is the
+  # backend's own work too (`retire_facts/1`). `false` on any exit.
   @spec handoff?(pid(), String.t(), timeout()) :: boolean()
   def handoff?(backend, conversation_id, timeout) when is_binary(conversation_id) do
     backend
@@ -667,12 +668,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # answers is owned from its admission (the job, which carries its settle)
   # until its ledger row is written (`ledger_settles`); a stop meanwhile
   # would cut the write short and the row would replay as an unknown outcome.
-  # Read jobs settle nothing, so they keep nothing.
+  # Read jobs settle nothing, so they keep nothing. Gate C (F38): so is a
+  # journal hand-over under way (`queue_journals`), whatever became of its
+  # entry: it stores one prompt per commit and removes the journal only
+  # after the last, so a stop meanwhile (`terminate/2`'s short join) would
+  # leave the journal whole and the next start would store its stored
+  # prompts again.
   defp retire_facts(state) do
     owned? =
       state.shell != nil or map_size(state.settings_jobs) > 0 or
         SettingsTasks.running_count(state.settings_tasks) > 0 or
-        map_size(state.ledger_settles) > 0 or settling_job?(state.jobs)
+        map_size(state.ledger_settles) > 0 or settling_job?(state.jobs) or
+        map_size(state.queue_journals) > 0
 
     shown = state.opts[:conversation_id]
     queues = Map.keys(state.queues.entries)

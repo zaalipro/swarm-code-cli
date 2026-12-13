@@ -2794,6 +2794,159 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert %{closing: true} = :sys.get_state(holder)
   end
 
+  # A seam step that waits for `target` at its `n`th call only, telling it
+  # which process reached it.
+  defp hold_nth(target, tag, n) do
+    calls = :atomics.new(1, [])
+
+    fn ->
+      if :atomics.add_get(calls, 1, 1) == n do
+        send(target, {tag, self()})
+        receive(do: (:go -> :ok))
+      end
+
+      :ok
+    end
+  end
+
+  # The handoff decision of the sessions table, with the race of F38 put
+  # between the open's first look (call 1, real) and the lane job's commit
+  # (call 2): there the holder's drain begins handing a journal of two
+  # accepted prompts over; the last is stored first, and the store of the
+  # other waits on the busy-write seam. Call 2 is then asked of the holder
+  # for real, and its answer goes to the test with the storing process.
+  # Later looks keep the holder (`false`), so the open's answer is one place.
+  defp racing_handoff(test, holder, conversation_id) do
+    calls = :atomics.new(1, [])
+
+    fn backend, id ->
+      case :atomics.add_get(calls, 1, 1) do
+        1 ->
+          Backend.handoff?(backend, id, 5_000)
+
+        2 ->
+          me = self()
+          stall = hold_nth(me, :storing, 2)
+
+          Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+            :requeue_head -> stall.()
+            _other -> :ok
+          end)
+
+          journal!(conversation_id, ["a", "b"])
+          send(holder, {:drain_queue, conversation_id})
+
+          receive do
+            {:storing, storer} ->
+              answer = Backend.handoff?(backend, id, 5_000)
+              send(test, {:decided, answer, storer})
+              answer
+          after
+            5_000 -> false
+          end
+
+        _later ->
+          false
+      end
+    end
+  end
+
+  @tag capture_log: true
+  test "F38: a journal hand-over under way keeps its idle holder; each prompt is stored once, in order",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    test = self()
+    tasks = start_supervised!({Task.Supervisor, []}, id: :reopens)
+    decide = start_supervised!({Agent, fn -> &Backend.handoff?(&1, &2, 5_000) end})
+    handoff = fn backend, id -> Agent.get(decide, & &1).(backend, id) end
+    sessions = sessions(c, grace_ms: 60_000, handoff?: handoff)
+    first = open(sessions, c, x.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(x.id)
+    ref = Process.monitor(holder)
+    # Its client came and left: the holder is idle, with nothing queued.
+    ^holder = visit(sessions, first)
+    Agent.update(decide, fn _ -> racing_handoff(test, holder, x.id) end)
+
+    # An open of X with another read folder (no reuse): the first look sees
+    # an idle holder that may hand over.
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+
+    reopen =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        open(sessions, c, x.id, %{"extra_read_roots" => [extra]})
+      end)
+
+    # At the commit the hand-over is under way: `b` is stored, `a` waits.
+    assert_receive {:decided, answer, storer}, 5_000
+    assert Conversations.get(x.id).queued == ["b"]
+    assert QueueRecovery.pending?(x.id)
+    # The hand-over is the holder's own work: it does not hand over (a stop
+    # would cut the store short, and the next start would store `b` again)
+    # and does not retire.
+    refute answer, "the holder handed over in the middle of its journal hand-over"
+    refute Backend.handoff?(holder, x.id, 5_000)
+    refute Backend.retirable?(holder, 5_000)
+
+    # Released: the open hears busy, nothing stopped, and the journal is
+    # stored whole and drained, in order, once.
+    send(storer, :go)
+    reply = Task.await(reopen, 10_000)
+    refused? = reply["status"] == "refused" and reply["reason"] == "conversation_busy"
+    assert refused?, "expected conversation_busy"
+    refute_received {:DOWN, ^ref, :process, ^holder, _}
+    assert Claim.holder(x.id) == holder
+    assert eventually(fn -> user_texts(x.id) == ["a", "b"] end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
+    assert user_texts(x.id) == ["a", "b"]
+    assert Conversations.get(x.id).queued in [nil, []]
+    refute QueueRecovery.pending?(x.id)
+    refute_received {:DOWN, ^ref, :process, ^holder, _}
+    assert Claim.holder(x.id) == holder
+  end
+
+  @tag capture_log: true
+  test "F38: a journal hand-over whose queue entry went meanwhile keeps its backend until it ends",
+       c do
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :busy_write_seam) end)
+    {x, _provider, _server} = C020Backend.provider!(c.world, c.x, fn _turn -> {:text, "ok"} end)
+    {:ok, a} = start_backend(c, x)
+    # Barrier: its start's drain found nothing.
+    _ = :sys.get_state(a)
+    journal!(x.id, ["a", "b"])
+    stall = hold_nth(self(), :storing, 2)
+
+    Application.put_env(:swarm_code_daemon, :busy_write_seam, fn
+      :requeue_head -> stall.()
+      _other -> :ok
+    end)
+
+    send(a, {:drain_queue, x.id})
+    assert_receive {:storing, storer}, 5_000
+
+    # The entry goes (as `remove_queue/2` or a deleted conversation's
+    # `forget_deleted/2` takes it, effects cancelled); its hand-over runs on
+    # and is still this backend's work.
+    :sys.replace_state(a, fn state ->
+      %{state | queues: QueueState.remove(state.queues, x.id)}
+    end)
+
+    assert entry(a, x.id) == nil
+    refute Backend.handoff?(a, x.id, 5_000)
+    refute Backend.retirable?(a, 5_000)
+
+    # Released: stored whole (its holder is told, F115) and drained in order, once.
+    send(storer, :go)
+    assert eventually(fn -> user_texts(x.id) == ["a", "b"] end, 600)
+    assert eventually(fn -> drained?(x.id) end, 600)
+    assert user_texts(x.id) == ["a", "b"]
+    assert Conversations.get(x.id).queued in [nil, []]
+    refute QueueRecovery.pending?(x.id)
+    assert eventually(fn -> Backend.handoff?(a, x.id, 5_000) end)
+  end
+
   @tag capture_log: true
   test "Q3: a paused queue switched back to stores its held head at the retry and stays paused",
        c do
