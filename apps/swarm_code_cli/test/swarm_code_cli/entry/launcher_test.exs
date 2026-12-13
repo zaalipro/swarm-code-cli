@@ -80,11 +80,19 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     {code, output}
   end
 
-  # The launcher on a pseudo-terminal (script(1)), for the full-screen path.
+  @pty_run Path.expand("../../../../../scripts/ci/pty_run.py", __DIR__)
+
+  # The launcher on a pseudo-terminal, for the full-screen path. pty_run.py,
+  # not script(1): BSD and util-linux script take different arguments (pass 89a).
   defp tty(context, args) do
     {output, code} =
-      System.cmd("script", ["-q", "/dev/null", "bash", context.launcher | args],
-        env: [{"STUB_LOG", context.log}, {"TERM", "xterm-256color"}, {"SWARM_CONVERSATION", nil}],
+      System.cmd("python3", ["-I", @pty_run, "bash", context.launcher | args],
+        env: [
+          {"STUB_LOG", context.log},
+          {"TERM", "xterm-256color"},
+          {"SWARM_CONVERSATION", nil},
+          {"PTY_RUN_DEADLINE_S", nil}
+        ],
         cd: context.project,
         stderr_to_stdout: true
       )
@@ -328,7 +336,7 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
       assert output =~ "Starting ncode…"
       refute output =~ "Starting ncode…\r\n"
 
-      tty(context, [])
+      assert {0, _} = tty(context, [])
       assert stub(context)["PICKER"] == "<unset>"
     end
 

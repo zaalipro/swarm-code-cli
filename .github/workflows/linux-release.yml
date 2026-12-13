@@ -1,0 +1,109 @@
+# .github/workflows/linux-release.yml
+# pass 89a: Linux release builds (design 89 §5.1). Written, not pushed:
+# pushing it to the public repository is spike 4 and needs the owner's OK.
+# A push of the branch ci/linux-89a runs it without a tag or a merge (r3-contracts R8).
+# ubuntu-22.04 / -arm give the glibc 2.35 floor (design 89 §5.1, install.sh); GitHub retires them
+# on 2027-04-17 (brownouts late March 2027): move to a 24.04 runner with container ubuntu:22.04 before then.
+name: linux-release
+
+on:
+  push:
+    branches: ["ci/linux-89a"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            full_tests: true
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            full_tests: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      NCODE_ALLOW_DRIFT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools (Erlang build dependencies, screen, python3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf m4 libncurses-dev libssl-dev unzip python3 screen
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+      # ubuntu-22.04 ships Python 3.10.12; keep python3 in the apt line, setup-python puts 3.12 first on PATH.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Python 3.11 or later (the terminal port's license check imports tomllib)
+        run: python3 -I -c 'import tomllib'
+      - name: Dependencies
+        run: mise exec -- mix setup
+      - name: Terminal port (test and release build)
+        run: scripts/dev/check_terminal_port.sh
+      - name: Full test suite (x86_64)
+        if: ${{ matrix.full_tests }}
+        run: env -u MIX_QUIET MIX_ENV=test mise exec -- mix test
+      - name: Release
+        run: MIX_ENV=prod scripts/dev/build_release.sh
+      - name: Package
+        run: MIX_ENV=prod scripts/dev/package_release.sh
+      - name: Serve smoke
+        run: scripts/ci/serve_smoke.sh _build/prod/rel/swarm_code_cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncode-linux-${{ matrix.arch }}
+          path: |
+            _build/package/*.tar.gz
+            _build/package/*.sha256
+          if-no-files-found: error
+
+  sums:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS (one tarball per architecture, one version, checked)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          cd dist
+          x86=(ncode-*-linux-x86_64.tar.gz)
+          arm=(ncode-*-linux-arm64.tar.gz)
+          if [[ ${#x86[@]} -ne 1 || ${#arm[@]} -ne 1 ]]; then
+            echo "expected one x86_64 and one arm64 tarball, found ${#x86[@]} and ${#arm[@]}" >&2
+            ls -l >&2
+            exit 1
+          fi
+          v_x86="${x86[0]#ncode-}"
+          v_x86="${v_x86%-linux-x86_64.tar.gz}"
+          v_arm="${arm[0]#ncode-}"
+          v_arm="${v_arm%-linux-arm64.tar.gz}"
+          if [[ "$v_x86" != "$v_arm" ]]; then
+            echo "the tarballs have two versions: $v_x86 and $v_arm" >&2
+            exit 1
+          fi
+          for archive in "${x86[0]}" "${arm[0]}"; do
+            [[ -f "$archive.sha256" ]] || { echo "missing $archive.sha256" >&2; exit 1; }
+          done
+          cat -- "${x86[0]}.sha256" "${arm[0]}.sha256" > SHA256SUMS
+          [[ "$(wc -l < SHA256SUMS)" -eq 2 ]] || { echo "SHA256SUMS does not have two lines" >&2; exit 1; }
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncode-linux-SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
