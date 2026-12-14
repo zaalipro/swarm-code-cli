@@ -258,8 +258,8 @@ defmodule SwarmCodeCLI.Release.Serve do
   defp shown(nil), do: "unknown"
   defp shown(value), do: to_string(value)
 
-  # Exit 3 (startup refused): systemd's `RestartPreventExitStatus=2 3` does
-  # not start it again. A serve that greets as process 1 (a container's
+  # Exit 3 (startup refused): systemd starts it again only within the unit's
+  # start limit (`Plan.unit_text/2`). A serve that greets as process 1 (a container's
   # first process) is never ended by `ncode serve stop` (R3-14.3), so the
   # words say to stop it where it runs (updates lane round 8).
   defp already_running(pid) do
@@ -424,7 +424,7 @@ defmodule SwarmCodeCLI.Release.Serve do
         1
 
       # round 11 (C14/D26): the stack's cleanup left them as they were; exit 3
-      # (systemd's RestartPreventExitStatus=2 3 does not start it again)
+      # (systemd starts it again only within the unit's start limit)
       {:taken, reason, socket} ->
         {message, action} = taken_words(reason, socket)
         Logger.error("ncode serve could not start: " <> message <> " " <> action)

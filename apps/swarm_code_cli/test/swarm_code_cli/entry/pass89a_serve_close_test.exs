@@ -680,13 +680,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
           send(test, {:signal, pid})
           {"", 0}
         end,
-        say: &send(test, {:say, &1})
+        say: &send(test, {:say, &1}),
+        warn: &send(test, {:warn, &1})
       ]
     end
 
+    # stdout and stderr (a failure is said there, T14-F10/A5) in the order
+    # they were said.
     defp said do
       receive do
         {:say, line} -> [line | said()]
+        {:warn, line} -> [line | said()]
       after
         0 -> []
       end

@@ -178,7 +178,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
 
       refute status =~ "not running"
 
-      assert {stop, 1} = release_vm(@release_main, ["serve", "stop"], home)
+      # a refusal is said on stderr only (T14-F10/A5)
+      assert {"", 1} = release_vm(@release_main, ["serve", "stop"], home)
+      assert {stop, 1} = release_vm(@release_main, ["serve", "stop"], home, [], stderr: true)
       assert stop =~ "ncode: #{marker} says process 1 is an ncode serve"
       refute stop =~ "kill"
       refute stop =~ "not running"
@@ -323,7 +325,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
             true = Port.command(port, "\n")
             {"", 0}
           end,
-          say: &send(test, {:say, &1})
+          say: &send(test, {:say, &1}),
+          warn: &send(test, {:warn, &1})
         ]
 
         preflight = ServeControl.update_preflight(d)
@@ -351,7 +354,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
 
             assert code == 1
 
-            assert said() == [
+            # T14-F10/A5: a failure is said on stderr
+            assert said() == []
+
+            assert warned() == [
                      "ncode: process #{pid}, which is using your conversations, may be an ncode serve that ncode cannot confirm.",
                      "  Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then try again."
                    ]
@@ -468,6 +474,25 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
     end
   end
 
+  # T14-F10/A5: in a VM of its own, with the default sinks: a failure goes to
+  # stderr only, its rows to stdout.
+  describe "stdout and stderr of serve logs" do
+    test "a log it cannot read is said on stderr only; a log it reads is printed on stdout" do
+      home = scratch_home!()
+      log = Path.join(Serve.state_dir(home), "serve.log")
+      File.mkdir_p!(log)
+
+      assert release_vm(@release_main, ["serve", "logs"], home) == {"", 1}
+
+      assert release_vm(@release_main, ["serve", "logs"], home, [], stderr: true) ==
+               {"ncode: ncode serve could not read its log #{log}.\n", 1}
+
+      File.rmdir!(log)
+      File.write!(log, "one\n")
+      assert release_vm(@release_main, ["serve", "logs"], home) == {"one\n", 0}
+    end
+  end
+
   describe "serve.log rows are valid UTF-8 (U24)" do
     test "invalid bytes and a cut sequence become U+FFFD; valid text stays" do
       dir = scratch_home!()
@@ -533,6 +558,14 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
     end
   end
 
+  defp warned(rows \\ []) do
+    receive do
+      {:warn, row} -> warned([row | rows])
+    after
+      0 -> Enum.reverse(rows)
+    end
+  end
+
   describe "a signal during a control, in a VM of its own" do
     # Round 10: a greeted pid is stopped once ps confirms it is this
     # installation's serve (a stand-in ps, uid and root here).
@@ -573,6 +606,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
         uid: fn -> {:ok, 1000} end, probe: fn -> :stopped end,
         run: fn
           "systemctl", ["--user", "show-environment"], _ -> {"", 0}
+          "loginctl", ["show-user", _, "-p", "Linger"], _ -> {"Linger=no\n", 0}
           "loginctl", ["enable-linger", _], _ -> {"", 1}
           "crontab", ["-l"], _ -> {"", 0}
           "crontab", [file], _ -> File.write!(Path.join(System.user_home!(), "called"), file); {"", 0}

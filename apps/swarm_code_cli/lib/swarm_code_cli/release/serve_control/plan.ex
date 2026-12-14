@@ -13,13 +13,6 @@ defmodule SwarmCodeCLI.Release.ServeControl.Plan do
   @spec valid_path?(term()) :: boolean()
   def valid_path?(path), do: is_binary(path) and byte_size(path) <= 1_024 and path =~ @path
 
-  @spec exec_path(String.t(), String.t()) :: String.t()
-  def exec_path(bin, home) do
-    if bin == Path.join(home, ".local/share/ncode/bin/ncode"),
-      do: "%h/.local/share/ncode/bin/ncode",
-      else: bin
-  end
-
   @unit_header "# Written by ncode serve install; ncode replaces it."
 
   @spec unit_header() :: String.t()
@@ -29,14 +22,31 @@ defmodule SwarmCodeCLI.Release.ServeControl.Plan do
   @spec own_unit?(term()) :: boolean()
   def own_unit?(text), do: is_binary(text) and String.starts_with?(text, @unit_header <> "\n")
 
+  # The restart policy (pass 89a installer lane, C18, the restart-loop
+  # sweep, T13-F3). Exit 3 is also a lease another ncode holds for a while,
+  # so it is restarted; exit 2 (usage) never is. Every other failure is
+  # bounded by the start limit instead: more than @start_limit_burst starts
+  # within @start_limit_interval_s seconds stop the restarts. At RestartSec=5
+  # a refusal that ends at once is tried about 10 times in about a minute; a
+  # start that fails after its 30 s recovery deadline about 10 times in
+  # about 6 minutes, inside the 600 s window, so both stop. The numbers are
+  # the owner's to tune, and none of this is run on Linux here.
+  @start_limit_interval_s 600
+  @start_limit_burst 10
+
   @doc """
-  The systemd user unit. `stop_seconds` comes from `Serve.close_deadline_ms/0`
-  (the close's own deadline) plus slack, so `TimeoutStopSec` covers the
-  normal close of a serve that has started. While the serve opens its storage
-  (backup, migrations) it holds its own close deadline, but systemd's stop
-  timer is not held with it: a stop asked for then can end in SIGKILL when
-  the opening outlasts `TimeoutStopSec`. 129 and 143 are serve's own exit
-  codes after SIGHUP and SIGTERM, a clean stop, not a failure to restart.
+  The systemd user unit. `exec` is the absolute path of the installed ncode
+  (T13-F4: systemd's `%h` is the home of the user manager, not the HOME
+  install ran with, so it is never written). `stop_seconds` comes from
+  `Serve.close_deadline_ms/0` (the close's own deadline) plus slack, so
+  `TimeoutStopSec` covers the normal close of a serve that has started.
+  While the serve opens its storage (backup, migrations) it holds its own
+  close deadline, but systemd's stop timer is not held with it: a stop asked
+  for then can end in SIGKILL when the opening outlasts `TimeoutStopSec`.
+  129 and 143 are serve's own exit codes after SIGHUP and SIGTERM, a clean
+  stop, not a failure to restart. A failure restarts after 5 s, except exit
+  2 (usage); `StartLimitIntervalSec` and `StartLimitBurst` (in `[Unit]`,
+  where systemd reads them) stop a failure that repeats.
   """
   @spec unit_text(String.t(), pos_integer()) :: String.t()
   def unit_text(exec, stop_seconds) do
@@ -44,13 +54,15 @@ defmodule SwarmCodeCLI.Release.ServeControl.Plan do
     #{@unit_header}
     [Unit]
     Description=ncode serve (keeps ncode's runs going for the clients that attach)
+    StartLimitIntervalSec=#{@start_limit_interval_s}
+    StartLimitBurst=#{@start_limit_burst}
 
     [Service]
     Type=simple
     ExecStart=#{exec} serve --foreground
     Restart=on-failure
     RestartSec=5
-    RestartPreventExitStatus=2 3
+    RestartPreventExitStatus=2
     KillMode=mixed
     KillSignal=SIGTERM
     TimeoutStopSec=#{stop_seconds}

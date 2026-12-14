@@ -1,4 +1,3 @@
-# apps/swarm_code_cli/test/swarm_code_cli/entry/pass89a_serve_control_test.exs
 defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   @moduledoc """
   pass 89a: `ServeControl` with every system command stubbed. These are
@@ -55,8 +54,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   end
 
   # `run` stubs answer by {basename, args}; anything not listed succeeds with
-  # no output, except the background launch, which reports pid 4242 as
-  # `echo "$!"` does. Every call is reported, then again with its options.
+  # no output, except the background launch, which reports pid 7 as `echo
+  # "$!"` does (the pid the default probe greets with: T14-F5, a launch is
+  # ready only when the serve that answers is its own), and linger, which
+  # was off before (`loginctl show-user <uid> -p Linger`). Every call is
+  # reported, then again with its options.
   defp runner(test, answers) do
     fn exe, args, opts ->
       key = {Path.basename(exe), args}
@@ -66,10 +68,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       case Enum.find(answers, fn {match, _answer} -> match.(key) end) do
         {_match, answer} when is_function(answer, 0) -> answer.()
         {_match, answer} -> answer
-        nil -> if elem(key, 0) == "sh", do: {"4242\n", 0}, else: {"", 0}
+        nil -> default_answer(key)
       end
     end
   end
+
+  defp default_answer({"sh", _args}), do: {"7\n", 0}
+  defp default_answer({"loginctl", ["show-user", _uid, "-p", "Linger"]}), do: {"Linger=no\n", 0}
+  defp default_answer(_key), do: {"", 0}
+
+  defp linger_was(answer),
+    do: {&match?({"loginctl", ["show-user", _, "-p", "Linger"]}, &1), answer}
 
   # The {:run, base, args} messages so far, in the order they were sent.
   defp runs do
@@ -177,7 +186,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           send(test, {:wait, ms})
           Agent.update(clock, &(&1 + ms))
         end,
-        say: &send(test, {:say, &1})
+        say: &send(test, {:say, &1}),
+        warn: &send(test, {:warn, &1})
       ],
       extra
     )
@@ -203,11 +213,25 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     end
   end
 
+  # Every line said, stdout's (`say`) and stderr's (`warn`), in order.
   defp said do
     receive do
       {:say, line} -> [line | said()]
+      {:warn, line} -> [line | said()]
     after
       0 -> []
+    end
+  end
+
+  # T14-F10/A5: {stdout's lines, stderr's lines}, each in order.
+  defp streams(acc \\ {[], []}) do
+    {out, err} = acc
+
+    receive do
+      {:say, line} -> streams({[line | out], err})
+      {:warn, line} -> streams({out, [line | err]})
+    after
+      0 -> {Enum.reverse(out), Enum.reverse(err)}
     end
   end
 
@@ -242,7 +266,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     refute_received {:run, "systemctl", ["--user", "is-enabled", _]}
     unit = File.read!(c.unit)
     assert Plan.own_unit?(unit)
-    assert unit =~ "ExecStart=%h/.local/share/ncode/bin/ncode serve --foreground"
+    # T13-F4: the absolute path of this ncode, never systemd's %h (the
+    # manager's home, not the HOME install ran with).
+    assert unit =~ "ExecStart=#{c.bin} serve --foreground\n"
+    refute unit =~ "%h"
     assert unit =~ "SuccessExitStatus=129 143"
     stop_s = div(Serve.close_deadline_ms(), 1_000) + 5
     assert unit =~ "TimeoutStopSec=#{stop_s}\n"
@@ -285,13 +312,15 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert {"systemctl", ["--user", "is-enabled", "ncode.service"]} in trace
     refute Enum.any?(trace, &match?({"sh", _}, &1))
 
-    # disable --now, then the previous file, then the reload, then enable again
+    # disable --now, then the previous file, then the reload, then enable
+    # again, then linger off (it was off before this attempt)
     assert after_enable(trace) == [
              {"systemctl", ["--user", "enable", "--now", "ncode.service"]},
              {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
              {"write", ["ncode.service"]},
              {"systemctl", ["--user", "daemon-reload"]},
-             {"systemctl", ["--user", "enable", "ncode.service"]}
+             {"systemctl", ["--user", "enable", "ncode.service"]},
+             {"loginctl", ["disable-linger", "1000"]}
            ]
 
     refute File.exists?(Path.join(c.state, "serve_install.json"))
@@ -308,7 +337,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
              {"systemctl", ["--user", "enable", "--now", "ncode.service"]},
              {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
              {"write", ["ncode.service"]},
-             {"systemctl", ["--user", "daemon-reload"]}
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"loginctl", ["disable-linger", "1000"]}
            ]
 
     assert Enum.join(said(), "\n") =~ "the previous unit is back"
@@ -320,11 +350,13 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     trace = runs()
     refute Enum.any?(trace, &match?({"systemctl", ["--user", "is-enabled", _]}, &1))
 
-    # disable --now, then (the file removed) the reload; never enable
+    # disable --now, then (the file removed) the reload, then linger off;
+    # never enable
     assert after_enable(trace) == [
              {"systemctl", ["--user", "enable", "--now", "ncode.service"]},
              {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
-             {"systemctl", ["--user", "daemon-reload"]}
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"loginctl", ["disable-linger", "1000"]}
            ]
 
     assert Enum.join(said(), "\n") =~ "nothing of it is left"
@@ -504,8 +536,15 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert record(c)["cron"] == true
     assert staging(c) == []
 
-    assert Enum.join(said(), "\n") =~
-             "remove the line ending in # ncode serve with crontab -e"
+    # T14-F9/F40: the exact line ncode wrote, never a suffix to delete by
+    assert {[], err} = streams()
+
+    assert err == [
+             "ncode: ncode serve runs as a systemd user service, but its earlier @reboot line could not be removed from your crontab.",
+             "  With crontab -e, remove only this line: #{ours}"
+           ]
+
+    refute Enum.join(err, "\n") =~ "ending in"
   end
 
   test "a crontab it cannot list fails a systemd install even with no earlier record", c do
@@ -524,8 +563,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert record(c)["method"] == "systemd"
     assert record(c)["cron"] == true
 
-    assert Enum.join(said(), "\n") =~
-             "ncode serve runs as a systemd user service, but its earlier @reboot line could not be removed from your crontab; remove the line ending in # ncode serve with crontab -e."
+    # T14-F9/F40: an unreadable listing is never said to hold a line, and the
+    # advice names only the exact line ncode writes
+    ours = Plan.cron_line(c.bin, Path.join(c.state, "serve.out"))
+    assert {[], err} = streams()
+
+    assert err == [
+             "ncode: ncode serve runs as a systemd user service, but ncode could not read your crontab, so it could not check it for an earlier @reboot line of ncode serve.",
+             "  If crontab -l shows it, remove only this line with crontab -e: #{ours}"
+           ]
+
+    refute Enum.join(err, "\n") =~ "ending in"
   end
 
   test "a staging path that already exists is never overwritten or removed", c do
@@ -624,7 +672,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
              deps(c,
                run: run,
                probe: sequence([:stopped, :stopped]),
-               liveness: fn 4242, _ms -> :alive end
+               liveness: fn 7, _ms -> :alive end
              )
            ) == 1
 
@@ -716,6 +764,764 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     refute_received {:run, "sh", _}
     refute_received {:signal, _}
+  end
+
+  # -- the installer transaction (pass 89a Gate C installer lane) ------------------
+
+  # A `write` or `create` stub that puts each call into the run trace as
+  # {tag, [file name]} and answers by `script.(name, nth)`: `:publish` writes
+  # the file (`create` only where nothing is), `{:publish, answer}` writes it
+  # and answers `answer`, anything else is the answer and writes nothing.
+  defp scripted(test, tag, script) do
+    counter = start_supervised!(Supervisor.child_spec({Agent, fn -> %{} end}, id: make_ref()))
+
+    fn path, text, mode ->
+      name = Path.basename(path)
+
+      nth =
+        Agent.get_and_update(counter, fn seen ->
+          n = Map.get(seen, name, 0) + 1
+          {n, Map.put(seen, name, n)}
+        end)
+
+      send(test, {:run, tag, [name]})
+
+      case script.(name, nth) do
+        :publish ->
+          File.write!(path, text, if(tag == "create", do: [:exclusive], else: []))
+          File.chmod!(path, mode)
+          :ok
+
+        {:publish, answer} ->
+          File.write!(path, text)
+          File.chmod!(path, mode)
+          answer
+
+        answer ->
+          answer
+      end
+    end
+  end
+
+  # A probe that answers :stopped first (install's own check), then runs
+  # `then` and answers what it answers.
+  defp probe_then(then) do
+    calls = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+
+    fn ->
+      case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+        0 -> :stopped
+        _later -> then.()
+      end
+    end
+  end
+
+  defp record_bytes(c), do: File.read!(Path.join(c.state, "serve_install.json"))
+  defp crontab_calls(trace), do: Enum.filter(trace, &match?({"crontab", _}, &1))
+
+  test "T14-F1: a unit the user replaced while install waited is never written over or removed",
+       c do
+    mine = "[Unit]\nDescription=mine\n"
+
+    replace =
+      {&match?({"systemctl", ["--user", "enable", "--now", _]}, &1),
+       fn ->
+         File.write!(c.unit, mine)
+         {"Failed\n", 1}
+       end}
+
+    # An earlier unit of ours, enabled: its bytes never go over mine, and it
+    # is not enabled again, since its file is not back.
+    own_unit!(c)
+    run = runner(self(), [enabled_answer("enabled", 0), replace])
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 1
+    assert File.read!(c.unit) == mine
+    trace = after_enable(runs())
+    refute {"write", ["ncode.service"]} in trace
+    refute {"systemctl", ["--user", "enable", "ncode.service"]} in trace
+    assert {"systemctl", ["--user", "disable", "--now", "ncode.service"]} in trace
+    {[], err} = streams()
+    text = Enum.join(err, "\n")
+    assert text =~ "putting the previous unit back failed too"
+    assert text =~ "~/.config/systemd/user/ncode.service changed meanwhile and was left as it is"
+    assert text =~ "the previous unit was left disabled"
+
+    # No earlier unit: mine is never removed.
+    File.rm!(c.unit)
+    assert ServeControl.install(deps(c, run: runner(self(), [replace]))) == 1
+    assert File.read!(c.unit) == mine
+    assert Enum.join(said(), "\n") =~ "changed meanwhile and was left as it is"
+  end
+
+  test "T14-F1: a unit that changed between install's read and its write is never written, and linger goes back",
+       c do
+    mine = "[Unit]\nDescription=mine\n"
+
+    # Linger is the last step before the write: the file changes there.
+    linger_then_mine =
+      {&match?({"loginctl", ["enable-linger", _]}, &1),
+       fn ->
+         File.mkdir_p!(Path.dirname(c.unit))
+         File.write!(c.unit, mine)
+         {"", 0}
+       end}
+
+    for earlier <- [:none, :own] do
+      answers =
+        if earlier == :own do
+          own_unit!(c)
+          [enabled_answer("enabled", 0), linger_then_mine]
+        else
+          _ = File.rm(c.unit)
+          [linger_then_mine]
+        end
+
+      assert ServeControl.install(deps(c, run: runner(self(), answers))) == 1
+      assert File.read!(c.unit) == mine
+      trace = runs()
+      refute {"systemctl", ["--user", "daemon-reload"]} in trace
+      refute Enum.any?(trace, &match?({"systemctl", ["--user", "enable" | _]}, &1))
+      assert {"loginctl", ["disable-linger", "1000"]} in trace
+      refute File.exists?(Path.join(c.state, "serve_install.json"))
+
+      assert streams() ==
+               {[],
+                [
+                  "ncode: ~/.config/systemd/user/ncode.service changed while ncode serve install ran, so it was left as it is and ncode serve is not installed.",
+                  "  Check that file, then run ncode serve install again."
+                ]}
+    end
+
+    # Absent when read, there when published: `create` answers it exists,
+    # and the file stays.
+    File.rm!(c.unit)
+
+    create = fn path, _text, _mode ->
+      File.write!(path, mine)
+      {:error, {:pre_publication, :eexist}}
+    end
+
+    assert ServeControl.install(deps(c, create: create)) == 1
+    assert File.read!(c.unit) == mine
+    assert Enum.join(said(), "\n") =~ "changed while ncode serve install ran"
+
+    # The default `create` publishes only where nothing is.
+    File.write!(Path.join(c.state, "taken"), "mine\n")
+    d = ServeControl.deps(home: c.home)
+    assert {:error, _} = d.create.(Path.join(c.state, "taken"), "ours\n", 0o644)
+    assert File.read!(Path.join(c.state, "taken")) == "mine\n"
+    assert d.create.(Path.join(c.state, "free"), "ours\n", 0o644) == :ok
+    assert File.read!(Path.join(c.state, "free")) == "ours\n"
+  end
+
+  test "T14-F2: the earlier unit is enabled again only once its file is back and the reload worked",
+       c do
+    previous = own_unit!(c)
+
+    # The rollback's write fails: the failed new unit is never enabled.
+    write =
+      scripted(self(), "write", fn
+        "ncode.service", 2 -> {:error, {:pre_publication, :eio}}
+        _name, _nth -> :publish
+      end)
+
+    run = runner(self(), [enabled_answer("enabled", 0), enable_now_fails()])
+    assert ServeControl.install(deps(c, run: run, write: write)) == 1
+    refute File.read!(c.unit) == previous
+    trace = after_enable(runs())
+    assert {"write", ["ncode.service"]} in trace
+    refute {"systemctl", ["--user", "enable", "ncode.service"]} in trace
+    {[], err} = streams()
+    text = Enum.join(err, "\n")
+    assert text =~ "putting the previous unit back failed too"
+    assert text =~ "the previous unit file could not be written back"
+    assert text =~ "the previous unit was left disabled"
+
+    # The rollback's reload fails: not enabled again either.
+    File.write!(c.unit, previous)
+    reload = sequence([{"", 0}, {"Failed\n", 1}])
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        enable_now_fails(),
+        {&match?({"systemctl", ["--user", "daemon-reload"]}, &1), reload}
+      ])
+
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 1
+    assert File.read!(c.unit) == previous
+    refute {"systemctl", ["--user", "enable", "ncode.service"]} in after_enable(runs())
+    text = Enum.join(said(), "\n")
+    assert text =~ "systemctl --user daemon-reload failed"
+    assert text =~ "the previous unit was left disabled"
+  end
+
+  test "linger is turned off again only when this attempt turned it on, and linger left on is said",
+       c do
+    show = {"loginctl", ["show-user", "1000", "-p", "Linger"]}
+    enable_linger = {"loginctl", ["enable-linger", "1000"]}
+
+    cases = [
+      {{"Linger=yes\n", 0}, false, "; nothing of it is left."},
+      {{"Failed to get user: User ID 1000 is not logged in or lingering\n", 1}, false,
+       "; its unit is gone; linger stays on for your user (ncode could not tell whether it was on before; loginctl disable-linger 1000 turns it off)."},
+      {{"Linger=no\n", 0}, true, "; nothing of it is left."}
+    ]
+
+    for {answer, turned_off?, words} <- cases do
+      run = runner(self(), [linger_was(answer), enable_now_fails()])
+      assert ServeControl.install(deps(c, run: run)) == 1
+      trace = runs()
+      # read before linger is turned on
+      assert Enum.find_index(trace, &(&1 == show)) <
+               Enum.find_index(trace, &(&1 == enable_linger))
+
+      assert {"loginctl", ["disable-linger", "1000"]} in trace == turned_off?
+      assert Enum.join(said(), "\n") =~ words
+      refute File.exists?(c.unit)
+    end
+
+    # Off before, and turning it off again fails: said, with the command.
+    run =
+      runner(self(), [
+        enable_now_fails(),
+        {&match?({"loginctl", ["disable-linger", _]}, &1), {"Access denied\n", 1}}
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 1
+
+    assert Enum.join(said(), "\n") =~
+             "; its unit is gone; linger stays on for your user (loginctl disable-linger 1000 turns it off)."
+  end
+
+  test "T14-F4/F12: a record whose publication happened is written; one that was not is put back as it was",
+       c do
+    path = Path.join(c.state, "serve_install.json")
+
+    # Only its fsync failed: written, installed, exit 0.
+    write =
+      scripted(self(), "write", fn
+        "serve_install.json", _nth -> {:publish, {:error, {:post_publication, :eio}}}
+        _name, _nth -> :publish
+      end)
+
+    assert ServeControl.install(deps(c, run: runner(self(), [main_pid("7")]), write: write)) == 0
+    assert record(c)["method"] == "systemd"
+    assert File.exists?(c.unit)
+    refute_received {:run, "systemctl", ["--user", "disable", "--now", _]}
+    File.rm!(c.unit)
+
+    # Published, then a failure: the earlier record's bytes are back, and the
+    # unit is taken back out.
+    earlier = ~s({"method":"nohup","cron":true,"linger":false})
+    File.write!(path, earlier)
+
+    published_then_failed = fn ->
+      scripted(self(), "write", fn
+        "serve_install.json", 1 -> {:publish, {:error, :eio}}
+        _name, _nth -> :publish
+      end)
+    end
+
+    install = fn write ->
+      ServeControl.install(deps(c, run: runner(self(), [main_pid("7")]), write: write))
+    end
+
+    assert install.(published_then_failed.()) == 1
+    assert record_bytes(c) == earlier
+    refute File.exists?(c.unit)
+    assert Enum.join(said(), "\n") =~ "so the systemd service was taken back out."
+
+    # No earlier record: the one this attempt published is removed.
+    File.rm!(path)
+    assert install.(published_then_failed.()) == 1
+    refute File.exists?(path)
+    assert Enum.join(said(), "\n") =~ "so the systemd service was taken back out."
+
+    # The earlier record cannot be put back: said, with the file to check.
+    File.write!(path, earlier)
+
+    write =
+      scripted(self(), "write", fn
+        "serve_install.json", 1 -> {:publish, {:error, :eio}}
+        "serve_install.json", _nth -> {:error, {:pre_publication, :eio}}
+        _name, _nth -> :publish
+      end)
+
+    assert install.(write) == 1
+    refute record_bytes(c) == earlier
+    refute File.exists?(c.unit)
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ncode serve could not write its install record in #{c.state}; the systemd service was taken back out, but the record there could not be put back as it was.",
+                "  Check #{path}; ncode serve status shows what it says now."
+              ]}
+  end
+
+  test "D22/F39: a switch from cron whose record cannot be written keeps the @reboot line and the earlier record",
+       c do
+    path = Path.join(c.state, "serve_install.json")
+    earlier = ~s({"method":"nohup","cron":true,"linger":false})
+    File.write!(path, earlier)
+    ours = Plan.cron_line(c.bin, Path.join(c.state, "serve.out"))
+    listing = {&match?({"crontab", ["-l"]}, &1), {"MAILTO=me\n" <> ours <> "\n", 0}}
+
+    write =
+      scripted(self(), "write", fn
+        "serve_install.json", _nth -> {:error, {:pre_publication, :enospc}}
+        _name, _nth -> :publish
+      end)
+
+    run = runner(self(), [main_pid("7"), listing, crontab_capture(self())])
+    assert ServeControl.install(deps(c, run: run, write: write)) == 1
+    assert crontab_calls(runs()) == []
+    refute_received {:cron, _}
+    assert record_bytes(c) == earlier
+    refute File.exists?(c.unit)
+    assert Enum.join(said(), "\n") =~ "so the systemd service was taken back out."
+
+    running = fn -> {:running, %{pid: 7, started_at: "t", version: "v", socket: "s"}} end
+    assert ServeControl.status(deps(c, probe: running)) == 0
+    assert "Installed: nohup, and @reboot in your crontab" in said()
+
+    # The record written, the line goes after it.
+    installed = {&match?({"crontab", [file]} when file != "-l", &1), {"", 0}}
+    run = runner(self(), [main_pid("7"), listing, installed])
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 0
+    trace = runs()
+    record_at = Enum.find_index(trace, &(&1 == {"write", ["serve_install.json"]}))
+    cron_at = Enum.find_index(trace, &match?({"crontab", [file]} when file != "-l", &1))
+    assert is_integer(record_at) and is_integer(cron_at) and record_at < cron_at
+    assert record(c)["method"] == "systemd"
+    assert record(c)["cron"] == false
+  end
+
+  test "a crontab that changed after it was listed is never replaced", c do
+    ours = Plan.cron_line(c.bin, Path.join(c.state, "serve.out"))
+
+    # Switching to systemd: the line stays, and the words name it exactly.
+    listings = sequence([{ours <> "\n", 0}, {ours <> "\n0 1 * * * mine\n", 0}])
+
+    run =
+      runner(self(), [
+        main_pid("7"),
+        {&match?({"crontab", ["-l"]}, &1), listings},
+        {&match?({"crontab", [file]} when file != "-l", &1),
+         fn -> flunk("the crontab must not be written") end}
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 1
+    assert record(c)["method"] == "systemd"
+    assert record(c)["cron"] == true
+    assert staging(c) == []
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ncode serve runs as a systemd user service, but your crontab changed while ncode serve install ran, so its earlier @reboot line was left there.",
+                "  With crontab -e, remove only this line: #{ours}"
+              ]}
+
+    # The nohup fallback (over the unit installed above, enabled): no
+    # @reboot line, and said.
+    listings = sequence([{"0 * * * * backup\n", 0}, {"0 * * * * backup\n1 * * * * new\n", 0}])
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        linger_refused(),
+        {&match?({"crontab", ["-l"]}, &1), listings},
+        {&match?({"crontab", [file]} when file != "-l", &1),
+         fn -> flunk("the crontab must not be written") end}
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 0
+    assert record(c)["method"] == "nohup"
+    assert record(c)["cron"] == false
+    refute File.exists?(c.unit)
+    assert staging(c) == []
+    assert Enum.join(said(), "\n") =~ "will not start again after a reboot"
+  end
+
+  # T15-F1/F5, C17, D24: a signal is taken only between forward steps; before
+  # the record it takes the attempt back out; the commit and every rollback
+  # run to their end; the exit code is the signal's.
+  test "D24/T15-F1: a signal after the unit was written takes it back out before anything starts",
+       c do
+    previous = own_unit!(c)
+
+    write =
+      scripted(self(), "write", fn
+        "ncode.service", 1 ->
+          send(self(), {:shutdown_signal, :sigterm})
+          :publish
+
+        _name, _nth ->
+          :publish
+      end)
+
+    run = runner(self(), [enabled_answer("enabled", 0)])
+    assert ServeControl.install(deps(c, run: run, write: write)) == 143
+    assert File.read!(c.unit) == previous
+    trace = runs()
+    refute Enum.any?(trace, &match?({"systemctl", ["--user", "enable", "--now", _]}, &1))
+
+    # the unit back, the manager's view, the earlier enablement, linger
+    assert Enum.drop_while(trace, &(&1 != {"write", ["ncode.service"]})) == [
+             {"write", ["ncode.service"]},
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"systemctl", ["--user", "enable", "ncode.service"]},
+             {"loginctl", ["disable-linger", "1000"]}
+           ]
+
+    refute File.exists?(Path.join(c.state, "serve_install.json"))
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install before it finished, so ncode serve is not installed; the previous unit is back.",
+                "  Run ncode serve install again to install it."
+              ]}
+
+    # No earlier unit: the one it published is removed again.
+    File.rm!(c.unit)
+
+    create =
+      scripted(self(), "create", fn _name, _nth ->
+        send(self(), {:shutdown_signal, :sigterm})
+        :publish
+      end)
+
+    assert ServeControl.install(deps(c, create: create)) == 143
+    refute File.exists?(c.unit)
+    refute Enum.any?(runs(), &match?({"systemctl", ["--user", "enable" | _]}, &1))
+  end
+
+  test "C17: SIGHUP while install waits for the serve takes the unit back out and leaves cron and the record",
+       c do
+    previous = own_unit!(c)
+    path = Path.join(c.state, "serve_install.json")
+    earlier = ~s({"method":"nohup","cron":true,"linger":false})
+    File.write!(path, earlier)
+    ours = Plan.cron_line(c.bin, Path.join(c.state, "serve.out"))
+
+    probe =
+      probe_then(fn ->
+        send(self(), {:shutdown_signal, :sighup})
+        {:running, %{pid: 7}}
+      end)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        main_pid("7"),
+        {&match?({"crontab", ["-l"]}, &1), {ours <> "\n", 0}}
+      ])
+
+    assert ServeControl.install(deps(c, run: run, probe: probe, write: traced_write(self()))) ==
+             129
+
+    assert File.read!(c.unit) == previous
+    assert record_bytes(c) == earlier
+    trace = runs()
+    assert crontab_calls(trace) == []
+
+    assert after_enable(trace) == [
+             {"systemctl", ["--user", "enable", "--now", "ncode.service"]},
+             {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"systemctl", ["--user", "enable", "ncode.service"]},
+             {"loginctl", ["disable-linger", "1000"]}
+           ]
+
+    assert hd(elem(streams(), 1)) ==
+             "ncode: SIGHUP stopped ncode serve install before it finished, so ncode serve is not installed; the previous unit is back."
+  end
+
+  test "a signal at the commit's boundary takes the attempt back out; one during the commit lets it finish",
+       c do
+    ours = Plan.cron_line(c.bin, Path.join(c.state, "serve.out"))
+    listing = {&match?({"crontab", ["-l"]}, &1), {ours <> "\n", 0}}
+
+    # Ready, and a signal came with the last answer: back out, no record, no
+    # crontab change.
+    ready_then_signal =
+      {&match?({"systemctl", ["--user", "show", "-p", "MainPID", "--value", _]}, &1),
+       fn ->
+         send(self(), {:shutdown_signal, :sigterm})
+         {"7\n", 0}
+       end}
+
+    assert ServeControl.install(deps(c, run: runner(self(), [ready_then_signal, listing]))) ==
+             143
+
+    refute File.exists?(c.unit)
+    refute File.exists?(Path.join(c.state, "serve_install.json"))
+    trace = runs()
+    assert crontab_calls(trace) == []
+    assert {"systemctl", ["--user", "disable", "--now", "ncode.service"]} in trace
+    assert hd(elem(streams(), 1)) =~ "SIGTERM stopped ncode serve install before it finished"
+
+    # A signal while the record is written: the record, then the earlier
+    # line, then the signal's code; nothing is taken back out.
+    write =
+      scripted(self(), "write", fn
+        "serve_install.json", 1 ->
+          send(self(), {:shutdown_signal, :sigterm})
+          :publish
+
+        _name, _nth ->
+          :publish
+      end)
+
+    run = runner(self(), [main_pid("7"), listing, crontab_capture(self())])
+    assert ServeControl.install(deps(c, run: run, write: write)) == 143
+    assert_received {:cron, ""}
+    assert record(c)["method"] == "systemd"
+    assert File.exists?(c.unit)
+    refute {"systemctl", ["--user", "disable", "--now", "ncode.service"]} in runs()
+    assert {[installed], []} = streams()
+    assert installed =~ "is installed as a systemd user service"
+  end
+
+  test "a signal during a rollback lets the rollback finish, then is the exit code", c do
+    previous = own_unit!(c)
+
+    disable_then_signal =
+      {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1),
+       fn ->
+         send(self(), {:shutdown_signal, :sigterm})
+         {"", 0}
+       end}
+
+    run = runner(self(), [enabled_answer("enabled", 0), enable_now_fails(), disable_then_signal])
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 143
+    assert File.read!(c.unit) == previous
+
+    assert after_enable(runs()) == [
+             {"systemctl", ["--user", "enable", "--now", "ncode.service"]},
+             {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"systemctl", ["--user", "enable", "ncode.service"]},
+             {"loginctl", ["disable-linger", "1000"]}
+           ]
+
+    assert Enum.join(said(), "\n") =~ "the previous unit is back"
+  end
+
+  test "C17: the nohup fallback stops before a change, after ncode's unit is removed, or finishes once its line is in",
+       c do
+    # A signal with the linger refusal: nothing changed, nothing changes.
+    refused_then_signal =
+      {&match?({"loginctl", ["enable-linger", _]}, &1),
+       fn ->
+         send(self(), {:shutdown_signal, :sigterm})
+         {"Access denied\n", 1}
+       end}
+
+    assert ServeControl.install(deps(c, run: runner(self(), [refused_then_signal]))) == 143
+    trace = runs()
+    assert crontab_calls(trace) == []
+    refute Enum.any?(trace, &match?({"sh", _}, &1))
+    refute File.exists?(Path.join(c.state, "serve_install.json"))
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install before it changed anything.",
+                "  Run ncode serve install again to install it."
+              ]}
+
+    # A signal while ncode's own unit is removed: the removal ends, nothing
+    # else happens, and the words say what was removed.
+    own_unit!(c)
+
+    disable_then_signal =
+      {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1),
+       fn ->
+         send(self(), {:shutdown_signal, :sigterm})
+         {"", 0}
+       end}
+
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused(), disable_then_signal])
+    assert ServeControl.install(deps(c, run: run)) == 143
+    refute File.exists?(c.unit)
+    trace = runs()
+    assert {"systemctl", ["--user", "daemon-reload"]} in trace
+    assert crontab_calls(trace) == []
+
+    assert hd(elem(streams(), 1)) ==
+             "ncode: SIGTERM stopped ncode serve install after it removed ncode's ~/.config/systemd/user/ncode.service; nothing else changed, and ncode serve is not installed."
+
+    # A signal once the @reboot line is in: the install is finished (its
+    # record), the serve is not launched, and the words say so.
+    line_then_signal =
+      {&match?({"crontab", [file]} when file != "-l", &1),
+       fn ->
+         send(self(), {:shutdown_signal, :sigterm})
+         {"", 0}
+       end}
+
+    run =
+      runner(self(), [
+        linger_refused(),
+        {&match?({"crontab", ["-l"]}, &1), {"", 0}},
+        line_then_signal
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 143
+    refute Enum.any?(runs(), &match?({"sh", _}, &1))
+    assert record(c)["method"] == "nohup"
+    assert record(c)["cron"] == true
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install before the serve was known to run; ncode serve is installed (nohup, @reboot in your crontab).",
+                "  ncode serve status shows whether it runs; ncode serve start starts it."
+              ]}
+  end
+
+  test "T14-F5: a background start is ready only when the serve that answers is its own", c do
+    launch = runner(self(), [{&match?({"sh", _}, &1), {"4242\n", 0}}])
+    other = {:running, %{pid: 7}}
+    ended = sequence([:alive, :gone])
+
+    assert ServeControl.start(
+             deps(c,
+               run: launch,
+               probe: sequence([:stopped, other]),
+               liveness: fn 4242, _ms -> ended.() end
+             )
+           ) == 1
+
+    {out, err} = streams()
+    assert out == []
+
+    assert hd(err) ==
+             "ncode: ncode serve stopped before it was ready. Another ncode serve (pid 7) answers; it is not the one this command started (pid 4242)."
+
+    # The launch still runs and another serve answers until the deadline.
+    assert ServeControl.start(
+             deps(c,
+               run: launch,
+               probe: sequence([:stopped, other]),
+               liveness: fn 4242, _ms -> :alive end
+             )
+           ) == 1
+
+    assert hd(elem(streams(), 1)) ==
+             "ncode: ncode serve did not start within 60 s. Another ncode serve (pid 7) answers; it is not the one this command started (pid 4242)."
+
+    # A nohup install whose launch is not the serve that answers is not
+    # said to run.
+    run =
+      runner(self(), [
+        linger_refused(),
+        {&match?({"crontab", ["-l"]}, &1), {"", 0}},
+        {&match?({"sh", _}, &1), {"4242\n", 0}}
+      ])
+
+    assert ServeControl.install(
+             deps(c,
+               run: run,
+               probe: sequence([:stopped, other]),
+               liveness: fn 4242, _ -> :gone end
+             )
+           ) == 1
+
+    text = Enum.join(said(), "\n")
+    assert text =~ "Another ncode serve (pid 7) answers"
+    assert text =~ "is installed (nohup, @reboot in your crontab) but did not start now"
+    refute text =~ "runs in the background"
+  end
+
+  test "T14-F6/F11: a log replaced or shortened during the launch is read from its start", c do
+    log = Path.join(c.state, "serve.log")
+
+    for change <- [:rotate, :truncate] do
+      File.write!(log, String.duplicate("an older line\n", 50))
+
+      launch =
+        {&match?({"sh", _}, &1),
+         fn ->
+           if change == :rotate, do: File.rename!(log, log <> ".0")
+           File.write!(log, "refused: short\n")
+           {"4242\n", 0}
+         end}
+
+      assert ServeControl.start(
+               deps(c,
+                 run: runner(self(), [launch]),
+                 probe: fn -> :stopped end,
+                 liveness: fn 4242, _ms -> :gone end
+               )
+             ) == 1
+
+      {[], err} = streams()
+      assert "refused: short" in err
+      refute Enum.join(err, "\n") =~ "an older line"
+      assert List.last(err) =~ "The lines above are the end of what it wrote"
+      _ = File.rm(log <> ".0")
+    end
+  end
+
+  test "T14-F10/A5: failures and a failed start's lines go to stderr; status, logs and success to stdout",
+       c do
+    # a failed stop
+    assert ServeControl.stop(
+             deps(c, probe: fn -> {:incompatible, %{pid: 8, version: "0.9.0"}} end)
+           ) ==
+             1
+
+    assert {[], [_message, _action]} = streams()
+
+    # a log that cannot be read, then one that can
+    log = Path.join(c.state, "serve.log")
+    File.mkdir!(log)
+    assert ServeControl.logs(5, deps(c, [])) == 1
+    assert streams() == {[], ["ncode: ncode serve could not read its log #{log}."]}
+    File.rmdir!(log)
+    File.write!(log, "one\ntwo\n")
+    assert ServeControl.logs(5, deps(c, [])) == 0
+    assert streams() == {["one", "two"], []}
+
+    # a status that succeeds
+    running = fn -> {:running, %{pid: 7, started_at: "t", version: "v", socket: "s"}} end
+    assert ServeControl.status(deps(c, probe: running)) == 0
+    assert {[_running, _socket, _under, _installed, _logs], []} = streams()
+
+    # a start that succeeds, and one whose serve stopped: its lines and its
+    # sentence on stderr
+    assert ServeControl.start(deps(c, [])) == 0
+    assert streams() == {["ncode serve is running (pid 7)."], []}
+
+    launch =
+      {&match?({"sh", _}, &1),
+       fn ->
+         File.write!(log, "refused: the ncode app is open\n", [:append])
+         {"4242\n", 0}
+       end}
+
+    assert ServeControl.start(
+             deps(c,
+               run: runner(self(), [launch]),
+               probe: fn -> :stopped end,
+               liveness: fn 4242, _ms -> :gone end
+             )
+           ) == 1
+
+    assert {[],
+            [
+              "refused: the ncode app is open",
+              "ncode: ncode serve stopped before it was ready." | _
+            ]} =
+             streams()
   end
 
   # -- start -----------------------------------------------------------------------

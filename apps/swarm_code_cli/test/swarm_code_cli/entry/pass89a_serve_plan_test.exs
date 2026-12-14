@@ -11,19 +11,16 @@ defmodule SwarmCodeCLI.Release.Pass89aServePlanTest do
     refute Plan.valid_path?(nil)
   end
 
-  test "the default prefix is written with %h" do
-    assert Plan.exec_path("/home/me/.local/share/ncode/bin/ncode", "/home/me") ==
-             "%h/.local/share/ncode/bin/ncode"
-
-    assert Plan.exec_path("/opt/ncode/bin/ncode", "/home/me") == "/opt/ncode/bin/ncode"
-  end
-
+  # T13-F4: the %h prefix this test pinned (`Plan.exec_path/2`) is gone:
+  # systemd's %h is the user manager's home, not the HOME `ncode serve
+  # install` ran with, so the unit names the installed ncode by its absolute
+  # path (the install test pins what ServeControl writes).
   test "the unit runs serve in the foreground, restarts on failure, and takes 143 as a stop" do
     header = "# Written by ncode serve install; ncode replaces it."
     assert Plan.marker() == "# ncode serve"
     assert Plan.unit_header() == header
 
-    unit = Plan.unit_text("%h/.local/share/ncode/bin/ncode", 75)
+    unit = Plan.unit_text("/home/me/.local/share/ncode/bin/ncode", 75)
     assert String.starts_with?(unit, header <> "\n")
     assert Plan.own_unit?(unit)
     assert Plan.own_unit?(header <> "\n[Unit]\n")
@@ -31,14 +28,48 @@ defmodule SwarmCodeCLI.Release.Pass89aServePlanTest do
     refute Plan.own_unit?("[Unit]\n" <> header <> "\n")
     refute Plan.own_unit?(header <> " (edited)\n[Unit]\n")
     refute Plan.own_unit?(nil)
-    assert unit =~ "ExecStart=%h/.local/share/ncode/bin/ncode serve --foreground\n"
+    assert unit =~ "ExecStart=/home/me/.local/share/ncode/bin/ncode serve --foreground\n"
+    refute unit =~ "%h"
     assert unit =~ "Restart=on-failure\n"
-    assert unit =~ "RestartPreventExitStatus=2 3\n"
+    assert unit =~ "RestartSec=5\n"
     assert unit =~ "KillMode=mixed\n"
     assert unit =~ "KillSignal=SIGTERM\n"
     assert unit =~ "TimeoutStopSec=75\n"
     assert unit =~ "SuccessExitStatus=129 143\n"
     assert unit =~ "WantedBy=default.target\n"
+  end
+
+  # C18 and the restart-loop sweep (T13-F3): exit 3 is also a lease another
+  # ncode holds for a while, so only exit 2 (usage) prevents a restart, and
+  # a start limit in [Unit] (where systemd reads it) ends a failure that
+  # repeats. The numbers are the owner's to tune; systemd's handling of
+  # them is not run here (Linux acceptance).
+  test "the unit restarts a lease refusal, never a usage error, and stops a failure that repeats" do
+    unit = Plan.unit_text("/opt/ncode/bin/ncode", 75)
+
+    sections =
+      unit
+      |> String.split("\n")
+      |> Enum.reduce({nil, %{}}, fn
+        "[" <> _ = header, {_section, acc} -> {header, acc}
+        line, {section, acc} -> {section, Map.update(acc, section, [line], &(&1 ++ [line]))}
+      end)
+      |> elem(1)
+
+    assert "StartLimitIntervalSec=600" in sections["[Unit]"]
+    assert "StartLimitBurst=10" in sections["[Unit]"]
+    refute Enum.any?(sections["[Service]"], &String.starts_with?(&1, "StartLimit"))
+    assert "RestartPreventExitStatus=2" in sections["[Service]"]
+    refute unit =~ ~r/RestartPreventExitStatus=.*\b3\b/
+    assert "Restart=on-failure" in sections["[Service]"]
+    assert "RestartSec=5" in sections["[Service]"]
+
+    # A refusal that ends at once (about RestartSec apart) and a start that
+    # fails at its 30 s recovery deadline (about 35 s apart) both reach the
+    # burst inside the interval, so neither restarts for ever.
+    [interval] = for "StartLimitIntervalSec=" <> s <- sections["[Unit]"], do: String.to_integer(s)
+    [burst] = for "StartLimitBurst=" <> s <- sections["[Unit]"], do: String.to_integer(s)
+    for spacing_s <- [5, 35], do: assert(burst * spacing_s < interval)
   end
 
   test "the crontab keeps every line of the user's and replaces only its own" do
