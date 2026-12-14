@@ -449,7 +449,12 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       end
     end
 
-    assert ServeControl.install(deps(c, write: write, run: runner(self(), [main_pid("7")]))) == 1
+    # No record before: it is published with `create` (round 2), so both
+    # fail it.
+    assert ServeControl.install(
+             deps(c, write: write, create: write, run: runner(self(), [main_pid("7")]))
+           ) == 1
+
     assert_received {:run, "systemctl", ["--user", "disable", "--now", "ncode.service"]}
     refute File.exists?(c.unit)
     refute File.exists?(Path.join(c.state, "serve_install.json"))
@@ -462,7 +467,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
         {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1), {"Failed\n", 1}}
       ])
 
-    assert ServeControl.install(deps(c, write: write, run: run)) == 1
+    assert ServeControl.install(deps(c, write: write, create: write, run: run)) == 1
     text = Enum.join(said(), "\n")
     refute text =~ "was taken back out"
     assert text =~ "taking the systemd service back out could not be confirmed"
@@ -998,14 +1003,19 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
        c do
     path = Path.join(c.state, "serve_install.json")
 
-    # Only its fsync failed: written, installed, exit 0.
+    # Only its fsync failed: written, installed, exit 0. (An absent record is
+    # published with `create`, round 2; a present one with `write`: both are
+    # this script, counted together.)
     write =
       scripted(self(), "write", fn
         "serve_install.json", _nth -> {:publish, {:error, {:post_publication, :eio}}}
         _name, _nth -> :publish
       end)
 
-    assert ServeControl.install(deps(c, run: runner(self(), [main_pid("7")]), write: write)) == 0
+    assert ServeControl.install(
+             deps(c, run: runner(self(), [main_pid("7")]), write: write, create: write)
+           ) == 0
+
     assert record(c)["method"] == "systemd"
     assert File.exists?(c.unit)
     refute_received {:run, "systemctl", ["--user", "disable", "--now", _]}
@@ -1024,7 +1034,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     end
 
     install = fn write ->
-      ServeControl.install(deps(c, run: runner(self(), [main_pid("7")]), write: write))
+      ServeControl.install(
+        deps(c, run: runner(self(), [main_pid("7")]), write: write, create: write)
+      )
     end
 
     assert install.(published_then_failed.()) == 1
@@ -1278,8 +1290,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           :publish
       end)
 
+    # No record before: published with `create` (round 2), this same script.
     run = runner(self(), [main_pid("7"), listing, crontab_capture(self())])
-    assert ServeControl.install(deps(c, run: run, write: write)) == 143
+    assert ServeControl.install(deps(c, run: run, write: write, create: write)) == 143
     assert_received {:cron, ""}
     assert record(c)["method"] == "systemd"
     assert File.exists?(c.unit)
@@ -1385,6 +1398,329 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
                 "ncode: SIGTERM stopped ncode serve install before the serve was known to run; ncode serve is installed (nohup, @reboot in your crontab).",
                 "  ncode serve status shows whether it runs; ncode serve start starts it."
               ]}
+  end
+
+  # Installer lane, round 2: switching from systemd to nohup, a record that
+  # says systemd goes with ncode's unit (only while it still has the bytes
+  # install read), so `status` never names a service that is gone after a
+  # signal or a record that could not be written.
+  defp systemd_record!(c) do
+    path = Path.join(c.state, "serve_install.json")
+    earlier = ~s({"method":"systemd","cron":false,"linger":true})
+    File.write!(path, earlier)
+    File.chmod!(path, 0o600)
+    {path, earlier}
+  end
+
+  defp installed_line(c) do
+    running = fn -> {:running, %{pid: 7, started_at: "t", version: "v", socket: "s"}} end
+    assert ServeControl.status(deps(c, probe: running)) == 0
+    Enum.find(said(), &String.starts_with?(&1, "Installed: "))
+  end
+
+  defp disable_then(effect),
+    do:
+      {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1),
+       fn ->
+         effect.()
+         {"", 0}
+       end}
+
+  test "round 2: a signal after the switch to nohup removed the unit also leaves no systemd record",
+       c do
+    {path, earlier} = systemd_record!(c)
+    own_unit!(c)
+    signal = fn -> send(self(), {:shutdown_signal, :sigterm}) end
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused(), disable_then(signal)])
+    assert ServeControl.install(deps(c, run: run)) == 143
+    refute File.exists?(c.unit)
+    refute File.exists?(path)
+    assert crontab_calls(runs()) == []
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install after it removed ncode's ~/.config/systemd/user/ncode.service and the install record that described it; nothing else changed, and ncode serve is not installed.",
+                "  Run ncode serve install again to install it."
+              ]}
+
+    assert installed_line(c) == "Installed: not installed as a service (ncode serve install)"
+
+    # Another record there by then: left as it is, and said.
+    File.write!(path, earlier)
+    own_unit!(c)
+    theirs = ~s({"method":"nohup","cron":false,"linger":false})
+
+    change_then_signal = fn ->
+      File.write!(path, theirs)
+      signal.()
+    end
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        linger_refused(),
+        disable_then(change_then_signal)
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 143
+    refute File.exists?(c.unit)
+    assert record_bytes(c) == theirs
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install after it removed ncode's ~/.config/systemd/user/ncode.service; ncode serve is not installed, and its install record #{path}, which changed while ncode serve install ran, was left as it is.",
+                "  Check that file (ncode serve status shows what it says), then run ncode serve install again."
+              ]}
+
+    # The record cannot be removed (its folder is read-only here): said,
+    # with the file to remove.
+    File.write!(path, earlier)
+    own_unit!(c)
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused(), disable_then(signal)])
+    File.chmod!(c.state, 0o500)
+
+    code =
+      try do
+        ServeControl.install(deps(c, run: run, mkdir: fn _dir -> :ok end))
+      after
+        File.chmod!(c.state, 0o700)
+      end
+
+    assert code == 143
+    refute File.exists?(c.unit)
+    assert record_bytes(c) == earlier
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install after it removed ncode's ~/.config/systemd/user/ncode.service; ncode serve is not installed, but its install record #{path} still describes that unit (it could not be removed).",
+                "  Remove that file, then run ncode serve install again."
+              ]}
+  end
+
+  # Round 2 (the reviewer's observation 1): a signal met at a check before
+  # any change under systemd stops install with the words the nohup path
+  # has, not a bare exit code.
+  test "round 2: a signal before linger or the unit changed says that nothing changed", c do
+    for {answering, next} <- [
+          {{"systemctl", ["--user", "show-environment"]},
+           {"loginctl", ["show-user", "1000", "-p", "Linger"]}},
+          {{"loginctl", ["show-user", "1000", "-p", "Linger"]},
+           {"loginctl", ["enable-linger", "1000"]}}
+        ] do
+      signal_with_answer =
+        {&(&1 == answering),
+         fn ->
+           send(self(), {:shutdown_signal, :sighup})
+           {if(elem(answering, 0) == "loginctl", do: "Linger=no\n", else: ""), 0}
+         end}
+
+      assert ServeControl.install(deps(c, run: runner(self(), [signal_with_answer]))) == 129
+      trace = runs()
+      assert answering in trace
+      refute next in trace
+      refute File.exists?(c.unit)
+      refute File.exists?(Path.join(c.state, "serve_install.json"))
+
+      assert streams() ==
+               {[],
+                [
+                  "ncode: SIGHUP stopped ncode serve install before it changed anything.",
+                  "  Run ncode serve install again to install it."
+                ]}
+    end
+  end
+
+  test "round 2: a nohup record that cannot be written after the switch leaves no systemd record",
+       c do
+    {path, earlier} = systemd_record!(c)
+    own_unit!(c)
+
+    # The record is gone with the unit, so the nohup record is published
+    # with `create`; that fails, and nothing of it is left.
+    create =
+      scripted(self(), "create", fn
+        "serve_install.json", _nth -> {:error, {:pre_publication, :enospc}}
+        _name, _nth -> :publish
+      end)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        linger_refused(),
+        {&match?({"crontab", ["-l"]}, &1), {"", 0}}
+      ])
+
+    assert ServeControl.install(deps(c, run: run, create: create)) == 1
+    refute File.exists?(c.unit)
+    refute File.exists?(path)
+    trace = runs()
+    assert {"create", ["serve_install.json"]} in trace
+    refute {"write", ["serve_install.json"]} in trace
+
+    assert streams() ==
+             {["ncode serve is running (pid 7)."],
+              [
+                "ncode: ncode serve could not write its install record in #{c.state}; ncode serve status will not say how it was installed."
+              ]}
+
+    assert installed_line(c) == "Installed: not installed as a service (ncode serve install)"
+
+    # The systemd record could not be removed either: it is the one put
+    # back, and the words say to remove it.
+    File.write!(path, earlier)
+    own_unit!(c)
+
+    write =
+      scripted(self(), "write", fn
+        "serve_install.json", _nth -> {:error, {:pre_publication, :eacces}}
+        _name, _nth -> :publish
+      end)
+
+    File.chmod!(c.state, 0o500)
+
+    code =
+      try do
+        ServeControl.install(deps(c, run: run, write: write, mkdir: fn _dir -> :ok end))
+      after
+        File.chmod!(c.state, 0o700)
+      end
+
+    assert code == 1
+    assert record_bytes(c) == earlier
+
+    assert streams() ==
+             {["ncode serve is running (pid 7)."],
+              [
+                "ncode: ncode serve could not write its install record in #{c.state}; ncode serve status will not say how it was installed.",
+                "  #{path} still says ncode serve is a systemd user service, whose unit this install removed; remove that file, then run ncode serve install again."
+              ]}
+  end
+
+  # The plan's row (1) for the record: an absent record is published with
+  # `create`, a present one written only while it has the bytes install
+  # read; another record there now is never written over.
+  test "round 2: the install record is published with create when absent and written only over what install read",
+       c do
+    path = Path.join(c.state, "serve_install.json")
+    publish = fn tag -> scripted(self(), tag, fn _name, _nth -> :publish end) end
+
+    io = fn -> [write: publish.("write"), create: publish.("create")] end
+    run = runner(self(), [main_pid("7")])
+    assert ServeControl.install(deps(c, [run: run] ++ io.())) == 0
+    trace = runs()
+    assert {"create", ["serve_install.json"]} in trace
+    refute {"write", ["serve_install.json"]} in trace
+    assert record(c)["method"] == "systemd"
+    _ = streams()
+
+    # Present when read: written over those bytes.
+    run = runner(self(), [enabled_answer("enabled", 0), main_pid("7")])
+    assert ServeControl.install(deps(c, [run: run] ++ io.())) == 0
+    trace = runs()
+    assert {"write", ["serve_install.json"]} in trace
+    refute {"create", ["serve_install.json"]} in trace
+    _ = streams()
+
+    # Absent when read, there when the commit comes, or present and changed:
+    # left as it is, the service taken back out, the crontab not touched.
+    theirs = ~s({"method":"nohup","cron":true,"linger":false})
+
+    for earlier <- [nil, ~s({"method":"nohup","cron":false,"linger":false})] do
+      File.rm(path)
+      if earlier, do: File.write!(path, earlier)
+      File.rm(c.unit)
+
+      ready_then_theirs =
+        {&match?({"systemctl", ["--user", "show", "-p", "MainPID", "--value", _]}, &1),
+         fn ->
+           File.write!(path, theirs)
+           {"7\n", 0}
+         end}
+
+      run =
+        runner(self(), [
+          ready_then_theirs,
+          {&match?({"crontab", _}, &1), fn -> flunk("the crontab must not be touched") end}
+        ])
+
+      assert ServeControl.install(deps(c, [run: run] ++ io.())) == 1
+      assert record_bytes(c) == theirs
+      refute File.exists?(c.unit)
+      trace = runs()
+      refute {"write", ["serve_install.json"]} in trace
+      refute {"create", ["serve_install.json"]} in trace
+      assert {"systemctl", ["--user", "disable", "--now", "ncode.service"]} in trace
+
+      assert streams() ==
+               {[],
+                [
+                  "ncode: ncode serve's install record #{path} changed while ncode serve install ran, so it was left as it is and the systemd service was taken back out.",
+                  "  Check that file, then run ncode serve install again."
+                ]}
+    end
+
+    # `create` loses to another record published first: that one is
+    # someone else's, never removed, and said the same way.
+    File.rm!(path)
+
+    create =
+      scripted(self(), "create", fn
+        "serve_install.json", _nth ->
+          File.write!(path, theirs)
+          {:error, {:pre_publication, :eexist}}
+
+        _name, _nth ->
+          :publish
+      end)
+
+    assert ServeControl.install(deps(c, run: runner(self(), [main_pid("7")]), create: create)) ==
+             1
+
+    assert record_bytes(c) == theirs
+    refute File.exists?(c.unit)
+
+    assert hd(elem(streams(), 1)) =~
+             "install record #{path} changed while ncode serve install ran"
+
+    # The nohup fallback: the same refusal, with the record named.
+    File.write!(path, ~s({"method":"nohup","cron":false,"linger":false}))
+
+    listing_then_theirs =
+      {&match?({"crontab", ["-l"]}, &1),
+       fn ->
+         File.write!(path, theirs)
+         {"", 0}
+       end}
+
+    run = runner(self(), [linger_refused(), listing_then_theirs])
+    assert ServeControl.install(deps(c, run: run)) == 1
+    assert record_bytes(c) == theirs
+
+    assert streams() ==
+             {["ncode serve is running (pid 7)."],
+              [
+                "ncode: ncode serve could not write its install record in #{c.state} (#{path} changed while ncode serve install ran, so it was left as it is); ncode serve status will not say how it was installed.",
+                "  Check #{path} (ncode serve status shows what it says), then run ncode serve install again."
+              ]}
+
+    # The record that says a crontab line of ours may be left is written only
+    # over the record just written.
+    File.rm!(path)
+
+    unreadable_then_theirs =
+      {&match?({"crontab", ["-l"]}, &1),
+       fn ->
+         File.write!(path, theirs)
+         {"crontab: permission denied\n", 1}
+       end}
+
+    run = runner(self(), [main_pid("7"), unreadable_then_theirs])
+    assert ServeControl.install(deps(c, run: run)) == 1
+    assert record_bytes(c) == theirs
+    assert hd(elem(streams(), 1)) =~ "could not read your crontab"
   end
 
   test "T14-F5: a background start is ready only when the serve that answers is its own", c do
