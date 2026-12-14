@@ -52,7 +52,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
       start_supervised!(
         {Task,
          fn ->
-           {code, _stderr} =
+           {code, stderr} =
              with_io(:stderr, fn ->
                Serve.foreground(
                  signals: false,
@@ -64,16 +64,35 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
                )
              end)
 
-           send(test, {:code, code})
+           send(test, {:code, code, stderr})
          end}
       )
 
     assert_receive :storage_opened
     assert eventually(fn -> File.exists?(c.manifest) end)
     send(serve, {:shutdown_signal, :sigterm})
-    assert_receive {:code, 143}, 30_000
+    assert_receive {:code, 143, stderr}, 30_000
     refute File.exists?(c.manifest)
     refute File.exists?(c.socket)
+
+    # the first start's line names the stop for this VM's own pid (the one
+    # its manifest publishes): an ordinary pid here
+    pid = String.to_integer(System.pid())
+    assert pid in 2..2_147_483_647
+    assert stderr =~ Serve.listening_words(c.socket, pid) <> "\n"
+    assert stderr =~ "; ncode serve stop ends it.\n"
+  end
+
+  # R3-14.3 (updates lane round 9): `ncode serve stop` never ends process 1,
+  # which a serve that is a container's first process publishes, so the
+  # first start's line says to stop it where it runs, as a second start
+  # beside it does; any other pid is sent to `ncode serve stop`.
+  test "the first start's line never promises ncode serve stop for process 1", c do
+    assert Serve.listening_words(c.socket, 4242) ==
+             "ncode serve: listening on #{c.socket}; ncode serve stop ends it."
+
+    assert Serve.listening_words(c.socket, 1) ==
+             "ncode serve: listening on #{c.socket}; ncode serve stop cannot end process 1: stop it where it runs (if it is a container's first process, stop that container)."
   end
 
   test "a socket path that is taken is exit 1 with a sentence", c do

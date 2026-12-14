@@ -2279,13 +2279,12 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert_received {:signal, 77}
     assert said() == ["ncode serve stopped."]
 
-    # a bare `serve` (a Mac serve started without --foreground), another
-    # installation's, or a process ps cannot place: the record says it is a
-    # serve, so it is refused, and never signalled
+    # a bare `serve` (a Mac serve started without --foreground) or another
+    # installation's: the record says it is a serve, so it is refused, and
+    # never signalled
     for cmd <- [
           String.replace_suffix(@serve_line, " --foreground", ""),
-          String.replace(@serve_line, "/opt/ncode", "/srv/other"),
-          "/usr/bin/python3 -m http.server"
+          String.replace(@serve_line, "/opt/ncode", "/srv/other")
         ] do
       d = deps(c, base ++ [liveness: alive, identify: seen.(120, cmd)])
       assert ServeControl.update_preflight(d) == transitional
@@ -2296,6 +2295,25 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
                "  Check it with ps -p 77 -o command=; if it is ncode serve, end it with kill 77, or wait and run ncode serve stop again."
              ]
     end
+
+    # updates lane round 9 (C14/D26): a process ps shows is not a serve is
+    # still a serve starting or stopping (it may be the record's own writer,
+    # started some way ps cannot place), refused and never signalled, but
+    # waiting may never end it, so the action is the record's own way out
+    # (it was "or wait and run ncode serve stop again"; the round 9 test
+    # pins the start window, status and the removal)
+    marker = ServeLifecycle.path(c.state, 77)
+
+    d =
+      deps(c, base ++ [liveness: alive, identify: seen.(120, "/usr/bin/python3 -m http.server")])
+
+    assert ServeControl.update_preflight(d) == transitional
+    assert ServeControl.stop(d) == 1
+
+    assert said() == [
+             "ncode: ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it.",
+             "  " <> storage_way_out(77, marker)
+           ]
 
     refute_received {:signal, _}
 
@@ -3747,6 +3765,418 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert ServeControl.start(d) == 0
     assert main in runs()
     assert said() == ["ncode serve is running (pid 7)."]
+  end
+
+  # -- updates lane round 9 -------------------------------------------------------
+
+  # ps places a start in an open span (after `earliest - 1`, before
+  # `latest + 1`), so two spans that only touch, one ending at the second the
+  # other begins, share no start: two processes, even with the same uid and
+  # command line. A wall clock that went back while ps ran gives no span at
+  # all. Neither is signalled or stopped through systemd (whose MainPID here
+  # says 77); spans that overlap are one process, and it is signalled.
+  test "round 9: start spans that only touch, or a clock that went back, are never one process",
+       c do
+    test = self()
+    own_unit!(c)
+    now = System.os_time(:second)
+    sample = fn elapsed -> {:ok, %{uid: 1000, elapsed_s: elapsed, command: @serve_line}} end
+
+    base = [
+      probe: fn -> :stopped end,
+      lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now - 1)}} end,
+      lifecycle: fn -> {:ok, [{77, now - 1}]} end,
+      run: runner(test, [main_pid("77"), unit_state("inactive", 0)])
+    ]
+
+    changed =
+      {"process 77 changed while ncode checked it: it ended, or another process took its number.",
+       "Try again in a moment."}
+
+    unplaced =
+      {"ncode could not tell what process 77, which is using your conversations, is.",
+       lease_way_out(77)}
+
+    for {walls, samples, records, {message, action}} <- [
+          # the owner record's sample: started in (now - 3, now - 1), this
+          # installation's serve, before the record; the storage record's:
+          # in (now - 1, now + 1)
+          {[now], [sample.(2), sample.(0)], [{77, now - 1}], changed},
+          # the same two spans the other way round
+          {[now], [sample.(0), sample.(2)], [{77, now - 1}], changed},
+          # the wall clock read 5 s earlier after ps than before it (alone,
+          # that sample would place it before the record)
+          {[now, now - 5], [sample.(2)], [], unplaced}
+        ] do
+      d = fn ->
+        wall = sequence(walls)
+        ps = sequence(samples)
+
+        deps(
+          c,
+          Keyword.merge(base,
+            wall: wall,
+            lifecycle: fn -> {:ok, records} end,
+            liveness: fn 77, _ -> :alive end,
+            identify: fn 77 -> ps.() end
+          )
+        )
+      end
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d.())
+
+      assert ServeControl.status(d.()) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d.()) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+    end
+
+    refute_received {:signal, _}
+    refute Enum.any?(runs(), &match?({"systemctl", ["--user", "stop", _]}, &1))
+
+    # the control: spans (now - 3, now - 1) and (now - 2, now) overlap, so
+    # one process, this installation's serve (and systemd not running it):
+    # signalled, then its end is seen
+    alive = sequence([:alive, :alive, :gone])
+    ps = sequence([sample.(2), sample.(1)])
+
+    d =
+      deps(
+        c,
+        Keyword.merge(base,
+          wall: fn -> now end,
+          run: runner(test, [main_pid("0")]),
+          liveness: fn 77, _ -> alive.() end,
+          identify: fn 77 -> ps.() end
+        )
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert_received {:signal, 77}
+    assert said() == ["ncode serve stopped."]
+  end
+
+  # R3-14.9: finding systemctl is a step of its own. What it spent is gone
+  # before the command after it starts: a lookup that spent the stop's whole
+  # deadline starts nothing (no MainPID query, no unit stop, no signal), and
+  # one that spent part of it leaves the next command only the rest. A
+  # start's readiness asks MainPID and the unit's state inside what the
+  # lookup left of its wait too.
+  test "round 9: a systemctl lookup that spends a deadline starts nothing after it, and one that spends part leaves the rest",
+       c do
+    test = self()
+    own_unit!(c)
+    budget = Serve.close_deadline_ms() + 10_000
+
+    show =
+      {"systemctl", ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]}
+
+    main = {"systemctl", ["--user", "show", "-p", "MainPID", "--value", "ncode.service"]}
+    stop = {"systemctl", ["--user", "stop", "ncode.service"]}
+
+    # A clock of the controls' own (`now_ms`) and a `find` that moves it by
+    # `spends`, one per systemctl lookup in turn, then by nothing.
+    timed = fn spends ->
+      clock = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+      spend = sequence(spends ++ [0])
+
+      [
+        now_ms: fn -> Agent.get(clock, & &1) end,
+        find: fn
+          "systemctl" ->
+            Agent.update(clock, &(&1 + spend.()))
+            "/usr/bin/systemctl"
+
+          name ->
+            "/usr/bin/" <> name
+        end
+      ]
+    end
+
+    timeouts = fn found, call ->
+      for {:run_opts, "systemctl", args, opts} <- found,
+          {"systemctl", args} == call,
+          do: opts[:timeout_ms]
+    end
+
+    # systemd starting the unit, nothing else there: the settle's own lookup
+    # spends nothing, the unit stop's lookup spends the whole deadline
+    states = fn answers ->
+      state = sequence(answers)
+      {&(&1 == show), fn -> {"ActiveState=#{state.()}\nNRestarts=0\n", 0} end}
+    end
+
+    d =
+      deps(
+        c,
+        [probe: fn -> :stopped end, run: runner(test, [states.(["activating"])])] ++
+          timed.([0, budget])
+      )
+
+    assert ServeControl.stop(d) == 1
+    assert Enum.join(said(), "\n") =~ "could not confirm it stopped"
+    refute stop in runs()
+    _ = drain_opts()
+
+    # ... and part of it: the unit stop gets the 1,500 ms left, then systemd
+    # says inactive and the settle finds nothing
+    d =
+      deps(
+        c,
+        [probe: fn -> :stopped end, run: runner(test, [states.(["activating", "inactive"])])] ++
+          timed.([0, budget - 1_500])
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert said() == ["ncode serve stopped."]
+    assert stop in runs()
+    assert timeouts.(drain_opts(), stop) == [1_500]
+
+    # a serve that answers: the stop's lookup spends the whole deadline, so
+    # MainPID is never asked, nothing is stopped and nothing is signalled
+    d =
+      deps(
+        c,
+        [probe: fn -> {:running, %{pid: 7}} end, run: runner(test, [main_pid("7")])] ++
+          timed.([budget])
+      )
+
+    assert ServeControl.stop(d) == 1
+    assert said() == ["ncode: ncode serve (pid 7) could not be asked to stop."]
+    trace = runs()
+    refute main in trace
+    refute stop in trace
+    refute_received {:signal, _}
+    _ = drain_opts()
+
+    # ... and part of it: MainPID and the unit stop each get the 1,200 ms left
+    d =
+      deps(
+        c,
+        [
+          probe: fn -> {:running, %{pid: 7}} end,
+          run: runner(test, [main_pid("7"), unit_state("inactive", 0)]),
+          liveness: fn _pid, _ms -> :gone end
+        ] ++ timed.([budget - 1_200])
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert said() == ["ncode serve stopped."]
+    found = drain_opts()
+    assert timeouts.(found, main) == [1_200]
+    assert timeouts.(found, stop) == [1_200]
+    _ = runs()
+
+    # a start under systemd: once `systemctl --user start` has run, the
+    # readiness's lookup spends the whole wait, so MainPID (for a serve that
+    # answers) and the unit's state (for one that does not) are never asked
+    File.write!(Path.join(c.state, "serve_install.json"), ~s({"method":"systemd"}))
+    File.write!(c.unit, Plan.unit_text(c.bin, 60))
+    start_ms = 60_000
+
+    for answer <- [{:running, %{pid: 7}}, :stopped] do
+      d =
+        deps(
+          c,
+          [
+            probe: sequence([:stopped, answer]),
+            run: runner(test, [main_pid("7"), states.(["failed"])])
+          ] ++ timed.([0, start_ms])
+        )
+
+      assert ServeControl.start(d) == 1
+      assert Enum.join(said(), "\n") =~ "ncode serve did not start under systemd within 60 s."
+      trace = runs()
+      assert {"systemctl", ["--user", "start", "ncode.service"]} in trace
+
+      after_start =
+        Enum.drop_while(trace, &(&1 != {"systemctl", ["--user", "start", "ncode.service"]}))
+
+      refute main in after_start
+      refute show in after_start
+      _ = drain_opts()
+    end
+
+    # ... and part of it: MainPID gets the 1,200 ms left, and the serve is ready
+    d =
+      deps(
+        c,
+        [probe: sequence([:stopped, {:running, %{pid: 7}}]), run: runner(test, [main_pid("7")])] ++
+          timed.([0, start_ms - 1_200])
+      )
+
+    assert ServeControl.start(d) == 0
+    assert said() == ["ncode serve is running (pid 7)."]
+    _ = runs()
+    assert timeouts.(drain_opts(), main) == [1_200]
+
+    # ... and for one that does not answer, the unit's state gets the 1,200
+    # ms left: systemd says it failed, so it is said stopped before ready
+    d =
+      deps(
+        c,
+        [probe: sequence([:stopped, :stopped]), run: runner(test, [states.(["failed"])])] ++
+          timed.([0, start_ms - 1_200])
+      )
+
+    assert ServeControl.start(d) == 1
+    assert Enum.join(said(), "\n") =~ "ncode serve stopped before it was ready under systemd."
+    _ = runs()
+    assert timeouts.(drain_opts(), show) == [1_200]
+  end
+
+  # C14/D26: a storage record names a pid that a process of this uid took in
+  # the record's own second or the next, so ps cannot show it started after
+  # the record, and ps shows it is not a serve. It is still a serve starting
+  # or stopping (it could be the record's own writer, which ps cannot
+  # place), refused and never signalled, and since waiting never changes its
+  # start, status and stop give the record's way out once the user has
+  # checked: remove that record. A start two seconds after the record is
+  # beyond doubt another process (no record in the way). A serve of this
+  # installation beside such a record is still stopped, and the record's
+  # process never is.
+  test "round 9: a storage record whose pid a process that is not a serve took has its own way out",
+       c do
+    now = System.os_time(:second)
+    written = now - 30
+    marker = ServeLifecycle.path(c.state, 77)
+    File.write!(marker, ~s({"pid":77}))
+    File.touch!(marker, written)
+
+    message =
+      "ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it."
+
+    action = storage_way_out(77, marker)
+
+    transitional =
+      {:refuse,
+       %{
+         status: 3,
+         message: "ncode serve (pid 77) is starting or stopping.",
+         action: "Run ncode serve stop, then ncode update."
+       }}
+
+    for command <- [
+          "/bin/zsh -l",
+          @tui_line,
+          String.replace_suffix(@serve_line, "serve --foreground", "-p hello")
+        ],
+        # started in the record's second, or in the next one
+        elapsed <- [30, 29] do
+      d =
+        deps(c,
+          probe: fn -> :stopped end,
+          wall: fn -> now end,
+          liveness: fn 77, _ -> :alive end,
+          identify: fn 77 -> {:ok, %{uid: 1000, elapsed_s: elapsed, command: command}} end
+        )
+
+      assert ServeControl.update_preflight(d) == transitional
+      assert ServeControl.status(d) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: starting or stopping (pid 77)",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+      assert File.exists?(marker)
+    end
+
+    # two seconds after the record: another process beyond doubt
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        wall: fn -> now end,
+        liveness: fn 77, _ -> :alive end,
+        identify: fn 77 -> {:ok, %{uid: 1000, elapsed_s: 28, command: "/bin/zsh -l"}} end
+      )
+
+    assert ServeControl.update_preflight(d) == :clear
+
+    # beside this installation's serve starting (its own record, 78): 78 is
+    # stopped, 77 never
+    File.write!(ServeLifecycle.path(c.state, 78), ~s({"pid":78}))
+    File.touch!(ServeLifecycle.path(c.state, 78), written)
+    ends = sequence([:alive, :gone])
+
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        wall: fn -> now end,
+        liveness: fn
+          77, _ -> :alive
+          78, _ -> ends.()
+        end,
+        identify: fn
+          77 -> {:ok, %{uid: 1000, elapsed_s: 30, command: "/bin/zsh -l"}}
+          78 -> {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}}
+        end
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert said() == ["ncode serve stopped."]
+    assert_received {:signal, 78}
+    File.rm!(ServeLifecycle.path(c.state, 78))
+
+    # once the user has checked and removed the record, an update goes on
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        wall: fn -> now end,
+        liveness: fn 77, _ -> :alive end,
+        identify: fn 77 -> {:ok, %{uid: 1000, elapsed_s: 30, command: "/bin/zsh -l"}} end
+      )
+
+    File.rm!(marker)
+    assert ServeControl.update_preflight(d) == :clear
+    refute_received {:signal, 77}
+  end
+
+  # C14/D26: a folder where the lease's owner record goes is one no owner
+  # can replace (a file is never renamed over a folder; the daemon's
+  # cross_app_lease_test shows the next owner then fails), so ncode doctor
+  # would fail as well. Its words say what it is and how to clear it once
+  # nothing of ncode runs; an unreadable file keeps the doctor's words (B6).
+  test "round 9: a folder where the owner record goes is said as one, without sending the user to ncode doctor",
+       c do
+    data = Path.join([c.home, ".local", "share", "swarm-code"])
+    record = Path.join(data, "instance_owner.json")
+    File.mkdir_p!(record)
+    d = deps(c, probe: fn -> :stopped end)
+
+    message =
+      "#{record}, where ncode records the process using your conversations, is a folder, which ncode doctor cannot replace."
+
+    action =
+      "Once the ncode app and every ncode session and serve are closed, rename that folder (for example to instance_owner.json.moved), then try again."
+
+    assert ServeControl.status(d) == 1
+
+    assert Enum.take(said(), 2) == [
+             "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+             "  " <> action
+           ]
+
+    assert ServeControl.stop(d) == 1
+    assert said() == ["ncode: " <> message, "  " <> action]
+
+    assert {:refuse,
+            %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+             ServeControl.update_preflight(d)
+
+    assert File.dir?(record)
+    File.rename!(record, record <> ".moved")
+    assert ServeControl.update_preflight(d) == :clear
+    refute_received {:signal, _}
   end
 
   defp drain_opts do

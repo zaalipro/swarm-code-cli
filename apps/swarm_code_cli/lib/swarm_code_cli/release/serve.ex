@@ -239,12 +239,28 @@ defmodule SwarmCodeCLI.Release.Serve do
     action =
       if ServeControl.stoppable_pid?(pid),
         do: "stop it with ncode serve stop before you start another.",
-        else:
-          "ncode serve stop cannot end process #{pid}: stop it where it runs (if it is a container's first process, stop that container) before you start another."
+        else: elsewhere(pid) <> " before you start another."
 
     _ = PersistedSession.say(:stderr, "  ncode and ncode -p attach to it; " <> action)
     3
   end
+
+  @doc false
+  # The first start's line, with the pid its manifest publishes (updates
+  # lane round 9, R3-14.3): `ncode serve stop` never ends process 1 (a serve
+  # that is a container's first process), so then it says to stop it where
+  # it runs, as a second start beside it does.
+  @spec listening_words(String.t(), integer()) :: String.t()
+  def listening_words(socket, pid) do
+    "ncode serve: listening on #{socket}; " <>
+      if ServeControl.stoppable_pid?(pid),
+        do: "ncode serve stop ends it.",
+        else: elsewhere(pid) <> "."
+  end
+
+  defp elsewhere(pid),
+    do:
+      "ncode serve stop cannot end process #{pid}: stop it where it runs (if it is a container's first process, stop that container)"
 
   defp open_and_serve(opts, hold_done) do
     # `after_hold:` (child-VM tests only, R3-8.12): runs at the storage
@@ -405,11 +421,7 @@ defmodule SwarmCodeCLI.Release.Serve do
     try do
       Keyword.get(opts, :on_stack, fn _stack -> :ok end).(stack)
 
-      _ =
-        PersistedSession.say(
-          :stderr,
-          "ncode serve: listening on #{socket}; ncode serve stop ends it."
-        )
+      _ = PersistedSession.say(:stderr, listening_words(socket, String.to_integer(System.pid())))
 
       Logger.info("ncode serve started (pid #{System.pid()})")
       await_close(stack, stack_ref, watched)

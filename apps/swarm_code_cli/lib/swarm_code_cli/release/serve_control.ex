@@ -345,7 +345,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   #     `ServeLifecycle`, which also covers the moments the lease has no
   #     owner record), and any manifest there agrees (`held/4`); `linked?`
   #     when it is this installation's `serve --foreground` and started no
-  #     later than that record (only then is it ever signalled);
+  #     later than that record (only then is it ever signalled), or
+  #     `{:not_serve, marker}` for a storage record whose process ps shows
+  #     is not a serve (round 9: never signalled; its words add the record's
+  #     way out);
   #   * `{:unit, state}`: systemd is starting, restarting or stopping
   #     ncode's own unit (Linux), with nobody on the socket, no holder it
   #     cannot tell and no manifest it cannot reconcile;
@@ -367,6 +370,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {:ok, %{socket: socket, manifest: manifest}} ->
         case occupant(d) do
           {:serve, pid, linked?} -> held(d, manifest, pid, linked?)
+          # round 9: never linked, so never signalled; its words add the record's way out
+          {:not_serve, pid, marker} -> held(d, manifest, pid, {:not_serve, marker})
           {:undecided, why} -> {:indeterminate, why}
           _none_or_other -> settle_rest(d, socket, manifest)
         end
@@ -414,13 +419,20 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # after it (round 7). ps prints whole seconds (procps truncates the
   # elapsed time, macOS subtracts whole seconds) at a moment between the two
   # readings, so the process started after `earliest - 1` and before
-  # `latest + 1`; a late answer widens that span and never moves it.
+  # `latest + 1`; a late answer widens that span and never moves it. A wall
+  # clock that went back while ps ran gives no span (round 9): undecided.
   defp sampled(d, pid) do
     before = d.wall.()
 
     case checked(d, &identity_of(d, pid, &1)) do
       {:ok, %{elapsed_s: elapsed} = seen} ->
-        {:ok, Map.merge(seen, %{earliest: before - elapsed, latest: d.wall.() - elapsed})}
+        case d.wall.() do
+          later when is_integer(later) and is_integer(before) and later >= before ->
+            {:ok, Map.merge(seen, %{earliest: before - elapsed, latest: later - elapsed})}
+
+          _went_back ->
+            :error
+        end
 
       other ->
         other
@@ -614,6 +626,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           {_holder, {:undecided, _why} = undecided} -> undecided
           {{:serve, _pid, _linked?} = serve, _storage} -> serve
           {_holder, {:serve, _pid, _linked?} = serve} -> serve
+          {_holder, {:not_serve, _pid, _marker} = not_serve} -> not_serve
           {holder, :none} -> holder
         end
     end
@@ -621,8 +634,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # Two answers for one pid within one settle describe one process only when
   # both say it lives with the same uid and command line and start spans that
-  # meet (`sampled/2`: each start lies after `earliest - 1` and before
-  # `latest + 1`), or both say it is gone. nil: the pid was not asked before.
+  # share a moment (`sampled/2`: each start lies after `earliest - 1` and
+  # before `latest + 1`, both open, so spans that only touch share none:
+  # round 9), or both say it is gone. nil: the pid was not asked before.
   defp same_process?(nil, _now), do: true
   defp same_process?(:gone, now), do: now == :gone
   defp same_process?({:alive, _before}, :gone), do: false
@@ -630,7 +644,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp same_process?({:alive, before}, {:alive, now}),
     do:
       before.uid == now.uid and before.command == now.command and
-        now.earliest <= before.latest + 2 and before.earliest <= now.latest + 2
+        before.earliest <= before.latest and now.earliest <= now.latest and
+        now.earliest < before.latest + 2 and before.earliest < now.latest + 2
 
   # Who holds the data lease, from its owner record (`read_lease/1`): `:none`
   # (no record, or its process is gone or is not the one that took it),
@@ -665,6 +680,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
       :expired ->
         {{:undecided, :expired}, %{}}
+
+      # round 9 (C14/D26): no owner can publish its record over a folder.
+      :folder ->
+        {{:undecided, {:owner_record_folder, d.owner_record}}, %{}}
 
       _unreadable ->
         {{:undecided, {:owner_record, d.owner_record}}, %{}}
@@ -720,9 +739,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # that process started and before it asked for the lease. `:none` (no
   # record, or each one's process is gone, belongs to another uid or started
   # after the record was written beyond doubt), `{:serve, pid, linked?}`
-  # (the process that wrote it, whatever its arguments say; `linked?` only
+  # (a process of this uid whose arguments say `serve`; `linked?` only
   # for this installation's `serve --foreground` that started no later than
-  # the record beyond doubt) or
+  # the record beyond doubt), `{:not_serve, pid, marker}` (round 9: one ps
+  # shows is not a serve, `identify_storage/4`) or
   # `{:undecided, why}` (a pid it cannot check, a record that is not a
   # regular file, a folder it cannot read, or a pid whose answers disagree
   # with what `holder/1` saw of it, `seen`). The scan is a check of its own
@@ -742,11 +762,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
+  # Round 9: a record whose process ps shows is not a serve (`{:not_serve,
+  # pid, marker}`) is refused, below any serve: a confirmed serve beside it
+  # is still the one `stop` ends.
   defp weigh({:undecided, _why} = undecided, _acc), do: undecided
   defp weigh(_found, {:undecided, _why} = undecided), do: undecided
   defp weigh({:serve, _pid, true} = linked, _acc), do: linked
   defp weigh(_found, {:serve, _pid, true} = linked), do: linked
   defp weigh({:serve, _pid, false} = serve, _acc), do: serve
+  defp weigh(_found, {:serve, _pid, false} = serve), do: serve
+  defp weigh({:not_serve, _pid, _marker} = not_serve, _acc), do: not_serve
   defp weigh(:none, acc), do: acc
 
   # updates lane round 4: a record naming process 1 (a Linux serve that is a
@@ -771,15 +796,33 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp storage_record(_d, _pid, _written, _before), do: :none
 
+  # Round 9 (C14/D26): a live process of this uid that ps shows is not a
+  # serve, and that cannot be shown to have started after the record, is
+  # `{:not_serve, pid, marker}`. It may be the record's own writer (a serve
+  # ps cannot place: one started some other way), or a process that took
+  # the number in the record's own second or the next (or beside a record
+  # whose time is off), which waiting never changes. Either way it stays a
+  # serve starting or stopping that is never signalled (`{:transitional,
+  # pid, {:not_serve, marker}}`), and its words add the record's way out.
   defp identify_storage(d, pid, written, before) do
     with true <- is_integer(written),
          {:ok, uid} <- checked(d, &uid_of(d, &1)),
          {:ok, %{uid: owner, command: command} = seen} <- sampled(d, pid) do
       cond do
-        not same_process?(before, {:alive, seen}) -> {:undecided, {:changed, pid}}
-        owner != uid -> :none
-        later?(seen, written) -> :none
-        true -> {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
+        not same_process?(before, {:alive, seen}) ->
+          {:undecided, {:changed, pid}}
+
+        owner != uid ->
+          :none
+
+        later?(seen, written) ->
+          :none
+
+        serve_kind(command) in [:serve, :maybe_serve] ->
+          {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
+
+        true ->
+          {:not_serve, pid, ServeLifecycle.path(d.state_dir, pid)}
       end
     else
       _ -> {:undecided, {:lifecycle, pid, ServeLifecycle.path(d.state_dir, pid)}}
@@ -874,11 +917,19 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # The lease's owner record, read like the other records here: a regular
   # file (never a link) of at most 32 KiB holding a JSON object with an
   # integer `pid`. `:none` only when nothing is there.
+  # A folder in its place is `:folder` (round 9): no owner can publish
+  # over it, so `ncode doctor` cannot replace it either.
   defp read_lease(path) when is_binary(path) do
-    case read_bounded(path, @lease_bytes) do
-      :absent -> :none
-      {:ok, bytes} -> lease_fields(bytes)
-      :unsafe -> :error
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} ->
+        :folder
+
+      _other ->
+        case read_bounded(path, @lease_bytes) do
+          :absent -> :none
+          {:ok, bytes} -> lease_fields(bytes)
+          :unsafe -> :error
+        end
     end
   rescue
     _ -> :error
@@ -934,8 +985,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp indeterminate_words({:lifecycle, pid, marker}),
     do:
       {"ncode could not tell whether process #{pid}, which said an ncode serve was starting, still runs.",
-       "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}, then try again; " <>
-         "if it is not, and #{@no_serve_listed}, remove #{marker}, then try again."}
+       storage_way_out(pid, marker)}
+
+  # Round 9 (C14/D26): a folder where the owner record goes. No owner can
+  # publish its record over it (`CrossAppLease` refuses to start), so
+  # `ncode doctor` cannot replace it; once nothing of ncode runs, nothing
+  # can be using it, and renaming it keeps whatever it holds.
+  defp indeterminate_words({:owner_record_folder, record}),
+    do:
+      {"#{record}, where ncode records the process using your conversations, is a folder, which ncode doctor cannot replace.",
+       "Once the ncode app and every ncode session and serve are closed, rename that folder (for example to instance_owner.json.moved), then try again."}
 
   # Round 8: one pid named by both the owner record and a storage record
   # answered differently for each (it ended, or its number was taken, while
@@ -1037,6 +1096,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do:
       {"ncode could not read #{unit}, so it could not tell whether systemd runs ncode serve.",
        "Check it with systemctl --user status #{@unit}; if no serve runs under it, move that file away, then try again."}
+
+  # A storage record's way out once the user has checked (round 8 and 9).
+  defp storage_way_out(pid, marker),
+    do:
+      "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}, then try again; " <>
+        "if it is not, and #{@no_serve_listed}, remove #{marker}, then try again."
 
   # updates lane round 5: a serve that greets as process 1 is never stopped
   # from here (`stop_pid/2`), so these words do not send it to that stop.
@@ -1752,32 +1817,31 @@ defmodule SwarmCodeCLI.Release.ServeControl do
        when not (is_integer(pid) and pid in @pids),
        do: false
 
+  # Round 9 (R3-14.9): MainPID is asked only within what finding systemctl
+  # left of the wait (`systemctl_by/2`).
   defp ready?(d, :systemd, {:running, running}, deadline) do
-    case left(d, deadline) do
-      0 -> false
-      ms -> systemd_main_pid(d, min(ms, @check_ms)) == {:ok, running.pid}
+    case systemctl_by(d, deadline) do
+      {:ok, systemctl, ms} -> main_pid_of(d, systemctl, min(ms, @check_ms)) == {:ok, running.pid}
+      :none -> false
     end
   end
 
   defp ready?(_d, {:background, _pid}, {:running, _running}, _deadline), do: true
   defp ready?(_d, _launch, _other, _deadline), do: false
 
-  defp ended?(d, launch, deadline) do
-    case left(d, deadline) do
-      0 -> false
-      ms -> launch_ended?(d, launch, min(ms, @check_ms))
-    end
-  end
+  # Round 9: each launch's check gets at most @check_ms of what is left once
+  # anything it had to find first was found; none starts once it is spent.
+  defp ended?(d, launch, deadline), do: launch_ended?(d, launch, deadline)
 
   # NRestarts alone misses a start that failed for good with no restart, so
   # the unit's ActiveState is read too: "failed" or "inactive" has ended.
-  defp launch_ended?(d, :systemd, ms) do
-    with systemctl when is_binary(systemctl) <- d.find.("systemctl"),
+  defp launch_ended?(d, :systemd, deadline) do
+    with {:ok, systemctl, ms} <- systemctl_by(d, deadline),
          {output, 0} <-
            d.run.(
              systemctl,
              ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", @unit],
-             timeout_ms: ms
+             timeout_ms: min(ms, @check_ms)
            ) do
       props =
         for line <- String.split(output, "\n"),
@@ -1792,7 +1856,27 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
-  defp launch_ended?(d, {:background, pid}, ms), do: d.liveness.(pid, ms) == :gone
+  defp launch_ended?(d, {:background, pid}, deadline) do
+    case left(d, deadline) do
+      0 -> false
+      ms -> d.liveness.(pid, min(ms, @check_ms)) == :gone
+    end
+  end
+
+  # Round 9 (R3-14.9): systemctl, found within `deadline`, and what is left
+  # of it once it was found (the lookup's own time is gone): `{:ok,
+  # systemctl, ms}` with `ms > 0`, or `:none` when there is no systemctl or
+  # nothing is left, before or after the lookup. Nothing it answers starts
+  # a command once the deadline has passed.
+  defp systemctl_by(d, deadline) do
+    with ms when ms > 0 <- left(d, deadline),
+         systemctl when is_binary(systemctl) <- d.find.("systemctl"),
+         ms when ms > 0 <- left(d, deadline) do
+      {:ok, systemctl, ms}
+    else
+      _none_or_spent -> :none
+    end
+  end
 
   # -- status, stop, logs ----------------------------------------------------------
 
@@ -1824,10 +1908,18 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           :stopped ->
             settled = settle(d)
             d.say.("ncode serve: " <> settled_status(settled))
-            # B6: what to do about what it could not decide, here too.
-            with {:indeterminate, why} <- settled do
-              {_message, action} = indeterminate_words(why)
-              d.say.("  " <> action)
+            # B6: what to do about what it could not decide, here too; round
+            # 9: and about a storage record whose process is not a serve.
+            case settled do
+              {:indeterminate, why} ->
+                {_message, action} = indeterminate_words(why)
+                d.say.("  " <> action)
+
+              {:transitional, pid, {:not_serve, marker}} ->
+                d.say.("  " <> storage_way_out(pid, marker))
+
+              _settled ->
+                :ok
             end
 
             1
@@ -1894,25 +1986,27 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
-  defp systemd_main_pid(d, timeout_ms \\ @check_ms) do
+  # `status` (no deadline): at most @check_ms.
+  defp systemd_main_pid(d) do
     case d.find.("systemctl") do
-      nil ->
-        :none
+      nil -> :none
+      systemctl -> main_pid_of(d, systemctl, @check_ms)
+    end
+  end
 
-      systemctl ->
-        case d.run.(systemctl, ["--user", "show", "-p", "MainPID", "--value", @unit],
-               timeout_ms: timeout_ms
-             ) do
-          {output, 0} ->
-            case Integer.parse(String.trim(output)) do
-              {0, ""} -> :none
-              {pid, ""} when pid > 0 -> {:ok, pid}
-              _other -> :error
-            end
-
-          _failed ->
-            :error
+  defp main_pid_of(d, systemctl, timeout_ms) do
+    case d.run.(systemctl, ["--user", "show", "-p", "MainPID", "--value", @unit],
+           timeout_ms: timeout_ms
+         ) do
+      {output, 0} ->
+        case Integer.parse(String.trim(output)) do
+          {0, ""} -> :none
+          {pid, ""} when pid > 0 -> {:ok, pid}
+          _other -> :error
         end
+
+      _failed ->
+        :error
     end
   end
 
@@ -1959,9 +2053,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do:
       fail(
         d,
-        "ncode serve (pid #{pid}) is starting or stopping, and ncode could not confirm that process is it.",
+        unconfirmed_transitional(pid),
         "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, or wait and run ncode serve stop again."
       )
+
+  # Round 9 (C14/D26): a storage record whose process ps shows is not a
+  # serve: waiting may never change it, so the words give the record's way
+  # out once the user has checked.
+  defp stop_settled(d, {:transitional, pid, {:not_serve, marker}}),
+    do: fail(d, unconfirmed_transitional(pid), storage_way_out(pid, marker))
 
   defp stop_settled(d, {:unit, state}), do: stop_unit(d, state)
 
@@ -1969,6 +2069,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     {message, action} = indeterminate_words(why)
     fail(d, message, action)
   end
+
+  defp unconfirmed_transitional(pid),
+    do:
+      "ncode serve (pid #{pid}) is starting or stopping, and ncode could not confirm that process is it."
 
   # A stale manifest: the serve is not running; ncode update still refuses
   # while the file is there, and the serve's own start removes it.
@@ -1980,14 +2084,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # systemd is starting (its auto-restart wait included), reloading or
   # stopping ncode's own unit with no serve to signal yet: `systemctl --user
   # stop` ends the job (and a pending restart). What it did is confirmed by
-  # `after_systemd_stop/4`.
+  # `after_systemd_stop/4`. Round 9 (R3-14.9): the stop gets only what
+  # finding systemctl left of the deadline, and does not start once that is
+  # spent (`systemctl_by/2`).
   defp stop_unit(d, state) do
-    budget = stop_wait_ms()
-    deadline = d.now_ms.() + budget
+    deadline = d.now_ms.() + stop_wait_ms()
 
-    case d.find.("systemctl") do
-      systemctl when is_binary(systemctl) ->
-        case d.run.(systemctl, ["--user", "stop", @unit], timeout_ms: budget) do
+    case systemctl_by(d, deadline) do
+      {:ok, systemctl, ms} ->
+        case d.run.(systemctl, ["--user", "stop", @unit], timeout_ms: ms) do
           {_, 0} ->
             after_systemd_stop(d, systemctl, deadline, {:unit, state})
 
@@ -1999,7 +2104,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             )
         end
 
-      _none ->
+      :none ->
         systemd_unconfirmed(d, {:unit, state})
     end
   end
@@ -2072,15 +2177,22 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # otherwise the pid gets SIGTERM. One deadline, taken before either, covers
   # the MainPID query, `systemctl --user stop` (whose own timeout is the
   # whole budget, so systemd's TimeoutStopSec ends first), the wait and,
-  # through systemd, its confirmation (`after_systemd_stop/4`).
+  # through systemd, its confirmation (`after_systemd_stop/4`). Round 9
+  # (R3-14.9): systemctl is found once, and the MainPID query gets only what
+  # that lookup left; a lookup that spent it all asks nothing and stops
+  # nothing.
   defp stop_pid(d, pid) when is_integer(pid) and pid in @pids do
     budget = stop_wait_ms()
     deadline = d.now_ms.() + budget
-    systemctl = d.find.("systemctl")
 
-    via_systemd? =
-      is_binary(systemctl) and
-        systemd_main_pid(d, min(left(d, deadline), @check_ms)) == {:ok, pid}
+    {systemctl, via_systemd?} =
+      case systemctl_by(d, deadline) do
+        {:ok, systemctl, ms} ->
+          {systemctl, main_pid_of(d, systemctl, min(ms, @check_ms)) == {:ok, pid}}
+
+        :none ->
+          {nil, false}
+      end
 
     result =
       cond do
