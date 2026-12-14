@@ -2192,7 +2192,27 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   @doc false
-  @spec lease_holder(term()) :: {:serve, pos_integer()} | :init | String.t()
+  # pass 89a updates lane round 10 (A4/D27/F41): the words of a lease whose
+  # holder no owner record names (`lease_holder/1`'s `{:unplaced, serve?}`):
+  # a holder has the lease without its record for a moment after it takes
+  # it and before it lets go, and a record ncode cannot read names nobody.
+  # A serve's storage record covers those moments (`ServeLifecycle`), so with
+  # one there the words are a serve's. No process is named or looked up,
+  # and the words never say Ctrl-C (which ends a foreground serve at once).
+  @spec unplaced_holder_words(boolean()) :: {String.t(), String.t()}
+  def unplaced_holder_words(true),
+    do:
+      {"ncode serve is using your conversations; it is starting or stopping.",
+       "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
+
+  def unplaced_holder_words(false),
+    do:
+      {"Another ncode is already using your conversations.",
+       "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
+
+  @doc false
+  @spec lease_holder(term()) ::
+          {:serve, pos_integer()} | :init | {:unplaced, boolean()} | String.t()
   def lease_holder(boot) do
     case lease_record(boot) do
       # round 7: never `ps -p 1` (R3-14.3); `init_holder_words/0`.
@@ -2204,10 +2224,32 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           do: {:serve, pid},
           else: session_holder(pid, record)
 
+      # round 10: no record names the holder; only whether a serve's storage
+      # record is there is read (never its pid).
       nil ->
-        "Another ncode is already using your conversations."
+        {:unplaced, serve_storage_recorded?(boot)}
     end
   end
+
+  defp serve_storage_recorded?(boot) do
+    case home_of(boot) do
+      home when is_binary(home) and home != "" ->
+        match?(
+          {:ok, [_ | _]},
+          SwarmCodeCLI.Release.ServeLifecycle.markers(SwarmCodeCLI.Release.Serve.state_dir(home))
+        )
+
+      _no_home ->
+        false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp home_of(nil), do: System.user_home()
+  defp home_of(%{home: home}), do: home
+  defp home_of(boot) when is_list(boot), do: Keyword.get(boot, :home)
+  defp home_of(_boot), do: nil
 
   defp foreground_serve?(pid) do
     # `-ww`: the whole command line, whatever the output width.

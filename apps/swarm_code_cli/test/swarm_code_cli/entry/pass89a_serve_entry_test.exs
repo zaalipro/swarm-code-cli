@@ -534,9 +534,18 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
   end
 
   describe "a signal during a control, in a VM of its own" do
+    # Round 10: a greeted pid is stopped once ps confirms it is this
+    # installation's serve (a stand-in ps, uid and root here).
     @stop ~S"""
     SwarmCodeCLI.Release.ServeControl.stop(
-      probe: fn -> {:running, %{pid: 7}} end,
+      probe: fn -> {:running, %{pid: 7, started_at: "2026-01-01T00:00:00Z"}} end,
+      root: "/opt/ncode",
+      uid: fn -> {:ok, 1000} end,
+      lease: fn -> :none end,
+      identify: fn 7 ->
+        {:ok, %{uid: 1000, elapsed_s: 2_000_000_000, command:
+          "/opt/ncode/erts-16.3.1/bin/beam.smp -- -root /opt/ncode -bindir /opt/ncode/erts-16.3.1/bin -progname erl -- -noshell -extra --eval SwarmCodeCLI.Release.main(System.argv()) -- serve --foreground"}}
+      end,
       find: fn _ -> nil end,
       signal: fn _ -> {"", 0} end,
       liveness: fn _, _ ->

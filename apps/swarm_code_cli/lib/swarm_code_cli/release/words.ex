@@ -82,6 +82,11 @@ defmodule SwarmCodeCLI.Release.Words do
       :init ->
         PersistedSession.init_holder_words()
 
+      # round 10 (A4/D27/F41): no record names the holder, in both modes;
+      # never "Ctrl-C" or "close it".
+      {:unplaced, serve?} ->
+        PersistedSession.unplaced_holder_words(serve?)
+
       message ->
         if PersistedSession.settings_only?(),
           do: {PersistedSession.lease_words(boot, :settings), ""},

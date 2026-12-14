@@ -775,6 +775,44 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
                  "ncode: ncode serve (pid #{pid}) is starting or stopping, and ncode could not confirm that process is it."
 
         refute_received {:signal, _}
+
+        # round 10 (A4/D27/F41): a client's own start meets the held lease
+        # with no owner record; its words (from its real storage open, in a
+        # VM of its own) are a serve's starting or stopping: wait, then
+        # status. No process is looked up (process 1 included), and nothing
+        # says Ctrl-C, which would end a foreground serve at once.
+        client =
+          start_child(s, """
+          Application.put_env(:swarm_code_cli, :lease_command, fn pid ->
+            IO.puts("lookup " <> Integer.to_string(pid))
+            {"", 1}
+          end)
+
+          case PersistedSession.with_foundation([boot_config: boot.(none)], fn -> :opened end) do
+            {:error, failure} ->
+              IO.puts("code " <> inspect(Map.get(failure, :code)))
+              IO.puts("message " <> failure.message)
+              IO.puts("action " <> failure.action)
+
+            other ->
+              IO.puts("unexpected " <> inspect(other))
+          end
+
+          System.halt(0)
+          """)
+
+        assert {0, words} = child_exit(client)
+        assert words =~ "code :data_lease_held\n"
+
+        assert words =~
+                 "message ncode serve is using your conversations; it is starting or stopping.\n"
+
+        assert words =~
+                 "action Wait a moment, then run ncode again; if it stays, run ncode serve status.\n"
+
+        refute words =~ "lookup"
+        refute words =~ "Ctrl-C"
+        refute words =~ "unexpected"
         pid
       end
 

@@ -221,6 +221,73 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
     end
   end
 
+  # pass 89a updates lane round 10 (A4/D27/F41): a lease no owner record
+  # names (a holder has it without one for a moment after it takes it and
+  # before it lets go). With a serve's storage record there (here one naming
+  # process 1) the words are a serve's starting or stopping; without one,
+  # neutral. In an ordinary start and a settings start alike: nothing is
+  # looked up, and no word says Ctrl-C or to close it (Ctrl-C ends a
+  # foreground serve at once).
+  describe "a holder no owner record names" do
+    setup %{boot: boot} do
+      previous = Application.fetch_env(:swarm_code_cli, :lease_command)
+      settings = System.get_env("SWARM_SETTINGS_ONLY")
+      test = self()
+
+      Application.put_env(:swarm_code_cli, :lease_command, fn pid ->
+        send(test, {:lookup, pid})
+        {"", 1}
+      end)
+
+      on_exit(fn ->
+        case previous do
+          :error -> Application.delete_env(:swarm_code_cli, :lease_command)
+          {:ok, fun} -> Application.put_env(:swarm_code_cli, :lease_command, fun)
+        end
+
+        if settings,
+          do: System.put_env("SWARM_SETTINGS_ONLY", settings),
+          else: System.delete_env("SWARM_SETTINGS_ONLY")
+      end)
+
+      state = SwarmCodeCLI.Release.Serve.state_dir(Keyword.fetch!(boot, :home))
+      %{error: StartupError.new(:data_lease_held, false, "held", "wait"), state: state}
+    end
+
+    test "a serve's storage record makes the words a serve's; without one they are neutral",
+         %{boot: boot, error: error, state: state} do
+      wait = "Wait a moment, then run ncode again; if it stays, run ncode serve status."
+      {:ok, paths} = SwarmCode.Daemon.Platform.Paths.resolve(boot)
+      File.mkdir_p!(Path.dirname(paths.owner_record))
+
+      for record <- [nil, "not json"], marker? <- [true, false], mode <- ["0", "1"] do
+        if record, do: File.write!(paths.owner_record, record), else: File.rm(paths.owner_record)
+        File.rm_rf!(state)
+
+        if marker? do
+          File.mkdir_p!(state)
+          File.write!(SwarmCodeCLI.Release.ServeLifecycle.path(state, 1), ~s({"pid":1}))
+        end
+
+        System.put_env("SWARM_SETTINGS_ONLY", mode)
+        failure = startup(error, boot)
+
+        message =
+          if marker?,
+            do: "ncode serve is using your conversations; it is starting or stopping.",
+            else: "Another ncode is already using your conversations."
+
+        assert {failure.message, failure.action} == {message, wait}
+        assert failure.status == 3
+        assert failure.code == :data_lease_held
+        assert Reasons.for_failure(failure) == "data_lease_held"
+        refute failure.message <> failure.action =~ ~r/Ctrl-C|kill|close it/i
+      end
+
+      refute_received {:lookup, _}
+    end
+  end
+
   describe "a startup refusal" do
     test "the held lease is data_lease_held", %{boot: boot} do
       error = StartupError.new(:data_lease_held, false, "held", "wait")
