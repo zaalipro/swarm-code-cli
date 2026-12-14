@@ -192,6 +192,156 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     :gen_tcp.close(listener)
   end
 
+  # The start of one foreground serve with the storage stand-in (a free
+  # lease of its own), its socket at `c.socket` and `stack` options.
+  defp start_once(c, stack) do
+    test = self()
+
+    output =
+      capture_io(:stderr, fn ->
+        send(
+          test,
+          {:code,
+           Serve.foreground(
+             signals: false,
+             storage: storage(test),
+             socket_path: c.socket,
+             storage_pids: [],
+             stop_runs: fn -> :ok end,
+             stack: [env: %{}] ++ stack
+           )}
+        )
+      end)
+
+    assert_received :storage_opened
+    assert_received {:code, code}
+    {code, output}
+  end
+
+  defp stale_socket!(c) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(listener)
+    File.lstat!(c.socket)
+  end
+
+  # A manifest of this protocol, as a serve's hard exit leaves it (0600).
+  defp leftover!(c) do
+    File.write!(
+      c.manifest,
+      Jason.encode!(%{
+        "body_version" => SwarmCode.Protocol.ServiceHandshake.hello()["body_version"],
+        "version" => "0.9.9",
+        "nonce" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+        "source_epoch" => "7d01acff-1111-4111-8111-111111111111",
+        "pid" => 4242,
+        "started_at" => "2026-01-01T00:00:00Z"
+      })
+    )
+
+    File.chmod!(c.manifest, 0o600)
+  end
+
+  defp asides(c),
+    do:
+      c.socket
+      |> Path.dirname()
+      |> File.ls!()
+      |> Enum.filter(&String.ends_with?(&1, ".removing"))
+
+  # updates lane round 13 (review item 3): the stack's `:manifest_unverified`
+  # is exit 3 (systemd's RestartPreventExitStatus=2 3 does not start it
+  # again) with its two lines, and the manifest it could not verify (a mode
+  # it does not keep, or no manifest inside) and a stale socket beside it
+  # are left exactly as they were.
+  @tag :r13
+  @tag timeout: 30_000
+  test "a manifest the start cannot verify is exit 3 with its words, and everything stays", c do
+    words =
+      "ncode: #{c.manifest} is not a manifest this ncode serve can confirm it left, so it is left as it was.\n" <>
+        "  Check it with ls -l #{c.manifest}; if ps -A -o pid=,command= lists no ncode serve, remove #{c.manifest}, then start ncode serve again.\n"
+
+    kinds = [
+      {"this protocol's fields, mode 0400",
+       fn ->
+         leftover!(c)
+         File.chmod!(c.manifest, 0o400)
+       end},
+      {"no manifest inside, mode 0600",
+       fn ->
+         File.write!(c.manifest, "not json")
+         File.chmod!(c.manifest, 0o600)
+       end}
+    ]
+
+    for {name, make} <- kinds, socket? <- [true, false] do
+      make.()
+      before = File.lstat!(c.manifest)
+      bytes = File.read!(c.manifest)
+      stale = if socket?, do: stale_socket!(c)
+
+      assert {3, output} = start_once(c, [])
+      assert output == words, name
+
+      after_start = File.lstat!(c.manifest)
+
+      assert {after_start.inode, after_start.mode, after_start.type} ==
+               {before.inode, before.mode, before.type},
+             name
+
+      assert File.read!(c.manifest) == bytes, name
+
+      if socket? do
+        now = File.lstat!(c.socket)
+        assert {now.inode, now.type, now.mode} == {stale.inode, stale.type, stale.mode}, name
+      else
+        refute File.exists?(c.socket), name
+      end
+
+      assert asides(c) == [], name
+      _ = File.rm(c.socket)
+      File.chmod!(c.manifest, 0o600)
+      File.rm!(c.manifest)
+    end
+  end
+
+  # Round 13 (review item 4): a verified leftover replaced right after the
+  # cleanup read it, and a third entry at the path before the replacement
+  # could be put back: nothing at the path is replaced, the replacement
+  # stays under the hidden name it was moved to, and the refusal (exit 3)
+  # names that name, never its contents.
+  @tag :r13
+  @tag timeout: 30_000
+  test "a replacement the start cannot put back stays aside, and the refusal names it", c do
+    leftover!(c)
+    replacement = ~s({"another":"program"})
+
+    seam = fn
+      :cleanup_read ->
+        temp = Path.join(Path.dirname(c.manifest), "foreign.tmp")
+        File.write!(temp, replacement)
+        File.chmod!(temp, 0o600)
+        File.rename!(temp, c.manifest)
+
+      :put_back ->
+        File.write!(c.manifest, "a third entry")
+
+      _step ->
+        :ok
+    end
+
+    assert {3, output} = start_once(c, seam: seam)
+    assert [name] = asides(c)
+    aside = Path.join(Path.dirname(c.manifest), name)
+    assert File.read!(aside) == replacement
+    assert File.read!(c.manifest) == "a third entry"
+
+    assert output ==
+             "ncode: #{c.manifest} was replaced while this serve started, and what replaced it could not be put back, so it was moved to #{aside} and left there.\n" <>
+               "  Check it with ls -la #{aside}; once you know what it is, move it back to #{c.manifest} or remove it, then start ncode serve again.\n"
+
+    refute output =~ "another"
+  end
+
   # Round 11 (C14/D26): a second start that meets another protocol's
   # manifest whose socket answers (or cannot be ruled out) is refused before
   # it opens anything, with exit 3; it was let through to the lease, which

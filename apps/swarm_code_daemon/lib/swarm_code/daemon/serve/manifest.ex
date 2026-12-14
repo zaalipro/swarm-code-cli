@@ -96,7 +96,7 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
 
   @doc """
   `read/2`, with the `File.Stat` of the very file it read (pass 89a updates
-  lane round 12): what `remove_same/2` removes only while it is still there.
+  lane round 12): what `remove_same/3` removes only while it is still there.
   """
   @spec read_file(Path.t(), keyword()) ::
           {:ok, t(), File.Stat.t()}
@@ -164,15 +164,25 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   that look is never removed (pass 89a updates lane round 12). The entry is
   first renamed aside, to a new name in the same folder, which is atomic;
   what was moved is then compared, and anything else is put back where it
-  was (linked back, so nothing that came meanwhile is replaced) and
-  answered `{:error, :replaced}`. `:ok` when it is gone already; another
-  `{:error, reason}` when it could not be moved, or a replacement could not
-  be put back (it then stays under the name it was moved to, never
-  removed: `{:error, {:replaced, aside}}`).
+  was and answered `{:error, :replaced}`. It is put back only where nothing
+  is (round 13): a hard link, or for a symbolic link a new one with the
+  same target (link(2) follows a symbolic link on macOS); never a rename,
+  which replaces a file or an empty folder that came meanwhile. A folder
+  cannot be linked, and anything that is at `path` again stays: the
+  replacement then stays under the name it was moved to, never removed,
+  and that name is answered (`{:error, {:replaced, aside}}`). `:ok` when it
+  is gone already; `{:error, {:aside, aside, reason}}` when the moved entry
+  could not be removed or looked at (it stays under that name); another
+  `{:error, reason}` when nothing could be moved. `opts`: `seam:` (tests
+  only, called with `:put_back` and `:remove` right before each; its answer
+  is ignored).
   """
-  @spec remove_same(Path.t(), File.Stat.t()) ::
-          :ok | {:error, :replaced | {:replaced, Path.t()} | term()}
-  def remove_same(path, %File.Stat{} = stat) do
+  @spec remove_same(Path.t(), File.Stat.t(), keyword()) ::
+          :ok
+          | {:error, :replaced | {:replaced, Path.t()} | {:aside, Path.t(), term()} | term()}
+  def remove_same(path, %File.Stat{} = stat, opts \\ []) do
+    seam = Keyword.get(opts, :seam, fn _step -> :ok end)
+
     aside =
       Path.join(
         Path.dirname(path),
@@ -183,10 +193,16 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
       :ok ->
         case File.lstat(aside) do
           {:ok, moved} ->
-            if same_entry?(stat, moved), do: remove_aside(aside), else: put_back(aside, path)
+            if same_entry?(stat, moved) do
+              _ = seam.(:remove)
+              remove_aside(aside)
+            else
+              _ = seam.(:put_back)
+              put_back(aside, path, moved)
+            end
 
           {:error, reason} ->
-            {:error, reason}
+            {:error, {:aside, aside, reason}}
         end
 
       {:error, :enoent} ->
@@ -206,28 +222,34 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
     case File.rm(aside) do
       :ok -> :ok
       {:error, :enoent} -> :ok
-      {:error, reason} -> {:error, reason}
+      {:error, reason} -> {:error, {:aside, aside, reason}}
     end
   end
 
-  # A link never replaces what is at `path`; a folder cannot be linked, so
-  # it is renamed back only while nothing is there.
-  defp put_back(aside, path) do
+  # Round 13: neither a link nor a new symbolic link ever replaces what is
+  # at `path` (both fail with :eexist), and nothing is renamed back. A
+  # symbolic link is made again from its target (link(2) would follow it),
+  # a folder cannot be linked; what cannot be put back stays aside, named.
+  defp put_back(aside, path, %File.Stat{type: :symlink}) do
+    with {:ok, target} <- File.read_link(aside),
+         :ok <- File.ln_s(target, path) do
+      _ = File.rm(aside)
+      {:error, :replaced}
+    else
+      _ -> {:error, {:replaced, aside}}
+    end
+  end
+
+  defp put_back(aside, _path, %File.Stat{type: :directory}), do: {:error, {:replaced, aside}}
+
+  defp put_back(aside, path, _moved) do
     case File.ln(aside, path) do
       :ok ->
         _ = File.rm(aside)
         {:error, :replaced}
 
-      {:error, :eexist} ->
+      {:error, _eexist_or_cannot_link} ->
         {:error, {:replaced, aside}}
-
-      {:error, _cannot_link} ->
-        with {:error, :enoent} <- File.lstat(path),
-             :ok <- :file.rename(aside, path) do
-          {:error, :replaced}
-        else
-          _ -> {:error, {:replaced, aside}}
-        end
     end
   end
 

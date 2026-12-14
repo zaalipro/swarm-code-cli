@@ -655,6 +655,41 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert text =~ "ncode serve could not locate its runtime folder; check HOME."
   end
 
+  # updates lane round 13 (R3-14.3): `ncode serve stop` never ends process 1
+  # (a serve that is a container's first process publishes it), so install
+  # and start never send such a serve there: they say to stop it where it
+  # runs, with no signal and no systemctl call. Any other pid keeps its
+  # `ncode serve stop` words.
+  @tag :r13
+  test "install and start never send a serve of process 1 to ncode serve stop", c do
+    elsewhere =
+      "stop it where it runs (if it is a container's first process, stop that container), then try again."
+
+    cases = [
+      {&ServeControl.install/1, {:running, %{pid: 1}},
+       "ncode: ncode serve is already running (pid 1); " <> elsewhere},
+      {&ServeControl.install/1, {:unreachable, %{pid: 1}},
+       "ncode: ncode serve (pid 1) does not answer; " <> elsewhere},
+      {&ServeControl.start/1, {:unreachable, %{pid: 1}},
+       "ncode: ncode serve (pid 1) does not answer; " <> elsewhere},
+      {&ServeControl.install/1, {:running, %{pid: 9}},
+       "ncode: ncode serve is already running (pid 9); stop it with ncode serve stop first."},
+      {&ServeControl.install/1, {:unreachable, %{pid: 9}},
+       "ncode: ncode serve (pid 9) does not answer; run ncode serve stop, then try again."},
+      {&ServeControl.start/1, {:unreachable, %{pid: 9}},
+       "ncode: ncode serve (pid 9) does not answer; run ncode serve stop, then try again."}
+    ]
+
+    for {command, probe, words} <- cases do
+      assert command.(deps(c, platform: :linux, probe: fn -> probe end)) == 1
+      assert said() == [words]
+      if match?({_, %{pid: 1}}, probe), do: refute(words =~ "ncode serve stop")
+      assert runs() == []
+      refute_received {:signal, _}
+      refute_received {:liveness, _}
+    end
+  end
+
   test "a serve of another protocol keeps each known field, says unknown for each missing one, and is never sent to ncode serve stop",
        c do
     cases = [
@@ -3218,6 +3253,51 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       assert ServeControl.stop(deps(c, [probe: fn -> serve.(now - 5) end] ++ sample)) == 0
       assert_received {:signal, 9}
       _ = said()
+    end
+  end
+
+  # updates lane round 13 (review item 1): a serve publishes its manifest in
+  # a second at least two after its VM's start second (`Stack`'s publication
+  # floor, pinned in stack_test), and its OS process starts no later than
+  # its VM. So ps, whether it truncates the elapsed time (procps: the start
+  # placed up to a second late) or subtracts whole seconds (macOS), shows a
+  # start before `started_at` beyond doubt, and a serve that greets is
+  # stopped; no allowance is added (CQ-14.2). A start in the manifest's own
+  # second, or the next under truncation, is still refused.
+  @tag :r13
+  test "round 13: a greeted serve published two seconds after its start second is stopped",
+       c do
+    now = System.os_time(:second)
+    start_second = now - 5
+
+    stop = fn started_at, elapsed ->
+      ServeControl.stop(
+        deps(
+          c,
+          [
+            probe: fn -> {:running, %{pid: 7, started_at: iso_at(started_at)}} end,
+            lease: fn -> {:ok, %{pid: 7, acquired_at: iso_at(start_second)}} end
+          ] ++ sample_at(now, 7, 0, elapsed, @greeted_line)
+        )
+      )
+    end
+
+    # elapsed 5: ps placed the start in its own second; 4: one second late
+    for elapsed <- [5, 4] do
+      assert stop.(start_second + 2, elapsed) == 0
+      assert_received {:signal, 7}
+      assert said() == ["ncode serve stopped."]
+    end
+
+    # the same second (either way), or the next under truncation: refused
+    for {started_at, elapsed} <- [{start_second, 5}, {start_second, 4}, {start_second + 1, 4}] do
+      assert stop.(started_at, elapsed) == 1
+      refute_received {:signal, _}
+
+      assert said() == [
+               "ncode: ncode serve answers as process 7, but ncode could not confirm that process 7 on this machine is it.",
+               "  Check it with ps -p 7 -o command=; if it is ncode serve, end it with kill 7, then try again; if it is not, stop the serve where it runs."
+             ]
     end
   end
 

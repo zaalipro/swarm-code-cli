@@ -2503,7 +2503,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # (`serve_identity?/2`, R1's check), and the lease's owner record, when it
   # names a process, must name that pid. Anything else changes nothing.
   # Process 1 and a pid past the range keep their own refusal (`stop_pid/2`,
-  # R3-14.3): nothing about them is looked up.
+  # R3-14.3): nothing about them is looked up. Round 13: a serve publishes
+  # its manifest in a second at least two after its VM's start second
+  # (`Stack`'s publication floor), so a genuine serve's start is before
+  # `started_at` beyond doubt and this check, with no allowance, passes.
   defp stop_greeted(d, %{pid: pid} = running) when is_integer(pid) and pid in @pids do
     case owner_of(d, pid) do
       {:agrees, acquired} ->
@@ -2991,13 +2994,25 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # -- helpers ---------------------------------------------------------------------
 
-  defp busy_words({:running, running}),
-    do:
-      "ncode serve is already running (pid #{running.pid}); stop it with ncode serve stop first."
+  # Round 13 (R3-14.3): `ncode serve stop` never ends process 1 (or a pid
+  # past the range), so install's and start's words do not send it there.
+  defp busy_words({state, probe}) when state in [:running, :unreachable] do
+    pid = Map.get(probe, :pid)
 
-  defp busy_words({:unreachable, probe}),
-    do:
-      "ncode serve (pid #{shown(Map.get(probe, :pid))}) does not answer; run ncode serve stop, then try again."
+    cond do
+      stoppable_pid?(pid) and state == :running ->
+        "ncode serve is already running (pid #{pid}); stop it with ncode serve stop first."
+
+      stoppable_pid?(pid) ->
+        "ncode serve (pid #{pid}) does not answer; run ncode serve stop, then try again."
+
+      state == :running ->
+        "ncode serve is already running (pid #{shown(pid)}); stop it where it runs (if it is a container's first process, stop that container), then try again."
+
+      true ->
+        "ncode serve (pid #{shown(pid)}) does not answer; stop it where it runs (if it is a container's first process, stop that container), then try again."
+    end
+  end
 
   defp busy_words({:incompatible, probe}),
     do:

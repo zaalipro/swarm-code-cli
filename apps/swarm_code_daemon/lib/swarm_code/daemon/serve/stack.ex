@@ -36,7 +36,11 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   absent is never removed; what it removes goes only while it is the entry
   it looked at, and its own manifest is published only where nothing is, so
   an entry that appeared meanwhile stays and the start is refused
-  (`:manifest_unverified`, or `:socket_in_use` for the socket).
+  (`:manifest_unverified`, or `:socket_in_use` for the socket). Round 13:
+  what its removal moved aside and could not put back or remove stays under
+  that hidden name, which `start/1` answers (`{reason, aside}`) and the log
+  says; the manifest's `started_at` is a second at least two after the VM's
+  own start second (`published_at/1`).
 
   The owner resolves its uid once, at start, and reads the manifest with it;
   it removes the manifest only while it is its own (same nonce), so a closing
@@ -76,6 +80,11 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @quiesce_ms 5_000
   # How long a killed supervisor's end is awaited.
   @kill_ms 1_000
+  # Round 13: the manifest's second is at least this many after the VM's
+  # start second (`published_at/1`), waited for at most this long.
+  @publication_gap_s 2
+  @publication_wait_ms 3_000
+  @publication_rounds 4
 
   # The most sessions a serve takes: the largest count whose connections
   # (`Sessions.max_connections/1`) the Service accepts. A session needs at
@@ -119,7 +128,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
              | :socket_in_use
              | :foreign_manifest
              | :manifest_unverified
-             | :serve_unavailable}
+             | :serve_unavailable
+             | {:socket_in_use | :manifest_unverified | :serve_unavailable, Path.t()}}
   def start(opts) do
     if Keyword.keyword?(opts) do
       tag = make_ref()
@@ -136,6 +146,13 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                :manifest_unverified
              ] ->
           {:error, reason}
+
+        # round 13: with the hidden name an entry the cleanup moved aside
+        # was left under (`Manifest.remove_same/3`)
+        {:error, {:shutdown, {reason, aside}}}
+        when reason in [:socket_in_use, :manifest_unverified, :serve_unavailable] and
+               is_binary(aside) ->
+          {:error, {reason, aside}}
 
         {:error, _reason} ->
           {:error, :serve_unavailable}
@@ -265,6 +282,13 @@ defmodule SwarmCode.Daemon.Serve.Stack do
           {:error, :cleanup} ->
             start_failed(:cleanup)
             {:stop, {:shutdown, :serve_unavailable}}
+
+          # round 13: what it moved aside stays there, and its name is said
+          {:error, {why, aside}} ->
+            {stage, reason, what} = left_aside(why)
+            start_failed(stage)
+            Logger.error("ncode serve: #{what}; it was left at #{aside}")
+            {:stop, {:shutdown, {reason, aside}}}
         end
 
       :error ->
@@ -285,6 +309,10 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       manifest: manifest,
       # Nothing of this serve's left to remove (`remove_own_manifest/1`).
       manifest_gone: false,
+      # Round 13: `{aside, stat}` once its removal moved this serve's own
+      # manifest aside and could not remove it there.
+      left: nil,
+      seam: options.seam,
       uid: options.uid,
       nonce: nonce,
       source_epoch: epoch,
@@ -344,8 +372,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                 source_epoch: epoch,
                 nonce: nonce,
                 pid: String.to_integer(System.pid()),
-                started_at:
-                  DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+                started_at: published_at(options.clock)
               })} do
         {:ok, %{state | sessions: sessions, service: service}}
       end
@@ -529,43 +556,68 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # safely (`:unsafe`: its mode or owner changed, say) may still be this
   # serve's, under the same inode and nonce: its removal stays pending and
   # the failure is answered.
+  #
+  # Round 13: its removal moves it aside first (`Manifest.remove_same/3`).
+  # When it cannot be removed there, it is still this serve's: the log names
+  # that hidden name, the removal stays pending (never done), and the next
+  # try removes it from that name, only while it is the very file.
   defp remove_own_manifest(%{manifest_gone: true} = state), do: {:ok, state}
 
+  defp remove_own_manifest(%{left: {aside, stat}} = state),
+    do: removed(state, Manifest.remove_same(aside, stat, seam: state.seam), stat)
+
   defp remove_own_manifest(%{manifest: manifest, nonce: nonce, uid: uid} = state) do
-    result =
-      case Manifest.read_file(manifest, uid: uid) do
-        # round 12: only the very file read, so one that replaced it after
-        # the read stays (and then nothing of this serve's is left)
-        {:ok, %{nonce: ^nonce}, stat} ->
-          case Manifest.remove_same(manifest, stat) do
-            {:error, :replaced} -> :ok
-            removed_or_failed -> removed_or_failed
-          end
+    case Manifest.read_file(manifest, uid: uid) do
+      # round 12: only the very file read, so one that replaced it after
+      # the read stays (and then nothing of this serve's is left)
+      {:ok, %{nonce: ^nonce}, stat} ->
+        removed(state, Manifest.remove_same(manifest, stat, seam: state.seam), stat)
 
-        {:ok, _another, _stat} ->
-          :ok
+      {:ok, _another, _stat} ->
+        gone(state)
 
-        {:error, :absent} ->
-          :ok
+      {:error, :absent} ->
+        gone(state)
 
-        {:error, :invalid} ->
-          :ok
+      {:error, :invalid} ->
+        gone(state)
 
-        {:error, {:other_version, _}} ->
-          :ok
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-
-    case result do
-      :ok ->
-        {:ok, %{state | manifest_gone: true}}
+      {:error, {:other_version, _}} ->
+        gone(state)
 
       {:error, reason} ->
-        Logger.error("ncode serve: its manifest could not be removed (#{category(reason)})")
-        {{:error, reason}, state}
+        not_removed(state, reason)
     end
+  end
+
+  defp removed(state, :ok, _stat), do: gone(state)
+  defp removed(state, {:error, :replaced}, _stat), do: gone(state)
+
+  # replaced after the read: nothing of this serve's is left, and what
+  # replaced it stays where the removal moved it
+  defp removed(state, {:error, {:replaced, aside}}, _stat) do
+    Logger.error(
+      "ncode serve: what replaced its manifest could not be put back; it was left at #{aside}"
+    )
+
+    gone(state)
+  end
+
+  defp removed(state, {:error, {:aside, aside, reason}}, stat) do
+    Logger.error(
+      "ncode serve: its manifest could not be removed (#{category(reason)}); it was left at #{aside}"
+    )
+
+    {{:error, reason}, %{state | left: {aside, stat}}}
+  end
+
+  defp removed(state, {:error, reason}, _stat), do: not_removed(state, reason)
+
+  defp gone(state), do: {:ok, %{state | manifest_gone: true, left: nil}}
+
+  defp not_removed(state, reason) do
+    Logger.error("ncode serve: its manifest could not be removed (#{category(reason)})")
+    {{:error, reason}, state}
   end
 
   # Checked before anything is touched (`init/1`).
@@ -582,10 +634,20 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     # Tests only (round 12): called with `:cleanup_read` right after the
     # cleanup looked at the manifest, `:socket_dialed` right after its dial
     # found nobody on a socket left there, and `:publish` right before the
-    # manifest is published; its answer is ignored.
+    # manifest is published; its answer is ignored. Round 13: it also goes
+    # to `Manifest.remove_same/3` (`:put_back`, `:remove`).
     seam = Keyword.get(opts, :seam, fn _step -> :ok end)
 
+    # Tests only (round 13): the clocks of the publication floor
+    # (`published_at/1`), each replacing the default's.
+    clock =
+      case Keyword.get(opts, :clock, %{}) do
+        given when is_map(given) -> Map.merge(default_clock(), given)
+        other -> other
+      end
+
     with true <- is_function(seam, 1),
+         true <- clock?(clock),
          true <- is_binary(socket) and Path.type(socket) == :absolute,
          # The Service would refuse it, after the cleanup below.
          true <- byte_size(socket) <= Service.socket_path_max_bytes(),
@@ -606,7 +668,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
          nonce: nonce,
          max: max,
          uid: uid,
-         seam: seam
+         seam: seam,
+         clock: clock
        }}
     else
       _ -> :error
@@ -614,6 +677,57 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   end
 
   defp max_sessions?(max), do: is_integer(max) and max in 1..@max_sessions
+
+  # Round 13 (identity): `ncode serve stop` confirms a serve only when ps
+  # shows that its process started before the manifest's `started_at`
+  # beyond doubt (whole seconds, no allowance: r3-contracts R1, CQ-14.2).
+  # The OS process exists before this VM starts, so a manifest published in
+  # a wall-clock second at least `@publication_gap_s` after the VM's own
+  # start second makes that provable for every genuine serve (ps truncating
+  # or subtracting whole seconds places its start at most one second late).
+  # The wait is bounded (`@publication_wait_ms` on the monotonic clock, and
+  # a few rounds): a wall clock that went back publishes once it is spent,
+  # and a stop then only refuses, with the words to check it by hand.
+  defp published_at(clock) do
+    floor_s = clock.vm_start_s.() + @publication_gap_s
+    deadline = System.monotonic_time(:millisecond) + @publication_wait_ms
+
+    floor_s
+    |> await_second(clock, deadline, @publication_rounds)
+    |> DateTime.from_unix!()
+    |> DateTime.to_iso8601()
+  end
+
+  defp await_second(floor_s, clock, deadline, rounds) do
+    now_ms = clock.wall_ms.()
+    left = deadline - System.monotonic_time(:millisecond)
+
+    if div(now_ms, 1_000) >= floor_s or left <= 0 or rounds == 0 do
+      div(now_ms, 1_000)
+    else
+      _ = clock.wait.(min(floor_s * 1_000 - now_ms, left))
+      await_second(floor_s, clock, deadline, rounds - 1)
+    end
+  end
+
+  defp default_clock,
+    do: %{
+      vm_start_s: &vm_start_s/0,
+      wall_ms: fn -> System.os_time(:millisecond) end,
+      wait: &Process.sleep/1
+    }
+
+  # The wall-clock second this VM started in: the OS time now less the
+  # monotonic time since the VM's start (`:erlang.system_info(:start_time)`).
+  defp vm_start_s do
+    started = System.os_time() - (System.monotonic_time() - :erlang.system_info(:start_time))
+    System.convert_time_unit(started, :native, :second)
+  end
+
+  defp clock?(%{vm_start_s: start, wall_ms: wall, wait: wait}),
+    do: is_function(start, 0) and is_function(wall, 0) and is_function(wait, 1)
+
+  defp clock?(_clock), do: false
 
   # Both live in one folder; their names are compared in every letter case.
   defp same_name?(socket, manifest),
@@ -645,7 +759,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # `:manifest_unverified` and stays as it was. A manifest it found absent is
   # never removed (something that appears there later is not a leftover),
   # and what it removes, the manifest and the socket, goes only while it is
-  # the very entry it looked at (`Manifest.remove_same/2`): a replacement
+  # the very entry it looked at (`Manifest.remove_same/3`): a replacement
   # stays where it is and refuses the start.
   defp clear_stale(%{socket: socket, manifest: manifest, uid: uid} = options) do
     case Manifest.read_file(manifest, uid: uid) do
@@ -668,12 +782,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   defp clear_socket(socket, found, seam) do
     case File.lstat(socket) do
       {:error, :enoent} ->
-        remove_stale(found, nil)
+        remove_stale(found, nil, seam)
 
       {:ok, %{mode: mode} = stat} when band(mode, 0o170000) == 0o140000 ->
         if nobody_accepts?(socket) do
           _ = seam.(:socket_dialed)
-          remove_stale(found, {socket, stat})
+          remove_stale(found, {socket, stat}, seam)
         else
           {:error, :socket_in_use}
         end
@@ -698,24 +812,45 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     ArgumentError -> false
   end
 
-  defp remove_stale(found, socket) do
-    with :ok <- remove_found(found, :manifest_unverified) do
-      remove_found(socket, :socket_in_use)
+  defp remove_stale(found, socket, seam) do
+    with :ok <- remove_found(found, :manifest_unverified, seam) do
+      remove_found(socket, :socket_in_use, seam)
     end
   end
 
   # What replaced the entry after the look stays (round 12): the start is
   # refused as for one found there; anything else that failed is `:cleanup`.
-  defp remove_found(nothing, _replaced) when nothing in [nil, :absent], do: :ok
+  # Round 13: what stays under the hidden name the removal moved it to (a
+  # replacement it could not put back, or the leftover it could not remove
+  # there) comes with that name, `{reason, aside}`.
+  defp remove_found(nothing, _replaced, _seam) when nothing in [nil, :absent], do: :ok
 
-  defp remove_found({path, stat}, replaced) do
-    case Manifest.remove_same(path, stat) do
+  defp remove_found({path, stat}, replaced, seam) do
+    case Manifest.remove_same(path, stat, seam: seam) do
       :ok -> :ok
       {:error, :replaced} -> {:error, replaced}
-      {:error, {:replaced, _aside}} -> {:error, replaced}
+      {:error, {:replaced, aside}} -> {:error, {replaced, aside}}
+      {:error, {:aside, aside, _reason}} -> {:error, {:cleanup, aside}}
       {:error, _reason} -> {:error, :cleanup}
     end
   end
+
+  # `init/1`'s stage, `start/1`'s reason and the log's words for an entry
+  # the cleanup left aside (round 13); never its contents.
+  defp left_aside(:manifest_unverified),
+    do:
+      {"unverified manifest", :manifest_unverified,
+       "what replaced its manifest while it started could not be put back"}
+
+  defp left_aside(:socket_in_use),
+    do:
+      {"socket in use", :socket_in_use,
+       "what replaced its socket while it started could not be put back"}
+
+  defp left_aside(:cleanup),
+    do:
+      {:cleanup, :serve_unavailable,
+       "a manifest or socket an earlier serve left could not be removed"}
 
   defp category(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp category(_reason), do: "unknown"

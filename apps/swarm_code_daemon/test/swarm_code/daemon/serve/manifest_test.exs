@@ -247,4 +247,113 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert :ok = Manifest.write(path, Map.put(@good, :pid, 2_147_483_647))
     assert {:ok, %{pid: 2_147_483_647}} = Manifest.read(path)
   end
+
+  # pass 89a updates lane round 13: `remove_same/3` puts back what replaced
+  # the entry it was to remove only where nothing is (a hard link, or a new
+  # symbolic link with the same target: link(2) may follow a symbolic link),
+  # never by renaming it over the path. What it cannot put back so (a
+  # folder, or anything once something is at the path again) stays under the
+  # hidden name it was moved to, which the answer names.
+  describe "remove_same/3 and a replacement" do
+    setup %{dir: dir, path: path} do
+      # The entry the caller looked at stays alive under another name, so no
+      # replacement can reuse its inode number.
+      kept = Path.join(dir, "kept")
+      File.write!(kept, "looked at")
+      target = Path.join(dir, "target")
+      File.write!(target, "a symbolic link's target")
+      %{looked: File.lstat!(kept), target: target, dir: dir, path: path}
+    end
+
+    defp asides(dir),
+      do: dir |> File.ls!() |> Enum.filter(&String.ends_with?(&1, ".removing"))
+
+    defp replace_with(:file, path, _c), do: File.write!(path, "a replacement")
+
+    defp replace_with(:folder, path, _c) do
+      File.mkdir!(path)
+      File.write!(Path.join(path, "inside"), "kept")
+    end
+
+    defp replace_with(:dangling, path, c), do: File.ln_s!(Path.join(c.dir, "nowhere"), path)
+    defp replace_with(:symlink, path, c), do: File.ln_s!(c.target, path)
+
+    test "a file or a symbolic link goes back as it was; a folder stays aside, named", c do
+      for kind <- [:file, :dangling, :symlink] do
+        replace_with(kind, c.path, c)
+        before = File.lstat!(c.path)
+        link = if before.type == :symlink, do: File.read_link!(c.path)
+
+        assert {:error, :replaced} = Manifest.remove_same(c.path, c.looked), "#{kind}"
+        back = File.lstat!(c.path)
+        assert back.type == before.type, "#{kind} came back as #{back.type}"
+        if link, do: assert(File.read_link!(c.path) == link, "#{kind}")
+
+        if kind == :file,
+          do: assert(back.inode == before.inode and File.read!(c.path) == "a replacement")
+
+        assert asides(c.dir) == [], "#{kind}"
+        assert File.read!(c.target) == "a symbolic link's target"
+        File.rm!(c.path)
+      end
+
+      # a folder cannot be linked: it is never renamed back, and stays aside
+      replace_with(:folder, c.path, c)
+      assert {:error, {:replaced, aside}} = Manifest.remove_same(c.path, c.looked)
+      assert Path.dirname(aside) == c.dir
+      assert [Path.basename(aside)] == asides(c.dir)
+      assert Path.basename(aside) =~ ~r/\A\.daemon\.json\.[A-Za-z0-9_-]+\.removing\z/
+      assert File.read!(Path.join(aside, "inside")) == "kept"
+      assert {:error, :enoent} = File.lstat(c.path)
+    end
+
+    test "something at the path again is never replaced: the replacement stays aside, named", c do
+      for kind <- [:file, :folder, :dangling, :symlink] do
+        replace_with(kind, c.path, c)
+        moved = File.lstat!(c.path)
+
+        third = fn
+          :put_back ->
+            File.write!(c.path, "a third entry")
+            send(self(), {:third, File.lstat!(c.path).inode})
+
+          _step ->
+            :ok
+        end
+
+        assert {:error, {:replaced, aside}} =
+                 Manifest.remove_same(c.path, c.looked, seam: third),
+               "#{kind}"
+
+        assert_received {:third, inode}
+        now = File.lstat!(c.path)
+        assert {now.type, now.inode} == {:regular, inode}, "#{kind}"
+        assert File.read!(c.path) == "a third entry"
+        assert [Path.basename(aside)] == asides(c.dir), "#{kind}"
+        assert File.lstat!(aside).inode == moved.inode, "#{kind}"
+        assert File.read!(c.target) == "a symbolic link's target"
+        File.rm_rf!(aside)
+        File.rm!(c.path)
+      end
+    end
+
+    test "the very entry that cannot be removed once moved stays aside, named", c do
+      # a folder at the path is the entry looked at: moved, then not removable
+      File.mkdir!(c.path)
+      File.write!(Path.join(c.path, "inside"), "kept")
+      looked = File.lstat!(c.path)
+
+      assert {:error, {:aside, aside, reason}} = Manifest.remove_same(c.path, looked)
+      assert reason in [:eperm, :eisdir, :eexist, :enotempty]
+      assert [Path.basename(aside)] == asides(c.dir)
+      assert File.read!(Path.join(aside, "inside")) == "kept"
+      assert {:error, :enoent} = File.lstat(c.path)
+
+      # the control: the very entry that can be removed is gone, nothing aside
+      File.write!(c.path, "{}")
+      assert :ok = Manifest.remove_same(c.path, File.lstat!(c.path))
+      assert {:error, :enoent} = File.lstat(c.path)
+      assert asides(c.dir) == [Path.basename(aside)]
+    end
+  end
 end

@@ -432,6 +432,16 @@ defmodule SwarmCodeCLI.Release.Serve do
         _ = PersistedSession.say(:stderr, "  " <> action)
         3
 
+      # round 13: what the cleanup moved aside and left there, named; exit 3
+      # for a replacement it could not put back, 1 for a leftover it could
+      # not remove (a start after it finds neither)
+      {:aside, reason, socket, aside} ->
+        {code, message, action} = aside_words(reason, socket, aside)
+        Logger.error("ncode serve could not start: " <> message <> " " <> action)
+        _ = PersistedSession.say(:stderr, "ncode: " <> message)
+        _ = PersistedSession.say(:stderr, "  " <> action)
+        code
+
       {:error, reason} ->
         Logger.error("ncode serve could not start: #{inspect(reason)}")
 
@@ -453,9 +463,36 @@ defmodule SwarmCodeCLI.Release.Serve do
       {:error, reason} when reason in [:foreign_manifest, :socket_in_use, :manifest_unverified] ->
         {:taken, reason, socket}
 
+      {:error, {reason, aside}}
+      when reason in [:socket_in_use, :manifest_unverified, :serve_unavailable] and
+             is_binary(aside) ->
+        {:aside, reason, socket, aside}
+
       started_or_failed ->
         started_or_failed
     end
+  end
+
+  # Round 13: an entry the stack's cleanup moved to a hidden name in the
+  # runtime folder (`Manifest.remove_same/3`) and left there: a replacement
+  # that appeared while this serve started and could not be put back
+  # without replacing what is at the path now, or a leftover of an earlier
+  # serve that could not be removed there. Only its name is said.
+  defp aside_words(:serve_unavailable, _socket, aside),
+    do:
+      {1,
+       "ncode serve could not remove what an earlier serve left; it was moved to #{aside} and left there.",
+       "Once ps -A -o pid=,command= lists no ncode serve, remove #{aside}, then start ncode serve again."}
+
+  defp aside_words(reason, socket, aside) do
+    path =
+      if reason == :socket_in_use,
+        do: socket,
+        else: Path.join(Path.dirname(socket), "daemon.json")
+
+    {3,
+     "#{path} was replaced while this serve started, and what replaced it could not be put back, so it was moved to #{aside} and left there.",
+     "Check it with ls -la #{aside}; once you know what it is, move it back to #{path} or remove it, then start ncode serve again."}
   end
 
   # Round 11 (C14/D26): what the stack's cleanup refused to remove. Another

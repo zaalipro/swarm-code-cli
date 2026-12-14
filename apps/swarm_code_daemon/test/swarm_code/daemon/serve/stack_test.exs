@@ -710,6 +710,225 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     send(binder, :done)
   end
 
+  defp asides(dir), do: dir |> File.ls!() |> Enum.filter(&String.ends_with?(&1, ".removing"))
+
+  # Round 13 (review item 4): what the cleanup moved aside and could not put
+  # back (something is at the path again) stays under its hidden name, which
+  # `start/1` answers and the log names, never its contents; nothing at the
+  # path is replaced. For the manifest and for the socket.
+  @tag :r13
+  test "a replacement the cleanup cannot put back stays aside, and its name is answered and logged",
+       c do
+    manifest = Manifest.path(c.socket)
+    replacement = ~s({"another":"program"})
+
+    # the manifest: a verified leftover replaced right after the read, then
+    # a third entry at the path before the replacement goes back
+    _ = leftover!(c)
+
+    seam = fn
+      :cleanup_read ->
+        temp = Path.join(c.dir, "foreign.tmp")
+        File.write!(temp, replacement)
+        File.chmod!(temp, 0o600)
+        File.rename!(temp, manifest)
+
+      :put_back ->
+        File.write!(manifest, "a third entry")
+
+      _step ->
+        :ok
+    end
+
+    log =
+      capture_log(fn ->
+        send(
+          self(),
+          {:result, start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)}
+        )
+      end)
+
+    assert_received {:result, {:error, {:manifest_unverified, aside}}}
+    assert [Path.basename(aside)] == asides(c.dir)
+    assert Path.dirname(aside) == c.dir
+    assert File.read!(aside) == replacement
+    assert File.read!(manifest) == "a third entry"
+    assert log =~ "ncode serve could not start (stage: unverified manifest)"
+    assert log =~ "it was left at #{aside}"
+    refute log =~ "another"
+    File.rm!(aside)
+    File.rm!(manifest)
+
+    # the socket: a stale one replaced by a live one right after its dial,
+    # then a third entry at the path; the live one keeps listening, aside
+    test = self()
+
+    binder =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             {:bind, from} ->
+               {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+               send(from, {:bound, File.lstat!(c.socket).inode})
+
+               receive do
+                 :done -> :gen_tcp.close(listener)
+               end
+           end
+         end}
+      )
+
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+
+    seam = fn
+      :socket_dialed ->
+        File.rm!(c.socket)
+        send(binder, {:bind, self()})
+
+        receive do
+          {:bound, inode} -> send(test, {:live_inode, inode})
+        end
+
+      :put_back ->
+        File.write!(c.socket, "a third entry")
+
+      _step ->
+        :ok
+    end
+
+    log =
+      capture_log(fn ->
+        send(
+          self(),
+          {:result, start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)}
+        )
+      end)
+
+    assert_received {:result, {:error, {:socket_in_use, aside}}}
+    assert_received {:live_inode, inode}
+    assert File.lstat!(aside).inode == inode
+    assert File.read!(c.socket) == "a third entry"
+    assert [Path.basename(aside)] == asides(c.dir)
+    assert log =~ "ncode serve could not start (stage: socket in use)"
+    assert log =~ "it was left at #{aside}"
+    send(binder, :done)
+  end
+
+  # Round 13 (review item 4): this serve's own manifest, moved aside by its
+  # removal and not removable there, is named in the log (never its nonce),
+  # stays pending (never reported done) and is removed from that very name
+  # at the next try.
+  @tag :r13
+  test "its own manifest left aside is named, stays pending, and goes at the next try", c do
+    once = start_supervised!(Supervisor.child_spec({Agent, fn -> false end}, id: make_ref()))
+    dir = c.dir
+
+    seam = fn
+      :remove ->
+        unless Agent.get_and_update(once, &{&1, true}), do: File.chmod!(dir, 0o500)
+
+      _step ->
+        :ok
+    end
+
+    {:ok, stack, info} =
+      Stack.start(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
+
+    log = capture_log(fn -> send(self(), {:accepting, Stack.stop_accepting(stack)}) end)
+    File.chmod!(dir, 0o700)
+    assert_received {:accepting, {:error, :timeout}}
+    assert [name] = asides(dir)
+    aside = Path.join(dir, name)
+
+    assert log =~
+             "ncode serve: its manifest could not be removed (eacces); it was left at #{aside}"
+
+    refute log =~ info.nonce
+    refute File.exists?(info.manifest)
+    assert {:ok, %{nonce: nonce}} = Manifest.read(aside)
+    assert nonce == info.nonce
+
+    assert :ok = Stack.stop(stack)
+    assert asides(dir) == []
+    refute File.exists?(info.manifest)
+  end
+
+  # Round 13 (review item 1): the manifest's `started_at` is a wall-clock
+  # second at least two after the VM's own start second, so ps (whole
+  # seconds) can show a genuine serve started before it. With the VM
+  # started in the second the publication would fall in, the stack waits
+  # out the rest; with the VM started long before, it publishes at once.
+  @tag :r13
+  test "the manifest is published at least two seconds after the VM's start second", c do
+    vm_start = 2_000_000_000
+    test = self()
+
+    clock = fn wall_ms ->
+      wall = start_supervised!(Supervisor.child_spec({Agent, fn -> wall_ms end}, id: make_ref()))
+
+      %{
+        vm_start_s: fn -> vm_start end,
+        wall_ms: fn -> Agent.get(wall, & &1) end,
+        wait: fn ms ->
+          send(test, {:waited, ms})
+          Agent.update(wall, &(&1 + ms))
+        end
+      }
+    end
+
+    published = fn wall_ms ->
+      {:ok, stack, info} =
+        Stack.start(socket_path: c.socket, version: "1.0.0", env: %{}, clock: clock.(wall_ms))
+
+      {:ok, %{started_at: started_at}} = Manifest.read(info.manifest)
+      assert :ok = Stack.stop(stack)
+      {:ok, at, 0} = DateTime.from_iso8601(started_at)
+      DateTime.to_unix(at)
+    end
+
+    waited = fn ->
+      Stream.repeatedly(fn ->
+        receive do
+          {:waited, ms} -> ms
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+    end
+
+    # the VM's own second, 300 ms in: 1,700 ms to the floor
+    assert published.(vm_start * 1_000 + 300) == vm_start + 2
+    assert waited.() == [1_700]
+
+    # one second after it, 999 ms in: 1 ms
+    assert published.((vm_start + 1) * 1_000 + 999) == vm_start + 2
+    assert waited.() == [1]
+
+    # at the floor, and long after: no wait
+    assert published.((vm_start + 2) * 1_000) == vm_start + 2
+    assert published.((vm_start + 60) * 1_000 + 500) == vm_start + 60
+    assert waited.() == []
+
+    # the real clocks: this VM started long before this test
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    {:ok, %{started_at: started_at}} = Manifest.read(info.manifest)
+    assert :ok = Stack.stop(stack)
+    {:ok, at, 0} = DateTime.from_iso8601(started_at)
+
+    vm_started =
+      System.convert_time_unit(
+        System.os_time() - (System.monotonic_time() - :erlang.system_info(:start_time)),
+        :native,
+        :second
+      )
+
+    assert DateTime.to_unix(at) >= vm_started + 2
+    assert DateTime.to_unix(at) <= System.os_time(:second)
+  end
+
   # B8: every child, the task supervisor among them (the Service watches only
   # the sessions table), takes the tree down, with the owner's exact reason.
   for id <- [:tasks, :backends, :sessions, :service] do
