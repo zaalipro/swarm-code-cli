@@ -106,7 +106,10 @@ defmodule SwarmCodeCLI.Release.Attach do
   (somebody accepts; the handle is closed at once), `{:error, :enoent}` or
   `{:error, :econnrefused}` (nobody: the only answers taken as absence), or
   anything else (cannot tell). `timeout:` bounds the greeting (default
-  2_000).
+  2_000): a number of ms, or a function asked for it right before the
+  greeting (what is left of a caller's own deadline once the manifest was
+  read; pass 89a updates lane round 8, R3-14.9). With nothing left nobody
+  is greeted, and the dial decides as for a greeting that failed.
   """
   @spec live(%{socket: Path.t(), manifest: Path.t()}, keyword()) ::
           {:ok, probe()} | {:busy, probe()} | {:mismatch, probe() | foreign_probe()} | :none
@@ -159,7 +162,7 @@ defmodule SwarmCodeCLI.Release.Attach do
   end
 
   defp greet(probe, timeout, dial) do
-    case ServeClient.connect(probe.socket, probe.nonce, timeout: timeout) do
+    case greeting(probe, greeting_ms(timeout)) do
       {:ok, client, hello} ->
         ServeClient.close(client)
         if hello.source_epoch == probe.source_epoch, do: {:ok, probe}, else: {:busy, probe}
@@ -171,6 +174,14 @@ defmodule SwarmCodeCLI.Release.Attach do
         end
     end
   end
+
+  defp greeting_ms(timeout) when is_function(timeout, 0), do: timeout.()
+  defp greeting_ms(timeout), do: timeout
+
+  defp greeting(probe, ms) when is_integer(ms) and ms > 0,
+    do: ServeClient.connect(probe.socket, probe.nonce, timeout: ms)
+
+  defp greeting(_probe, _spent), do: {:error, :expired}
 
   # B31: only a definite answer is absence; a timeout or a local error is not.
   # A handle the dial returns is closed here, at once.

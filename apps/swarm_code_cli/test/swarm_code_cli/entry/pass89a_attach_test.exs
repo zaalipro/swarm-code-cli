@@ -304,6 +304,73 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     assert System.monotonic_time(:millisecond) - started < 2_000
   end
 
+  # pass 89a updates lane round 8 (R3-14.9): `timeout:` may be what is left
+  # of a caller's own deadline, asked right before the greeting (after the
+  # manifest's read spent part of it). Nothing left is no greeting at all,
+  # and the dial decides; some left is a greeting of that long.
+  test "a greeting's limit may be asked after the read: nothing left greets nobody" do
+    test = self()
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
+    dir = Path.join("/tmp", "scl-p89t-#{:os.getpid()}-#{suffix}")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    socket = Path.join(dir, "daemon.sock")
+    manifest = Path.join(dir, "daemon.json")
+    File.write!(manifest, "{}")
+    # a listener that never answers: a connection only waits in its queue
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, socket}}, active: false, packet: :raw])
+
+    fields = %{
+      version: "1.0.0",
+      body_version: 1,
+      nonce: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false),
+      source_epoch: "7d01acff-5555-4555-8555-555555555555",
+      pid: 4242,
+      started_at: "2026-12-11T10:00:00Z"
+    }
+
+    opts = fn left ->
+      [
+        read_manifest: fn ^manifest ->
+          send(test, :read)
+          {:ok, fields}
+        end,
+        timeout: fn ->
+          send(test, :asked)
+          left
+        end,
+        dial: fn ^socket ->
+          send(test, :dial)
+          {:error, :timeout}
+        end
+      ]
+    end
+
+    order = fn ->
+      for _ <- 1..3 do
+        receive do
+          step when step in [:read, :asked, :dial] -> step
+        after
+          0 -> nil
+        end
+      end
+    end
+
+    assert {:busy, %{pid: 4242}} = Attach.live(%{socket: socket, manifest: manifest}, opts.(0))
+    assert order.() == [:read, :asked, :dial]
+    assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+
+    started = System.monotonic_time(:millisecond)
+    assert {:busy, %{pid: 4242}} = Attach.live(%{socket: socket, manifest: manifest}, opts.(50))
+    assert System.monotonic_time(:millisecond) - started < 1_500
+    assert order.() == [:read, :asked, :dial]
+    assert {:ok, greeted} = :gen_tcp.accept(listener, 0)
+    :gen_tcp.close(greeted)
+  end
+
   test "open_params names the conversation as the serve reads it" do
     params = Attach.open_params("/p", :latest, interactive: true)
 

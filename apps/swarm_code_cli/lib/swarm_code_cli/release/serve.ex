@@ -211,7 +211,10 @@ defmodule SwarmCodeCLI.Release.Serve do
   # second one would otherwise reach the lease and be told the first is
   # "starting or stopping", which waiting never changes. Only the production
   # boot looks (a test boot or a stand-in storage never probes this machine's
-  # runtime folder); `probe:` (tests) stands in for `ServeControl.probe/0`.
+  # runtime folder); `probe:` (tests) stands in for `ServeControl.probe/0`,
+  # the controls' own default probe, whose manifest read takes the uid of a
+  # bounded `id -u` (updates lane round 8, R3-14.9), never an unbounded one
+  # while the signal traps hold.
   defp running_serve(opts) do
     probe =
       Keyword.get_lazy(opts, :probe, fn ->
@@ -227,16 +230,19 @@ defmodule SwarmCodeCLI.Release.Serve do
   end
 
   # Exit 3 (startup refused): systemd's `RestartPreventExitStatus=2 3` does
-  # not start it again.
+  # not start it again. A serve that greets as process 1 (a container's
+  # first process) is never ended by `ncode serve stop` (R3-14.3), so the
+  # words say to stop it where it runs (updates lane round 8).
   defp already_running(pid) do
     _ = PersistedSession.say(:stderr, "ncode: ncode serve is already running (pid #{pid}).")
 
-    _ =
-      PersistedSession.say(
-        :stderr,
-        "  ncode and ncode -p attach to it; stop it with ncode serve stop before you start another."
-      )
+    action =
+      if ServeControl.stoppable_pid?(pid),
+        do: "stop it with ncode serve stop before you start another.",
+        else:
+          "ncode serve stop cannot end process #{pid}: stop it where it runs (if it is a container's first process, stop that container) before you start another."
 
+    _ = PersistedSession.say(:stderr, "  ncode and ncode -p attach to it; " <> action)
     3
   end
 

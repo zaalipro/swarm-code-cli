@@ -1521,6 +1521,24 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   # every word says so.
   @stale_action "Start ncode serve once (it removes that file when it starts) and stop it with ncode serve stop, then run ncode update again."
 
+  # round 8 (C14/D26): a record whose pid is not a serve (a process of another
+  # user may have its number, so kill -0 cannot answer) is never settled by
+  # trying again; each record's words give its own way out once the user has
+  # checked: a serve's start removes a manifest under the lease, ncode doctor
+  # replaces an owner record while the lease is free, and a storage record is
+  # removed by hand (a start prunes only the records of processes that are gone).
+  defp manifest_way_out(pid),
+    do:
+      "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then try again; if it is not, and ps -A -o pid=,command= lists no ncode serve, start ncode serve once (it removes that file when it starts) and stop it with ncode serve stop, then try again."
+
+  defp storage_way_out(pid, marker),
+    do:
+      "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}, then try again; if it is not, and ps -A -o pid=,command= lists no ncode serve, remove #{marker}, then try again."
+
+  defp lease_way_out(pid),
+    do:
+      "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}; if it is not ncode, run ncode doctor: when nothing is using your conversations it replaces the record that names process #{pid} and removes it when it is done (when something is, it says a session is open), then try again."
+
   test "C14: a stale manifest is named by status, refused by update, left by stop with the way out; once a serve's start cleared it, update clears",
        c do
     manifest = manifest!(c)
@@ -1591,9 +1609,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       d = deps(c, base ++ [liveness: fn 9, _ -> state end, identify: identify])
       assert ServeControl.stop(d) == 1
 
+      # round 8 (C14/D26): retrying cannot settle a pid that is not a serve,
+      # so the words also give the way out once the user has checked
       assert said() == [
                "ncode: process 9, named in #{manifest}, may still run, and nothing answers on its socket.",
-               "  Check it with ps -p 9 -o command=; if it is ncode serve, end it with kill 9, then try again."
+               "  " <> manifest_way_out(9)
              ]
 
       assert File.exists?(manifest)
@@ -2291,17 +2311,18 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       assert said() == ["ncode serve is not running."]
     end
 
-    # a pid it cannot check, or a folder it cannot read: undecided
+    # a pid it cannot check, or a folder it cannot read: undecided (round 8:
+    # with the record's own way out once the user has checked)
     for {extra, words} <- [
           {[liveness: fn 77, _ -> :unknown end],
            [
              "ncode: ncode could not tell whether process 77, which said an ncode serve was starting, still runs.",
-             "  Check it with ps -p 77 -o command=; if it is ncode serve, wait for it or end it with kill 77, then try again."
+             "  " <> storage_way_out(77, ServeLifecycle.path(c.state, 77))
            ]},
           {[liveness: alive, identify: fn 77 -> :error end],
            [
              "ncode: ncode could not tell whether process 77, which said an ncode serve was starting, still runs.",
-             "  Check it with ps -p 77 -o command=; if it is ncode serve, wait for it or end it with kill 77, then try again."
+             "  " <> storage_way_out(77, ServeLifecycle.path(c.state, 77))
            ]},
           {[lifecycle: fn -> :error end],
            [
@@ -2381,9 +2402,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       "  Check it with ps -p 77 -o command=; if it is ncode serve, end it with kill 77, then try again."
     ]
 
+    # round 8 (C14/D26): with the owner record's own way out once the user
+    # has checked it is not ncode
     unplaced = [
       "ncode: ncode could not tell what process 77, which is using your conversations, is.",
-      "  Check it with ps -p 77 -o command=; if it is ncode serve, wait for it or end it with kill 77."
+      "  " <> lease_way_out(77)
     ]
 
     for {cmd, words} <- [
@@ -2986,7 +3009,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     assert said() == [
              "ncode: process 9, named in #{manifest}, may still run, and nothing answers on its socket.",
-             "  Check it with ps -p 9 -o command=; if it is ncode serve, end it with kill 9, then try again."
+             "  " <> manifest_way_out(9)
            ]
 
     assert ServeControl.stop(deps(c, written.(now - 2) ++ sample_at(now, 9, 0, 0, python))) == 0
@@ -3083,6 +3106,12 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           send(test, {:run, "dial", [ms]})
           spend.(:dial)
           {:error, :enoent}
+        end,
+        # round 8: the storage records' scan is in the trace too
+        lifecycle: fn ->
+          send(test, {:run, "lifecycle", []})
+          spend.(:lifecycle)
+          {:ok, []}
         end
       ]
 
@@ -3107,7 +3136,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           {:read, [], {"read", [1000]}},
           {:ps, held, {"ps", [77, 5_000]}},
           {{:id, 2}, held, {"id", [5_000]}},
-          {:read, held, {"read", [1000]}}
+          {:read, held, {"read", [1000]}},
+          # round 8: a scan that came back after the deadline is not taken,
+          # alone or after a serve holding the lease
+          {:lifecycle, [], {"lifecycle", []}},
+          {:lifecycle, held, {"lifecycle", []}}
         ] do
       {code, settle, words} = run.(late_at, extra)
       assert code == 1
@@ -3127,7 +3160,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert {0, settle, words} = run.(:never, [])
     assert words =~ "ncode serve stopped; it left #{manifest} behind."
 
+    # round 8: the scan is now traced; it follows the lease's holder
     assert settle == [
+             {"lifecycle", []},
              {"dial", [5_000]},
              show,
              {"id", [5_000]},
@@ -3141,6 +3176,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
              {"kill-0", [77, 5_000]},
              {"id", [5_000]},
              {"ps", [77, 5_000]},
+             {"lifecycle", []},
              {"id", [5_000]},
              {"read", [1000]},
              {"kill-0", [88, 5_000]}
@@ -3229,6 +3265,28 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert ms in 1..400
 
     assert d.(:error).probe.() == :stopped
+    assert runs() == [{"id", [5_000]}]
+
+    # round 8: `probe/0` (a foreground serve's second-start check,
+    # `Serve.foreground/1`) is `probe/1` with no overrides: the same default,
+    # so the same bounded uid lookup, never `Manifest.read/1`
+    given = fn uid ->
+      deps(c,
+        uid: fn ms ->
+          send(test, {:run, "id", [ms]})
+          uid
+        end,
+        read_manifest: fn ^manifest, uid ->
+          send(test, {:run, "read", [uid]})
+          {:error, :absent}
+        end
+      )
+      |> Keyword.delete(:probe)
+    end
+
+    assert ServeControl.probe(given.({:ok, 1000})) == :stopped
+    assert runs() == [{"id", [5_000]}, {"read", [1000]}]
+    assert ServeControl.probe(given.(:error)) == :stopped
     assert runs() == [{"id", [5_000]}]
   end
 
@@ -3326,6 +3384,369 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
            ]
 
     refute_received {:signal, _}
+  end
+
+  # -- updates lane round 8 -------------------------------------------------------
+
+  # One pid that both the lease's owner record and a storage record name is
+  # asked about twice in one settle. Answers that disagree (alive, then gone;
+  # gone, then alive; ps showing another command line, another uid, or a
+  # start too far from the first to be one process) mean the pid changed
+  # while it was checked: refused, never signalled, never stopped through
+  # systemd (whose MainPID here says 77). The same answers twice are this
+  # installation's serve, and it is signalled.
+  test "round 8: a pid whose answers change between its owner record and its storage record is never acted on",
+       c do
+    test = self()
+    own_unit!(c)
+    now = System.os_time(:second)
+
+    base = [
+      probe: fn -> :stopped end,
+      wall: fn -> now end,
+      lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now - 20)}} end,
+      lifecycle: fn -> {:ok, [{77, now - 30}]} end,
+      run: runner(test, [main_pid("77"), unit_state("inactive", 0)])
+    ]
+
+    serve = {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}}
+
+    message =
+      "process 77 changed while ncode checked it: it ended, or another process took its number."
+
+    for {kill0, samples} <- [
+          # alive for the owner record, then gone for the storage record
+          {[:alive, :gone], [serve]},
+          # gone for the owner record, then alive as this installation's serve
+          {[:gone, :alive], [serve]},
+          # this installation's serve, then a shell that started after both records
+          {[:alive, :alive], [serve, {:ok, %{uid: 1000, elapsed_s: 0, command: "/bin/zsh -l"}}]},
+          # the same command line, then started after both records
+          {[:alive, :alive], [serve, {:ok, %{uid: 1000, elapsed_s: 0, command: @serve_line}}]},
+          # this installation's serve, then another uid's process
+          {[:alive, :alive], [serve, {:ok, %{uid: 0, elapsed_s: 120, command: @serve_line}}]}
+        ] do
+      d = fn ->
+        alive = sequence(kill0)
+        ps = sequence(samples)
+        deps(c, base ++ [liveness: fn 77, _ -> alive.() end, identify: fn 77 -> ps.() end])
+      end
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d.())
+
+      assert ServeControl.status(d.()) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  Try again in a moment."
+             ]
+
+      assert ServeControl.stop(d.()) == 1
+      assert said() == ["ncode: " <> message, "  Try again in a moment."]
+    end
+
+    refute_received {:signal, _}
+    refute Enum.any?(runs(), &match?({"systemctl", ["--user", "stop", _]}, &1))
+
+    # the control: the same answers for both records (and systemd not
+    # running it): signalled, then its end is seen
+    alive = sequence([:alive, :alive, :gone])
+
+    d =
+      deps(
+        c,
+        Keyword.merge(base,
+          run: runner(test, [main_pid("0")]),
+          liveness: fn 77, _ -> alive.() end,
+          identify: fn 77 -> serve end
+        )
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert_received {:signal, 77}
+    assert said() == ["ncode serve stopped."]
+  end
+
+  # R3-14.3: this installation is its whole release root, read at the VM's
+  # own argument boundary (`-root ROOT -bindir`, exactly once): a second tree
+  # whose name is this one's plus a space and more, or a line that repeats
+  # the boundary, is never it, so neither the owner record, a storage record
+  # nor an unanswering serve's manifest has it signalled.
+  test "round 8: an installation whose root is this one's plus a space and more is never this one",
+       c do
+    now = System.os_time(:second)
+    spaced = String.replace(@serve_line, "/opt/ncode", "/opt/ncode x")
+    repeated = String.replace(@serve_line, "-root /opt/ncode ", "-root /opt/ncode -bindir /y ")
+
+    assert ServeControl.serve_command?(@serve_line, "/opt/ncode")
+    # a root with a space is its own installation's
+    assert ServeControl.serve_command?(spaced, "/opt/ncode x")
+
+    for line <- [spaced, repeated] do
+      assert ServeControl.serve_kind(line) == :serve
+      refute ServeControl.serve_command?(line, "/opt/ncode"), line
+    end
+
+    refute ServeControl.serve_command?(repeated, "/opt/ncode -bindir /y")
+
+    paths = fn line ->
+      seen = fn _pid -> {:ok, %{uid: 1000, elapsed_s: 120, command: line}} end
+
+      [
+        {[
+           probe: fn -> :stopped end,
+           lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now - 20)}} end,
+           identify: seen
+         ],
+         "ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it.",
+         77},
+        {[
+           probe: fn -> :stopped end,
+           lifecycle: fn -> {:ok, [{77, now - 30}]} end,
+           identify: seen
+         ],
+         "ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it.",
+         77},
+        {[
+           probe: fn -> {:unreachable, %{pid: 9, started_at: iso_at(now - 20)}} end,
+           identify: seen
+         ],
+         "ncode serve (pid 9) does not answer, and ncode could not confirm that process is it.",
+         9}
+      ]
+    end
+
+    for line <- [spaced, repeated], {extra, words, _pid} <- paths.(line) do
+      assert ServeControl.stop(deps(c, extra)) == 1
+      assert hd(said()) == "ncode: " <> words
+    end
+
+    refute_received {:signal, _}
+
+    # the controls: this root exactly, on each path, is signalled
+    for {extra, _words, pid} <- paths.(@serve_line) do
+      assert ServeControl.stop(deps(c, extra)) == 0
+      assert_received {:signal, ^pid}
+      assert said() == ["ncode serve stopped."]
+    end
+  end
+
+  defp connections(listener) do
+    case :gen_tcp.accept(listener, 0) do
+      {:ok, conn} ->
+        :gen_tcp.close(conn)
+        connections(listener) + 1
+
+      {:error, :timeout} ->
+        0
+    end
+  end
+
+  # R3-14.9: a readiness probe's one deadline covers the uid, the manifest's
+  # read and the greeting. No read once the uid came back at or after it; a
+  # read that came back after it is not taken, so nobody is greeted; and the
+  # greeting gets only what the read left (10 ms here), not the probe's
+  # budget. A serve that never greets (a listener that never answers) then
+  # costs that much, plus the dial that finds it there.
+  test "round 8: a readiness probe's uid, manifest read and greeting share its one deadline", c do
+    test = self()
+    socket = Path.join(c.state, "r8.sock")
+    manifest = Path.join(c.state, "daemon.json")
+    File.write!(manifest, "{}")
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, socket}}, active: false, packet: :raw])
+
+    fields = %{
+      version: "1.0.0",
+      body_version: SwarmCode.Protocol.ServiceHandshake.hello()["body_version"],
+      nonce: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false),
+      source_epoch: "0b0e4c1e-6d1f-4b5e-9c1a-2f6f1d7e8a90",
+      pid: 9,
+      started_at: "2026-01-01T00:00:00Z"
+    }
+
+    probe = fn budget, uid_ms, read_ms ->
+      clock = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+
+      d =
+        deps(c,
+          now_ms: fn -> Agent.get(clock, & &1) end,
+          paths: fn -> {:ok, %{socket: socket, manifest: manifest}} end,
+          uid: fn ms ->
+            send(test, {:run, "id", [ms]})
+            Agent.update(clock, &(&1 + uid_ms))
+            {:ok, 1000}
+          end,
+          read_manifest: fn ^manifest, 1000 ->
+            send(test, {:run, "read", []})
+            Agent.update(clock, &(&1 + read_ms))
+            {:ok, fields}
+          end
+        )
+        |> Keyword.delete(:probe)
+        |> ServeControl.deps()
+
+      started = System.monotonic_time(:millisecond)
+      answer = d.ready_probe.(budget)
+      took = System.monotonic_time(:millisecond) - started
+      {answer, runs(), connections(listener), took}
+    end
+
+    # the uid came back at the deadline: nothing read, nobody greeted
+    assert {:stopped, [{"id", [400]}], 0, _took} = probe.(400, 400, 0)
+    # the read came back at the deadline: not taken, nobody greeted
+    assert {:stopped, [{"id", [400]}, {"read", []}], 0, _took} = probe.(400, 100, 300)
+
+    # 10 ms left after the read: the greeting gets those, never 2 s (it may
+    # not even reach the socket in that time; the dial that follows does)
+    assert {{:unreachable, %{pid: 9}}, [{"id", [1_000]}, {"read", []}], dialled, took} =
+             probe.(2_000, 0, 1_990)
+
+    assert dialled in 1..2
+    assert took < 1_500
+    :gen_tcp.close(listener)
+  end
+
+  # C14/D26: a record whose pid kill -0 cannot answer for (another user's
+  # process may have its number: EPERM) is never taken as gone, and trying
+  # again cannot change that. Each record's words give its own way out once
+  # the user has checked: ncode doctor for the owner record, removing a
+  # storage record, a serve's start for a manifest. Alone, each says its
+  # own; together, the owner record first, then the storage record, then the
+  # manifest, and once each was dealt with an update clears. The control
+  # never signals, and never removes or rewrites any of them.
+  test "round 8: a record whose pid cannot be checked has its own way out, alone and together",
+       c do
+    test = self()
+    manifest = Path.join(c.state, "daemon.json")
+    marker = ServeLifecycle.path(c.state, 78)
+    data = Path.join([c.home, ".local", "share", "swarm-code"])
+    record = Path.join(data, "instance_owner.json")
+    File.mkdir_p!(data)
+    lease_json = Jason.encode!(%{"pid" => 77, "acquired_at" => iso_ago(60)})
+
+    put = fn
+      :lease ->
+        File.write!(record, lease_json)
+        File.chmod!(record, 0o600)
+
+      :marker ->
+        File.write!(marker, ~s({"pid":78}))
+
+      :manifest ->
+        File.write!(manifest, ~s({"stand-in": true}))
+        File.chmod!(manifest, 0o600)
+    end
+
+    file = %{lease: record, marker: marker, manifest: manifest}
+
+    words = %{
+      lease:
+        {"ncode could not tell what process 77, which is using your conversations, is.",
+         lease_way_out(77)},
+      marker:
+        {"ncode could not tell whether process 78, which said an ncode serve was starting, still runs.",
+         storage_way_out(78, marker)},
+      manifest:
+        {"process 9, named in #{manifest}, may still run, and nothing answers on its socket.",
+         manifest_way_out(9)}
+    }
+
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        dial: fn _ -> {:error, :econnrefused} end,
+        read_manifest: fn _ -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end,
+        liveness: fn pid, _ ->
+          send(test, {:liveness, pid})
+          :unknown
+        end,
+        identify: fn pid ->
+          send(test, {:identify, pid})
+          :error
+        end
+      )
+
+    refused = fn first ->
+      {message, action} = Map.fetch!(words, first)
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d)
+
+      assert ServeControl.status(d) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+    end
+
+    # alone
+    for kind <- [:lease, :marker, :manifest] do
+      put.(kind)
+      refused.(kind)
+      File.rm!(Map.fetch!(file, kind))
+    end
+
+    # together, each dealt with as its words say: ncode doctor replaces the
+    # owner record while the lease is free and removes it at its close; the
+    # user removes the storage record; a serve's start removes the manifest
+    Enum.each([:lease, :marker, :manifest], put)
+
+    for kind <- [:lease, :marker, :manifest] do
+      refused.(kind)
+      assert File.exists?(Map.fetch!(file, kind))
+      File.rm!(Map.fetch!(file, kind))
+    end
+
+    assert ServeControl.update_preflight(d) == :clear
+    refute_received {:signal, _}
+    refute_received {:identify, _}
+    assert Enum.uniq(liveness_seen()) |> Enum.sort() == [9, 77, 78]
+  end
+
+  # R3-14.3: systemd is not asked about process 1 while a start waits for
+  # its serve either. A serve that greets as process 1 is never ready under
+  # systemd (no MainPID query, so no "running"); one of another pid still is.
+  test "round 8: a start under systemd never asks systemd about a serve that greets as process 1",
+       c do
+    test = self()
+    File.write!(Path.join(c.state, "serve_install.json"), ~s({"method":"systemd"}))
+    File.mkdir_p!(Path.dirname(c.unit))
+    File.write!(c.unit, Plan.unit_text(c.bin, 60))
+    main = {"systemctl", ["--user", "show", "-p", "MainPID", "--value", "ncode.service"]}
+
+    d =
+      deps(c,
+        probe: sequence([:stopped, {:running, %{pid: 1}}]),
+        run: runner(test, [main_pid("1")])
+      )
+
+    assert ServeControl.start(d) == 1
+    trace = runs()
+    assert {"systemctl", ["--user", "start", "ncode.service"]} in trace
+    refute main in trace
+    text = Enum.join(said(), "\n")
+    assert text =~ "ncode serve did not start under systemd within 60 s."
+    refute text =~ "is running"
+
+    # the control: a serve of another pid is ready once systemd names it
+    d =
+      deps(c,
+        probe: sequence([:stopped, {:running, %{pid: 7}}]),
+        run: runner(test, [main_pid("7")])
+      )
+
+    assert ServeControl.start(d) == 0
+    assert main in runs()
+    assert said() == ["ncode serve is running (pid 7)."]
   end
 
   defp drain_opts do

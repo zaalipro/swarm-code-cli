@@ -184,6 +184,39 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     end
   end
 
+  # R3-14.3 (updates lane round 8): `ncode serve stop` never ends process 1
+  # (a serve that is a container's first process greets as it), so a second
+  # start beside one is told to stop it where it runs; a serve of another
+  # pid is still sent to `ncode serve stop`. Exit 3 either way, nothing opens.
+  test "a second start beside a serve that greets as process 1 is told where to stop it", c do
+    test = self()
+
+    for {pid, action} <- [
+          {1,
+           "  ncode and ncode -p attach to it; ncode serve stop cannot end process 1: stop it where it runs (if it is a container's first process, stop that container) before you start another.\n"},
+          {4242,
+           "  ncode and ncode -p attach to it; stop it with ncode serve stop before you start another.\n"}
+        ] do
+      output =
+        capture_io(:stderr, fn ->
+          send(
+            test,
+            {:code,
+             Serve.foreground(
+               signals: false,
+               probe: fn -> {:running, %{pid: pid}} end,
+               storage: storage(test),
+               socket_path: c.socket
+             )}
+          )
+        end)
+
+      assert_received {:code, 3}
+      refute_received :storage_opened
+      assert output == "ncode: ncode serve is already running (pid #{pid}).\n" <> action
+    end
+  end
+
   test "the serve log is in the canonical state folder, whatever XDG_STATE_HOME says" do
     assert Serve.log_path() == Path.join(Serve.state_dir(), "serve.log")
 
