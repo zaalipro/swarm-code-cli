@@ -25,7 +25,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   folder of this process's uid. A socket file left by a hard exit, and a
   manifest beside it, are then removed (stage `cleanup` when that fails; a
   path that is not a socket is `:socket_path_taken` and left alone): the
-  caller holds the lease, so no other serve can own them.
+  caller holds the lease, so no other serve of this data can own them. The
+  lease does not exclude a serve of another protocol, or anything else,
+  using only this folder (pass 89a updates lane round 11): a manifest of
+  another body version is `:foreign_manifest` and a socket something
+  accepts on, or whose dial cannot tell, is `:socket_in_use`; both are left
+  alone.
 
   The owner resolves its uid once, at start, and reads the manifest with it;
   it removes the manifest only while it is its own (same nonce), so a closing
@@ -59,6 +64,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @backends_ms 11_000
   @tasks_ms 5_000
   @margin_ms 5_000
+  # The cleanup's one dial of a socket left at its path (round 11).
+  @dial_ms 1_000
   # `quiesce/1`'s one bound over every session's backend.
   @quiesce_ms 5_000
   # How long a killed supervisor's end is awaited.
@@ -100,15 +107,22 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   the `Sessions` options `#{inspect(@session_keys)}`.
   """
   @spec start(keyword()) ::
-          {:ok, pid(), info()} | {:error, :socket_path_taken | :serve_unavailable}
+          {:ok, pid(), info()}
+          | {:error, :socket_path_taken | :socket_in_use | :foreign_manifest | :serve_unavailable}
   def start(opts) do
     if Keyword.keyword?(opts) do
       tag = make_ref()
 
       case GenServer.start(__MODULE__, {opts, self(), tag}) do
-        {:ok, stack} -> ready(stack, tag)
-        {:error, {:shutdown, :socket_path_taken}} -> {:error, :socket_path_taken}
-        {:error, _reason} -> {:error, :serve_unavailable}
+        {:ok, stack} ->
+          ready(stack, tag)
+
+        {:error, {:shutdown, reason}}
+        when reason in [:socket_path_taken, :socket_in_use, :foreign_manifest] ->
+          {:error, reason}
+
+        {:error, _reason} ->
+          {:error, :serve_unavailable}
       end
     else
       start_failed(:options)
@@ -216,6 +230,15 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
           {:error, :socket_path_taken} ->
             {:stop, {:shutdown, :socket_path_taken}}
+
+          # round 11 (C14/D26): left as they were
+          {:error, :foreign_manifest} ->
+            start_failed("foreign manifest")
+            {:stop, {:shutdown, :foreign_manifest}}
+
+          {:error, :socket_in_use} ->
+            start_failed("socket in use")
+            {:stop, {:shutdown, :socket_in_use}}
 
           {:error, :cleanup} ->
             start_failed(:cleanup)
@@ -551,12 +574,48 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # A socket left by a hard exit goes, and the manifest beside it; a path
   # that is anything but a socket is taken and stays. The manifest is removed
   # first, so a failure leaves the socket as it was.
-  defp clear_stale(%{socket: socket, manifest: manifest}) do
-    case File.lstat(socket) do
-      {:error, :enoent} -> remove_stale(manifest, nil)
-      {:ok, %{mode: mode}} when band(mode, 0o170000) == 0o140000 -> remove_stale(manifest, socket)
-      _ -> {:error, :socket_path_taken}
+  #
+  # pass 89a updates lane round 11 (C14/D26): the caller's lease excludes a
+  # holder of the same data, not a serve of another protocol (or anything
+  # else) using only this runtime folder. So a manifest of another body
+  # version is never removed (`:foreign_manifest`), and a socket something
+  # accepts on, or whose dial cannot tell, is never taken over
+  # (`:socket_in_use`); both stay as they were. Only a socket nobody accepts
+  # on (`econnrefused`) is a leftover.
+  defp clear_stale(%{socket: socket, manifest: manifest, uid: uid}) do
+    case Manifest.read(manifest, uid: uid) do
+      {:error, {:other_version, _other}} ->
+        {:error, :foreign_manifest}
+
+      _this_version_absent_or_unreadable ->
+        case File.lstat(socket) do
+          {:error, :enoent} ->
+            remove_stale(manifest, nil)
+
+          {:ok, %{mode: mode}} when band(mode, 0o170000) == 0o140000 ->
+            if nobody_accepts?(socket),
+              do: remove_stale(manifest, socket),
+              else: {:error, :socket_in_use}
+
+          _ ->
+            {:error, :socket_path_taken}
+        end
     end
+  end
+
+  # One bounded dial: only "refused" (or the socket gone meanwhile) is
+  # nobody there; a connection, a timeout or a refusal by the system is not.
+  defp nobody_accepts?(socket) do
+    case :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], @dial_ms) do
+      {:ok, connection} ->
+        _ = :gen_tcp.close(connection)
+        false
+
+      {:error, reason} ->
+        reason in [:econnrefused, :enoent]
+    end
+  rescue
+    ArgumentError -> false
   end
 
   defp remove_stale(manifest, socket) do

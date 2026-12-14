@@ -201,6 +201,10 @@ defmodule SwarmCodeCLI.Release.Serve do
       nil ->
         open_and_serve(opts, hold_done)
 
+      {:incompatible, probe} ->
+        hold_done.()
+        another_protocol(probe)
+
       pid ->
         hold_done.()
         already_running(pid)
@@ -225,9 +229,34 @@ defmodule SwarmCodeCLI.Release.Serve do
 
     case probe.() do
       {:running, %{pid: pid}} -> pid
+      # round 11 (C14/D26): the lease excludes only a holder of the same data
+      {:incompatible, probe} -> {:incompatible, probe}
       _not_running -> nil
     end
   end
+
+  # pass 89a updates lane round 11 (C14/D26): another protocol's manifest
+  # whose socket answers, or cannot be ruled out. Exit 3, nothing opened;
+  # the version and pid only reach the words (r3-contracts R1).
+  defp another_protocol(probe) do
+    _ =
+      PersistedSession.say(
+        :stderr,
+        "ncode: ncode serve version #{shown(Map.get(probe, :version))} (pid #{shown(Map.get(probe, :pid))}) speaks another protocol, and something may answer on its socket."
+      )
+
+    _ =
+      PersistedSession.say(
+        :stderr,
+        "  Stop it with the ncode that started it, then start ncode serve again with this version; if none runs, see ncode serve status."
+      )
+
+    3
+  end
+
+  # r3-contracts §4: a nil pid or version of another serve is "unknown".
+  defp shown(nil), do: "unknown"
+  defp shown(value), do: to_string(value)
 
   # Exit 3 (startup refused): systemd's `RestartPreventExitStatus=2 3` does
   # not start it again. A serve that greets as process 1 (a container's
@@ -383,11 +412,7 @@ defmodule SwarmCodeCLI.Release.Serve do
     # that is no longer live (its storage closed, its lease released) answers
     # `:not_ready`, and the stack never starts.
     with {:ok, socket} <- socket_path(launcher, opts),
-         {:ok, stack, _info} <-
-           api.start.(
-             [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
-               Keyword.get(opts, :stack, [])
-           ) do
+         {:ok, stack, _info} <- start_stack(api, socket, version, opts) do
       Process.put(@started, true)
       serve(stack, socket, watched, opts)
     else
@@ -397,6 +422,15 @@ defmodule SwarmCodeCLI.Release.Serve do
         )
 
         1
+
+      # round 11 (C14/D26): the stack's cleanup left them as they were; exit 3
+      # (systemd's RestartPreventExitStatus=2 3 does not start it again)
+      {:taken, reason, socket} ->
+        {message, action} = taken_words(reason, socket)
+        Logger.error("ncode serve could not start: " <> message <> " " <> action)
+        _ = PersistedSession.say(:stderr, "ncode: " <> message)
+        _ = PersistedSession.say(:stderr, "  " <> action)
+        3
 
       {:error, reason} ->
         Logger.error("ncode serve could not start: #{inspect(reason)}")
@@ -410,6 +444,34 @@ defmodule SwarmCodeCLI.Release.Serve do
         1
     end
   end
+
+  defp start_stack(api, socket, version, opts) do
+    case api.start.(
+           [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
+             Keyword.get(opts, :stack, [])
+         ) do
+      {:error, reason} when reason in [:foreign_manifest, :socket_in_use] ->
+        {:taken, reason, socket}
+
+      started_or_failed ->
+        started_or_failed
+    end
+  end
+
+  # Round 11 (C14/D26): what the stack's cleanup refused to remove. Another
+  # protocol's manifest is removed by hand once no serve runs (no serve
+  # ever removes it); a socket something answers on is for status to name.
+  defp taken_words(:foreign_manifest, socket) do
+    manifest = Path.join(Path.dirname(socket), "daemon.json")
+
+    {"#{manifest} names an ncode serve of another protocol, which this ncode never removes.",
+     "Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest}, then start ncode serve again."}
+  end
+
+  defp taken_words(:socket_in_use, socket),
+    do:
+      {"something answers on #{socket}, or ncode could not tell whether it does, so this serve does not take it over.",
+       "Run ncode serve status, which says what it found; once nothing uses #{socket}, start ncode serve again."}
 
   # B49: the stack is owned from its start. Its monitor comes first. A
   # callback that fails still gets the ordered close, and then fails as it

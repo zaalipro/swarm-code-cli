@@ -87,6 +87,11 @@ defmodule SwarmCodeCLI.Release.Words do
       {:unplaced, serve?} ->
         PersistedSession.unplaced_holder_words(serve?)
 
+      # round 11 (A4/D27/F41): a recorded holder ncode could not place, whose
+      # pid a serve's storage record names; in both modes, never "Ctrl-C".
+      {:maybe_serve, pid} ->
+        PersistedSession.unconfirmed_holder_words(pid)
+
       message ->
         if PersistedSession.settings_only?(),
           do: {PersistedSession.lease_words(boot, :settings), ""},

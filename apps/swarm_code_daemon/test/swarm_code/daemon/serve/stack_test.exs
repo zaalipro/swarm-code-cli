@@ -411,6 +411,72 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert File.dir?(Manifest.path(c.socket))
   end
 
+  # pass 89a updates lane round 11 (C14/D26): the caller's lease excludes a
+  # holder of the same data, not a serve of another protocol, or anything
+  # else, using only this runtime folder. Another body version's manifest is
+  # never removed (with a socket that answers, or with none), and a socket
+  # something accepts on is never taken over; both are left as they were.
+  # A leftover of this protocol (a manifest, a socket nobody accepts on) is
+  # still removed.
+  @tag :r11
+  test "another body version's manifest and a socket that answers are refused and left alone",
+       c do
+    manifest = Manifest.path(c.socket)
+
+    foreign =
+      Jason.encode!(%{"body_version" => Manifest.body_version() + 1, "version" => "9.0.0"})
+
+    File.write!(manifest, foreign)
+    File.chmod!(manifest, 0o600)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+
+    for _socket <- [:answers, :none] do
+      log =
+        capture_log(fn ->
+          assert {:error, :foreign_manifest} =
+                   start_result(socket_path: c.socket, version: "1.0.0", env: %{})
+        end)
+
+      found? = log =~ "ncode serve could not start (stage: foreign manifest)"
+      assert found?, "unexpected serve log content"
+      unchanged? = File.read!(manifest) == foreign
+      assert unchanged?, "unexpected manifest replacement"
+
+      if File.exists?(c.socket) do
+        assert {:ok, probe} = connect(c.socket)
+        :gen_tcp.close(probe)
+        :gen_tcp.close(listener)
+        File.rm!(c.socket)
+      end
+    end
+
+    # this protocol's manifest beside a socket something accepts on
+    File.rm!(manifest)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    stale = Jason.encode!(%{"body_version" => Manifest.body_version(), "pid" => 4242})
+    File.write!(manifest, stale)
+    File.chmod!(manifest, 0o600)
+
+    log =
+      capture_log(fn ->
+        assert {:error, :socket_in_use} =
+                 start_result(socket_path: c.socket, version: "1.0.0", env: %{})
+      end)
+
+    found? = log =~ "ncode serve could not start (stage: socket in use)"
+    assert found?, "unexpected serve log content"
+    assert File.read!(manifest) == stale
+    assert {:ok, probe} = connect(c.socket)
+    :gen_tcp.close(probe)
+
+    # the control: nobody accepts on it any more, so both are leftovers
+    :gen_tcp.close(listener)
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    assert {:ok, %{pid: pid}} = Manifest.read(info.manifest)
+    assert pid == String.to_integer(System.pid())
+    assert :ok = Stack.stop(stack)
+  end
+
   # B8: every child, the task supervisor among them (the Service watches only
   # the sessions table), takes the tree down, with the owner's exact reason.
   for id <- [:tasks, :backends, :sessions, :service] do

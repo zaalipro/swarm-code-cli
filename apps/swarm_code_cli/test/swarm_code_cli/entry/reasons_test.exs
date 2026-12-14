@@ -172,6 +172,58 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
       end
     end
 
+    # pass 89a updates lane round 11 (A4/D27/F41): a lookup that fails, times
+    # out or gives a line ncode cannot place is not a session ncode knows.
+    # When a serve's storage record names the same process, it may be a serve
+    # starting or stopping (Ctrl-C would end a foreground serve at once), so
+    # both modes get the wait and status words. A process ncode knows is not
+    # a serve (a `-p`), or a record of another process, keeps the session
+    # advice.
+    @tag :r11
+    test "an unplaced holder that a serve's storage record names gets the wait words, never Ctrl-C",
+         %{boot: boot, error: error} do
+      state = SwarmCodeCLI.Release.Serve.state_dir(Keyword.fetch!(boot, :home))
+
+      unknown = [
+        fn _ -> raise "no ps" end,
+        fn _ -> exit(:gone) end,
+        fn _ -> {"beam serve --foreground", 1} end,
+        fn _ -> {" beam serve --foreground\n", 0} end
+      ]
+
+      known = fn _ -> {"#{@release_beam} -- -p fix it -- serve --foreground", 0} end
+
+      wait =
+        {"Process 4242, which is using your conversations, may be an ncode serve that is starting or stopping; ncode could not check it.",
+         "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
+
+      session =
+        {"Another ncode (process 4242) is already using your conversations.",
+         "Close it first (Ctrl-C twice, and once more if it asks), then run ncode again."}
+
+      for {lookup, record, expected} <-
+            Enum.map(unknown, &{&1, 4242, wait}) ++
+              [{known, 4242, session}] ++ Enum.map(unknown, &{&1, 5151, session}) do
+        File.rm_rf!(state)
+        File.mkdir_p!(state)
+
+        File.write!(
+          SwarmCodeCLI.Release.ServeLifecycle.path(state, record),
+          ~s({"pid":#{record}})
+        )
+
+        Application.put_env(:swarm_code_cli, :lease_command, lookup)
+
+        for mode <- ["0", "1"], expected == wait or mode == "0" do
+          System.put_env("SWARM_SETTINGS_ONLY", mode)
+          failure = startup(error, boot)
+          assert {failure.message, failure.action} == expected
+          assert failure.status == 3
+          assert Reasons.for_failure(failure) == "data_lease_held"
+        end
+      end
+    end
+
     # pass 89a updates lane round 7 (R3-14.3): a record naming process 1 (a
     # serve that is a container's first process records itself so) is never
     # looked up with ps, and no words claim what process 1 is or say to end

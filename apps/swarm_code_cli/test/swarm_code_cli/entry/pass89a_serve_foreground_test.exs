@@ -117,6 +117,111 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     assert output =~ "ncode serve could not open its socket"
   end
 
+  # pass 89a updates lane round 11 (C14/D26): another protocol's manifest is
+  # never removed by a start, whether its socket answers or there is none,
+  # and a socket something answers on is never taken over: the start is
+  # refused with exit 3 (systemd does not start it again) and words with a
+  # guarded way out, and everything is left as it was. A start's own stale
+  # leftovers (this protocol's manifest, a socket nobody answers on) are
+  # still removed (the first test above, and pass89a_serve_close_test B5).
+  @tag :r11
+  @tag timeout: 30_000
+  test "a start never removes another protocol's manifest or a socket something answers on",
+       c do
+    body = SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
+
+    foreign =
+      Jason.encode!(%{"body_version" => body + 1, "version" => "9.0.0", "pid" => 5151})
+
+    start = fn ->
+      test = self()
+
+      output =
+        capture_io(:stderr, fn ->
+          send(
+            test,
+            {:code,
+             Serve.foreground(
+               signals: false,
+               storage: storage(test),
+               socket_path: c.socket,
+               storage_pids: [],
+               stop_runs: fn -> :ok end,
+               stack: [env: %{}]
+             )}
+          )
+        end)
+
+      assert_received :storage_opened
+      assert_received {:code, code}
+      {code, output}
+    end
+
+    foreign_words =
+      "ncode: #{c.manifest} names an ncode serve of another protocol, which this ncode never removes.\n" <>
+        "  Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{c.manifest}, then start ncode serve again.\n"
+
+    # another protocol's manifest with a socket that answers, then alone
+    File.write!(c.manifest, foreign)
+    File.chmod!(c.manifest, 0o600)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    assert {3, output} = start.()
+    assert output =~ foreign_words
+    assert File.read!(c.manifest) == foreign
+    assert {:ok, probe} = :gen_tcp.connect({:local, c.socket}, 0, [:binary], 1_000)
+    :gen_tcp.close(probe)
+    :gen_tcp.close(listener)
+    File.rm!(c.socket)
+
+    assert {3, output} = start.()
+    assert output =~ foreign_words
+    assert File.read!(c.manifest) == foreign
+    refute File.exists?(c.socket)
+
+    # this protocol's manifest beside a socket something answers on
+    File.rm!(c.manifest)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    assert {3, output} = start.()
+
+    assert output =~
+             "ncode: something answers on #{c.socket}, or ncode could not tell whether it does, so this serve does not take it over.\n" <>
+               "  Run ncode serve status, which says what it found; once nothing uses #{c.socket}, start ncode serve again.\n"
+
+    assert {:ok, probe} = :gen_tcp.connect({:local, c.socket}, 0, [:binary], 1_000)
+    :gen_tcp.close(probe)
+    :gen_tcp.close(listener)
+  end
+
+  # Round 11 (C14/D26): a second start that meets another protocol's
+  # manifest whose socket answers (or cannot be ruled out) is refused before
+  # it opens anything, with exit 3; it was let through to the lease, which
+  # only excludes a holder of the same data.
+  @tag :r11
+  test "a start beside another protocol's serve is refused before the storage opens", c do
+    test = self()
+
+    output =
+      capture_io(:stderr, fn ->
+        send(
+          test,
+          {:code,
+           Serve.foreground(
+             signals: false,
+             probe: fn -> {:incompatible, %{pid: 5151, version: "9.0.0", socket: c.socket}} end,
+             storage: storage(test),
+             socket_path: c.socket
+           )}
+        )
+      end)
+
+    assert_received {:code, 3}
+    refute_received :storage_opened
+
+    assert output ==
+             "ncode: ncode serve version 9.0.0 (pid 5151) speaks another protocol, and something may answer on its socket.\n" <>
+               "  Stop it with the ncode that started it, then start ncode serve again with this version; if none runs, see ncode serve status.\n"
+  end
+
   test "a storage refusal is reported with its own status, on stderr and in the log", c do
     refusal = fn _boot, _log, _fun ->
       {:error,
@@ -177,9 +282,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
 
     refute output =~ "starting or stopping"
 
-    # one that does not answer, another version's, or none: the storage
-    # (and its lease) decide, as before
-    for answer <- [:stopped, {:unreachable, %{pid: 9}}, {:incompatible, %{pid: 9}}, :unknown] do
+    # one that does not answer, or none: the storage (and its lease) decide,
+    # as before. Another version's whose socket answers is refused before
+    # the storage opens (round 11: the lease only excludes a holder of the
+    # same data; the next test)
+    for answer <- [:stopped, {:unreachable, %{pid: 9}}, :unknown] do
       refusal = fn _boot, _log, _fun ->
         send(test, :storage_opened)
         {:error, Words.failure(3, "held.", "", :data_lease_held)}

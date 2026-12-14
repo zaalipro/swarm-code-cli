@@ -2300,7 +2300,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       fn 77 -> {:ok, %{uid: 1000, elapsed_s: elapsed, command: cmd}} end
     end
 
-    base = [probe: fn -> :stopped end, lifecycle: fn -> {:ok, [{77, written}]} end]
+    base = [
+      probe: fn -> :stopped end,
+      lifecycle: fn -> {:ok, [{77, written, ServeLifecycle.path(c.state, 77)}]} end
+    ]
+
     alive = fn 77, _ -> :alive end
 
     transitional =
@@ -2425,16 +2429,18 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       _pid, _ -> :alive
     end
 
-    assert ServeLifecycle.enter(dir, liveness: liveness) == :ok
-    assert File.lstat!(ServeLifecycle.path(dir, own)).mode |> Bitwise.band(0o777) == 0o600
+    assert {:ok, own_path} = ServeLifecycle.enter(dir, liveness: liveness)
+    # round 11: its own name carries a start token of its own
+    assert Path.basename(own_path) =~ ~r/\Aserve-storage-#{own}-[0-9a-f]{16}\.json\z/
+    assert File.lstat!(own_path).mode |> Bitwise.band(0o777) == 0o600
     assert {:ok, listed} = ServeLifecycle.markers(dir)
     assert listed |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.sort([own, 77, 78])
-    assert {78, nil} in listed
-    assert {_own, written} = List.keyfind(listed, own, 0)
+    assert {78, nil, ServeLifecycle.path(dir, 78)} in listed
+    assert {_own, written, ^own_path} = List.keyfind(listed, own, 0)
     assert abs(written - System.os_time(:second)) <= 2
 
-    assert ServeLifecycle.leave(dir) == :ok
-    assert ServeLifecycle.leave(dir) == :ok
+    assert ServeLifecycle.leave(own_path) == :ok
+    assert ServeLifecycle.leave(own_path) == :ok
     assert {:ok, after_leave} = ServeLifecycle.markers(dir)
     assert after_leave |> Enum.map(&elem(&1, 0)) |> Enum.sort() == [77, 78]
 
@@ -2798,11 +2804,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       :gone
     end
 
-    assert ServeLifecycle.enter(dir, liveness: liveness) == :ok
+    assert {:ok, own_path} = ServeLifecycle.enter(dir, liveness: liveness)
     assert liveness_seen() == [77]
     assert {:ok, listed} = ServeLifecycle.markers(dir)
     assert listed |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.sort([1, own, 9_999_999_999])
-    assert ServeLifecycle.leave(dir) == :ok
+    assert ServeLifecycle.leave(own_path) == :ok
   end
 
   # updates lane round 5 (task-14-addendum R3-14.9, CQ-14.1): the settle
@@ -2897,7 +2903,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
             {:ok, %{pid: 7, acquired_at: iso_ago(3_600)}},
             {:ok, %{pid: 77, acquired_at: iso_ago(60)}}
           ]),
-        lifecycle: fn -> {:ok, [{78, System.os_time(:second) - 30}]} end,
+        lifecycle: fn ->
+          {:ok, [{78, System.os_time(:second) - 30, ServeLifecycle.path(c.state, 78)}]}
+        end,
         liveness: liveness.(%{77 => :alive, 78 => :gone, 88 => :gone}),
         identify: fn
           7, _ms ->
@@ -2987,7 +2995,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       [
         probe: fn -> :stopped end,
         liveness: fn 77, _ -> :alive end,
-        lifecycle: fn -> {:ok, [{77, written}]} end
+        lifecycle: fn -> {:ok, [{77, written, ServeLifecycle.path(c.state, 77)}]} end
       ]
     end
 
@@ -3509,7 +3517,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       probe: fn -> :stopped end,
       wall: fn -> now end,
       lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now - 20)}} end,
-      lifecycle: fn -> {:ok, [{77, now - 30}]} end,
+      lifecycle: fn -> {:ok, [{77, now - 30, ServeLifecycle.path(c.state, 77)}]} end,
       run: runner(test, [main_pid("77"), unit_state("inactive", 0)])
     ]
 
@@ -3608,7 +3616,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
          77},
         {[
            probe: fn -> :stopped end,
-           lifecycle: fn -> {:ok, [{77, now - 30}]} end,
+           lifecycle: fn -> {:ok, [{77, now - 30, ServeLifecycle.path(c.state, 77)}]} end,
            identify: seen
          ],
          "ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it.",
@@ -3871,7 +3879,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     base = [
       probe: fn -> :stopped end,
       lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now - 1)}} end,
-      lifecycle: fn -> {:ok, [{77, now - 1}]} end,
+      lifecycle: fn -> {:ok, [{77, now - 1, ServeLifecycle.path(c.state, 77)}]} end,
       run: runner(test, [main_pid("77"), unit_state("inactive", 0)])
     ]
 
@@ -3887,9 +3895,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           # the owner record's sample: started in (now - 3, now - 1), this
           # installation's serve, before the record; the storage record's:
           # in (now - 1, now + 1)
-          {[now], [sample.(2), sample.(0)], [{77, now - 1}], changed},
+          {[now], [sample.(2), sample.(0)], [{77, now - 1, ServeLifecycle.path(c.state, 77)}],
+           changed},
           # the same two spans the other way round
-          {[now], [sample.(0), sample.(2)], [{77, now - 1}], changed},
+          {[now], [sample.(0), sample.(2)], [{77, now - 1, ServeLifecycle.path(c.state, 77)}],
+           changed},
           # the wall clock read 5 s earlier after ps than before it (alone,
           # that sample would place it before the record)
           {[now, now - 5], [sample.(2)], [], unplaced}
@@ -3941,7 +3951,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
         Keyword.merge(base,
           wall: fn -> now end,
           lease: fn -> {:ok, %{pid: 77, acquired_at: iso_at(now)}} end,
-          lifecycle: fn -> {:ok, [{77, now}]} end,
+          lifecycle: fn -> {:ok, [{77, now, ServeLifecycle.path(c.state, 77)}]} end,
           liveness: fn 77, _ -> :alive end,
           identify: fn 77 -> ps.() end
         )
@@ -4576,7 +4586,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
             "If no ncode serve runs, start ncode serve once and stop it with ncode serve stop, or remove that file."}},
           {{:error, {:other_version, %{body_version: 9, version: "0.9.0", pid: 88}}}, :unknown,
            {"#{manifest} names ncode serve version 0.9.0, and nothing answers on its socket.",
-            "Stop that serve with the ncode that started it; if none runs, start ncode serve once and stop it with ncode serve stop."}},
+            "Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest} (ncode serve never removes another version's), then try again."}},
           {{:ok, %{pid: 1, started_at: iso_ago(60)}}, :unknown,
            {"#{manifest} names process 1 as its ncode serve, and nothing answers on its socket; ncode never checks process 1.",
             "If you have checked that no ncode serve runs, here or in a container that shares this folder, start ncode serve once (it removes that file when it starts) and stop it with ncode serve stop, then try again."}},
@@ -4631,7 +4641,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       assert stopped == ["ncode: " <> message, "  " <> action]
       assert File.exists?(manifest)
 
-      # ... and dealt with the manifest (here: as a serve's start would)
+      # ... and dealt with the manifest (here: as a serve's start would, or,
+      # for another protocol's, which no start removes, by hand)
       File.rm!(manifest)
       assert ServeControl.update_preflight(d) == :clear
     end
@@ -4695,6 +4706,260 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert ServeControl.update_preflight(d) == :clear
     assert ServeControl.stop(d) == 0
     assert said() == ["ncode serve is not running."]
+    refute_received {:signal, _}
+  end
+
+  # -- updates lane round 11 ------------------------------------------------------
+
+  # Round 11 (high): one ps sample of the pid a stop would end must agree with
+  # the lease's owner record as well as with the manifest. Here the record
+  # says process 4242 took the lease at second `base + 100`, the manifest
+  # says its serve started at `base + 200`, and ps (read at `base + 300`)
+  # shows a process 4242 of this installation that started at `base + 150`:
+  # no earlier than the manifest says, but beyond doubt after the record's
+  # holder took the lease, so it is not that holder (a reused number, or
+  # another serve). Neither the greeted nor the unanswering stop ends it, and
+  # systemd is never asked. The control: a record taken at `base + 160`
+  # (the process was already running) is consistent, and it is stopped.
+  @tag :r11
+  test "round 11: a pid that started after the owner record's holder took the lease is never stopped",
+       c do
+    test = self()
+    base = System.os_time(:second) - 1_000
+    main = {"systemctl", ["--user", "show", "-p", "MainPID", "--value", "ncode.service"]}
+    stop_unit = {"systemctl", ["--user", "stop", "ncode.service"]}
+
+    serve = %{
+      pid: 4242,
+      started_at: iso_at(base + 200),
+      socket: Path.join(c.state, "daemon.sock")
+    }
+
+    stop = fn state, acquired, systemd ->
+      ServeControl.stop(
+        deps(c,
+          probe: fn -> {state, serve} end,
+          wall: fn -> base + 300 end,
+          identify: fn 4242 -> {:ok, %{uid: 1000, elapsed_s: 150, command: @greeted_line}} end,
+          lease: fn -> {:ok, %{pid: 4242, acquired_at: iso_at(acquired)}} end,
+          run: runner(test, [main_pid(systemd), unit_state("inactive", 0)])
+        )
+      )
+    end
+
+    for {state, words} <- [
+          {:running,
+           [
+             "ncode: ncode serve answers as process 4242, but ncode could not confirm that process 4242 on this machine is it.",
+             "  Check it with ps -p 4242 -o command=; if it is ncode serve, end it with kill 4242, then try again; if it is not, stop the serve where it runs."
+           ]},
+          {:unreachable,
+           [
+             "ncode: ncode serve (pid 4242) does not answer, and ncode could not confirm that process is it.",
+             "  Check it with ps -p 4242 -o command=; if it is ncode serve, end it with kill 4242, then start ncode serve again."
+           ]}
+        ] do
+      assert stop.(state, base + 100, "4242") == 1
+      assert said() == words
+      trace = runs()
+      refute main in trace
+      refute stop_unit in trace
+      refute_received {:signal, _}
+
+      # the control: the record was taken after that process started
+      assert stop.(state, base + 160, "0") == 0
+      assert said() == ["ncode serve stopped."]
+      assert_received {:signal, 4242}
+      refute stop_unit in runs()
+    end
+  end
+
+  # Round 11 (high): a start prunes a record only by the exact name it
+  # listed. A competing start that took the number of a process that is gone
+  # publishes its own record between this start's kill -0 and its removal;
+  # that record survives, and it still keeps ncode update from going on.
+  @tag :r11
+  test "round 11: a start's prune never removes the record a later start published for the same pid",
+       c do
+    dir = Path.join(c.state, "race")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    {gone, 0} = System.cmd("sh", ["-c", "echo $$"])
+    gone = String.to_integer(String.trim(gone))
+    old = ServeLifecycle.path(dir, gone)
+    File.write!(old, Jason.encode!(%{"pid" => gone}))
+    File.touch!(old, System.os_time(:second) - 600)
+    # what a competing start publishes: a name with a start token of its own
+    # (the round 10 code removed a record published under the same name)
+    replacement = ServeLifecycle.start_path(dir, gone)
+
+    liveness = fn
+      ^gone, _ms ->
+        # the answer for the old record arrives after the competitor published
+        File.write!(replacement, Jason.encode!(%{"pid" => gone}))
+        File.chmod!(replacement, 0o600)
+        :gone
+
+      _pid, _ms ->
+        :alive
+    end
+
+    assert {:ok, own} = ServeLifecycle.enter(dir, liveness: liveness)
+    refute File.exists?(old)
+    assert File.exists?(replacement)
+    assert ServeLifecycle.leave(own) == :ok
+
+    # the competing serve (this installation's, started 5 s ago) still runs
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        state_dir: dir,
+        liveness: fn ^gone, _ -> :alive end,
+        identify: fn ^gone -> {:ok, %{uid: 1000, elapsed_s: 5, command: @serve_line}} end
+      )
+
+    assert ServeControl.update_preflight(d) ==
+             {:refuse,
+              %{
+                status: 3,
+                message: "ncode serve (pid #{gone}) is starting or stopping.",
+                action: "Run ncode serve stop, then ncode update."
+              }}
+
+    assert File.exists?(replacement)
+  end
+
+  # Round 11 (C14/D26): a socket this user may not connect to beside a
+  # manifest ncode can read (this protocol's, whose pid is gone, or another
+  # protocol's), through the controls' own default probe and dial on a real
+  # socket in a folder this user may not search. The words say how to check
+  # who owns it; nothing is removed or signalled, and the update refuses.
+  # Once the user has given themselves access, nobody answers there: this
+  # protocol's manifest is a stale one (the serve's start removes it), and
+  # another protocol's gets its own guarded way out (round 11: a start never
+  # removes it, so the words no longer send the user to one).
+  @tag :r11
+  test "round 11: a readable manifest beside a socket ncode may not connect to gets the access words, and clears once fixed",
+       c do
+    locked = Path.join(c.state, "locked")
+    File.mkdir!(locked)
+    socket = Path.join(locked, "daemon.sock")
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, socket}}])
+    :gen_tcp.close(listener)
+    on_exit(fn -> File.chmod(locked, 0o700) end)
+    manifest = Path.join(c.state, "daemon.json")
+    body = SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
+
+    current =
+      {:ok,
+       %{
+         version: "1.0.0",
+         body_version: body,
+         nonce: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false),
+         source_epoch: "0b0e4c1e-6d1f-4b5e-9c1a-2f6f1d7e8a90",
+         pid: 4242,
+         started_at: iso_ago(3_600)
+       }}
+
+    foreign = {:error, {:other_version, %{body_version: body + 1, version: "9.0.0", pid: 5151}}}
+
+    d = fn read ->
+      c
+      |> deps(
+        paths: fn -> {:ok, %{socket: socket, manifest: manifest}} end,
+        read_manifest: fn ^manifest, 1000 -> read end,
+        liveness: fn _pid, _ms -> :gone end,
+        identify: fn _pid -> :error end
+      )
+      |> Keyword.delete(:probe)
+      |> Keyword.delete(:dial)
+    end
+
+    tail =
+      "check who owns #{socket} and its folder with ls -ld #{locked} #{socket}: ncode serve keeps both yours (the folder mode 700). " <>
+        "If another user's ncode serve uses them, stop it where it runs; if both are yours, give yourself access (chmod 700 #{locked}; chmod 600 #{socket}), then try again."
+
+    for {read, {message, action}, fixed} <- [
+          {current,
+           {"ncode was not allowed to connect to #{socket}, so it could not tell whether ncode serve (pid 4242) answers there.",
+            "Check it with ps -p 4242 -o command=; if it is ncode serve, end it with kill 4242, then start ncode serve again; if it is not, " <>
+              tail},
+           {"ncode serve: not running (it left #{manifest} behind; starting ncode serve once removes it)",
+            nil}},
+          {foreign,
+           {"ncode was not allowed to connect to #{socket}, so it could not tell whether ncode serve version 9.0.0 (pid 5151), which speaks another protocol, answers there.",
+            "If it runs, stop it with the ncode that started it (this ncode cannot stop it); if it does not, " <>
+              tail},
+           {"ncode serve: unknown (#{manifest} names ncode serve version 9.0.0, and nothing answers on its socket)",
+            "  Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest} (ncode serve never removes another version's), then try again."}}
+        ] do
+      File.write!(manifest, "x")
+      File.chmod!(locked, 0o000)
+
+      assert ServeControl.status(d.(read)) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d.(read)) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d.(read))
+
+      assert File.exists?(manifest)
+      refute_received {:signal, _}
+
+      # access given back (the socket was left in place): nobody answers there
+      File.chmod!(locked, 0o700)
+      assert File.exists?(socket)
+      assert ServeControl.status(d.(read)) == 1
+      {status, status_action} = fixed
+
+      case status_action do
+        nil -> assert hd(said()) == status
+        _action -> assert Enum.take(said(), 2) == [status, status_action]
+      end
+
+      assert {:refuse, %{status: 3}} = ServeControl.update_preflight(d.(read))
+      assert File.exists?(manifest)
+      refute_received {:signal, _}
+    end
+  end
+
+  # Round 11 (R3-14.3): a manifest naming process 1 whose socket does not
+  # greet, or another protocol's naming process 1, never gets words that say
+  # to end process 1; nothing is asked about it or signalled.
+  @tag :r11
+  test "round 11: an unanswering or other-protocol serve recorded as process 1 is never sent to kill",
+       c do
+    test = self()
+
+    for probe <- [
+          {:unreachable, %{pid: 1, started_at: iso_ago(60), socket: "/s"}},
+          {:incompatible, %{pid: 1, version: "9.0.0", socket: "/s"}}
+        ] do
+      d =
+        deps(c,
+          probe: fn -> probe end,
+          dial: fn _ -> {:error, :econnrefused} end,
+          identify: fn pid ->
+            send(test, {:identify, pid})
+            :error
+          end
+        )
+
+      assert ServeControl.stop(d) == 1
+      words = Enum.join(said(), "\n")
+      refute words =~ ~r/kill 1\b|end process 1\b/
+      assert {:refuse, %{status: 3, action: action}} = ServeControl.update_preflight(d)
+      refute action =~ ~r/kill 1\b|end process 1\b/
+    end
+
+    refute_received {:identify, 1}
     refute_received {:signal, _}
   end
 

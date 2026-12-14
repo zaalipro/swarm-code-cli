@@ -315,11 +315,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {:running, probe} ->
         {:refuse, update_refusal({:running, probe})}
 
-      {:unreachable, probe} ->
-        {:refuse, update_refusal({:unreachable, probe})}
-
-      {:incompatible, probe} ->
-        {:refuse, update_refusal({:incompatible, probe})}
+      # round 11 (C14/D26): a socket this user may not connect to is
+      # undecided whatever the manifest says (status gives its way out)
+      {state, probe} when state in [:unreachable, :incompatible] ->
+        if denied?(d, probe),
+          do: {:refuse, update_refusal({:indeterminate, {:socket_denied, probe.socket}})},
+          else: {:refuse, update_refusal({state, probe})}
 
       _unknown ->
         {:refuse, update_refusal({:indeterminate, :paths})}
@@ -781,7 +782,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     case checked(d, fn _ms -> d.lifecycle.() end) do
       {:ok, records} ->
         records
-        |> Enum.map(fn {pid, written} -> storage_record(d, pid, written, seen[pid]) end)
+        |> Enum.map(fn {pid, written, marker} ->
+          storage_record(d, pid, written, marker, seen[pid])
+        end)
         |> Enum.reduce(:none, &weigh/2)
 
       :expired ->
@@ -806,10 +809,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # updates lane round 4: a record naming process 1 (a Linux serve that is a
   # container's first process) is never checked, so never taken as gone.
-  defp storage_record(d, 1, _written, _before),
-    do: {:undecided, {:init_storage, ServeLifecycle.path(d.state_dir, 1)}}
+  defp storage_record(_d, 1, _written, marker, _before),
+    do: {:undecided, {:init_storage, marker}}
 
-  defp storage_record(d, pid, written, before) when is_integer(pid) and pid in @pids do
+  defp storage_record(d, pid, written, marker, before) when is_integer(pid) and pid in @pids do
     case checked(d, &d.liveness.(pid, &1)) do
       :gone ->
         if same_process?(before, :gone), do: :none, else: {:undecided, {:changed, pid}}
@@ -817,14 +820,14 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       :alive ->
         if before == :gone,
           do: {:undecided, {:changed, pid}},
-          else: identify_storage(d, pid, written, before)
+          else: identify_storage(d, pid, written, marker, before)
 
       _unknown ->
-        {:undecided, {:lifecycle, pid, ServeLifecycle.path(d.state_dir, pid)}}
+        {:undecided, {:lifecycle, pid, marker}}
     end
   end
 
-  defp storage_record(_d, _pid, _written, _before), do: :none
+  defp storage_record(_d, _pid, _written, _marker, _before), do: :none
 
   # Round 9 (C14/D26): a live process of this uid that ps shows is not a
   # serve, and that cannot be shown to have started after the record, is
@@ -834,7 +837,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # whose time is off), which waiting never changes. Either way it stays a
   # serve starting or stopping that is never signalled (`{:transitional,
   # pid, {:not_serve, marker}}`), and its words add the record's way out.
-  defp identify_storage(d, pid, written, before) do
+  defp identify_storage(d, pid, written, marker, before) do
     with true <- is_integer(written),
          {:ok, uid} <- checked(d, &uid_of(d, &1)),
          {:ok, %{uid: owner, command: command} = seen} <- sampled(d, pid) do
@@ -852,10 +855,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
 
         true ->
-          {:not_serve, pid, ServeLifecycle.path(d.state_dir, pid)}
+          {:not_serve, pid, marker}
       end
     else
-      _ -> {:undecided, {:lifecycle, pid, ServeLifecycle.path(d.state_dir, pid)}}
+      _ -> {:undecided, {:lifecycle, pid, marker}}
     end
   end
 
@@ -1095,10 +1098,13 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {"ncode serve (pid #{pid}) is starting or stopping, and #{manifest} names process 1, which ncode never checks.",
        "Wait and run ncode serve stop again; if it stays, check it with ps -p #{pid} -o command= and, if it is ncode serve, end it with kill #{pid}."}
 
+  # Round 11 (C14/D26): a serve's start never removes another protocol's
+  # manifest (`Stack`'s cleanup refuses it), so the way out, once the user
+  # has checked that no serve runs, is to remove it by hand.
   defp indeterminate_words({:foreign, manifest, version}),
     do:
       {"#{manifest} names ncode serve version #{shown(version)}, and nothing answers on its socket.",
-       "Stop that serve with the ncode that started it; if none runs, start ncode serve once and stop it with ncode serve stop."}
+       "Stop that serve with the ncode that started it; if none runs, and #{@no_serve_listed}, remove #{manifest} (ncode serve never removes another version's), then try again."}
 
   defp indeterminate_words({:manifest, manifest}),
     do:
@@ -1168,6 +1174,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         3,
         "ncode serve is running (pid #{shown(Map.get(probe, :pid))}).",
         "Run ncode serve stop, then ncode update, then start ncode serve again."
+      )
+
+  # round 11 (R3-14.3): `ncode serve stop` never ends process 1.
+  defp update_refusal({:unreachable, %{pid: 1}}),
+    do:
+      Words.failure(
+        3,
+        "ncode serve (pid 1) does not answer.",
+        "Stop it where it runs (if it is a container's first process, stop that container), then run ncode update."
       )
 
   defp update_refusal({:unreachable, probe}),
@@ -1961,14 +1976,20 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             d.say.("Running under: " <> owner(d, running.pid))
             0
 
-          {:unreachable, probe} ->
-            d.say.("ncode serve: not answering (pid #{shown(Map.get(probe, :pid))})")
+          {:unreachable, probe} = found ->
+            if denied?(d, probe),
+              do: say_denied(d, found),
+              else: d.say.("ncode serve: not answering (pid #{shown(Map.get(probe, :pid))})")
+
             1
 
-          {:incompatible, probe} ->
-            d.say.(
-              "ncode serve: version #{shown(Map.get(probe, :version))} runs, with another protocol (pid #{shown(Map.get(probe, :pid))})"
-            )
+          {:incompatible, probe} = found ->
+            if denied?(d, probe),
+              do: say_denied(d, found),
+              else:
+                d.say.(
+                  "ncode serve: version #{shown(Map.get(probe, :version))} runs, with another protocol (pid #{shown(Map.get(probe, :pid))})"
+                )
 
             1
 
@@ -2003,6 +2024,14 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       d.say.("Logs: " <> log_path(d))
       code
     end
+  end
+
+  # Round 11 (C14/D26): what status says of a manifest it could read beside
+  # a socket this user may not connect to.
+  defp say_denied(d, found) do
+    {message, action} = probe_denied_words(found)
+    d.say.("ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")")
+    d.say.("  " <> action)
   end
 
   # pass 89a C14, C15, T14-F3/F8: what "stopped" turned out to be. Status
@@ -2352,21 +2381,30 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # r3-contracts R1: a serve of another protocol is never signalled. The two
   # printed lines are R1's message and action word for word; with no pid the
   # action is R1's "Stop it with the ncode that started it." only, so the
-  # message keeps its first sentence and nothing is printed twice.
+  # message keeps its first sentence and nothing is printed twice. Round 11:
+  # process 1 (or a pid past the range) gets that form too (R3-14.3: never
+  # words that end it), and a socket this user may not connect to gets the
+  # words that check its owner (nothing is signalled either way).
   defp cannot_stop_incompatible(d, probe) do
     pid = Map.get(probe, :pid)
 
     first =
       "ncode serve version #{shown(Map.get(probe, :version))} (pid #{shown(pid)}) speaks another protocol, so this ncode cannot stop it."
 
-    if is_integer(pid) do
-      fail(
-        d,
-        first <> " Stop it with the ncode that started it.",
-        "Or end process #{pid} yourself after checking it is ncode serve: ps -p #{pid} -o command="
-      )
-    else
-      fail(d, first, "Stop it with the ncode that started it.")
+    cond do
+      denied?(d, probe) ->
+        {message, action} = probe_denied_words({:incompatible, probe})
+        fail(d, message, action)
+
+      stoppable_pid?(pid) ->
+        fail(
+          d,
+          first <> " Stop it with the ncode that started it.",
+          "Or end process #{pid} yourself after checking it is ncode serve: ps -p #{pid} -o command="
+        )
+
+      true ->
+        fail(d, first, "Stop it with the ncode that started it.")
     end
   end
 
@@ -2382,8 +2420,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # R3-14.3): nothing about them is looked up.
   defp stop_greeted(d, %{pid: pid} = running) when is_integer(pid) and pid in @pids do
     case owner_of(d, pid) do
-      :agrees ->
-        if serve_identity?(d, running),
+      {:agrees, acquired} ->
+        if serve_identity?(d, running, acquired),
           do: stop_pid(d, pid),
           else:
             fail(
@@ -2400,14 +2438,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp stop_greeted(d, running), do: stop_pid(d, Map.get(running, :pid))
 
   # What the lease's owner record says of the pid a stop would end:
-  # `:agrees` (it names that pid, or names nobody: no record, one it cannot
-  # read, a late read) or `{:names, other}`, another process. Only the
-  # number is compared: `other` is never checked or signalled.
+  # `{:agrees, acquired}` (it names that pid, `acquired` being when its
+  # holder took the lease in unix seconds, or nil when the record does not
+  # say; or it names nobody: no record, one it cannot read, a late read) or
+  # `{:names, other}`, another process. Only the number is compared: `other`
+  # is never checked or signalled.
   defp owner_of(d, pid) do
     case checked(d, fn _ms -> d.lease.() end) do
-      {:ok, %{pid: ^pid}} -> :agrees
+      {:ok, %{pid: ^pid} = record} -> {:agrees, unix_time(Map.get(record, :acquired_at))}
       {:ok, %{pid: other}} when is_integer(other) -> {:names, other}
-      _none_or_unreadable -> :agrees
+      _none_or_unreadable -> {:agrees, nil}
     end
   end
 
@@ -2426,21 +2466,34 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp stop_unreachable(d, probe) do
     pid = Map.get(probe, :pid)
 
-    case if(stoppable_pid?(pid), do: owner_of(d, pid), else: :agrees) do
+    case if(stoppable_pid?(pid), do: owner_of(d, pid), else: {:agrees, nil}) do
       {:names, other} ->
         names_another(d, "ncode serve (pid #{pid}) does not answer", pid, other)
 
-      :agrees ->
-        if serve_identity?(d, probe) do
-          stop_pid(d, pid)
-        else
-          pid = shown(pid)
+      {:agrees, acquired} ->
+        cond do
+          serve_identity?(d, probe, acquired) ->
+            stop_pid(d, pid)
 
-          fail(
-            d,
-            "ncode serve (pid #{pid}) does not answer, and ncode could not confirm that process is it.",
-            "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then start ncode serve again."
-          )
+          # round 11 (C14/D26): a refusal that waiting never changes
+          denied?(d, probe) ->
+            {message, action} = probe_denied_words({:unreachable, probe})
+            fail(d, message, action)
+
+          # round 11 (R3-14.3): never words that end process 1
+          not stoppable_pid?(pid) ->
+            fail(
+              d,
+              "ncode serve (pid #{shown(pid)}) does not answer, and ncode never checks or signals process #{shown(pid)}.",
+              "Stop it where it runs (if it is a container's first process, stop that container), then start ncode serve again."
+            )
+
+          true ->
+            fail(
+              d,
+              "ncode serve (pid #{pid}) does not answer, and ncode could not confirm that process is it.",
+              "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then start ncode serve again."
+            )
         end
     end
   end
@@ -2450,20 +2503,71 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # started no later than the manifest's started_at (a reused pid starts
   # later). No allowance: a start time that cannot be shown to be no later
   # (`no_later?/2` on the span ps allows, round 7) is refused, which only
-  # ever sends the user to the manual words.
-  defp serve_identity?(d, %{pid: pid, started_at: started_at})
+  # ever sends the user to the manual words. Round 11: the same ps sample
+  # must not show a start after the lease's owner record says its holder
+  # (this pid) took the lease (`acquired`, unix seconds, when the record
+  # says): beyond doubt later (`later?/2`), that process cannot be the
+  # holder, whatever the manifest says. A start in the record's own second
+  # or the next is not refused for that (a serve takes the lease soon after
+  # it starts).
+  defp serve_identity?(d, %{pid: pid, started_at: started_at}, acquired)
        when is_integer(pid) and pid in @pids and is_binary(started_at) do
     with {:ok, uid} <- uid_of(d, @check_ms),
          {:ok, %{uid: ^uid, command: command} = seen} <- sampled(d, pid),
          true <- serve_command?(command, d.root),
          {:ok, started, _offset} <- DateTime.from_iso8601(started_at) do
-      no_later?(seen, DateTime.to_unix(started))
+      no_later?(seen, DateTime.to_unix(started)) and
+        not (is_integer(acquired) and later?(seen, acquired))
     else
       _ -> false
     end
   end
 
-  defp serve_identity?(_d, _probe), do: false
+  defp serve_identity?(_d, _probe, _acquired), do: false
+
+  # Round 11 (C14/D26): the probe's words for a manifest it could read whose
+  # socket did not greet (`{:unreachable, probe}`) or that names another
+  # protocol (`{:incompatible, probe}`): when this user may not connect to
+  # that socket at all (EACCES, EPERM), waiting or the manifest's own words
+  # never change it. One dial of the socket, a check of its own.
+  defp denied?(d, probe) do
+    case Map.get(probe, :socket) do
+      socket when is_binary(socket) -> listener(checked(d, &dial_of(d, socket, &1))) == :denied
+      _none -> false
+    end
+  end
+
+  defp probe_denied_words({:unreachable, probe}) do
+    pid = Map.get(probe, :pid)
+    socket = probe.socket
+
+    action =
+      if stoppable_pid?(pid),
+        do:
+          "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then start ncode serve again; if it is not, " <>
+            denied_tail(socket),
+        else:
+          "If it is a container's first process, stop that container; otherwise " <>
+            denied_tail(socket)
+
+    {"ncode was not allowed to connect to #{socket}, so it could not tell whether ncode serve (pid #{shown(pid)}) answers there.",
+     action}
+  end
+
+  defp probe_denied_words({:incompatible, probe}) do
+    socket = probe.socket
+
+    {"ncode was not allowed to connect to #{socket}, so it could not tell whether ncode serve version #{shown(Map.get(probe, :version))} (pid #{shown(Map.get(probe, :pid))}), which speaks another protocol, answers there.",
+     "If it runs, stop it with the ncode that started it (this ncode cannot stop it); if it does not, " <>
+       denied_tail(socket)}
+  end
+
+  defp denied_tail(socket) do
+    dir = Path.dirname(socket)
+
+    "check who owns #{socket} and its folder with ls -ld #{dir} #{socket}: ncode serve keeps both yours (the folder mode 700). " <>
+      "If another user's ncode serve uses them, stop it where it runs; if both are yours, give yourself access (chmod 700 #{dir}; chmod 600 #{socket}), then try again."
+  end
 
   # The expression `rel/overlays/bin/ncode` hands the release's `eval` for
   # every command it runs in a VM of its own (serve, bridge, -p, --plain).

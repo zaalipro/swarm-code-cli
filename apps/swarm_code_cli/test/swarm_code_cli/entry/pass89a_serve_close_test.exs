@@ -759,7 +759,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
         """)
 
       starting_or_stopping = fn ->
-        assert {:ok, [{pid, _written}]} = ServeLifecycle.markers(Serve.state_dir(s.root))
+        assert {:ok, [{pid, _written, _path}]} = ServeLifecycle.markers(Serve.state_dir(s.root))
 
         assert ServeControl.update_preflight(ctl) ==
                  {:refuse,
@@ -841,6 +841,76 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       go!(s, "cleanup")
       assert {143, _output} = child_exit(port)
       assert ServeLifecycle.markers(Serve.state_dir(s.root)) == {:ok, []}
+      assert ServeControl.update_preflight(ctl) == :clear
+    end
+
+    # pass 89a updates lane round 11 (C14/D26): a real serve start holding a
+    # free scratch lease meets another protocol's manifest, first beside a
+    # socket something answers on, then alone. The lease excludes a holder of
+    # the same data, not them: the start is refused with exit 3 and the
+    # guarded way out, and the manifest and the listener are left as they
+    # were. `ncode serve status` names the manifest alone with that way out,
+    # and following it (removing the file by hand) lets the next start go on.
+    @tag :r11
+    test "round 11: a real start under a free lease never removes another protocol's manifest or a live socket",
+         c do
+      s = scratch(c)
+      ctl = control(s)
+      manifest = Path.join(Path.dirname(s.socket), "daemon.json")
+      body = SwarmCode.Protocol.ServiceHandshake.hello()["body_version"]
+      foreign = Jason.encode!(%{"body_version" => body + 1, "version" => "9.0.0", "pid" => 5151})
+      File.write!(manifest, foreign)
+      File.chmod!(manifest, 0o600)
+
+      start = fn ->
+        start_child(s, """
+        code =
+          Serve.foreground(
+            boot: boot.(none),
+            socket_path: #{inspect(s.socket)},
+            stack: [env: %{}],
+            on_stack: fn _stack -> IO.puts("serving") end
+          )
+
+        System.halt(code)
+        """)
+      end
+
+      words =
+        "ncode: #{manifest} names an ncode serve of another protocol, which this ncode never removes.\n" <>
+          "  Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest}, then start ncode serve again.\n"
+
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, s.socket}}])
+      assert {3, output} = child_exit(start.())
+      assert output =~ words
+      refute output =~ "serving"
+      assert File.read!(manifest) == foreign
+      assert {:ok, probe} = :gen_tcp.connect({:local, s.socket}, 0, [:binary], 1_000)
+      :gen_tcp.close(probe)
+      :gen_tcp.close(listener)
+      File.rm!(s.socket)
+
+      assert {3, output} = child_exit(start.())
+      assert output =~ words
+      assert File.read!(manifest) == foreign
+
+      assert ServeControl.status(ctl) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (#{manifest} names ncode serve version 9.0.0, and nothing answers on its socket)",
+               "  Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest} (ncode serve never removes another version's), then try again."
+             ]
+
+      assert {:refuse, %{status: 3}} = ServeControl.update_preflight(ctl)
+      assert File.read!(manifest) == foreign
+      refute_received {:signal, _}
+
+      # the way out, by hand: the next start goes on and serves
+      File.rm!(manifest)
+      port = start.()
+      child_output(port, "serving")
+      term!(port)
+      assert {143, _output} = child_exit(port)
       assert ServeControl.update_preflight(ctl) == :clear
     end
 

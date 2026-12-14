@@ -284,12 +284,12 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     case SwarmCodeCLI.Release.ServeLifecycle.enter(dir,
            liveness: &SwarmCodeCLI.Release.ServeControl.liveness/2
          ) do
-      :ok ->
+      {:ok, own} ->
         try do
           fun.(fn closed -> Process.put(key, closed) end)
         after
           if Process.delete(key) == :closed,
-            do: _ = SwarmCodeCLI.Release.ServeLifecycle.leave(dir)
+            do: _ = SwarmCodeCLI.Release.ServeLifecycle.leave(own)
         end
 
       {:error, _reason} ->
@@ -2211,8 +2211,24 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
        "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
 
   @doc false
+  # pass 89a updates lane round 11 (A4/D27/F41): the words of a recorded
+  # holder ncode could not place (its lookup failed, timed out or gave a line
+  # that is not the release's) while a serve's storage record names that
+  # same process: it may be a serve starting or stopping, so they say to
+  # wait, never Ctrl-C (which ends a foreground serve at once).
+  @spec unconfirmed_holder_words(pos_integer()) :: {String.t(), String.t()}
+  def unconfirmed_holder_words(pid),
+    do:
+      {"Process #{pid}, which is using your conversations, may be an ncode serve that is starting or stopping; ncode could not check it.",
+       "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
+
+  @doc false
   @spec lease_holder(term()) ::
-          {:serve, pos_integer()} | :init | {:unplaced, boolean()} | String.t()
+          {:serve, pos_integer()}
+          | {:maybe_serve, pos_integer()}
+          | :init
+          | {:unplaced, boolean()}
+          | String.t()
   def lease_holder(boot) do
     case lease_record(boot) do
       # round 7: never `ps -p 1` (R3-14.3); `init_holder_words/0`.
@@ -2220,24 +2236,42 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         :init
 
       %{"pid" => pid} = record ->
-        if pid in 2..2_147_483_647 and foreground_serve?(pid),
-          do: {:serve, pid},
-          else: session_holder(pid, record)
+        case pid in 2..2_147_483_647 and holder_kind(pid) do
+          :serve ->
+            {:serve, pid}
+
+          # round 11: a lookup that placed nothing is not a session ncode
+          # knows; a serve's storage record of that pid makes it a serve's
+          :unknown ->
+            if serve_storage_recorded?(boot, pid),
+              do: {:maybe_serve, pid},
+              else: session_holder(pid, record)
+
+          _not_serve_or_out_of_range ->
+            session_holder(pid, record)
+        end
 
       # round 10: no record names the holder; only whether a serve's storage
       # record is there is read (never its pid).
       nil ->
-        {:unplaced, serve_storage_recorded?(boot)}
+        {:unplaced, serve_storage_recorded?(boot, :any)}
     end
   end
 
-  defp serve_storage_recorded?(boot) do
+  # Whether a serve's storage record is in the state folder: any (`:any`),
+  # or one that names `pid`.
+  defp serve_storage_recorded?(boot, pid) do
     case home_of(boot) do
       home when is_binary(home) and home != "" ->
-        match?(
-          {:ok, [_ | _]},
-          SwarmCodeCLI.Release.ServeLifecycle.markers(SwarmCodeCLI.Release.Serve.state_dir(home))
-        )
+        case SwarmCodeCLI.Release.ServeLifecycle.markers(
+               SwarmCodeCLI.Release.Serve.state_dir(home)
+             ) do
+          {:ok, found} ->
+            Enum.any?(found, fn {named, _written, _path} -> pid in [:any, named] end)
+
+          _unreadable ->
+            false
+        end
 
       _no_home ->
         false
@@ -2251,7 +2285,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   defp home_of(boot) when is_list(boot), do: Keyword.get(boot, :home)
   defp home_of(_boot), do: nil
 
-  defp foreground_serve?(pid) do
+  # What the lease holder's process is: `:serve`, `:not_serve` (the
+  # release's own arguments say it is another command) or `:unknown` (round
+  # 11: a lookup that failed, raised, timed out, or gave a line that is not
+  # the release's: nothing is known of it).
+  defp holder_kind(pid) do
     # `-ww`: the whole command line, whatever the output width.
     lookup =
       Application.get_env(:swarm_code_cli, :lease_command, fn pid ->
@@ -2269,22 +2307,26 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           # words too: they only say to wait, never to press Ctrl-C.
           case lookup.(pid) do
             {command, 0} ->
-              SwarmCodeCLI.Release.ServeControl.serve_kind(String.trim(command)) in [
-                :serve,
-                :maybe_serve
-              ]
+              case SwarmCodeCLI.Release.ServeControl.serve_kind(String.trim(command)) do
+                kind when kind in [:serve, :maybe_serve] -> :serve
+                :not_serve -> :not_serve
+                _unknown -> :unknown
+              end
 
             _ ->
-              false
+              :unknown
           end
         rescue
-          _ -> false
+          _ -> :unknown
         catch
-          _, _ -> false
+          _, _ -> :unknown
         end
       end)
 
-    (Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)) == {:ok, true}
+    case Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill) do
+      {:ok, kind} -> kind
+      _timed_out_or_ended -> :unknown
+    end
   end
 
   defp session_holder(pid, record) do
