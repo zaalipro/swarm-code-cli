@@ -1044,15 +1044,21 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
       refute File.exists?(marker)
     end
 
+    # pass 89a: the check clears, so curl runs and fails (37, "couldn't read
+    # file"); under pipefail curl's status is the update's, not the installer's.
     test "a failing download is the command's status", context do
       dir = Path.dirname(context.log)
 
-      assert {code, _} =
+      assert {code, output} =
                launch(context, ["update", "--yes"], [
-                 {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "missing.sh")}
+                 {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "missing.sh")},
+                 {"STUB_STDOUT", @token}
                ])
 
-      assert code != 0
+      assert stub(context)["ARGS"] == "[eval] [SwarmCodeCLI.Release.Serve.update_check()]"
+      refute output =~ "could not check"
+      assert output =~ "curl: (37)"
+      assert code == 37
     end
 
     test "without --yes and without a terminal it is a usage error", context do
