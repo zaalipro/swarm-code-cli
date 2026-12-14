@@ -152,6 +152,42 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
       File.rm!(manifest)
       assert release_vm(@update_check, [], home) == {Serve.update_clear_token() <> "\n", 0}
     end
+
+    # updates lane round 4 in a VM of its own: a storage record naming
+    # process 1 (a Linux serve that is a container's first process), read by
+    # the real marker reader in a scratch HOME. Process 1 is never checked or
+    # signalled (R3-14.3), so its record is never taken as absence.
+    @tag timeout: 120_000
+    test "a storage record naming process 1: update refuses, status is unknown, stop is exit 1 and the record stays; without it, update clears" do
+      home = scratch_home!()
+      state = Serve.state_dir(home)
+      File.mkdir_p!(state)
+      File.chmod!(state, 0o700)
+      marker = SwarmCodeCLI.Release.ServeLifecycle.path(state, 1)
+      File.write!(marker, Jason.encode!(%{"pid" => 1}))
+      File.chmod!(marker, 0o600)
+
+      assert {out, 3} = release_vm(@update_check, [], home, [], stderr: true)
+      assert out =~ "ncode could not tell whether ncode serve is running."
+      refute out =~ Serve.update_clear_token()
+
+      assert {status, 1} = release_vm(@release_main, ["serve", "status"], home)
+
+      assert status =~
+               "ncode serve: unknown (#{marker} says process 1 is an ncode serve that is starting or stopping"
+
+      refute status =~ "not running"
+
+      assert {stop, 1} = release_vm(@release_main, ["serve", "stop"], home)
+      assert stop =~ "ncode: #{marker} says process 1 is an ncode serve"
+      refute stop =~ "kill"
+      refute stop =~ "not running"
+      refute stop =~ "stopped."
+      assert File.read!(marker) == ~s({"pid":1})
+
+      File.rm!(marker)
+      assert release_vm(@update_check, [], home) == {Serve.update_clear_token() <> "\n", 0}
+    end
   end
 
   describe "positive clearance under signals, in a VM of its own (T15-F2, F3, F6, F7)" do

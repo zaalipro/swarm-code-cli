@@ -470,6 +470,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       :none ->
         :none
 
+      # updates lane round 4: process 1 is never checked or signalled
+      # (`@pids`, R3-14.3), yet a Linux serve can be a container's process 1;
+      # undecided, with words that never send anyone to end it.
+      {:ok, %{pid: 1}} ->
+        {:undecided, {:init_lease, d.owner_record}}
+
       {:ok, %{pid: pid, acquired_at: at}} when is_integer(pid) and pid in @pids ->
         holder(d, pid, at)
 
@@ -546,6 +552,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp weigh(_found, {:serve, _pid, true} = linked), do: linked
   defp weigh({:serve, _pid, false} = serve, _acc), do: serve
   defp weigh(:none, acc), do: acc
+
+  # updates lane round 4: a record naming process 1 (a Linux serve that is a
+  # container's first process) is never checked, so never taken as gone.
+  defp storage_record(d, 1, _written),
+    do: {:undecided, {:init_storage, ServeLifecycle.path(d.state_dir, 1)}}
 
   defp storage_record(d, pid, written) when is_integer(pid) and pid in @pids do
     case d.liveness.(pid, @check_ms) do
@@ -718,6 +729,19 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do:
       {"ncode could not tell whether process #{pid}, which said an ncode serve was starting, still runs.",
        "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}, then try again."}
+
+  # updates lane round 4: process 1 is never checked or ended, so these
+  # words never say to end it: a serve that is process 1 finishes starting
+  # (then it answers, and ncode serve stop asks it to close) or stopping.
+  defp indeterminate_words({:init_storage, marker}),
+    do:
+      {"#{marker} says process 1 is an ncode serve that is starting or stopping, which ncode cannot confirm.",
+       "Check it with ps -p 1 -o command=; if it is ncode serve, wait for it to finish starting or stopping; if it is not and no container sharing this folder runs ncode serve, remove #{marker}, then try again."}
+
+  defp indeterminate_words({:init_lease, record}),
+    do:
+      {"#{record || "the record"} says process 1 is using your conversations, which ncode cannot confirm.",
+       "Check it with ps -p 1 -o command=; if it is ncode, wait for it to end or to finish starting; if it is not, run ncode doctor: when nothing is using your conversations it replaces that record and removes it when it is done (when something is, it says a session is open), then try again."}
 
   defp indeterminate_words({:lifecycle_dir, dir}),
     do:

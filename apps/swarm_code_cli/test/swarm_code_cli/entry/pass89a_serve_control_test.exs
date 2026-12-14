@@ -2507,4 +2507,119 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert ServeControl.update_preflight(d) == :clear
     refute_received {:signal, _}
   end
+
+  # updates lane round 4: process 1 stays outside `@pids` (R3-14.3: never
+  # checked, never signalled), yet a Linux serve can be process 1 (a
+  # container's first process), so its storage record and the lease's owner
+  # record can name 1. Either is undecided, with or without a unit systemd is
+  # starting or running: never "not running", nothing run, signalled or
+  # stopped through systemd, and no word ends process 1. The real marker and
+  # lease readers on scratch files; ps would place 1 as this installation's
+  # serve, were it ever asked.
+  test "PID 1: a storage record or owner record naming process 1 is never 'not running', and nothing checks, signals or stops it",
+       c do
+    test = self()
+    unit_text = own_unit!(c)
+    marker = ServeLifecycle.path(c.state, 1)
+    data = Path.join([c.home, ".local", "share", "swarm-code"])
+    record = Path.join(data, "instance_owner.json")
+    File.mkdir_p!(data)
+
+    put = fn
+      :marker, pid ->
+        File.write!(ServeLifecycle.path(c.state, pid), Jason.encode!(%{"pid" => pid}))
+
+      :lease, pid ->
+        File.write!(record, Jason.encode!(%{"pid" => pid, "acquired_at" => iso_ago(60)}))
+        File.chmod!(record, 0o600)
+    end
+
+    reset = fn ->
+      for name <- File.ls!(c.state), String.starts_with?(name, "serve-storage-") do
+        File.rm!(Path.join(c.state, name))
+      end
+
+      _ = File.rm(record)
+    end
+
+    deps_for = fn unit ->
+      deps(c,
+        probe: fn -> :stopped end,
+        dial: fn _socket -> {:error, :econnrefused} end,
+        run: runner(test, [unit_state(unit, 0)]),
+        liveness: fn pid, _timeout_ms ->
+          send(test, {:liveness, pid})
+          if pid == 1, do: :alive, else: :gone
+        end,
+        identify: fn pid ->
+          send(test, {:identify, pid})
+          {:ok, %{uid: 1000, elapsed_s: 3_600, command: @serve_line}}
+        end
+      )
+    end
+
+    # never "end it with kill 1": a serve that is process 1 finishes starting
+    # (then it answers and stop asks it to close) or stopping
+    storage_words =
+      {"#{marker} says process 1 is an ncode serve that is starting or stopping, which ncode cannot confirm.",
+       "Check it with ps -p 1 -o command=; if it is ncode serve, wait for it to finish starting or stopping; if it is not and no container sharing this folder runs ncode serve, remove #{marker}, then try again."}
+
+    # B6's way out when it is not ncode: `ncode doctor` replaces the record
+    # only while the lease is free (`CrossAppLease` takes it before writing)
+    lease_words =
+      {"#{record} says process 1 is using your conversations, which ncode cannot confirm.",
+       "Check it with ps -p 1 -o command=; if it is ncode, wait for it to end or to finish starting; if it is not, run ncode doctor: when nothing is using your conversations it replaces that record and removes it when it is done (when something is, it says a session is open), then try again."}
+
+    for {files, {message, action}} <- [
+          {[:marker], storage_words},
+          {[:lease], lease_words},
+          {[:marker, :lease], lease_words}
+        ],
+        unit <- ["inactive", "active", "activating"] do
+      reset.()
+      Enum.each(files, &put.(&1, 1))
+      _ = runs()
+      d = deps_for.(unit)
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d)
+
+      assert ServeControl.status(d) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+      refute action =~ "kill"
+      # no kill -0, ps, signal or systemctl: nothing was run at all
+      assert runs() == []
+      assert File.exists?(marker) == :marker in files
+      assert File.exists?(record) == :lease in files
+      assert File.read!(c.unit) == unit_text
+    end
+
+    refute_received {:signal, _}
+    refute_received {:identify, _}
+    assert liveness_seen() == []
+
+    # the control: nothing there, or a marker and an owner record of a
+    # process that is gone, is a confirmed absence
+    for files <- [[], [:marker, :lease]] do
+      reset.()
+      Enum.each(files, &put.(&1, 77))
+      d = deps_for.("inactive")
+      assert ServeControl.update_preflight(d) == :clear
+      assert ServeControl.status(d) == 1
+      assert hd(said()) == "ncode serve: not running"
+      assert ServeControl.stop(d) == 0
+      assert said() == ["ncode serve is not running."]
+    end
+
+    assert 77 in liveness_seen()
+    refute_received {:signal, _}
+  end
 end
