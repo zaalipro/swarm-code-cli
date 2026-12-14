@@ -31,6 +31,12 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   "once" is an atomic check-and-set (Q5). Whoever stores a conversation's
   prompts tells the `ncode serve` backend holding it (`{:queue_stored, id}`),
   so they do not wait stored until its next turn (F115).
+
+  Gate C round 3 (Q4): a hand-over that will write makes the folder the
+  owner's before it reads, so it reads (and stores first) a journal the
+  folder's mode hid; a write never replaces a file this hand-over did not
+  read or write (that file is set aside first, under a name no other file
+  holds, or the write fails and the caller keeps its prompts).
   """
   require Logger
 
@@ -89,6 +95,10 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   end
 
   defp locked_hand_over(conversation_id, texts) do
+    # Gate C round 3 (Q4): a hand-over that will write makes the folder the
+    # owner's first (as its write would), so its read sees the journal a
+    # folder without its search or read bit hid, and stores it first.
+    if texts != [], do: own_folder()
     {journaled, on_disk} = read(conversation_id)
     pending = journaled ++ texts
 
@@ -100,7 +110,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
       # Write-ahead: the journal exists before the database is touched. A
       # failed write leaves the file as it was: `journaled` at its head.
       {file, written?} =
-        case write(conversation_id, pending) do
+        case write(conversation_id, pending, on_disk) do
           {:ok, written} -> {written, true}
           {:error, _} -> {on_disk, false}
         end
@@ -119,7 +129,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
         rest ->
           stored(conversation_id)
 
-          case write(conversation_id, rest) do
+          case write(conversation_id, rest, file) do
             {:ok, _written} ->
               :ok
 
@@ -218,9 +228,17 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
 
   defp path(conversation_id), do: Path.join(dir(), conversation_id <> ".json")
 
+  defp own_folder do
+    directory = dir()
+    with :ok <- File.mkdir_p(directory), do: File.chmod(directory, 0o700)
+  end
+
   # The journal's file is named by the digest of its bytes (`{:ok, digest}`);
   # every write carries a fresh token, so two writes of the same prompts differ.
-  defp write(conversation_id, texts) do
+  # Gate C round 3 (Q4): `expected` is the digest of the file this hand-over
+  # read or wrote at the path (nil: none); any other file there is set aside
+  # first (`keep_unread/2`), and the write fails when it cannot be.
+  defp write(conversation_id, texts, expected) do
     directory = dir()
 
     body =
@@ -234,7 +252,7 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     with :ok <- seam(:write),
          :ok <- File.mkdir_p(directory),
          :ok <- File.chmod(directory, 0o700),
-         :ok <- set_aside_refused(conversation_id),
+         :ok <- keep_unread(path(conversation_id), expected),
          :ok <- AtomicReplace.write(path(conversation_id), body, mode: 0o600) do
       # What the file holds now is what this write says; no earlier mark applies.
       unmark(conversation_id)
@@ -265,9 +283,10 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
 
   # The test seam (like `Repo`'s `:busy_write_seam`): an arity-1 function called
   # with `:remove` before a journal is removed, with `:write` before one is
-  # written, (GA2) with `:pending` at the start of `pending?/1`, and (gate C,
-  # Q5) with `:once` between a once-only flag's read and its write; `{:error,
-  # reason}` fails the `:remove`/`:write` steps (a `:pending` or `:once`
+  # written, (GA2) with `:pending` at the start of `pending?/1`, (gate C, Q5)
+  # with `:once` between a once-only flag's read and its write, and (round 3,
+  # Q4) with `:set_aside` before a file is moved aside; `{:error, reason}`
+  # fails the `:remove`/`:write`/`:set_aside` steps (a `:pending` or `:once`
   # answer is ignored).
   defp rm(file), do: with(:ok <- seam(:remove), do: File.rm(file))
 
@@ -359,20 +378,64 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
   @set_aside_attempts 3
 
   defp set_aside(conversation_id, file) do
-    case File.rename(file, file <> ".unreadable") do
-      :ok ->
-        Logger.warning("queue recovery: a journal could not be read and was set aside")
-        forget_unreadable(conversation_id)
-
-      {:error, _reason} ->
-        refused_set_aside(conversation_id, file)
+    case move_aside(file) do
+      :ok -> forget_unreadable(conversation_id)
+      {:error, _reason} -> refused_set_aside(conversation_id, file)
     end
   end
 
-  # The file is left as it is (nothing is deleted; a later journal of the
-  # conversation sets it aside first, `set_aside_refused/1`). Its identity is
-  # counted, so a later journal at the same path (another file) is tried
-  # again; at the limit one line names the folder, once per folder.
+  # Gate C round 3 (Q4): a file is set aside under a name nothing holds
+  # (`<id>.json.unreadable` while it is free, then
+  # `<id>.json.unreadable-<random>`; `restore/0` reads only `<id>.json`), so
+  # a later set aside never replaces an earlier one. A name taken is never
+  # reused: another is drawn, a few times. Every move is under the
+  # conversation's hand-over lock.
+  @aside_names 4
+
+  defp move_aside(file),
+    do: with(:ok <- seam(:set_aside), do: move_aside(file, file <> ".unreadable", @aside_names))
+
+  defp move_aside(_file, _aside, 0), do: {:error, :eexist}
+
+  defp move_aside(file, aside, tries) do
+    case File.lstat(aside) do
+      {:error, :enoent} ->
+        with :ok <- File.rename(file, aside) do
+          Logger.warning("queue recovery: a journal could not be read and was set aside")
+        end
+
+      _taken ->
+        token = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+        move_aside(file, file <> ".unreadable-" <> token, tries - 1)
+    end
+  end
+
+  # Gate C round 3 (Q4): before a write replaces the journal's path, a file
+  # there that this hand-over did not read or write (one a folder without its
+  # bits hid from its read, an unreadable one given up on, one that changed)
+  # is set aside, never replaced; while it cannot be moved the write fails
+  # and the caller keeps what it could not journal.
+  defp keep_unread(file, expected) do
+    case File.stat(file) do
+      {:error, :enoent} ->
+        :ok
+
+      {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_bytes and expected != nil ->
+        case File.read(file) do
+          {:ok, body} -> if digest(body) == expected, do: :ok, else: move_aside(file)
+          {:error, :enoent} -> :ok
+          {:error, _unreadable} -> move_aside(file)
+        end
+
+      _other ->
+        move_aside(file)
+    end
+  end
+
+  # The file is left as it is (nothing is deleted; a later write of the
+  # conversation's journal sets it aside first, `keep_unread/2`). Its
+  # identity is counted, so a later journal at the same path (another file)
+  # is tried again; at the limit one line names the folder, once per folder.
   defp refused_set_aside(conversation_id, file) do
     key = {__MODULE__, :unreadable, conversation_id}
     identity = identity(file)
@@ -394,32 +457,6 @@ defmodule SwarmCode.Daemon.Service.QueueRecovery do
     end
 
     :ok
-  end
-
-  # Gate C (Q4): an unreadable journal whose set aside the folder refused
-  # (this same file) is set aside before a new journal takes its path, now
-  # that `write/2` made the folder the owner's again: a write never replaces
-  # it. While it cannot be moved, the write fails (the caller keeps what it
-  # could not journal) rather than delete it.
-  defp set_aside_refused(conversation_id) do
-    with {identity, _failures} <-
-           :persistent_term.get({__MODULE__, :unreadable, conversation_id}, nil),
-         file = path(conversation_id),
-         ^identity <- identity(file) do
-      case File.rename(file, file <> ".unreadable") do
-        :ok ->
-          Logger.warning("queue recovery: a journal could not be read and was set aside")
-          :ok
-
-        {:error, :enoent} ->
-          :ok
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      _none -> :ok
-    end
   end
 
   defp forget_unreadable(conversation_id) do

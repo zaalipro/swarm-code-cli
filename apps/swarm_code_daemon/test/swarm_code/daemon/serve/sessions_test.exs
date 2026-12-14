@@ -114,6 +114,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     backends = start_supervised!({DynamicSupervisor, strategy: :one_for_one}, id: :backends)
     test = self()
 
+    # Gate C round 3: the stand-in backends have no stop fence to ask.
     sessions =
       start_supervised!(
         {Sessions,
@@ -129,7 +130,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
              env: %{},
              retirable?: fn _backend -> true end,
              handoff?: fn _backend, _conversation -> true end,
-             reuse?: fn _backend, _conversation, _params -> false end
+             reuse?: fn _backend, _conversation, _params -> false end,
+             stop_fence: fn _backend, _kind -> :ok end
            ],
            extra
          )}
@@ -2231,6 +2233,45 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     assert refused?, "expected capacity_exceeded"
     assert_receive {:discarded, _}
     assert DynamicSupervisor.count_children(backends).active == 3
+  end
+
+  # Gate C round 3 (E30): the sweep's yes is read before the stop; asked
+  # again in its own callback (`stop_fence`), the backend has work by then.
+  # It stays, admitting with its nonce, and the open does not count its
+  # slot: capacity_exceeded, nothing stopped.
+  test "capacity: a sweep's stop the backend's fence keeps frees no slot" do
+    keep = start_supervised!({Agent, fn -> MapSet.new() end}, id: :keep)
+    test = self()
+
+    {sessions, backends} =
+      start(
+        max_sessions: 2,
+        retirable?: fn _backend -> true end,
+        stop_fence: fn backend, kind ->
+          send(test, {:fenced, backend, kind})
+          if MapSet.member?(Agent.get(keep, & &1), backend), do: :kept, else: :ok
+        end
+      )
+
+    a = open(sessions)
+    [a_backend] = backends_of(sessions)
+    ^a_backend = visit(sessions, a)
+    b = open(sessions)
+    [b_backend] = backends_of(sessions) -- [a_backend]
+    ^b_backend = visit(sessions, b)
+    Agent.update(keep, &(&1 |> MapSet.put(a_backend) |> MapSet.put(b_backend)))
+    a_ref = Process.monitor(a_backend)
+
+    refused? =
+      match?(%{"status" => "refused", "reason" => "capacity_exceeded"}, open(sessions))
+
+    assert refused?, "expected capacity_exceeded"
+    assert_received {:fenced, ^a_backend, :retire}
+    refute_received {:fenced, ^b_backend, _}
+    refute_received {:DOWN, ^a_ref, :process, ^a_backend, _}
+    assert DynamicSupervisor.count_children(backends).active == 2
+    assert Sessions.count(sessions) == 2
+    assert {:ok, %{backend: ^a_backend}} = admit(sessions, a["nonce"])
   end
 
   # Capacity sweep, the race: the open's sweep and the slot's own grace

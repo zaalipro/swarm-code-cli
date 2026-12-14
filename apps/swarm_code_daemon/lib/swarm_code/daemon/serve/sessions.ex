@@ -179,7 +179,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   `max_sessions:`, `grace_ms:`, `idle_check_ms:` and `env:` (the provider env
   kept, `System.get_env/0` when absent); and, for tests, `opener:`,
   `backend_spec:`, `discard:`, `setup_words:`, `retirable?:`, `handoff?:`,
-  `reuse?:` and `pending?:`.
+  `reuse?:`, `pending?:` and `stop_fence:` (`(backend, kind)` answering `:ok`
+  or `:kept`; `PersistedBackend.fence_stop/3` by default, so a test whose
+  backends stand in for it passes its own).
 
   The opener defaults to `open_session/3`: `(params, env, reattachable)`
   answering `{:ok, session}`, `{:held, pid, conversation_id, session}` (a
@@ -349,6 +351,11 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        reuse?:
          Keyword.get(opts, :reuse?, &PersistedBackend.reusable?(&1, &2, &3, @retire_call_ms)),
        pending?: Keyword.get(opts, :pending?, &RunProcesses.pending?/1),
+       # Gate C round 3 (E30): a stop decided on `handoff?`/`retirable?` asks
+       # the backend again in its own callback, which fences its drains when
+       # it still may stop (`job_work/2`).
+       stop_fence:
+         Keyword.get(opts, :stop_fence, &PersistedBackend.fence_stop(&1, &2, @retire_call_ms)),
        grace_ms: Keyword.get(opts, :grace_ms, @grace_ms),
        idle_check_ms: Keyword.get(opts, :idle_check_ms, @idle_check_ms),
        max: Keyword.get(opts, :max_sessions, @max_sessions),
@@ -852,9 +859,21 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     fn -> start_session(context, job.params, job.epoch) end
   end
 
-  defp job_work(state, %{kind: :stop, backend: backend}) do
+  # Gate C round 3 (E30, GA3-L1): a stop decided on `handoff?` or
+  # `retirable?` (`fence:`) asks the backend again in its own callback first
+  # (`stop_fence`): its answer was read before this job, and a drain step
+  # since (a turn's end, a retry) may hold a prompt only it has. `:ok` fences
+  # its drains and it is stopped; `:kept` stops nothing (`finished/4`).
+  defp job_work(state, %{kind: :stop, backend: backend} = job) do
     backends = state.backends
-    fn -> stopped(DynamicSupervisor.terminate_child(backends, backend)) end
+    fence = state.stop_fence
+    kind = Map.get(job, :fence)
+
+    fn ->
+      if kind == nil or fence.(backend, kind) == :ok,
+        do: stopped(DynamicSupervisor.terminate_child(backends, backend)),
+        else: :kept
+    end
   end
 
   # F112/F103: a reattach's decision. The holder admits nobody by now; it is
@@ -960,6 +979,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp finished(state, _id, %{kind: kind}, :ok) when kind in [:stop, :rollback, :force],
     do: state
 
+  # Gate C round 3 (E30): the backend asked again had work a stop would end:
+  # it stays, admits again (unless it was not admitting before the stop was
+  # decided: another stop of it waits) and its grace runs again. An open
+  # whose handoff this stop committed is no longer committed (it hears busy,
+  # or an implicit one looks again), and one counting the slot it would free
+  # counts it no more.
+  defp finished(state, _id, %{kind: :stop, backend: backend} = job, :kept) do
+    Logger.info("ncode serve: a session's backend had work again; it stays")
+    state |> keep(job) |> spared(backend)
+  end
+
   # F114: the handoff is decided; its stop is the next job, a stop like a
   # retirement's (tried again, then forced, until the backend is gone). The
   # holder never admits again.
@@ -971,7 +1001,13 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     if waiting?(state, open) do
       state
       |> Map.update!(:job_table, &Map.update!(&1, open, fn job -> %{job | committed: true} end))
-      |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
+      |> push_front(make_ref(), %{
+        kind: :stop,
+        backend: backend,
+        attempt: 1,
+        fence: {:handoff, job.conversation_id},
+        admitting: job.admitting
+      })
     else
       keep(state, job)
     end
@@ -1036,7 +1072,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
                 sessions: Map.put(state.sessions, backend, session)
             }
             |> push_front(id, %{job | reclaim: backend})
-            |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1})
+            |> push_front(make_ref(), %{kind: :stop, backend: backend, attempt: 1, fence: :retire})
 
           # Its own grace check said yes while this open asked or waited
           # (`retiring`), and queued its stop behind this open: the open runs
@@ -1325,6 +1361,24 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp admitting?(state, %{key: {key, _epoch}}), do: is_map_key(state.digests, key)
 
   defp unadmit(digests, %{key: {key, _epoch}}), do: Map.delete(digests, key)
+
+  # Gate C round 3 (E30): a stop that was kept (`finished/4`). The open
+  # whose handoff it committed is an open like any other again (its holder
+  # stays), and one whose capacity sweep counted its slot has tried.
+  defp spared(state, backend) do
+    Enum.reduce(state.job_table, state, fn
+      {id, %{kind: :open, committed: true, replaces: ^backend} = job}, acc ->
+        acc
+        |> Map.update!(:job_table, &Map.put(&1, id, %{job | committed: false}))
+        |> look_again(id)
+
+      {id, %{kind: :open, reclaim: ^backend} = job}, acc ->
+        Map.update!(acc, :job_table, &Map.put(&1, id, %{job | reclaim: :tried}))
+
+      _other, acc ->
+        acc
+    end)
+  end
 
   # A holder that did not hand over and was admitting: it admits its clients
   # again, and its grace starts again (nobody is connected to it).
@@ -1934,7 +1988,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
             sessions: Map.put(state.sessions, backend, %{session | timer: nil})
         }
 
-        state |> enqueue(make_ref(), %{kind: :stop, backend: backend, attempt: 1}) |> run_lane()
+        state
+        |> enqueue(make_ref(), %{kind: :stop, backend: backend, attempt: 1, fence: :retire})
+        |> run_lane()
 
       %{timer: {_timer, ^token}, clients: 0} ->
         arm(state, backend, state.idle_check_ms)

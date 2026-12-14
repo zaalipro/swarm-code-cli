@@ -119,6 +119,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :queues,
     :queue_paused,
     :closing,
+    :fence,
     :stranded,
     :queue_exhausted,
     :queue_unsaved,
@@ -187,6 +188,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @deleted_queued "Deleted by a queued /delete; this session moved to another conversation."
   @deleted_closing "Deleted, but no other conversation could be opened here, so this session " <>
                      "ends. Run ncode again to start a new one."
+
+  # pass 89a (gate C round 3, T8-F1): a request that would launch a run met
+  # `ncode serve`'s close (it waited in this backend's mailbox behind a slow
+  # callback while the close began); the close stops the runs, so it is
+  # refused rather than started after them.
+  @serve_closing "ncode serve is closing, so this was not sent and nothing started. " <>
+                   "Send it again once ncode serve is back."
 
   # pass 89a: `ncode serve` holds a conversation in one backend at a time.
   @claim_words %{
@@ -287,10 +295,53 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :exit, _ -> false
   end
 
-  defp handoff_ready?(%{holds?: true, owned?: false, retained?: false, queues: queues}, id),
-    do: Enum.all?(queues, &(&1 == id)) and not QueueRecovery.pending?(id)
+  defp handoff_ready?(facts, id), do: handoff_clear?(facts, id) and not QueueRecovery.pending?(id)
 
-  defp handoff_ready?(_facts, _id), do: false
+  # The part of the decision this process's memory answers.
+  defp handoff_clear?(%{holds?: true, owned?: false, retained?: false, queues: queues}, id),
+    do: Enum.all?(queues, &(&1 == id))
+
+  defp handoff_clear?(_facts, _id), do: false
+
+  @doc false
+  # pass 89a (gate C round 3, E30/GA3-L1): the sessions table's stop of this
+  # backend, decided on `handoff?/3` (`{:handoff, conversation_id}`) or
+  # `retirable?/2` (`:retire`), whose answers are read before the stop: a
+  # drain step between that answer and the stop (a turn's end, a retry, a
+  # restore's `{:queue_stored, id}`) may pop a prompt whose start and
+  # put-back the database refuses, and the stop would leave that only copy
+  # to `terminate/2`'s hand-over, which can fail the same way. So the stop
+  # asks again inside this process's own callback, from its memory: if it
+  # still owns nothing a stop would end (`retire_facts/1`, and for a handoff
+  # `handoff?/3`'s memory part), it sets its fence (`closing?/1`: no drain
+  # pops or starts anything from then on) and answers `:ok`, and the table
+  # stops it; otherwise `:kept`, and the table keeps it. A call that gives
+  # up (its timeout) is `:kept` too, and lifts the fence its late answer
+  # may have set (`{:unfence, ref}`, sent after the call, so handled after
+  # it). A backend already gone is `:ok` (its stop finds it gone).
+  @spec fence_stop(pid(), :retire | {:handoff, String.t()}, timeout()) :: :ok | :kept
+  def fence_stop(backend, kind, timeout), do: fence_stop(backend, kind, timeout, make_ref())
+
+  defp fence_stop(backend, kind, timeout, ref) do
+    case GenServer.call(backend, {:fence_stop, kind, ref}, timeout) do
+      :ok -> :ok
+      _kept -> :kept
+    end
+  catch
+    :exit, {:timeout, _} ->
+      send(backend, {:unfence, ref})
+      :kept
+
+    :exit, _gone ->
+      :ok
+  end
+
+  defp stop_clear?(state, :retire), do: not retire_facts(state).busy?
+
+  defp stop_clear?(state, {:handoff, id}) when is_binary(id),
+    do: handoff_clear?(handoff_facts(state, id), id)
+
+  defp stop_clear?(_state, _kind), do: false
 
   @doc false
   # pass 89a (A1): what a lobby open of `conversation_id` as `ncode --resume
@@ -720,6 +771,37 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp settling_job?(jobs), do: Enum.any?(jobs, fn {_ref, job} -> is_function(job.settle, 2) end)
 
+  # `handoff?/3`'s facts, with whether this process holds the conversation's
+  # claim now, read inside its callback: a switch that took the claim and let
+  # it go again (an own policy's queued refusal) has finished by then.
+  defp handoff_facts(state, conversation_id) do
+    holds? = claims?(state) and Claim.holder(conversation_id) == self()
+
+    Map.merge(retire_facts(state), %{
+      holds?: holds?,
+      shows?: state.opts[:conversation_id] == conversation_id,
+      approval_mode: state.opts[:approval_mode],
+      extra_read_roots: state.extra_read_roots,
+      root: state.opts[:project_root]
+    })
+  end
+
+  # Gate C round 3 (E30): the stop the fence was set for did not happen (its
+  # call gave up, or a later try found work): the drains go on. A drain step
+  # the fence skipped left its entry with no timer or monitor to wake it, and
+  # a `{:queue_stored, id}` it skipped left none: each entry, and the shown
+  # conversation, drains again (a step not due yet, such as an armed retry,
+  # ignores the message).
+  defp unfence(%{fence: nil} = state), do: state
+
+  defp unfence(state) do
+    for {conversation_id, entry} <- state.queues.entries,
+        do: send(self(), {:drain_queue, conversation_id, entry.generation})
+
+    send(self(), {:drain_queue, state.opts[:conversation_id]})
+    %{state | fence: nil}
+  end
+
   defp idle_paused?(state, conversation_id) do
     MapSet.member?(state.queue_paused, conversation_id) and
       match?(
@@ -805,8 +887,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # drain step: a drain still inside a slow step (a pop that waited on the
   # database) when the serve's close set the flag sees it before it starts
   # anything, though the `:quiesce` call itself waits in the mailbox.
+  # Gate C round 3 (E30): so does a stop the sessions table decided
+  # (`fence_stop/3`).
   defp closing?(%{closing: true}), do: true
+  defp closing?(%{fence: fence}) when is_reference(fence), do: true
   defp closing?(state), do: serve_closing?(state.opts[:serve_closing])
+
+  # Gate C round 3 (T8-F1): the serve's own close only (not a stop fence):
+  # a request that would launch a run is refused from then on.
+  defp serve_closed?(%{closing: true}), do: true
+  defp serve_closed?(state), do: serve_closing?(state.opts[:serve_closing])
 
   @impl true
   def init(opts) do
@@ -936,6 +1026,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # Round 2: a backend the sessions table starts after its `quiesce/2`
         # set the flag (`serve_closing:`) starts closing.
         closing: serve_closing?(opts[:serve_closing]),
+        # pass 89a (gate C round 3, E30): the sessions table decided to stop
+        # this backend (`fence_stop/3`): from then on no queue drain pops or
+        # starts anything, so nothing is held in memory that the stop would
+        # leave to `terminate/2`. The reference of the call that set it
+        # (`{:unfence, ref}` lifts it when that call gave up), else nil.
+        fence: nil,
         # pass 89a (E29): the conversation shown was deleted and no other
         # could be opened (`strand/2`): the callback that set it ends this
         # process once it has answered.
@@ -1074,19 +1170,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # the claim and let it go again (an own policy's queued refusal) has
   # finished by the time this runs.
   def handle_call({:handoff_facts, conversation_id}, _from, state)
-      when is_binary(conversation_id) do
-    holds? = claims?(state) and Claim.holder(conversation_id) == self()
+      when is_binary(conversation_id),
+      do: {:reply, handoff_facts(state, conversation_id), state}
 
-    facts =
-      Map.merge(retire_facts(state), %{
-        holds?: holds?,
-        shows?: state.opts[:conversation_id] == conversation_id,
-        approval_mode: state.opts[:approval_mode],
-        extra_read_roots: state.extra_read_roots,
-        root: state.opts[:project_root]
-      })
-
-    {:reply, facts, state}
+  # Gate C round 3 (E30): see `fence_stop/3`. A stop tried again finds its
+  # fence set and sets it again; one that is no longer clear is kept, and a
+  # fence an earlier try set is lifted (`unfence/1`).
+  def handle_call({:fence_stop, kind, ref}, _from, state) when is_reference(ref) do
+    if stop_clear?(state, kind),
+      do: {:reply, :ok, %{state | fence: ref}},
+      else: {:reply, :kept, unfence(state)}
   end
 
   def handle_call({:service_request, id, scope, request}, from, state) do
@@ -1436,6 +1529,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
        do: {:noreply, activate_queue(state, conversation_id)},
        else: {:noreply, state}
   end
+
+  # pass 89a (gate C round 3, E30): a `fence_stop/3` call that gave up lifts
+  # the fence its late answer set; any other reference is stale.
+  def handle_info({:unfence, ref}, %{fence: ref} = state) when is_reference(ref),
+    do: {:noreply, unfence(state)}
+
+  def handle_info({:unfence, _stale}, state), do: {:noreply, state}
 
   # orbit int (DAEMON-F3): a live run Home listed is gone; Home hears about it.
   def handle_info({:DOWN, ref, :process, _, _}, %{home_monitors: monitors} = state)
@@ -1829,7 +1929,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {response, next} =
               with {:ok, _} <- ServiceRequest.encode(request, scope),
                    true <- member?(state, scope) do
-                execute(request, scope, id, state)
+                if serve_closed?(state) and launches?(request),
+                  do: {refuse(id, {:busy, @serve_closing}, "", op_name(request)), state},
+                  else: execute(request, scope, id, state)
               else
                 _ ->
                   {if(command?, do: reject(id, :not_allowed), else: wire_error(:not_allowed)),
@@ -1870,6 +1972,31 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end
     end
   end
+
+  # pass 89a (gate C round 3, T8-F1): the requests that can start a run (a
+  # turn, a command such as /swarm, /goal or a workflow, a retry, a paused
+  # run's continue, a workflow, research or scheduled task launched from its
+  # page). Answers, approvals, stops and reads start none.
+  @launching_features [
+    {"workflows", "start"},
+    {"workflows", "resume"},
+    {"research", "start"},
+    {"research", "retry"},
+    {"research", "report"},
+    {"schedules", "run_now"}
+  ]
+
+  defp launches?(%{operation: operation}) when operation in [:dispatch_send, :run_retry],
+    do: true
+
+  defp launches?(%{operation: :run_control, params: %{"action" => "continue"}}), do: true
+
+  defp launches?(%{operation: :feature_command, params: %{"feature" => f, "action" => a}}),
+    do: {f, a} in @launching_features
+
+  defp launches?(_request), do: false
+
+  defp op_name(%{operation: operation}) when is_atom(operation), do: Atom.to_string(operation)
 
   # Commands that change the conversation's history wait for its running turn
   # (a summary written mid-turn would land above the turn's answer).
