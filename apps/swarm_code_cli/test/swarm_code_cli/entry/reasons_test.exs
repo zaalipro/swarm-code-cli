@@ -92,6 +92,9 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
     end
   end
 
+  @release_beam "/opt/ncode/erts-16.3.1/bin/beam.smp -- -root /opt/ncode -- -noshell -extra --eval " <>
+                  SwarmCodeCLI.Release.ServeControl.release_entry()
+
   describe "a recorded lease holder" do
     setup %{boot: boot} do
       {:ok, paths} = SwarmCode.Daemon.Platform.Paths.resolve(boot)
@@ -116,8 +119,10 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
     end
 
     test "a foreground serve asks both modes to wait", %{boot: boot, error: error} do
+      # pass 89a updates lane: what ps shows for the release's `serve
+      # --foreground` (its arguments after erl's first -extra)
       Application.put_env(:swarm_code_cli, :lease_command, fn 4242 ->
-        {" beam serve --foreground\n", 0}
+        {" #{@release_beam} -- serve --foreground\n", 0}
       end)
 
       for mode <- ["0", "1"] do
@@ -136,6 +141,10 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
     test "other commands and failed lookups keep the session advice", %{boot: boot, error: error} do
       for lookup <- [
             fn _ -> {"beam serve --foreground more", 0} end,
+            # a -p whose prompt ends like a serve's arguments, and a line
+            # that only ends with them
+            fn _ -> {"#{@release_beam} -- -p fix it -- serve --foreground", 0} end,
+            fn _ -> {" beam serve --foreground\n", 0} end,
             fn _ -> raise "no ps" end,
             fn _ -> exit(:gone) end,
             fn _ -> {"beam serve --foreground", 1} end

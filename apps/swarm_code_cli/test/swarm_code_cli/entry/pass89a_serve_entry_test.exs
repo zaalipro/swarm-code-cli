@@ -221,65 +221,102 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
     end
   end
 
-  # pass 89a A4/D27/F41 (OOS14): the command line of a real VM started the way
-  # the release's `eval` starts one (`elixir --eval EXPR -- ARGS`): what
-  # `serve --foreground` looks like to ps, the identity checks and the
-  # lease-holder words; a bare `serve` is not it, which is why the launcher
-  # sends `--foreground` on macOS.
+  # pass 89a A4/D27/F41 (OOS14) and the updates lane: the command line of a
+  # real VM started the way the release's `eval` starts one (`elixir --eval
+  # ENTRY -- ARGS`): what `serve --foreground` looks like to ps, the identity
+  # checks, the lease-holder words and `serve stop` with a stand-in signal. A
+  # bare `serve` is not it, which is why the launcher sends `--foreground` on
+  # macOS; a `-p` whose prompt ends like a serve's arguments is not it either.
   describe "the command line ps shows for a serve" do
-    @describetag timeout: 60_000
+    @describetag timeout: 90_000
 
-    test "serve --foreground is this installation's serve and a lease-holding serve; a bare serve is not" do
+    test "serve --foreground is this installation's serve and a lease-holding serve; a bare serve or a -p is not" do
       root = List.to_string(:code.root_dir())
+      test = self()
 
-      for {args, serve?} <- [{["serve", "--foreground"], true}, {["serve"], false}] do
+      for {args, serve?} <- [
+            {["serve", "--foreground"], true},
+            {["serve"], false},
+            # what the launcher runs for `ncode -p "fix it -- serve --foreground"`
+            {["-p", "fix it -- serve --foreground"], false}
+          ] do
         {port, pid} = parked_vm(args)
-        assert {:ok, %{command: command, uid: uid}} = ps(pid)
+        assert {:ok, %{command: command}} = ps(pid)
+        assert String.ends_with?(command, Enum.join(args, " "))
         assert ServeControl.serve_command?(command, root) == serve?
+        assert ServeControl.serve_args?(command) == serve?
 
-        lease = fn -> {:ok, %{pid: pid, acquired_at: DateTime.to_iso8601(DateTime.utc_now())}} end
+        home = scratch_home!()
 
-        preflight =
-          ServeControl.update_preflight(
-            probe: fn -> :stopped end,
-            paths: fn ->
-              {:ok, %{socket: "/nonexistent/daemon.sock", manifest: "/nonexistent/daemon.json"}}
-            end,
-            lease: lease,
-            uid: fn -> {:ok, uid} end,
-            platform: :macos
-          )
+        # ps counts whole seconds: a lease taken "now" is no earlier than the
+        # VM's start as ps rounds it.
+        acquired = DateTime.utc_now() |> DateTime.add(2, :second) |> DateTime.to_iso8601()
 
-        if serve?,
-          do:
-            assert(
-              preflight ==
-                {:refuse,
-                 Words.failure(
-                   3,
-                   "ncode serve (pid #{pid}) is starting or stopping.",
-                   "Run ncode serve stop, then ncode update."
-                 )}
-            ),
-          else: assert(preflight == :clear)
+        # The real uid, ps and kill -0; a stand-in lease, a runtime folder
+        # with nothing in it, no systemd, and a signal that only ends the
+        # parked VM (it never sends one).
+        d = [
+          home: home,
+          platform: :macos,
+          find: fn _ -> nil end,
+          probe: fn -> :stopped end,
+          paths: fn ->
+            {:ok,
+             %{socket: Path.join(home, "daemon.sock"), manifest: Path.join(home, "daemon.json")}}
+          end,
+          lease: fn -> {:ok, %{pid: pid, acquired_at: acquired}} end,
+          signal: fn signalled ->
+            send(test, {:signal, signalled})
+            true = Port.command(port, "\n")
+            {"", 0}
+          end,
+          say: &send(test, {:say, &1})
+        ]
 
-        assert Port.command(port, "\n")
+        preflight = ServeControl.update_preflight(d)
+        code = ServeControl.stop(d)
+
+        if serve? do
+          assert preflight ==
+                   {:refuse,
+                    Words.failure(
+                      3,
+                      "ncode serve (pid #{pid}) is starting or stopping.",
+                      "Run ncode serve stop, then ncode update."
+                    )}
+
+          # args == ["serve", "--foreground"]: signalled, and its end is seen
+          assert code == 0
+          assert_received {:signal, ^pid}
+          assert said() == ["ncode serve stopped."]
+        else
+          assert preflight == :clear
+          assert code == 0
+          assert said() == ["ncode serve is not running."]
+          refute_received {:signal, _}
+          assert Port.command(port, "\n")
+        end
+
         assert_receive {^port, {:exit_status, 0}}, 15_000
       end
     end
   end
 
-  # A VM that prints "ready <os pid>" and waits for one line on stdin, with
-  # `args` as its own arguments (`System.argv/0`).
+  # A VM started with the release's own eval (`--eval ENTRY -- ARGS`) and
+  # `args`, parked by an erl `-eval` that runs before Elixir starts, so ENTRY
+  # never runs (and its code is not on the path): its command line is the
+  # release's, it prints "ready <os pid>" and halts at one line on stdin.
+  # ELIXIR_ERL_OPTIONS is split on blanks, so the expression has none.
   defp parked_vm(args) do
+    park = ~S|-eval io:put_chars("ready\x20"++os:getpid()++"\n"),io:get_line(""),erlang:halt(0)|
+
     port =
       Port.open({:spawn_executable, System.find_executable("elixir")}, [
         :binary,
         :exit_status,
         {:line, 4096},
-        args:
-          vm_paths() ++
-            ["--eval", ~S|IO.puts("ready #{System.pid()}"); IO.gets("")|, "--" | args]
+        args: ["--eval", ServeControl.release_entry(), "--" | args],
+        env: [{~c"ELIXIR_ERL_OPTIONS", String.to_charlist(park)}]
       ])
 
     assert_receive {^port, {:data, {:eol, "ready " <> pid}}}, 15_000

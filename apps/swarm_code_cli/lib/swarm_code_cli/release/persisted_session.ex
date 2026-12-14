@@ -2135,16 +2135,21 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   defp foreground_serve?(pid) do
+    # `-ww`: the whole command line, whatever the output width.
     lookup =
       Application.get_env(:swarm_code_cli, :lease_command, fn pid ->
-        System.cmd("ps", ["-p", Integer.to_string(pid), "-o", "command="], stderr_to_stdout: true)
+        System.cmd("ps", ["-ww", "-p", Integer.to_string(pid), "-o", "command="],
+          stderr_to_stdout: true
+        )
       end)
 
     task =
       Task.async(fn ->
         try do
+          # pass 89a updates lane: the release's own arguments, never the
+          # end of a `-p` prompt (`ServeControl.serve_args?/1`).
           case lookup.(pid) do
-            {command, 0} -> String.ends_with?(String.trim(command), " serve --foreground")
+            {command, 0} -> SwarmCodeCLI.Release.ServeControl.serve_args?(String.trim(command))
             _ -> false
           end
         rescue
