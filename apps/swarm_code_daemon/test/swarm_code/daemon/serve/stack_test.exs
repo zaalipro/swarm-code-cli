@@ -84,9 +84,14 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     end
   end
 
+  # Round 14: a fixed, public test value for the manifests the round 14
+  # tests write or have a stack publish, so no failing assertion or captured
+  # log of theirs can show a real nonce.
+  @test_nonce Base.url_encode64(:binary.copy("p89a-r14", 4), padding: false)
+
   # Round 12: a verified leftover of this protocol (all six fields, a pid
   # that is not this VM's), as a serve's hard exit leaves it.
-  defp leftover!(c) do
+  defp leftover!(c, nonce \\ Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)) do
     manifest = Manifest.path(c.socket)
 
     :ok =
@@ -94,7 +99,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
         version: "0.9.9",
         body_version: Manifest.body_version(),
         source_epoch: Ecto.UUID.generate(),
-        nonce: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+        nonce: nonce,
         pid: 4242,
         started_at: "2026-01-01T00:00:00Z"
       })
@@ -852,6 +857,173 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
     assert :ok = Stack.stop(stack)
     assert asides(dir) == []
+    refute File.exists?(info.manifest)
+  end
+
+  # A socket nobody accepts on, as a serve's hard exit leaves it.
+  defp stale_socket!(c) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(listener)
+    File.lstat!(c.socket)
+  end
+
+  # Round 14 (updates judge item 1a): a leftover the start-time cleanup
+  # moved aside and could not remove there (the folder is read-only right
+  # then) stays under that hidden name: `start/1` answers
+  # `{:serve_unavailable, aside}` (the CLI's exit 1) and the log names it,
+  # never its contents. The manifest alone, the manifest beside a stale
+  # socket (its failed removal leaves the socket as it was), and a stale
+  # socket alone.
+  @tag :r14
+  test "a leftover the start cannot remove stays aside, and its name is answered and logged",
+       c do
+    dir = c.dir
+    on_exit(fn -> _ = File.chmod(dir, 0o700) end)
+    manifest = Manifest.path(c.socket)
+
+    for kind <- [:manifest, :manifest_and_socket, :socket] do
+      bytes =
+        if kind != :socket do
+          _ = leftover!(c, @test_nonce)
+          File.read!(manifest)
+        end
+
+      stale = if kind != :manifest, do: stale_socket!(c)
+
+      once =
+        start_supervised!(Supervisor.child_spec({Agent, fn -> false end}, id: {:once, kind}))
+
+      seam = fn
+        :remove ->
+          unless Agent.get_and_update(once, &{&1, true}), do: File.chmod!(dir, 0o500)
+
+        _step ->
+          :ok
+      end
+
+      log =
+        try do
+          capture_log(fn ->
+            send(
+              self(),
+              {:result,
+               start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)}
+            )
+          end)
+        after
+          File.chmod!(dir, 0o700)
+        end
+
+      leaked? = String.contains?(log, @test_nonce)
+      refute leaked?, "the log names the leftover's nonce (#{kind})"
+      assert_received {:result, {:error, {:serve_unavailable, aside}}}
+      assert [Path.basename(aside)] == asides(dir), "#{kind}"
+      assert Path.dirname(aside) == dir
+      assert log =~ "ncode serve could not start (stage: cleanup)"
+
+      assert log =~
+               "ncode serve: a manifest or socket an earlier serve left could not be removed; it was left at #{aside}"
+
+      case kind do
+        :manifest ->
+          kept? = File.read!(aside) == bytes
+          assert kept?, "the aside does not hold the leftover manifest"
+          refute File.exists?(manifest)
+          refute File.exists?(c.socket)
+
+        :manifest_and_socket ->
+          kept? = File.read!(aside) == bytes
+          assert kept?, "the aside does not hold the leftover manifest"
+          refute File.exists?(manifest)
+          now = File.lstat!(c.socket)
+          assert {now.inode, now.type, now.mode} == {stale.inode, stale.type, stale.mode}
+
+        :socket ->
+          moved = File.lstat!(aside)
+          assert {moved.inode, moved.type} == {stale.inode, stale.type}
+          refute File.exists?(c.socket)
+          refute File.exists?(manifest)
+      end
+
+      File.rm!(aside)
+      _ = File.rm(c.socket)
+    end
+  end
+
+  # Round 14 (updates judge item 1b): its own manifest, left aside at the
+  # close (as above), is replaced under that hidden name by another entry (a
+  # new inode, made while the one left there still exists), and a third
+  # entry is at that name before the replacement could go back: the next try
+  # leaves the replacement under a new hidden name and says so in the log,
+  # never its contents or the nonce; nothing of this serve's is left, so the
+  # stop is done.
+  @tag :r14
+  test "a replacement of its own manifest left aside stays aside at the close, named in the log",
+       c do
+    dir = c.dir
+    on_exit(fn -> _ = File.chmod(dir, 0o700) end)
+    once = start_supervised!(Supervisor.child_spec({Agent, fn -> false end}, id: make_ref()))
+    third = start_supervised!(Supervisor.child_spec({Agent, fn -> nil end}, id: make_ref()))
+    replacement = ~s({"another":"program"})
+
+    seam = fn
+      :remove ->
+        unless Agent.get_and_update(once, &{&1, true}), do: File.chmod!(dir, 0o500)
+
+      :put_back ->
+        case Agent.get(third, & &1) do
+          nil -> :ok
+          path -> File.write!(path, "a third entry")
+        end
+
+      _step ->
+        :ok
+    end
+
+    {:ok, stack, info} =
+      Stack.start(
+        socket_path: c.socket,
+        version: "1.0.0",
+        env: %{},
+        seam: seam,
+        nonce: @test_nonce
+      )
+
+    log =
+      try do
+        capture_log(fn -> send(self(), {:accepting, Stack.stop_accepting(stack)}) end)
+      after
+        File.chmod!(dir, 0o700)
+      end
+
+    leaked? = String.contains?(log, @test_nonce)
+    refute leaked?, "the first try's log names the nonce"
+    assert_received {:accepting, {:error, :timeout}}
+    assert [name] = asides(dir)
+    aside = Path.join(dir, name)
+    assert log =~ "it was left at #{aside}"
+
+    # another entry under that hidden name: a new inode, made while the
+    # manifest left there still exists, then renamed over it
+    temp = Path.join(dir, "replacement.tmp")
+    File.write!(temp, replacement)
+    File.chmod!(temp, 0o600)
+    assert File.lstat!(temp).inode != File.lstat!(aside).inode
+    File.rename!(temp, aside)
+    :ok = Agent.update(third, fn _ -> aside end)
+
+    log = capture_log(fn -> send(self(), {:stopped, Stack.stop(stack)}) end)
+    leaked? = String.contains?(log, @test_nonce) or String.contains?(log, "another")
+    refute leaked?, "the close's log names the nonce or the replacement's contents"
+    assert_received {:stopped, :ok}
+    assert [name2] = asides(dir) -- [name]
+    aside2 = Path.join(dir, name2)
+
+    assert log =~
+             "ncode serve: what replaced its manifest could not be put back; it was left at #{aside2}"
+
+    assert File.read!(aside2) == replacement
+    assert File.read!(aside) == "a third entry"
     refute File.exists?(info.manifest)
   end
 

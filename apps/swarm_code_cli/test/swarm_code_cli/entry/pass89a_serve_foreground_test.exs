@@ -335,11 +335,96 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     assert File.read!(aside) == replacement
     assert File.read!(c.manifest) == "a third entry"
 
+    # Round 14 (judge item 2): the way out never moves the aside over the
+    # entry at the path (here a third one): it says to check what the aside
+    # is, to leave what is at the path as it is, and to move the aside back
+    # only where nothing is.
     assert output ==
              "ncode: #{c.manifest} was replaced while this serve started, and what replaced it could not be put back, so it was moved to #{aside} and left there.\n" <>
-               "  Check it with ls -la #{aside}; once you know what it is, move it back to #{c.manifest} or remove it, then start ncode serve again.\n"
+               "  Check what it is with ls -la #{aside}; leave whatever is at #{c.manifest} now as it is; once you know, move it back to #{c.manifest} only if nothing is there, or remove it, then start ncode serve again.\n"
 
     refute output =~ "another"
+  end
+
+  # Round 14 (updates judge item 1a): a verified leftover that the start's
+  # cleanup moved aside and could not remove there (the folder is read-only
+  # right then) is exit 1, not 3 (a start after it finds neither), with its
+  # two lines naming only the hidden name; the stale socket beside it is left
+  # as it was. Done as those words say (the aside removed), the next start
+  # serves, and SIGTERM ends it with 143.
+  @tag :r14
+  @tag timeout: 60_000
+  test "a leftover the start cannot remove is exit 1 naming where it is, and the next start serves",
+       c do
+    dir = Path.dirname(c.manifest)
+    on_exit(fn -> _ = File.chmod(dir, 0o700) end)
+    leftover!(c)
+    bytes = File.read!(c.manifest)
+    stale = stale_socket!(c)
+    once = start_supervised!(Supervisor.child_spec({Agent, fn -> false end}, id: make_ref()))
+
+    seam = fn
+      :remove ->
+        unless Agent.get_and_update(once, &{&1, true}), do: File.chmod!(dir, 0o500)
+
+      _step ->
+        :ok
+    end
+
+    {code, output} =
+      try do
+        start_once(c, seam: seam)
+      after
+        File.chmod!(dir, 0o700)
+      end
+
+    assert code == 1
+    assert [name] = asides(c)
+    aside = Path.join(dir, name)
+    kept? = File.read!(aside) == bytes
+    assert kept?, "the aside does not hold the leftover"
+    refute File.exists?(c.manifest)
+    now = File.lstat!(c.socket)
+    assert {now.inode, now.type, now.mode} == {stale.inode, stale.type, stale.mode}
+
+    assert output ==
+             "ncode: ncode serve could not remove what an earlier serve left; it was moved to #{aside} and left there.\n" <>
+               "  Once ps -A -o pid=,command= lists no ncode serve, remove #{aside}, then start ncode serve again.\n"
+
+    # the words' way out: the aside removed, a start serves (the stale
+    # socket goes), under the supervised lifecycle of the first test
+    File.rm!(aside)
+    test = self()
+
+    serve =
+      start_supervised!(
+        {Task,
+         fn ->
+           {code, stderr} =
+             with_io(:stderr, fn ->
+               Serve.foreground(
+                 signals: false,
+                 storage: storage(test),
+                 socket_path: c.socket,
+                 storage_pids: [],
+                 stop_runs: fn -> :ok end,
+                 stack: [env: %{}]
+               )
+             end)
+
+           send(test, {:code, code, stderr})
+         end}
+      )
+
+    assert_receive :storage_opened
+    assert eventually(fn -> File.exists?(c.manifest) end)
+    send(serve, {:shutdown_signal, :sigterm})
+    assert_receive {:code, 143, stderr}, 30_000
+    pid = String.to_integer(System.pid())
+    assert stderr =~ Serve.listening_words(c.socket, pid) <> "\n"
+    refute File.exists?(c.manifest)
+    refute File.exists?(c.socket)
+    assert asides(c) == []
   end
 
   # Round 11 (C14/D26): a second start that meets another protocol's

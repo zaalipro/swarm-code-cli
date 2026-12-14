@@ -484,6 +484,10 @@ defmodule SwarmCodeCLI.Release.Serve do
        "ncode serve could not remove what an earlier serve left; it was moved to #{aside} and left there.",
        "Once ps -A -o pid=,command= lists no ncode serve, remove #{aside}, then start ncode serve again."}
 
+  # Round 14: the replacement's way out never moves it over what is at the
+  # path now (its put-back fails when something is there again, for a
+  # folder, or when it cannot be linked): that entry stays as it is, and the
+  # aside goes back only where nothing is.
   defp aside_words(reason, socket, aside) do
     path =
       if reason == :socket_in_use,
@@ -492,7 +496,7 @@ defmodule SwarmCodeCLI.Release.Serve do
 
     {3,
      "#{path} was replaced while this serve started, and what replaced it could not be put back, so it was moved to #{aside} and left there.",
-     "Check it with ls -la #{aside}; once you know what it is, move it back to #{path} or remove it, then start ncode serve again."}
+     "Check what it is with ls -la #{aside}; leave whatever is at #{path} now as it is; once you know, move it back to #{path} only if nothing is there, or remove it, then start ncode serve again."}
   end
 
   # Round 11 (C14/D26): what the stack's cleanup refused to remove. Another
