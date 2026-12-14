@@ -2559,7 +2559,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     end
 
     # never "end it with kill 1": a serve that is process 1 finishes starting
-    # (then it answers and stop asks it to close) or stopping
+    # or stopping (once it answers, stop says to stop it where it runs)
     storage_words =
       {"#{marker} says process 1 is an ncode serve that is starting or stopping, which ncode cannot confirm.",
        "Check it with ps -p 1 -o command=; if it is ncode serve, wait for it to finish starting or stopping; if it is not and no container sharing this folder runs ncode serve, remove #{marker}, then try again."}
@@ -2621,5 +2621,215 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     assert 77 in liveness_seen()
     refute_received {:signal, _}
+  end
+
+  # updates lane round 5: the greeted path too. A serve's manifest names its
+  # OS pid, so a serve that is a container's first process greets as process
+  # 1; stop still never asks systemd about it, checks or signals it, with or
+  # without systemctl and whatever systemd's MainPID says (R3-14.3), and
+  # update's words do not send it to a stop that cannot end it.
+  test "PID 1: a serve that greets as process 1 is never signalled, checked or stopped through systemd",
+       c do
+    test = self()
+    own_unit!(c)
+    File.write!(Path.join(c.state, "serve_install.json"), ~s({"method":"systemd"}))
+    serve = fn -> {:running, %{pid: 1}} end
+
+    message = "ncode serve answers as process 1, and ncode never signals process 1."
+
+    action =
+      "Stop it where it runs: if it is a container's first process, stop that container; ncode serve stop cannot end it."
+
+    for find <- [&("/usr/bin/" <> &1), fn _ -> nil end] do
+      _ = runs()
+
+      d =
+        deps(c,
+          probe: serve,
+          find: find,
+          run: runner(test, [main_pid("1"), unit_state("active", 0)])
+        )
+
+      assert ServeControl.stop(d) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+      # no systemctl show or stop, no kill -0 and no signal
+      assert runs() == []
+    end
+
+    assert {:refuse, %{status: 3, message: "ncode serve is running (pid 1).", action: words}} =
+             ServeControl.update_preflight(deps(c, probe: serve))
+
+    assert words ==
+             "Stop it where it runs (if it is a container's first process, stop that container), then run ncode update."
+
+    refute_received {:signal, _}
+    assert liveness_seen() == []
+
+    # the controls: a greeted serve of another pid is still stopped, and the
+    # defaults never check or signal a pid outside the range (kill -0 0 would
+    # answer for this process group; 2,147,483,648 is past every pid)
+    assert ServeControl.stop(
+             deps(c, probe: fn -> {:running, %{pid: 7}} end, run: runner(test, [main_pid("0")]))
+           ) == 0
+
+    assert_received {:signal, 7}
+    assert ServeControl.liveness(0, 1_000) == :unknown
+
+    assert ServeControl.deps(Keyword.delete(deps(c, []), :signal)).signal.(2_147_483_648) ==
+             {:error, :refused}
+  end
+
+  # updates lane round 5: a serve's start prunes the storage records of
+  # processes that are gone, but never checks process 1 (a serve that is a
+  # container's first process; from anywhere else 1 is another process) or
+  # a pid past the range, and never removes their records.
+  test "PID 1: a start's prune never checks process 1 or a pid past the range, and keeps their records",
+       c do
+    test = self()
+    dir = Path.join(c.state, "prune")
+    File.mkdir!(dir)
+    own = String.to_integer(System.pid())
+
+    for pid <- [1, 77, 9_999_999_999],
+        do: File.write!(ServeLifecycle.path(dir, pid), Jason.encode!(%{"pid" => pid}))
+
+    liveness = fn pid, _timeout_ms ->
+      send(test, {:liveness, pid})
+      :gone
+    end
+
+    assert ServeLifecycle.enter(dir, liveness: liveness) == :ok
+    assert liveness_seen() == [77]
+    assert {:ok, listed} = ServeLifecycle.markers(dir)
+    assert listed |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.sort([1, own, 9_999_999_999])
+    assert ServeLifecycle.leave(dir) == :ok
+  end
+
+  # updates lane round 5 (task-14-addendum R3-14.9, CQ-14.1): the settle
+  # after a systemd stop is inside the stop's one deadline. Each check
+  # (kill -0, ps, id, the dial, systemctl show) gets at most what is left,
+  # and none starts once it has passed: a dial that spends the last of it is
+  # followed by no systemctl, kill -0 or ps, and the stop is not confirmed.
+  test "the settle after a systemd stop asks nothing once the stop's deadline passed, and each check gets only what is left",
+       c do
+    test = self()
+    own_unit!(c)
+    budget = Serve.close_deadline_ms() + 10_000
+    manifest = Path.join(c.state, "daemon.json")
+    File.write!(manifest, "{}")
+    serve = fn -> {:running, %{pid: 7}} end
+    read = fn ^manifest -> {:ok, %{pid: 88, started_at: iso_ago(60)}} end
+
+    show =
+      {"systemctl", ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]}
+
+    # kill -0 for the serve (alive, then gone) and for the others, in the trace
+    liveness = fn others ->
+      seven = sequence([:alive, :gone])
+
+      fn
+        7, ms ->
+          send(test, {:run, "kill-0", [7, ms]})
+          seven.()
+
+        pid, ms ->
+          send(test, {:run, "kill-0", [pid, ms]})
+          Map.fetch!(others, pid)
+      end
+    end
+
+    # the dial spends the last of the deadline (callbacks without a budget,
+    # as the older tests inject them): nothing is asked after it
+    clock = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+
+    late = fn _socket ->
+      send(test, {:run, "dial", []})
+      Agent.update(clock, fn _ -> budget end)
+      {:error, :enoent}
+    end
+
+    d =
+      deps(c,
+        probe: serve,
+        now_ms: fn -> Agent.get(clock, & &1) end,
+        run: runner(test, [main_pid("7"), unit_state("inactive", 0)]),
+        read_manifest: read,
+        liveness: liveness.(%{88 => :gone}),
+        dial: late
+      )
+
+    assert ServeControl.stop(d) == 1
+    assert Enum.join(said(), "\n") =~ "could not confirm that ncode.service stopped"
+    trace = runs()
+    assert List.last(trace) == {"dial", []}
+    assert Enum.count(trace, &(&1 == show)) == 1
+    refute Enum.any?(trace, &match?({"kill-0", [88, _]}, &1))
+    refute_received {:signal, _}
+    _ = drain_opts()
+
+    # systemd answers with 1,200 ms left: every check of the settle that
+    # follows (the lease's holder, a storage record, the manifest's writer,
+    # the dial and systemctl) gets 1,200 ms, not 5,000
+    clock = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+
+    near =
+      {&(&1 == show),
+       fn ->
+         Agent.update(clock, fn _ -> budget - 1_200 end)
+         {"ActiveState=inactive\nNRestarts=0\n", 0}
+       end}
+
+    d =
+      deps(c,
+        probe: serve,
+        now_ms: fn -> Agent.get(clock, & &1) end,
+        run: runner(test, [main_pid("7"), near]),
+        read_manifest: read,
+        lease: fn -> {:ok, %{pid: 77, acquired_at: iso_ago(60)}} end,
+        lifecycle: fn -> {:ok, [{78, System.os_time(:second) - 30}]} end,
+        liveness: liveness.(%{77 => :alive, 78 => :gone, 88 => :gone}),
+        identify: fn pid, ms ->
+          send(test, {:run, "ps", [pid, ms]})
+          {:ok, %{uid: 1000, elapsed_s: 10, command: "/bin/zsh -l"}}
+        end,
+        uid: fn ms ->
+          send(test, {:run, "id", [ms]})
+          {:ok, 1000}
+        end,
+        dial: fn _socket, ms ->
+          send(test, {:run, "dial", [ms]})
+          {:error, :enoent}
+        end
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert hd(said()) == "ncode serve stopped; it left #{manifest} behind."
+    [^show | settle] = Enum.drop_while(runs(), &(&1 != show))
+
+    assert Enum.sort(settle) ==
+             Enum.sort([
+               {"kill-0", [77, 1_200]},
+               {"id", [1_200]},
+               {"ps", [77, 1_200]},
+               {"kill-0", [78, 1_200]},
+               {"dial", [1_200]},
+               show,
+               {"kill-0", [88, 1_200]}
+             ])
+
+    shows =
+      for {:run_opts, "systemctl", ["--user", "show", "-p", "ActiveState" | _], opts} <-
+            drain_opts(),
+          do: opts[:timeout_ms]
+
+    assert shows == [5_000, 1_200]
+  end
+
+  defp drain_opts do
+    receive do
+      {:run_opts, _base, _args, _opts} = found -> [found | drain_opts()]
+    after
+      0 -> []
+    end
   end
 end

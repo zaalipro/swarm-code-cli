@@ -38,9 +38,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   it sends SIGTERM to that pid: one a live hello proved, or, for a serve that
   does not answer, one `ps` confirmed (this uid, this installation's `serve
   --foreground` command line, started no later than its manifest says). A
-  serve of another protocol is never signalled. Only a confirmed absence of
-  the pid ("No such process"), within `Serve.close_deadline_ms/0` + 10 s, is
-  a stop. What the probe calls stopped is settled first (`settle/1`): a serve
+  serve of another protocol is never signalled, and process 1 is never
+  asked about, checked or signalled, even when it greets. Only a confirmed
+  absence of the pid ("No such process"), within
+  `Serve.close_deadline_ms/0` + 10 s, is a stop. What the probe calls stopped is settled first (`settle/1`): a serve
   holding the data lease or recording its storage (`ServeLifecycle`)
   without a manifest (or with one that agrees), systemd between states, a
   stale manifest (named, never moved or removed by a control: the serve's
@@ -49,7 +50,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   never by the end of a `-p` prompt; a holder ncode cannot place is
   undecided. A stop through systemd (a unit between states, or the serve as
   its MainPID once its pid went) is a stop only on systemd's own answer and
-  once the rest is settled again, within the stop's one deadline.
+  once the rest is settled again, within the stop's one deadline (each
+  check of that settle gets at most what is left, and none starts after it).
 
   Every system command goes through `Command.run/3`, bounded in time and
   bytes; every dependency is injectable for the tests. On macOS install is
@@ -111,14 +113,21 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         bin: System.get_env("SWARM_NCODE_BIN"),
         find: &System.find_executable/1,
         run: &Command.run/3,
-        uid: &uid/0,
+        # `uid/1`, `identify/2` and `bare_connect/2` take a check's limit
+        # (`checked/2`); tests may inject them without one (`uid_of/2`).
+        uid: &uid/1,
         liveness: &liveness/2,
-        identify: &identify/1,
+        identify: &identify/2,
         root: List.to_string(:code.root_dir()),
         paths: &Attach.paths/0,
-        dial: &bare_connect/1,
-        signal: fn pid ->
-          Command.run("/bin/kill", ["-TERM", Integer.to_string(pid)], timeout_ms: 5_000)
+        dial: &bare_connect/2,
+        # R3-14.3: never process 1, never a pid past the range.
+        signal: fn
+          pid when is_integer(pid) and pid in @pids ->
+            Command.run("/bin/kill", ["-TERM", Integer.to_string(pid)], timeout_ms: 5_000)
+
+          _pid ->
+            {:error, :refused}
         end,
         write: fn path, text, mode ->
           SwarmCode.Daemon.Files.AtomicReplace.write(path, text, mode: mode)
@@ -310,8 +319,37 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
+  # One check of a settle (kill -0, ps, id, the socket's dial, systemctl
+  # show): at most @check_ms, and inside a stop's deadline (`:until`, which
+  # `after_systemd_stop/4` sets) at most what is left of it. Once that has
+  # passed nothing starts: the check answers `:expired`, which every caller
+  # takes as undecided, never as absence (pass 89a updates lane round 5,
+  # task-14-addendum R3-14.9).
+  defp checked(d, ask) do
+    case check_ms(d) do
+      0 -> :expired
+      ms -> ask.(ms)
+    end
+  end
+
+  defp check_ms(%{until: until} = d) when is_integer(until), do: min(left(d, until), @check_ms)
+  defp check_ms(_d), do: @check_ms
+
+  # A check's limit reaches the defaults (`uid/1`, `identify/2`,
+  # `bare_connect/2`); a callback injected without one is asked as it is.
+  defp uid_of(%{uid: uid}, ms) when is_function(uid, 1), do: uid.(ms)
+  defp uid_of(%{uid: uid}, _ms), do: uid.()
+
+  defp identity_of(%{identify: identify}, pid, ms) when is_function(identify, 2),
+    do: identify.(pid, ms)
+
+  defp identity_of(%{identify: identify}, pid, _ms), do: identify.(pid)
+
+  defp dial_of(%{dial: dial}, socket, ms) when is_function(dial, 2), do: dial.(socket, ms)
+  defp dial_of(%{dial: dial}, socket, _ms), do: dial.(socket)
+
   defp settle_rest(d, socket, manifest) do
-    case listener(d.dial.(socket)) do
+    case listener(checked(d, &dial_of(d, socket, &1))) do
       :listening ->
         {:indeterminate, {:listening, socket}}
 
@@ -410,7 +448,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # a second after the manifest's `started_at` (a serve writes its manifest
   # after it started; ps counts whole seconds). Anything undecided is not.
   defp writer_gone?(d, pid, started_at) when is_integer(pid) and pid in @pids do
-    case d.liveness.(pid, @check_ms) do
+    case checked(d, &d.liveness.(pid, &1)) do
       :gone -> true
       :alive -> started_later?(d, pid, started_at)
       _unknown -> false
@@ -421,7 +459,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp started_later?(d, pid, at) do
     with unix when is_integer(unix) <- unix_time(at),
-         {:ok, %{elapsed_s: elapsed}} <- d.identify.(pid) do
+         {:ok, %{elapsed_s: elapsed}} <- checked(d, &identity_of(d, pid, &1)) do
       System.os_time(:second) - elapsed > unix + 1
     else
       _ -> false
@@ -485,7 +523,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   defp holder(d, pid, at) do
-    case d.liveness.(pid, @check_ms) do
+    case checked(d, &d.liveness.(pid, &1)) do
       :gone -> :none
       :alive -> identify_holder(d, pid, at)
       _unknown -> {:undecided, {:lease, pid}}
@@ -493,8 +531,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   defp identify_holder(d, pid, at) do
-    with {:ok, uid} <- d.uid.(),
-         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <- d.identify.(pid) do
+    with {:ok, uid} <- checked(d, &uid_of(d, &1)),
+         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <-
+           checked(d, &identity_of(d, pid, &1)) do
       started = System.os_time(:second) - elapsed
       acquired = unix_time(at)
       kind = serve_kind(command)
@@ -559,7 +598,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do: {:undecided, {:init_storage, ServeLifecycle.path(d.state_dir, 1)}}
 
   defp storage_record(d, pid, written) when is_integer(pid) and pid in @pids do
-    case d.liveness.(pid, @check_ms) do
+    case checked(d, &d.liveness.(pid, &1)) do
       :gone -> :none
       :alive -> identify_storage(d, pid, written)
       _unknown -> {:undecided, {:lifecycle, pid}}
@@ -570,8 +609,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp identify_storage(d, pid, written) do
     with true <- is_integer(written),
-         {:ok, uid} <- d.uid.(),
-         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <- d.identify.(pid) do
+         {:ok, uid} <- checked(d, &uid_of(d, &1)),
+         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <-
+           checked(d, &identity_of(d, pid, &1)) do
       started = System.os_time(:second) - elapsed
 
       cond do
@@ -604,7 +644,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {:own, _text} ->
         case d.find.("systemctl") do
           systemctl when is_binary(systemctl) ->
-            case active_state(d, systemctl, @check_ms) do
+            case checked(d, &active_state(d, systemctl, &1)) do
               {:ok, state} when state in ["inactive", "failed"] ->
                 :idle
 
@@ -732,7 +772,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # updates lane round 4: process 1 is never checked or ended, so these
   # words never say to end it: a serve that is process 1 finishes starting
-  # (then it answers, and ncode serve stop asks it to close) or stopping.
+  # or stopping (once it answers, ncode serve stop says to stop it where it
+  # runs; round 5).
   defp indeterminate_words({:init_storage, marker}),
     do:
       {"#{marker} says process 1 is an ncode serve that is starting or stopping, which ncode cannot confirm.",
@@ -794,6 +835,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do:
       {"ncode could not read #{unit}, so it could not tell whether systemd runs ncode serve.",
        "Check it with systemctl --user status #{@unit}; if no serve runs under it, move that file away, then try again."}
+
+  # updates lane round 5: a serve that greets as process 1 is never stopped
+  # from here (`stop_pid/2`), so these words do not send it to that stop.
+  defp update_refusal({:running, %{pid: 1}}),
+    do:
+      Words.failure(
+        3,
+        "ncode serve is running (pid 1).",
+        "Stop it where it runs (if it is a container's first process, stop that container), then run ncode update."
+      )
 
   defp update_refusal({:running, probe}),
     do:
@@ -957,7 +1008,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             # The enablement is read before linger, so a query that fails
             # has changed nothing at all.
             with {:ok, was_enabled?} <- enablement(d, systemctl, previous) do
-              case d.uid.() do
+              case uid_of(d, @check_ms) do
                 {:ok, uid} ->
                   if match?(
                        {_, 0},
@@ -1746,13 +1797,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # whatever the unit file says by then, and then a fresh `settle/1` that
   # finds nothing else, all within the stop's one deadline (checked after
   # each answer: one that comes back at or after it is not taken), is a
-  # stop. Nothing is signalled from here: a serve that appeared is said.
+  # stop. The settle runs inside that deadline too (round 5, R3-14.9): each
+  # of its checks gets at most what is left, and none starts once it has
+  # passed (`checked/2`). Nothing is signalled from here: a serve that
+  # appeared is said.
   defp after_systemd_stop(d, systemctl, deadline, origin) do
     with ms when ms > 0 <- left(d, deadline),
          {:ok, after_stop} when after_stop in ["inactive", "failed"] <-
            active_state(d, systemctl, min(ms, @check_ms)),
          true <- left(d, deadline) > 0,
-         settled = settle(d),
+         settled = settle(Map.put(d, :until, deadline)),
          true <- left(d, deadline) > 0 do
       after_unit_stop(d, settled, origin)
     else
@@ -1806,7 +1860,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # the MainPID query, `systemctl --user stop` (whose own timeout is the
   # whole budget, so systemd's TimeoutStopSec ends first), the wait and,
   # through systemd, its confirmation (`after_systemd_stop/4`).
-  defp stop_pid(d, pid) do
+  defp stop_pid(d, pid) when is_integer(pid) and pid in @pids do
     budget = stop_wait_ms()
     deadline = d.now_ms.() + budget
     systemctl = d.find.("systemctl")
@@ -1845,6 +1899,18 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         fail(d, "ncode serve (pid #{pid}) could not be asked to stop.")
     end
   end
+
+  # R3-14.3, updates lane round 5: process 1 (or a pid past the range) is
+  # never asked about through systemd, checked or signalled, even when it
+  # greeted: a Linux serve that is a container's first process publishes
+  # pid 1, which from anywhere else is another process.
+  defp stop_pid(d, pid),
+    do:
+      fail(
+        d,
+        "ncode serve answers as process #{shown(pid)}, and ncode never signals process #{shown(pid)}.",
+        "Stop it where it runs: if it is a container's first process, stop that container; ncode serve stop cannot end it."
+      )
 
   # Checked before every check and after each answer: no check starts at or
   # after the deadline, and a :gone that comes back after it is not taken.
@@ -1931,8 +1997,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # is refused, which only ever sends the user to the manual words.
   defp serve_identity?(d, %{pid: pid, started_at: started_at})
        when is_integer(pid) and pid in @pids and is_binary(started_at) do
-    with {:ok, uid} <- d.uid.(),
-         {:ok, %{uid: ^uid, elapsed_s: elapsed, command: command}} <- d.identify.(pid),
+    with {:ok, uid} <- uid_of(d, @check_ms),
+         {:ok, %{uid: ^uid, elapsed_s: elapsed, command: command}} <-
+           identity_of(d, pid, @check_ms),
          true <- serve_command?(command, d.root),
          {:ok, started, _offset} <- DateTime.from_iso8601(started_at) do
       System.os_time(:second) - elapsed <= DateTime.to_unix(started)
@@ -2012,11 +2079,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   def serve_command?(_command, _root), do: false
 
-  defp identify(pid) do
+  defp identify(pid, timeout_ms) do
     case Command.run(
            "/bin/ps",
            ["-ww", "-o", "uid=", "-o", "etime=", "-o", "command=", "-p", Integer.to_string(pid)],
-           timeout_ms: 5_000
+           timeout_ms: timeout_ms
          ) do
       {output, 0} -> parse_ps(output)
       _not_there -> :error
@@ -2054,14 +2121,17 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # `kill -0 pid`, bounded (`ServeLifecycle` prunes with it too). The C locale
   # keeps kill's message in English, so "No such process" can be read; a
   # translated or other message is :unknown, never :gone.
-  @spec liveness(pos_integer(), non_neg_integer()) :: :alive | :gone | :unknown
-  def liveness(pid, timeout_ms),
+  # Process 1 and a pid past the range are never checked (R3-14.3): :unknown.
+  @spec liveness(term(), non_neg_integer()) :: :alive | :gone | :unknown
+  def liveness(pid, timeout_ms) when is_integer(pid) and pid in @pids,
     do:
       liveness_of(
         Command.run("/usr/bin/env", ["LC_ALL=C", "/bin/kill", "-0", Integer.to_string(pid)],
           timeout_ms: timeout_ms
         )
       )
+
+  def liveness(_pid, _timeout_ms), do: :unknown
 
   @doc false
   # `kill -0`'s answer: 0 is a live process; a non-zero status whose message
@@ -2289,9 +2359,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp shown(value), do: to_string(value)
 
   # The default dial (task-7-addendum R3-7.3's bare_connect/1): a bare
-  # connect, closed at once.
-  defp bare_connect(socket) do
-    case :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], 1_000) do
+  # connect, closed at once, within 1 s or the check's limit if less.
+  defp bare_connect(socket, timeout_ms) do
+    case :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], min(timeout_ms, 1_000)) do
       {:ok, connection} ->
         :gen_tcp.close(connection)
         :ok
@@ -2338,8 +2408,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     with :ok <- File.mkdir_p(dir), :ok <- File.chmod(dir, 0o700), do: :ok
   end
 
-  defp uid do
-    case Command.run("/usr/bin/id", ["-u"], timeout_ms: 5_000) do
+  defp uid(timeout_ms) do
+    case Command.run("/usr/bin/id", ["-u"], timeout_ms: timeout_ms) do
       {out, 0} ->
         case Integer.parse(String.trim(out)) do
           {uid, ""} when uid >= 0 -> {:ok, uid}

@@ -15,13 +15,16 @@ defmodule SwarmCodeCLI.Release.ServeLifecycle do
   each other's. What a file says is its name (the pid) and its own mtime
   (when it was written); `ServeControl` checks that pid (`kill -0`, `ps`)
   and never takes the lease. A serve's start removes the files of processes
-  that are confirmed gone.
+  that are confirmed gone; process 1's is never checked or removed.
   """
   @compile {:no_warn_undefined, [SwarmCode.Daemon.Files.AtomicReplace]}
 
   @name ~r/\Aserve-storage-([1-9][0-9]{0,9})\.json\z/
   # A start removes at most this many files of processes that are gone.
   @prune 64
+  # The pids a start may check: without 1 (init, or a container's first
+  # process), as `ServeControl` reads them.
+  @checkable 2..2_147_483_647
 
   @doc "This process's file in `dir`."
   @spec path(Path.t(), pos_integer()) :: Path.t()
@@ -92,11 +95,15 @@ defmodule SwarmCodeCLI.Release.ServeLifecycle do
     end
   end
 
+  # Never this VM's own file, and never process 1 or a pid past the range
+  # (R3-14.3, `ServeControl`'s range; pass 89a updates lane round 5): a
+  # serve that is a container's first process names 1, which from anywhere
+  # else is another process, so its file is never checked or removed here.
   defp prune(dir, own, liveness) when is_function(liveness, 2) do
     case markers(dir) do
       {:ok, found} ->
         found
-        |> Enum.reject(fn {pid, _written} -> pid == own end)
+        |> Enum.filter(fn {pid, _written} -> pid != own and pid in @checkable end)
         |> Enum.take(@prune)
         |> Enum.each(fn {pid, _written} ->
           if liveness.(pid, 2_000) == :gone, do: File.rm(path(dir, pid))
