@@ -200,12 +200,15 @@ defmodule SwarmCodeCLI.Release.Attach do
   end
 
   # The default dial: a bare connect bounded at 1 s; `listener/2` closes the
-  # handle. A path longer than a socket address holds makes the socket layer
-  # raise ArgumentError.
+  # handle. A path longer than a socket address holds is `:badarg`: OTP 28
+  # exits the caller with it (pass 89a updates lane round 12), an older one
+  # may raise ArgumentError; both are caught, and neither is absence.
   defp bare_connect(socket) do
     :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], 1_000)
   rescue
     ArgumentError -> {:error, :badarg}
+  catch
+    :exit, :badarg -> {:error, :badarg}
   end
 
   @spec detect(term(), keyword()) :: :own | {:attach, probe()} | {:error, map()}

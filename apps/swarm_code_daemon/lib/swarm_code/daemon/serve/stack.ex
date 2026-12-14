@@ -30,7 +30,13 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   using only this folder (pass 89a updates lane round 11): a manifest of
   another body version is `:foreign_manifest` and a socket something
   accepts on, or whose dial cannot tell, is `:socket_in_use`; both are left
-  alone.
+  alone. Only a manifest it verified as this protocol's is a leftover (round
+  12): one it cannot verify (another owner or mode, not a regular file, no
+  manifest inside) is `:manifest_unverified` and left alone; one it found
+  absent is never removed; what it removes goes only while it is the entry
+  it looked at, and its own manifest is published only where nothing is, so
+  an entry that appeared meanwhile stays and the start is refused
+  (`:manifest_unverified`, or `:socket_in_use` for the socket).
 
   The owner resolves its uid once, at start, and reads the manifest with it;
   it removes the manifest only while it is its own (same nonce), so a closing
@@ -108,7 +114,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   """
   @spec start(keyword()) ::
           {:ok, pid(), info()}
-          | {:error, :socket_path_taken | :socket_in_use | :foreign_manifest | :serve_unavailable}
+          | {:error,
+             :socket_path_taken
+             | :socket_in_use
+             | :foreign_manifest
+             | :manifest_unverified
+             | :serve_unavailable}
   def start(opts) do
     if Keyword.keyword?(opts) do
       tag = make_ref()
@@ -118,7 +129,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
           ready(stack, tag)
 
         {:error, {:shutdown, reason}}
-        when reason in [:socket_path_taken, :socket_in_use, :foreign_manifest] ->
+        when reason in [
+               :socket_path_taken,
+               :socket_in_use,
+               :foreign_manifest,
+               :manifest_unverified
+             ] ->
           {:error, reason}
 
         {:error, _reason} ->
@@ -240,6 +256,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
             start_failed("socket in use")
             {:stop, {:shutdown, :socket_in_use}}
 
+          # round 12 (C14/D26): a manifest it cannot verify as a leftover of
+          # its own protocol, left as it was
+          {:error, :manifest_unverified} ->
+            start_failed("unverified manifest")
+            {:stop, {:shutdown, :manifest_unverified}}
+
           {:error, :cleanup} ->
             start_failed(:cleanup)
             {:stop, {:shutdown, :serve_unavailable}}
@@ -312,21 +334,19 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                 :service,
                 @service_ms
               )},
+           # round 12 (C14/D26): published only where nothing is, so an entry
+           # that appeared after the cleanup is never replaced
            {:manifest, :ok} <-
              {:manifest,
-              Manifest.write(
-                manifest,
-                %{
-                  version: options.version,
-                  body_version: Manifest.body_version(),
-                  source_epoch: epoch,
-                  nonce: nonce,
-                  pid: String.to_integer(System.pid()),
-                  started_at:
-                    DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
-                },
-                uid: options.uid
-              )} do
+              publish(options, %{
+                version: options.version,
+                body_version: Manifest.body_version(),
+                source_epoch: epoch,
+                nonce: nonce,
+                pid: String.to_integer(System.pid()),
+                started_at:
+                  DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+              })} do
         {:ok, %{state | sessions: sessions, service: service}}
       end
 
@@ -335,12 +355,23 @@ defmodule SwarmCode.Daemon.Serve.Stack do
         send(caller, {tag, info(state)})
         {:ok, state}
 
+      # nothing of this serve's was published, and what is there stays
+      {:manifest, {:error, {:pre_publication, :eexist}}} ->
+        start_failed("unverified manifest")
+        _ = stop_tree(supervisor, tree_ms())
+        {:stop, {:shutdown, :manifest_unverified}}
+
       {stage, _failure} ->
         start_failed(stage)
         _ = stop_tree(supervisor, tree_ms())
         _ = remove_own_manifest(state)
         {:stop, {:shutdown, :serve_unavailable}}
     end
+  end
+
+  defp publish(options, manifest) do
+    _ = options.seam.(:publish)
+    Manifest.write(options.manifest, manifest, uid: options.uid, replace: false)
   end
 
   @impl true
@@ -502,13 +533,29 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
   defp remove_own_manifest(%{manifest: manifest, nonce: nonce, uid: uid} = state) do
     result =
-      case Manifest.read(manifest, uid: uid) do
-        {:ok, %{nonce: ^nonce}} -> Manifest.remove(manifest)
-        {:ok, _another} -> :ok
-        {:error, :absent} -> :ok
-        {:error, :invalid} -> :ok
-        {:error, {:other_version, _}} -> :ok
-        {:error, reason} -> {:error, reason}
+      case Manifest.read_file(manifest, uid: uid) do
+        # round 12: only the very file read, so one that replaced it after
+        # the read stays (and then nothing of this serve's is left)
+        {:ok, %{nonce: ^nonce}, stat} ->
+          case Manifest.remove_same(manifest, stat) do
+            {:error, :replaced} -> :ok
+            removed_or_failed -> removed_or_failed
+          end
+
+        {:ok, _another, _stat} ->
+          :ok
+
+        {:error, :absent} ->
+          :ok
+
+        {:error, :invalid} ->
+          :ok
+
+        {:error, {:other_version, _}} ->
+          :ok
+
+        {:error, reason} ->
+          {:error, reason}
       end
 
     case result do
@@ -532,7 +579,14 @@ defmodule SwarmCode.Daemon.Serve.Stack do
         Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
       end)
 
-    with true <- is_binary(socket) and Path.type(socket) == :absolute,
+    # Tests only (round 12): called with `:cleanup_read` right after the
+    # cleanup looked at the manifest, `:socket_dialed` right after its dial
+    # found nobody on a socket left there, and `:publish` right before the
+    # manifest is published; its answer is ignored.
+    seam = Keyword.get(opts, :seam, fn _step -> :ok end)
+
+    with true <- is_function(seam, 1),
+         true <- is_binary(socket) and Path.type(socket) == :absolute,
          # The Service would refuse it, after the cleanup below.
          true <- byte_size(socket) <= Service.socket_path_max_bytes(),
          manifest = Manifest.path(socket),
@@ -551,7 +605,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
          version: version,
          nonce: nonce,
          max: max,
-         uid: uid
+         uid: uid,
+         seam: seam
        }}
     else
       _ -> :error
@@ -582,24 +637,49 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # accepts on, or whose dial cannot tell, is never taken over
   # (`:socket_in_use`); both stay as they were. Only a socket nobody accepts
   # on (`econnrefused`) is a leftover.
-  defp clear_stale(%{socket: socket, manifest: manifest, uid: uid}) do
-    case Manifest.read(manifest, uid: uid) do
+  #
+  # Round 12 (C14/D26): only a manifest this serve verified as this
+  # protocol's (`Manifest.read_file/2`: a 0600 regular file of this uid, this
+  # body version's exact fields) is a leftover. One it cannot verify (another
+  # owner or mode, not a regular file, contents that are no manifest) is
+  # `:manifest_unverified` and stays as it was. A manifest it found absent is
+  # never removed (something that appears there later is not a leftover),
+  # and what it removes, the manifest and the socket, goes only while it is
+  # the very entry it looked at (`Manifest.remove_same/2`): a replacement
+  # stays where it is and refuses the start.
+  defp clear_stale(%{socket: socket, manifest: manifest, uid: uid} = options) do
+    case Manifest.read_file(manifest, uid: uid) do
       {:error, {:other_version, _other}} ->
         {:error, :foreign_manifest}
 
-      _this_version_absent_or_unreadable ->
-        case File.lstat(socket) do
-          {:error, :enoent} ->
-            remove_stale(manifest, nil)
+      {:ok, _leftover, stat} ->
+        _ = options.seam.(:cleanup_read)
+        clear_socket(socket, {manifest, stat}, options.seam)
 
-          {:ok, %{mode: mode}} when band(mode, 0o170000) == 0o140000 ->
-            if nobody_accepts?(socket),
-              do: remove_stale(manifest, socket),
-              else: {:error, :socket_in_use}
+      {:error, :absent} ->
+        _ = options.seam.(:cleanup_read)
+        clear_socket(socket, :absent, options.seam)
 
-          _ ->
-            {:error, :socket_path_taken}
+      {:error, _unverified} ->
+        {:error, :manifest_unverified}
+    end
+  end
+
+  defp clear_socket(socket, found, seam) do
+    case File.lstat(socket) do
+      {:error, :enoent} ->
+        remove_stale(found, nil)
+
+      {:ok, %{mode: mode} = stat} when band(mode, 0o170000) == 0o140000 ->
+        if nobody_accepts?(socket) do
+          _ = seam.(:socket_dialed)
+          remove_stale(found, {socket, stat})
+        else
+          {:error, :socket_in_use}
         end
+
+      _ ->
+        {:error, :socket_path_taken}
     end
   end
 
@@ -618,22 +698,22 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     ArgumentError -> false
   end
 
-  defp remove_stale(manifest, socket) do
-    with :ok <- Manifest.remove(manifest),
-         :ok <- remove_socket(socket) do
-      :ok
-    else
-      _ -> {:error, :cleanup}
+  defp remove_stale(found, socket) do
+    with :ok <- remove_found(found, :manifest_unverified) do
+      remove_found(socket, :socket_in_use)
     end
   end
 
-  defp remove_socket(nil), do: :ok
+  # What replaced the entry after the look stays (round 12): the start is
+  # refused as for one found there; anything else that failed is `:cleanup`.
+  defp remove_found(nothing, _replaced) when nothing in [nil, :absent], do: :ok
 
-  defp remove_socket(socket) do
-    case File.rm(socket) do
+  defp remove_found({path, stat}, replaced) do
+    case Manifest.remove_same(path, stat) do
       :ok -> :ok
-      {:error, :enoent} -> :ok
-      {:error, reason} -> {:error, reason}
+      {:error, :replaced} -> {:error, replaced}
+      {:error, {:replaced, _aside}} -> {:error, replaced}
+      {:error, _reason} -> {:error, :cleanup}
     end
   end
 

@@ -64,13 +64,21 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   @spec path(Path.t()) :: Path.t()
   def path(socket_path), do: Path.join(Path.dirname(socket_path), "daemon.json")
 
-  @doc "Writes `manifest` at `path` (0600, atomic) inside a private folder. `opts`: `uid:` (tests)."
+  @doc """
+  Writes `manifest` at `path` (0600, atomic) inside a private folder.
+  `opts`: `uid:` (tests), `replace:` (default true; false publishes only
+  where nothing is: `{:error, {:pre_publication, :eexist}}` otherwise, and
+  what is there stays as it was).
+  """
   @spec write(Path.t(), t(), keyword()) :: :ok | {:error, term()}
   def write(path, manifest, opts \\ []) do
     with {:ok, manifest} <- validate(manifest),
          {:ok, uid} <- own_uid(opts),
          :ok <- private_dir(Path.dirname(path), uid) do
-      AtomicReplace.write(path, Jason.encode!(to_json(manifest)), mode: 0o600)
+      AtomicReplace.write(path, Jason.encode!(to_json(manifest)),
+        mode: 0o600,
+        replace: Keyword.get(opts, :replace, true)
+      )
     end
   end
 
@@ -80,11 +88,27 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
           | {:error,
              :absent | :unsafe | :identity_unavailable | :invalid | {:other_version, other()}}
   def read(path, opts \\ []) do
+    case read_file(path, opts) do
+      {:ok, manifest, _stat} -> {:ok, manifest}
+      error -> error
+    end
+  end
+
+  @doc """
+  `read/2`, with the `File.Stat` of the very file it read (pass 89a updates
+  lane round 12): what `remove_same/2` removes only while it is still there.
+  """
+  @spec read_file(Path.t(), keyword()) ::
+          {:ok, t(), File.Stat.t()}
+          | {:error,
+             :absent | :unsafe | :identity_unavailable | :invalid | {:other_version, other()}}
+  def read_file(path, opts \\ []) do
     with {:ok, uid} <- own_uid(opts),
          :ok <- private_dir(Path.dirname(path), uid),
          {:ok, before} <- lstat(path),
-         :ok <- private_file(before, uid) do
-      read_checked(path, before, uid)
+         :ok <- private_file(before, uid),
+         {:ok, manifest} <- read_checked(path, before, uid) do
+      {:ok, manifest, before}
     end
   end
 
@@ -130,6 +154,80 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  @doc """
+  Removes the entry at `path` (the manifest, or the socket beside it) only
+  while it is still the one `stat` describes (its inode and device, as
+  `read_file/2` or an `lstat` saw it), so an entry that replaced it after
+  that look is never removed (pass 89a updates lane round 12). The entry is
+  first renamed aside, to a new name in the same folder, which is atomic;
+  what was moved is then compared, and anything else is put back where it
+  was (linked back, so nothing that came meanwhile is replaced) and
+  answered `{:error, :replaced}`. `:ok` when it is gone already; another
+  `{:error, reason}` when it could not be moved, or a replacement could not
+  be put back (it then stays under the name it was moved to, never
+  removed: `{:error, {:replaced, aside}}`).
+  """
+  @spec remove_same(Path.t(), File.Stat.t()) ::
+          :ok | {:error, :replaced | {:replaced, Path.t()} | term()}
+  def remove_same(path, %File.Stat{} = stat) do
+    aside =
+      Path.join(
+        Path.dirname(path),
+        ".#{Path.basename(path)}.#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}.removing"
+      )
+
+    case :file.rename(path, aside) do
+      :ok ->
+        case File.lstat(aside) do
+          {:ok, moved} ->
+            if same_entry?(stat, moved), do: remove_aside(aside), else: put_back(aside, path)
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp same_entry?(stat, moved),
+    do:
+      stat.inode == moved.inode and stat.major_device == moved.major_device and
+        stat.minor_device == moved.minor_device and stat.type == moved.type
+
+  defp remove_aside(aside) do
+    case File.rm(aside) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A link never replaces what is at `path`; a folder cannot be linked, so
+  # it is renamed back only while nothing is there.
+  defp put_back(aside, path) do
+    case File.ln(aside, path) do
+      :ok ->
+        _ = File.rm(aside)
+        {:error, :replaced}
+
+      {:error, :eexist} ->
+        {:error, {:replaced, aside}}
+
+      {:error, _cannot_link} ->
+        with {:error, :enoent} <- File.lstat(path),
+             :ok <- :file.rename(aside, path) do
+          {:error, :replaced}
+        else
+          _ -> {:error, {:replaced, aside}}
+        end
     end
   end
 

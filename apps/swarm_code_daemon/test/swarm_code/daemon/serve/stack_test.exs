@@ -84,6 +84,24 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     end
   end
 
+  # Round 12: a verified leftover of this protocol (all six fields, a pid
+  # that is not this VM's), as a serve's hard exit leaves it.
+  defp leftover!(c) do
+    manifest = Manifest.path(c.socket)
+
+    :ok =
+      Manifest.write(manifest, %{
+        version: "0.9.9",
+        body_version: Manifest.body_version(),
+        source_epoch: Ecto.UUID.generate(),
+        nonce: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+        pid: 4242,
+        started_at: "2026-01-01T00:00:00Z"
+      })
+
+    manifest
+  end
+
   # A retirement predicate that is the real one and tells the test what it
   # answered (B11: the barrier that the table saw every client leave).
   defp watched(test) do
@@ -394,21 +412,35 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert unchanged?, "unexpected manifest replacement"
   end
 
+  # Round 12: the stale manifest is a verified one of this protocol (a folder
+  # in its place, used here before, is now one the start cannot verify and
+  # leaves alone: the round 12 test below). Its folder refuses the removal
+  # from right after the cleanup's read.
   test "a stale manifest that cannot be removed fails the start and leaves the socket", c do
     {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
     :gen_tcp.close(stale)
-    File.mkdir!(Manifest.path(c.socket))
+    manifest = leftover!(c)
+    before = File.read!(manifest)
+    on_exit(fn -> File.chmod(c.dir, 0o700) end)
+
+    seam = fn
+      :cleanup_read -> File.chmod!(c.dir, 0o500)
+      _step -> :ok
+    end
 
     log =
       capture_log(fn ->
         assert {:error, :serve_unavailable} =
-                 start_result(socket_path: c.socket, version: "1.0.0", env: %{})
+                 start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
       end)
 
+    File.chmod!(c.dir, 0o700)
     found? = log =~ "ncode serve could not start (stage: cleanup)"
     assert found?, "unexpected serve log content"
     assert File.exists?(c.socket)
-    assert File.dir?(Manifest.path(c.socket))
+    unchanged? = File.read!(manifest) == before
+    assert unchanged?, "unexpected manifest change"
+    assert Enum.sort(File.ls!(c.dir)) == ["daemon.json", "daemon.sock"]
   end
 
   # pass 89a updates lane round 11 (C14/D26): the caller's lease excludes a
@@ -450,12 +482,14 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       end
     end
 
-    # this protocol's manifest beside a socket something accepts on
+    # this protocol's manifest beside a socket something accepts on. Round
+    # 12: a verified one (all six fields): a body of this version with other
+    # fields, used here before, is one the start cannot verify and leaves
+    # alone whatever the socket (the round 12 test below), so it would no
+    # longer reach the socket's check or this control's removal.
     File.rm!(manifest)
     {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
-    stale = Jason.encode!(%{"body_version" => Manifest.body_version(), "pid" => 4242})
-    File.write!(manifest, stale)
-    File.chmod!(manifest, 0o600)
+    stale = File.read!(leftover!(c))
 
     log =
       capture_log(fn ->
@@ -475,6 +509,205 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     assert {:ok, %{pid: pid}} = Manifest.read(info.manifest)
     assert pid == String.to_integer(System.pid())
     assert :ok = Stack.stop(stack)
+  end
+
+  # Round 12 (C14/D26): a manifest the start cannot verify as a leftover of
+  # its own protocol is never removed, whether a stale socket is beside it or
+  # none: a foreign body or this protocol's fields at mode 0400, contents
+  # that are no manifest, this body version with other fields, a folder. The
+  # start is refused (`:manifest_unverified`), and the entry and the socket
+  # stay as they were. The verified leftover is the control (above, and the
+  # last case here).
+  @tag :r12
+  test "a manifest the start cannot verify is left as it was, beside a stale socket or none", c do
+    manifest = Manifest.path(c.socket)
+
+    write = fn body, mode ->
+      fn ->
+        File.write!(manifest, body)
+        File.chmod!(manifest, mode)
+      end
+    end
+
+    this_protocol = fn mode ->
+      fn ->
+        _ = leftover!(c)
+        File.chmod!(manifest, mode)
+      end
+    end
+
+    cases = [
+      {"a foreign body, mode 0400", write.(~s({"owner":"another program"}), 0o400)},
+      {"this protocol's fields, mode 0400", this_protocol.(0o400)},
+      {"no manifest inside", write.("not json", 0o600)},
+      {"this body version, other fields",
+       write.(Jason.encode!(%{"body_version" => Manifest.body_version(), "pid" => 4242}), 0o600)},
+      {"a folder", fn -> File.mkdir!(manifest) end}
+    ]
+
+    for {name, make} <- cases, socket? <- [true, false] do
+      make.()
+      before = File.lstat!(manifest)
+      contents = if before.type == :regular, do: File.read!(manifest)
+
+      if socket? do
+        {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+        :gen_tcp.close(stale)
+      end
+
+      log =
+        capture_log(fn ->
+          assert start_result(socket_path: c.socket, version: "1.0.0", env: %{}) ==
+                   {:error, :manifest_unverified},
+                 name
+        end)
+
+      found? = log =~ "ncode serve could not start (stage: unverified manifest)"
+      assert found?, "unexpected serve log content (#{name})"
+      after_start = File.lstat!(manifest)
+
+      assert {after_start.inode, after_start.mode, after_start.type} ==
+               {before.inode, before.mode, before.type},
+             name
+
+      if contents, do: assert(File.read!(manifest) == contents, name)
+      assert File.exists?(c.socket) == socket?, name
+
+      _ = File.rm(c.socket)
+      File.chmod!(manifest, 0o700)
+      File.rm_rf!(manifest)
+    end
+
+    # the control: the same start with a verified leftover and a stale socket
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+    _ = leftover!(c)
+    {:ok, stack, info} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{})
+    assert {:ok, %{pid: pid}} = Manifest.read(info.manifest)
+    assert pid == String.to_integer(System.pid())
+    assert :ok = Stack.stop(stack)
+  end
+
+  # Round 12 (C14/D26): an entry that changes after the cleanup looked is
+  # never removed or replaced, made so deterministically by the stack's test
+  # seam: a verified leftover replaced right after the read, a manifest that
+  # was absent at the read and appears right after it, one that appears
+  # right before the publication, and a stale socket replaced by a live one
+  # right after its dial. Each start is refused, the replacement stays where
+  # it is, and nothing is left under a name the cleanup moved it to.
+  @tag :r12
+  test "an entry replaced or published after the cleanup looked is never removed or replaced",
+       c do
+    manifest = Manifest.path(c.socket)
+    foreign = ~s({"another":"program"})
+
+    replace = fn ->
+      temp = Path.join(c.dir, "foreign.tmp")
+      File.write!(temp, foreign)
+      File.chmod!(temp, 0o600)
+      File.rename!(temp, manifest)
+    end
+
+    refused = fn seam, reason, stage ->
+      log =
+        capture_log(fn ->
+          assert {:error, ^reason} =
+                   start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
+        end)
+
+      found? = log =~ "ncode serve could not start (stage: #{stage})"
+      assert found?, "unexpected serve log content"
+    end
+
+    # a verified leftover, replaced right after the read
+    _ = leftover!(c)
+
+    refused.(
+      fn
+        :cleanup_read -> replace.()
+        _step -> :ok
+      end,
+      :manifest_unverified,
+      "unverified manifest"
+    )
+
+    assert File.read!(manifest) == foreign
+    assert File.ls!(c.dir) == ["daemon.json"]
+    File.rm!(manifest)
+
+    # absent at the read, there right after it
+    refused.(
+      fn
+        :cleanup_read -> replace.()
+        _step -> :ok
+      end,
+      :manifest_unverified,
+      "unverified manifest"
+    )
+
+    assert File.read!(manifest) == foreign
+    File.rm!(manifest)
+
+    # there right before the publication
+    refused.(
+      fn
+        :publish -> replace.()
+        _step -> :ok
+      end,
+      :manifest_unverified,
+      "unverified manifest"
+    )
+
+    assert File.read!(manifest) == foreign
+    File.rm!(manifest)
+    _ = File.rm(c.socket)
+
+    # a stale socket replaced by a live one right after its dial; the live
+    # one's owner is a process of this test, so it outlives the start
+    test = self()
+
+    binder =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             {:bind, from} ->
+               {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+               send(from, {:bound, File.lstat!(c.socket).inode})
+
+               receive do
+                 :done -> :gen_tcp.close(listener)
+               end
+           end
+         end}
+      )
+
+    {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    :gen_tcp.close(stale)
+
+    refused.(
+      fn
+        :socket_dialed ->
+          File.rm!(c.socket)
+          send(binder, {:bind, self()})
+
+          receive do
+            {:bound, inode} -> send(test, {:live_inode, inode})
+          end
+
+        _step ->
+          :ok
+      end,
+      :socket_in_use,
+      "socket in use"
+    )
+
+    assert_received {:live_inode, inode}
+    assert File.lstat!(c.socket).inode == inode
+    assert {:ok, probe} = connect(c.socket)
+    :gen_tcp.close(probe)
+    assert File.ls!(c.dir) == ["daemon.sock"]
+    send(binder, :done)
   end
 
   # B8: every child, the task supervisor among them (the Service watches only

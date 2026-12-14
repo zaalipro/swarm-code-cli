@@ -66,7 +66,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             [
               SwarmCode.Daemon.Files.AtomicReplace,
               SwarmCode.Daemon.Platform.Paths,
-              SwarmCode.Daemon.Serve.Manifest
+              SwarmCode.Daemon.Serve.Manifest,
+              SwarmCode.Daemon.Service
             ]}
   alias SwarmCode.Protocol.JsonLimits
   alias SwarmCodeCLI.Release.{Attach, Serve, ServeLifecycle, Signals, Words}
@@ -269,6 +270,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], min(left, 1_000))
           rescue
             ArgumentError -> {:error, :badarg}
+          catch
+            # round 12: a path longer than a socket address holds makes OTP 28
+            # exit the caller with :badarg (`bare_connect/2`)
+            :exit, :badarg -> {:error, :badarg}
           end
 
         _spent ->
@@ -469,6 +474,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       :denied ->
         {:indeterminate, {:socket_denied, socket}}
 
+      # round 12 (C14/D26): a path no serve can listen on, which waiting
+      # never changes either; its words say what to repair
+      {:path, reason} ->
+        {:indeterminate, {:socket_path, socket, path_problem(socket, reason)}}
+
       :absent ->
         # B3: the manifest is reconciled before a busy unit is ever acted on;
         # a unit it could not ask about is undecided whatever the manifest
@@ -554,8 +564,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   # B31: only a definite answer is absence; a timeout or a local error is not.
+  # Round 12 (C14/D26): a path the system cannot address (`:badarg` from the
+  # dial, `:enametoolong`) or one with a file where a folder must be
+  # (`:enotdir`) is `{:path, reason}`: still undecided, never absence, but
+  # permanent, so its words say what to repair instead of "again".
   defp listener({:error, reason}) when reason in [:enoent, :econnrefused], do: :absent
   defp listener({:error, reason}) when reason in [:eacces, :eperm], do: :denied
+
+  defp listener({:error, reason}) when reason in [:badarg, :enametoolong, :enotdir],
+    do: {:path, reason}
+
   defp listener(:ok), do: :listening
 
   defp listener({:ok, handle}) do
@@ -564,6 +582,25 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   defp listener(_other), do: :unknown
+
+  # Round 12: what makes the socket path unusable, for its words. A file (or
+  # anything but a folder) on the way to it is the first ancestor that is
+  # not a folder (followed through links, as the dial follows them; nil when
+  # it changed meanwhile); anything else the dial refused is its length.
+  defp path_problem(socket, :enotdir) do
+    blocker =
+      socket
+      |> Path.dirname()
+      |> Path.split()
+      |> Enum.scan(&Path.join(&2, &1))
+      |> Enum.find(fn path ->
+        match?({:ok, %File.Stat{type: type}} when type != :directory, File.stat(path))
+      end)
+
+    {:not_folder, blocker}
+  end
+
+  defp path_problem(socket, _too_long), do: {:too_long, byte_size(socket)}
 
   defp manifest_state(d, manifest) do
     case File.lstat(manifest) do
@@ -663,11 +700,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # both say it lives with the same uid and command line and start spans that
   # share a moment (`sampled/2`: each start lies after `earliest - 1` and
   # before `latest + 1`, both open, so spans that only touch share none:
-  # round 9), or both say it is gone. nil: the pid was not asked before.
+  # round 9), or both say it is gone (`same_as_all?/2` asks it of every
+  # earlier answer; none: the pid was not asked before).
   # Round 10: `now` was sampled after `before`, and a process never gets
   # younger, so an elapsed time that went down (a clock that moved, or
   # another process) is never one process.
-  defp same_process?(nil, _now), do: true
   defp same_process?(:gone, now), do: now == :gone
   defp same_process?({:alive, _before}, :gone), do: false
 
@@ -778,13 +815,23 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # regular file, a folder it cannot read, or a pid whose answers disagree
   # with what `holder/1` saw of it, `seen`). The scan is a check of its own
   # (round 8, R3-14.9).
+  #
+  # Round 12 (C14/D26): a pid can name more than one record (one per start,
+  # `ServeLifecycle`), and with no owner record `holder/1` saw nothing of it.
+  # What each record's checks saw of its pid goes on to the next record of
+  # that pid, so a later answer that disagrees with any earlier one (alive,
+  # then gone; this installation's serve, then a shell) is `{:changed, pid}`
+  # and outweighs what the earlier record said.
   defp lifecycle(d, seen) do
     case checked(d, fn _ms -> d.lifecycle.() end) do
       {:ok, records} ->
         records
-        |> Enum.map(fn {pid, written, marker} ->
-          storage_record(d, pid, written, marker, seen[pid])
+        |> Enum.map_reduce(Map.new(seen, fn {pid, answer} -> {pid, [answer]} end), fn
+          {pid, written, marker}, saw ->
+            {found, answer} = storage_record(d, pid, written, marker, Map.get(saw, pid, []))
+            {found, if(answer, do: Map.update(saw, pid, [answer], &[answer | &1]), else: saw)}
         end)
+        |> elem(0)
         |> Enum.reduce(:none, &weigh/2)
 
       :expired ->
@@ -809,25 +856,33 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # updates lane round 4: a record naming process 1 (a Linux serve that is a
   # container's first process) is never checked, so never taken as gone.
+  #
+  # Each answer comes with what kill -0 and ps said of the pid (`:gone`,
+  # `{:alive, sample}`, or nil when nothing was seen), checked against every
+  # earlier answer for that pid (`before`, newest first; round 12).
   defp storage_record(_d, 1, _written, marker, _before),
-    do: {:undecided, {:init_storage, marker}}
+    do: {{:undecided, {:init_storage, marker}}, nil}
 
   defp storage_record(d, pid, written, marker, before) when is_integer(pid) and pid in @pids do
     case checked(d, &d.liveness.(pid, &1)) do
       :gone ->
-        if same_process?(before, :gone), do: :none, else: {:undecided, {:changed, pid}}
+        if same_as_all?(before, :gone),
+          do: {:none, :gone},
+          else: {{:undecided, {:changed, pid}}, :gone}
 
       :alive ->
-        if before == :gone,
-          do: {:undecided, {:changed, pid}},
+        if :gone in before,
+          do: {{:undecided, {:changed, pid}}, nil},
           else: identify_storage(d, pid, written, marker, before)
 
       _unknown ->
-        {:undecided, {:lifecycle, pid, marker}}
+        {{:undecided, {:lifecycle, pid, marker}}, nil}
     end
   end
 
-  defp storage_record(_d, _pid, _written, _marker, _before), do: :none
+  defp storage_record(_d, _pid, _written, _marker, _before), do: {:none, nil}
+
+  defp same_as_all?(before, now), do: Enum.all?(before, &same_process?(&1, now))
 
   # Round 9 (C14/D26): a live process of this uid that ps shows is not a
   # serve, and that cannot be shown to have started after the record, is
@@ -841,24 +896,27 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     with true <- is_integer(written),
          {:ok, uid} <- checked(d, &uid_of(d, &1)),
          {:ok, %{uid: owner, command: command} = seen} <- sampled(d, pid) do
-      cond do
-        not same_process?(before, {:alive, seen}) ->
-          {:undecided, {:changed, pid}}
+      found =
+        cond do
+          not same_as_all?(before, {:alive, seen}) ->
+            {:undecided, {:changed, pid}}
 
-        owner != uid ->
-          :none
+          owner != uid ->
+            :none
 
-        later?(seen, written) ->
-          :none
+          later?(seen, written) ->
+            :none
 
-        serve_kind(command) in [:serve, :maybe_serve] ->
-          {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
+          serve_kind(command) in [:serve, :maybe_serve] ->
+            {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
 
-        true ->
-          {:not_serve, pid, marker}
-      end
+          true ->
+            {:not_serve, pid, marker}
+        end
+
+      {found, {:alive, seen}}
     else
-      _ -> {:undecided, {:lifecycle, pid, marker}}
+      _ -> {{:undecided, {:lifecycle, pid, marker}}, nil}
     end
   end
 
@@ -996,6 +1054,31 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {"ncode could not tell whether something answers on #{socket}.",
        "Run ncode serve status again in a moment."}
 
+  # Round 12 (C14/D26): a socket path no serve can listen on. Waiting never
+  # changes it, so the words say what does. The path comes from the home
+  # folder (`Attach.paths/0`, as the serve's own boot resolves it).
+  defp indeterminate_words({:socket_path, socket, {:too_long, bytes}}) do
+    max = SwarmCode.Daemon.Service.socket_path_max_bytes()
+
+    if bytes > max,
+      do:
+        {"#{socket} is #{bytes} bytes long, more than a socket path can hold (#{max}), so no ncode serve can listen there.",
+         "ncode serve keeps its socket under your home folder, so it cannot run with this one: it needs a home folder whose path is at least #{bytes - max} bytes shorter. Waiting does not change this."},
+      else:
+        {"the system refused #{socket} as a socket path, so no ncode serve can listen there.",
+         "Check that path with ls -ld #{Path.dirname(socket)}; ncode serve needs it to be a folder of yours (mode 700). Waiting does not change this."}
+  end
+
+  defp indeterminate_words({:socket_path, socket, {:not_folder, nil}}),
+    do:
+      {"a part of the path to #{socket} is not a folder, so no ncode serve can listen there.",
+       "Check each part of that path with ls -ld and rename the one that is a file (for example by adding .moved to its name), then try again."}
+
+  defp indeterminate_words({:socket_path, socket, {:not_folder, blocker}}),
+    do:
+      {"#{blocker} is not a folder, so no ncode serve can listen on #{socket}.",
+       "Check it with ls -ld #{blocker}; if nothing uses it, rename it (for example to #{blocker}.moved) so ncode can make its folder there, then try again."}
+
   # B6: a record nothing rewrites by itself; `ncode doctor` opens the
   # storage, so it takes the record over only when the lease is free, and
   # removes its own at its close (`CrossAppLease`).
@@ -1106,10 +1189,13 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {"#{manifest} names ncode serve version #{shown(version)}, and nothing answers on its socket.",
        "Stop that serve with the ncode that started it; if none runs, and #{@no_serve_listed}, remove #{manifest} (ncode serve never removes another version's), then try again."}
 
+  # Round 12 (C14/D26): a serve's start leaves a manifest it cannot verify
+  # as it was (`Stack`'s `:manifest_unverified`), so the way out, once the
+  # user has checked that no serve runs, is to remove it by hand.
   defp indeterminate_words({:manifest, manifest}),
     do:
       {"ncode could not read #{manifest}, and nothing answers on its socket.",
-       "If no ncode serve runs, start ncode serve once and stop it with ncode serve stop, or remove that file."}
+       "Check it with ls -l #{manifest}; if #{@no_serve_listed}, remove #{manifest} (ncode serve never removes a manifest it cannot read), then try again."}
 
   # pass 89a updates lane: a manifest that does not agree with the serve
   # holding the lease, and a unit it could not ask about.
@@ -2925,7 +3011,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp shown(value), do: to_string(value)
 
   # The default dial (task-7-addendum R3-7.3's bare_connect/1): a bare
-  # connect, closed at once, within 1 s or the check's limit if less.
+  # connect, closed at once, within 1 s or the check's limit if less. Round
+  # 12 (C14/D26): a path longer than a socket address holds is `:badarg`,
+  # which OTP 28 raises as an exit of the caller (not an ArgumentError), so
+  # both are caught; `listener/1` takes it as a path no serve can use.
   defp bare_connect(socket, timeout_ms) do
     case :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], min(timeout_ms, 1_000)) do
       {:ok, connection} ->
@@ -2937,6 +3026,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   rescue
     ArgumentError -> {:error, :badarg}
+  catch
+    :exit, :badarg -> {:error, :badarg}
   end
 
   defp located(overrides) do

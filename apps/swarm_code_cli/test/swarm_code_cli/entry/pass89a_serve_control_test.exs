@@ -1953,6 +1953,93 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     refute_received {:run, _, _}
   end
 
+  # Round 12 (C14/D26): a socket path no serve can listen on, with no owner
+  # record, storage record or manifest, through the controls' real dial
+  # (`dial:` removed from the stubs). A path longer than a socket address
+  # holds (OTP 28 exits the caller with :badarg) and a file where the runtime
+  # folder must be (:enotdir) are still refused, never "not running", but
+  # with words that say what changes them, never "again in a moment"; a
+  # dial that timed out keeps those. Once the path is repaired (the file
+  # renamed, or a socket path of a usable length), the same checks clear.
+  test "round 12: a socket path no serve can use is refused with what repairs it; repaired, it clears",
+       c do
+    real_dial = fn extra ->
+      c |> deps([probe: fn -> :stopped end] ++ extra) |> Keyword.delete(:dial)
+    end
+
+    at = fn socket ->
+      [
+        paths: fn ->
+          {:ok, %{socket: socket, manifest: Path.join(Path.dirname(socket), "daemon.json")}}
+        end
+      ]
+    end
+
+    long = Path.join([c.state, String.duplicate("s", 120), "daemon.sock"])
+    bytes = byte_size(long)
+    file = Path.join(c.state, "runtime")
+    File.write!(file, "not a folder")
+    under_file = Path.join(file, "daemon.sock")
+
+    for {socket, message, action} <- [
+          {long,
+           "#{long} is #{bytes} bytes long, more than a socket path can hold (103), so no ncode serve can listen there.",
+           "ncode serve keeps its socket under your home folder, so it cannot run with this one: it needs a home folder whose path is at least #{bytes - 103} bytes shorter. Waiting does not change this."},
+          {under_file, "#{file} is not a folder, so no ncode serve can listen on #{under_file}.",
+           "Check it with ls -ld #{file}; if nothing uses it, rename it (for example to #{file}.moved) so ncode can make its folder there, then try again."}
+        ] do
+      d = real_dial.(at.(socket))
+
+      assert ServeControl.status(d) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  " <> action
+             ]
+
+      assert ServeControl.stop(d) == 1
+      assert said() == ["ncode: " <> message, "  " <> action]
+
+      assert {:refuse,
+              %{
+                status: 3,
+                message: "ncode could not tell whether ncode serve is running.",
+                action: "Run ncode serve status, stop it if it runs, then run ncode update again."
+              }} = ServeControl.update_preflight(d)
+    end
+
+    # a dial that timed out may change by waiting, and says so
+    d =
+      deps(
+        c,
+        at.(under_file) ++ [probe: fn -> :stopped end, dial: fn _ -> {:error, :timeout} end]
+      )
+
+    assert ServeControl.status(d) == 1
+
+    assert Enum.take(said(), 2) == [
+             "ncode serve: unknown (ncode could not tell whether something answers on #{under_file})",
+             "  Run ncode serve status again in a moment."
+           ]
+
+    # repaired: the file renamed as the words say, and a socket path of a
+    # usable length (its folder not made yet): nothing answers, so clear
+    File.rename!(file, file <> ".moved")
+    short = Path.join([c.state, "run", "daemon.sock"])
+
+    for socket <- [under_file, short] do
+      d = real_dial.(at.(socket))
+      assert ServeControl.update_preflight(d) == :clear
+      assert ServeControl.status(d) == 1
+      assert hd(said()) == "ncode serve: not running"
+      assert ServeControl.stop(d) == 0
+      assert said() == ["ncode serve is not running."]
+    end
+
+    refute_received {:signal, _}
+    refute_received {:run, _, _}
+  end
+
   # -- updates lane round 2: evidence that disagrees is never a stop -------------
 
   test "a manifest beside a live serve holding the lease must agree before it is signalled", c do
@@ -3581,6 +3668,95 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert said() == ["ncode serve stopped."]
   end
 
+  # Round 12 (C14/D26): with no owner record (either ownerless moment of the
+  # lease) one pid can still be asked about twice, through two storage
+  # records of its own (one per start, each with its own token). A later
+  # record's answers that disagree with an earlier one's (alive, then gone;
+  # gone, then alive; this installation's serve, then a shell, another uid,
+  # or a start that moved) mean the pid changed while it was checked: the
+  # earlier record's "linked serve" is never acted on, so nothing is
+  # signalled and nothing is stopped through systemd (whose MainPID here says
+  # 77). The same answers for both records are this installation's serve,
+  # and it is signalled.
+  test "round 12: two storage records of one pid whose answers disagree are never acted on, owner record or not",
+       c do
+    test = self()
+    own_unit!(c)
+    now = System.os_time(:second)
+
+    records = [
+      {77, now - 30, ServeLifecycle.start_path(c.state, 77)},
+      {77, now - 25, ServeLifecycle.start_path(c.state, 77)}
+    ]
+
+    base = [
+      probe: fn -> :stopped end,
+      wall: fn -> now end,
+      lease: fn -> :none end,
+      lifecycle: fn -> {:ok, records} end,
+      run: runner(test, [main_pid("77"), unit_state("inactive", 0)])
+    ]
+
+    serve = {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}}
+
+    message =
+      "process 77 changed while ncode checked it: it ended, or another process took its number."
+
+    for {kill0, samples} <- [
+          # this installation's serve for the first record, then gone
+          {[:alive, :gone], [serve]},
+          # gone for the first record, then this installation's serve
+          {[:gone, :alive], [serve]},
+          # this installation's serve, then a shell that started after both records
+          {[:alive, :alive], [serve, {:ok, %{uid: 1000, elapsed_s: 0, command: "/bin/zsh -l"}}]},
+          # the same command line, then a start after both records
+          {[:alive, :alive], [serve, {:ok, %{uid: 1000, elapsed_s: 0, command: @serve_line}}]},
+          # this installation's serve, then another uid's process
+          {[:alive, :alive], [serve, {:ok, %{uid: 0, elapsed_s: 120, command: @serve_line}}]}
+        ] do
+      d = fn ->
+        alive = sequence(kill0)
+        ps = sequence(samples)
+        deps(c, base ++ [liveness: fn 77, _ -> alive.() end, identify: fn 77 -> ps.() end])
+      end
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d.())
+
+      assert ServeControl.status(d.()) == 1
+
+      assert Enum.take(said(), 2) == [
+               "ncode serve: unknown (" <> String.trim_trailing(message, ".") <> ")",
+               "  Try again in a moment."
+             ]
+
+      assert ServeControl.stop(d.()) == 1
+      assert said() == ["ncode: " <> message, "  Try again in a moment."]
+    end
+
+    refute_received {:signal, _}
+    refute Enum.any?(runs(), &match?({"systemctl", ["--user", "stop", _]}, &1))
+
+    # the control: the same answers for both records (and systemd not
+    # running it): signalled, then its end is seen
+    alive = sequence([:alive, :alive, :gone])
+
+    d =
+      deps(
+        c,
+        Keyword.merge(base,
+          run: runner(test, [main_pid("0")]),
+          liveness: fn 77, _ -> alive.() end,
+          identify: fn 77 -> serve end
+        )
+      )
+
+    assert ServeControl.stop(d) == 0
+    assert_received {:signal, 77}
+    assert said() == ["ncode serve stopped."]
+  end
+
   # R3-14.3: this installation is its whole release root, read at the VM's
   # own argument boundary (`-root ROOT -bindir`, exactly once): a second tree
   # whose name is this one's plus a space and more, or a line that repeats
@@ -4583,7 +4759,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     for {read, liveness_88, {message, action}} <- [
           {{:error, :malformed}, :unknown,
            {"ncode could not read #{manifest}, and nothing answers on its socket.",
-            "If no ncode serve runs, start ncode serve once and stop it with ncode serve stop, or remove that file."}},
+            "Check it with ls -l #{manifest}; if ps -A -o pid=,command= lists no ncode serve, remove #{manifest} (ncode serve never removes a manifest it cannot read), then try again."}},
           {{:error, {:other_version, %{body_version: 9, version: "0.9.0", pid: 88}}}, :unknown,
            {"#{manifest} names ncode serve version 0.9.0, and nothing answers on its socket.",
             "Stop that serve with the ncode that started it; if none runs, and ps -A -o pid=,command= lists no ncode serve, remove #{manifest} (ncode serve never removes another version's), then try again."}},

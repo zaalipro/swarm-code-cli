@@ -216,6 +216,19 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     assert Attach.live(%{manifest!(serve, %{"body_version" => 2}) | socket: stale}) == :none
   end
 
+  # pass 89a updates lane round 12: OTP 28 answers a dial of a path longer
+  # than a socket address holds by exiting the caller with :badarg. The
+  # default dial takes that as an answer it cannot decide (never absence),
+  # so the caller is not taken down and nothing is called :own.
+  test "the default dial of a socket path too long for an address cannot decide, and does not crash" do
+    serve = FakeServe.start(fn _ -> :close end)
+    long = Path.join([serve.dir, String.duplicate("l", 120), "daemon.sock"])
+    paths = %{manifest!(serve, %{"body_version" => 2}) | socket: long}
+
+    assert {:mismatch, %{socket: ^long, body_version: 2}} = Attach.live(paths)
+    refute Attach.detect(nil, enabled: true, paths: paths) == :own
+  end
+
   test "only a definite dial answer is absence (B31)" do
     test_pid = self()
 

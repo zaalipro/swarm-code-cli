@@ -450,7 +450,7 @@ defmodule SwarmCodeCLI.Release.Serve do
            [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
              Keyword.get(opts, :stack, [])
          ) do
-      {:error, reason} when reason in [:foreign_manifest, :socket_in_use] ->
+      {:error, reason} when reason in [:foreign_manifest, :socket_in_use, :manifest_unverified] ->
         {:taken, reason, socket}
 
       started_or_failed ->
@@ -472,6 +472,17 @@ defmodule SwarmCodeCLI.Release.Serve do
     do:
       {"something answers on #{socket}, or ncode could not tell whether it does, so this serve does not take it over.",
        "Run ncode serve status, which says what it found; once nothing uses #{socket}, start ncode serve again."}
+
+  # Round 12 (C14/D26): a manifest the stack's cleanup could not verify as a
+  # leftover of its own protocol (another owner or mode, not a regular file,
+  # no manifest inside, or one that appeared while this serve started): no
+  # serve removes it, so the way out, once checked, is by hand.
+  defp taken_words(:manifest_unverified, socket) do
+    manifest = Path.join(Path.dirname(socket), "daemon.json")
+
+    {"#{manifest} is not a manifest this ncode serve can confirm it left, so it is left as it was.",
+     "Check it with ls -l #{manifest}; if ps -A -o pid=,command= lists no ncode serve, remove #{manifest}, then start ncode serve again."}
+  end
 
   # B49: the stack is owned from its start. Its monitor comes first. A
   # callback that fails still gets the ordered close, and then fails as it
