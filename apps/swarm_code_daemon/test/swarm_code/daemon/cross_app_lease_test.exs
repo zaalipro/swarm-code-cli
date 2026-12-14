@@ -331,6 +331,25 @@ defmodule SwarmCode.Daemon.CrossAppLeaseTest do
     assert File.read!(opts[:paths].owner_record) == replacement
   end
 
+  # pass 89a updates lane round 3 (B6): `ncode serve status`/`stop` send a
+  # user with an owner record they cannot read to `ncode doctor`, whose
+  # storage open takes the lease. That is only sound because the next owner
+  # replaces whatever record is there and removes its own at its close.
+  test "an owner record nobody can read is replaced by the next owner and gone after its close",
+       %{opts: opts} do
+    for leftover <- ["not json", ~s({"pid": "77"}), String.duplicate("x", 32 * 1_024 + 1)] do
+      File.write!(opts[:paths].owner_record, leftover)
+      File.chmod!(opts[:paths].owner_record, 0o600)
+
+      assert {:ok, owner} = CrossAppLease.start_link(opts)
+      record = CrossAppLease.owner(owner)
+      assert Jason.decode!(File.read!(opts[:paths].owner_record)) == owner_map(record)
+
+      GenServer.stop(owner)
+      refute File.exists?(opts[:paths].owner_record)
+    end
+  end
+
   test "owner cleanup completes while the old SQLite lease still excludes a successor", %{
     opts: opts
   } do

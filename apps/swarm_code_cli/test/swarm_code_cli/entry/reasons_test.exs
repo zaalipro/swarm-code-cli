@@ -120,12 +120,14 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
 
     test "a foreground serve asks both modes to wait", %{boot: boot, error: error} do
       # pass 89a updates lane: what ps shows for the release's `serve
-      # --foreground` (its arguments after erl's first -extra)
-      Application.put_env(:swarm_code_cli, :lease_command, fn 4242 ->
-        {" #{@release_beam} -- serve --foreground\n", 0}
-      end)
+      # --foreground` (its arguments after erl's first -extra), and (round 3,
+      # B2) a bare `serve`, a Mac serve an older launcher started: the
+      # serve's words, never "Ctrl-C twice"
+      for args <- ["serve --foreground", "serve"], mode <- ["0", "1"] do
+        Application.put_env(:swarm_code_cli, :lease_command, fn 4242 ->
+          {" #{@release_beam} -- #{args}\n", 0}
+        end)
 
-      for mode <- ["0", "1"] do
         System.put_env("SWARM_SETTINGS_ONLY", mode)
         failure = startup(error, boot)
 

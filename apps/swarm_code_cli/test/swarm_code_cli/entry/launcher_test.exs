@@ -715,6 +715,27 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
         assert String.ends_with?(log["BIN"], "/release/bin/ncode")
       end
 
+      # updates lane round 3 (B2): a uname that fails, or names neither, is
+      # not taken as Linux: bash's own OSTYPE decides, so a Mac serve still
+      # starts as `serve --foreground`; a Linux OSTYPE keeps the bare start
+      failing = Path.join(Path.dirname(context.log), "uname-failing")
+      File.mkdir_p!(failing)
+      File.write!(Path.join(failing, "uname"), "#!/bin/sh\nexit 1\n")
+      File.chmod!(Path.join(failing, "uname"), 0o755)
+      failing_path = [{"PATH", failing <> ":" <> System.get_env("PATH", "/usr/bin:/bin")}]
+
+      for {ostype, sent} <- [
+            {"darwin25.6.0", "[serve] [--foreground]"},
+            {"linux-gnu", "[serve]"}
+          ],
+          path <- [failing_path, uname_env(context, "Plan9")] do
+        assert {0, ""} =
+                 launch(context, ["serve"], path ++ [{"OSTYPE", ostype}] ++ @session_env)
+
+        assert stub(context)["ARGS"] ==
+                 "[eval] [SwarmCodeCLI.Release.main(System.argv())] " <> sent
+      end
+
       # every other form is sent as written, on both
       for system <- ["Darwin", "Linux"],
           args <- [["serve", "--foreground"], ["serve", "status"], ["serve", "stop"]] do

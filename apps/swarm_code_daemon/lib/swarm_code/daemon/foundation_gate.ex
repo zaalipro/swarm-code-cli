@@ -348,10 +348,16 @@ defmodule SwarmCode.Daemon.FoundationGate do
         Enum.all?(Keyword.keys(opts), &(&1 in [:fault, :test_hook]))
     end
 
+    # pass 89a updates lane: `owner_atomic_replace_opts` (test builds only,
+    # as `CrossAppLease` takes it) lets a test hold a serve between taking
+    # the lease and publishing its owner record.
     defp valid_lease_options?(opts) do
-      (Keyword.keyword?(opts) and Keyword.keys(opts) == Enum.uniq(Keyword.keys(opts)) and
-         Keyword.keys(opts) == [:cleanup_barrier] and
-         is_function(Keyword.fetch!(opts, :cleanup_barrier), 0)) or opts == []
+      Keyword.keyword?(opts) and Keyword.keys(opts) == Enum.uniq(Keyword.keys(opts)) and
+        Enum.all?(opts, fn
+          {:cleanup_barrier, barrier} -> is_function(barrier, 0)
+          {:owner_atomic_replace_opts, replace} -> is_list(replace) and Keyword.keyword?(replace)
+          _other -> false
+        end)
     end
 
     defp valid_probe_options?(hook, opts) do

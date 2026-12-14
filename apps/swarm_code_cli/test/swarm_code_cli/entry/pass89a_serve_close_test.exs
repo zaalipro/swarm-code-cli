@@ -15,7 +15,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   alias SwarmCode.Daemon.Shutdown
   alias SwarmCode.Domain.{Conversations, Engine}
   alias SwarmCode.Test.C020Backend, as: Fixture
-  alias SwarmCodeCLI.Release.{PersistedSession, Serve, Signals}
+  alias SwarmCodeCLI.Release.{PersistedSession, Serve, ServeControl, ServeLifecycle, Signals}
   alias SwarmCodeCLI.Test.ChildVM
 
   # Random, not VM-local (the pass's ruling, as in manifest_test).
@@ -659,6 +659,193 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       # startup diagnostic reads (the child's HOME is the scratch root).
       serve_log = Path.join(Serve.state_dir(s.root), "serve.log")
       assert File.read!(serve_log) =~ "ncode serve could not start: The ncode app is open"
+    end
+
+    # pass 89a updates lane round 3: `ServeControl` against the child's
+    # scratch storage, with the real manifest reader, probe, kill -0, ps and
+    # id; no systemd (macOS words), and a signal that is only recorded.
+    defp control(s) do
+      test = self()
+
+      [
+        platform: :macos,
+        home: s.root,
+        state_dir: Serve.state_dir(s.root),
+        owner_record: Path.join(s.root, "instance_owner.json"),
+        find: fn _ -> nil end,
+        paths: fn ->
+          {:ok, %{socket: s.socket, manifest: Path.join(Path.dirname(s.socket), "daemon.json")}}
+        end,
+        signal: fn pid ->
+          send(test, {:signal, pid})
+          {"", 0}
+        end,
+        say: &send(test, {:say, &1})
+      ]
+    end
+
+    defp said do
+      receive do
+        {:say, line} -> [line | said()]
+      after
+        0 -> []
+      end
+    end
+
+    defp go!(s, name), do: File.write!(Path.join(s.root, "go-" <> name), "")
+
+    # B1 (the lease held without its owner record) and B5 (a stale manifest
+    # is the serve's own start's to remove, under the lease): the serve is
+    # held right after it took the lease and before its owner record is
+    # published, and again after the record was removed and before the lease
+    # is let go. At both moments only the serve's storage record says it is
+    # there: update refuses, stop refuses and signals nothing. Its start
+    # removes the stale manifest; once it has closed, update clears.
+    test "B1/B5: a serve between taking the lease and publishing its record, and between removing it and letting go, is never 'not running'",
+         c do
+      s = scratch(c)
+      ctl = control(s)
+      manifest = Path.join(Path.dirname(s.socket), "daemon.json")
+      record = Path.join(s.root, "instance_owner.json")
+      {gone, 0} = System.cmd("sh", ["-c", "echo $$"])
+
+      File.write!(
+        manifest,
+        Jason.encode!(%{
+          "body_version" => 1,
+          "nonce" => Base.url_encode64(:binary.copy(<<7>>, 32), padding: false),
+          "pid" => String.to_integer(String.trim(gone)),
+          "source_epoch" => "0b0e4c1e-6d1f-4b5e-9c1a-2f6f1d7e8a90",
+          "started_at" => "2026-01-01T00:00:00Z",
+          "version" => "1.0.0"
+        })
+      )
+
+      File.chmod!(manifest, 0o600)
+
+      assert {:refuse, %{status: 3, message: "ncode serve is not running, but it left " <> _}} =
+               ServeControl.update_preflight(ctl)
+
+      port =
+        start_child(s, """
+        gate = fn name ->
+          IO.puts("gate " <> name)
+          go = Path.join(root, "go-" <> name)
+          wait = fn wait ->
+            if File.exists?(go), do: :ok, else: receive(after: (20 -> wait.(wait)))
+          end
+          wait.(wait)
+        end
+
+        lease_options = [
+          owner_atomic_replace_opts: [
+            publish: fn temp, path, _replace ->
+              gate.("publish")
+              File.rename(temp, path)
+            end
+          ],
+          cleanup_barrier: fn -> gate.("cleanup") end
+        ]
+
+        code =
+          Serve.foreground(
+            boot: Keyword.put(boot.(none), :lease_options, lease_options),
+            socket_path: #{inspect(s.socket)},
+            stack: [env: %{}],
+            on_stack: fn _stack -> IO.puts("serving") end
+          )
+
+        System.halt(code)
+        """)
+
+      starting_or_stopping = fn ->
+        assert {:ok, [{pid, _written}]} = ServeLifecycle.markers(Serve.state_dir(s.root))
+
+        assert ServeControl.update_preflight(ctl) ==
+                 {:refuse,
+                  %{
+                    status: 3,
+                    message: "ncode serve (pid #{pid}) is starting or stopping.",
+                    action: "Run ncode serve stop, then ncode update."
+                  }}
+
+        assert ServeControl.stop(ctl) == 1
+
+        assert hd(said()) ==
+                 "ncode: ncode serve (pid #{pid}) is starting or stopping, and ncode could not confirm that process is it."
+
+        refute_received {:signal, _}
+        pid
+      end
+
+      # the lease is held, its owner record not yet published
+      child_output(port, "gate publish")
+      refute File.exists?(record)
+      pid = starting_or_stopping.()
+      # nothing touched the stale manifest
+      assert Jason.decode!(File.read!(manifest))["started_at"] == "2026-01-01T00:00:00Z"
+
+      go!(s, "publish")
+      child_output(port, "serving")
+      # its start removed the stale manifest and wrote its own
+      assert {:refuse, %{status: 3, message: "ncode serve is running (pid " <> _}} =
+               ServeControl.update_preflight(ctl)
+
+      refute Jason.decode!(File.read!(manifest))["started_at"] == "2026-01-01T00:00:00Z"
+
+      # the record removed, the lease not yet let go
+      term!(port)
+      child_output(port, "gate cleanup")
+      refute File.exists?(record)
+      refute File.exists?(manifest)
+      assert starting_or_stopping.() == pid
+
+      go!(s, "cleanup")
+      assert {143, _output} = child_exit(port)
+      assert ServeLifecycle.markers(Serve.state_dir(s.root)) == {:ok, []}
+      assert ServeControl.update_preflight(ctl) == :clear
+    end
+
+    # B6: an owner record nobody can read sends status and stop to ncode
+    # doctor; doctor's storage open (ConfigCommand's `foundation`) replaces
+    # it while it holds the lease and removes its own when it closes; then
+    # update clears.
+    test "B6: an owner record nobody can read: the guidance is ncode doctor, which clears it",
+         c do
+      s = scratch(c)
+      ctl = control(s)
+      record = Path.join(s.root, "instance_owner.json")
+      File.write!(record, "not json")
+      File.chmod!(record, 0o600)
+
+      assert ServeControl.status(ctl) == 1
+      [status, action | _] = said()
+      assert status =~ "ncode serve: unknown (ncode could not read #{record}"
+      assert action =~ "Run ncode doctor"
+      assert ServeControl.stop(ctl) == 1
+      assert said() |> Enum.join("\n") =~ "Run ncode doctor"
+
+      assert {:refuse, %{status: 3}} = ServeControl.update_preflight(ctl)
+
+      port =
+        start_child(s, """
+        code =
+          SwarmCodeCLI.Release.ConfigCommand.run(["doctor"],
+            foundation: &PersistedSession.with_foundation([boot_config: boot.(none)], &1),
+            cli_path: Path.join(root, "cli.json"),
+            cwd: root
+          )
+
+        IO.puts("doctor ended " <> Integer.to_string(code))
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+      assert output =~ "doctor ended"
+      refute output =~ "a session is open"
+      refute File.exists?(record)
+      assert ServeControl.update_preflight(ctl) == :clear
+      refute_received {:signal, _}
     end
   end
 end

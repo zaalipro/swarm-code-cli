@@ -323,9 +323,14 @@ if [[ $# -gt 0 ]]; then
       # pass 89a (A4): on macOS a bare `ncode serve` is the serve in the
       # foreground, so it starts as `serve --foreground`: the command line
       # `ncode serve stop` and the startup words recognise. Linux keeps its
-      # background start.
-      if [[ $# -eq 0 && "$(uname -s 2>/dev/null || true)" == Darwin ]]; then
-        set -- --foreground
+      # background start. A uname that fails or names neither is not taken
+      # as Linux: bash's own OSTYPE decides (updates lane round 3, B2).
+      if [[ $# -eq 0 ]]; then
+        case "$(uname -s 2>/dev/null || true)" in
+          Darwin) set -- --foreground ;;
+          Linux) ;;
+          *) [[ "${OSTYPE:-}" != darwin* ]] || set -- --foreground ;;
+        esac
       fi
       case "$#:${1:-}" in
         0: | 1:--foreground | 1:install)

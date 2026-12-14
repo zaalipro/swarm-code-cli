@@ -204,9 +204,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   1. the log file `log`;
   2. the applications;
-  3. the lease and the guarded storage (desktop check, verified migrations);
-  4. the boot recovery;
-  5. `fun.(launcher)`.
+  3. the serve's storage record beside `log` (`ServeLifecycle`; removed
+     only once the storage's close was confirmed);
+  4. the lease and the guarded storage (desktop check, verified migrations);
+  5. the boot recovery;
+  6. `fun.(launcher)`.
 
   Once the lease's launcher has started, every way out closes the owned
   runtime: first `opts[:before_close]` runs, then the live runs of every
@@ -229,27 +231,34 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       boot = test_boot || BootConfig.canonical(platform(), System.user_home!(), version)
 
       # B42: the serve-only mark covers `with_launcher/3` as a whole, so its
-      # `close_owned_runtime/1` sees what the serve's close did.
-      with_shutdown_once(fn ->
-        with_launcher(boot, [before_close: Keyword.get(opts, :before_close)], fn launcher ->
-          # T8-F2: the recovery has ended (or its worker is dead) before the
-          # serve publishes anything; past its bound the serve refuses.
-          case recover_strictly(
-                 Keyword.get(opts, :boot_run, &SwarmCode.Daemon.Boot.run/0),
-                 Keyword.get(opts, :recovery_timeout_ms, 30_000)
-               ) do
-            :ok ->
-              {:ok, fun.(launcher)}
+      # `close_owned_runtime/1` sees what the serve's close did. pass 89a
+      # updates lane round 3 (B1): the serve's storage record covers it too.
+      with_storage_record(Path.dirname(log), fn after_close ->
+        with_shutdown_once(fn ->
+          with_launcher(
+            boot,
+            [before_close: Keyword.get(opts, :before_close), after_close: after_close],
+            fn launcher ->
+              # T8-F2: the recovery has ended (or its worker is dead) before the
+              # serve publishes anything; past its bound the serve refuses.
+              case recover_strictly(
+                     Keyword.get(opts, :boot_run, &SwarmCode.Daemon.Boot.run/0),
+                     Keyword.get(opts, :recovery_timeout_ms, 30_000)
+                   ) do
+                :ok ->
+                  {:ok, fun.(launcher)}
 
-            {:error, :recovery_timeout} ->
-              {:error,
-               failure(
-                 @exit_failure,
-                 "ncode serve could not finish recovering its data in time.",
-                 "Run ncode serve again; if this repeats, check serve.log.",
-                 :startup_failed
-               )}
-          end
+                {:error, :recovery_timeout} ->
+                  {:error,
+                   failure(
+                     @exit_failure,
+                     "ncode serve could not finish recovering its data in time.",
+                     "Run ncode serve again; if this repeats, check serve.log.",
+                     :startup_failed
+                   )}
+              end
+            end
+          )
         end)
       end)
     end)
@@ -257,6 +266,38 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       {:ok, {:ok, result}} -> {:ok, result}
       {:ok, {:error, failure}} -> {:error, failure}
       {:error, failure} -> {:error, failure}
+    end
+  end
+
+  # pass 89a updates lane round 3 (B1): the serve's storage record
+  # (`ServeLifecycle`) in `dir`, written before the launcher asks for the
+  # lease and removed only once the storage's close was confirmed
+  # (`after_close` hears `:closed` from `close_owned_runtime/1`); otherwise
+  # it stays and names this VM's pid, which is gone once the serve halts.
+  # The lease's owner record is published after the lease is taken and
+  # removed before it is let go, so without this a serve holds the lease
+  # unseen for a moment at each end. A record that cannot be written refuses
+  # the serve before the lease (`ncode update` could not see it).
+  defp with_storage_record(dir, fun) do
+    key = {__MODULE__, :serve_storage_closed, make_ref()}
+
+    case SwarmCodeCLI.Release.ServeLifecycle.enter(dir,
+           liveness: &SwarmCodeCLI.Release.ServeControl.liveness/2
+         ) do
+      :ok ->
+        try do
+          fun.(fn closed -> Process.put(key, closed) end)
+        after
+          if Process.delete(key) == :closed,
+            do: _ = SwarmCodeCLI.Release.ServeLifecycle.leave(dir)
+        end
+
+      {:error, _reason} ->
+        fail!(
+          @exit_failure,
+          "ncode serve could not record its start in #{dir}.",
+          "Make that folder yours and writable (mode 700), then run ncode serve again."
+        )
     end
   end
 
@@ -752,7 +793,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       end
     after
       before_close(Keyword.get(opts, :before_close))
-      close_owned_runtime(launcher)
+      closed = close_owned_runtime(launcher)
+      # pass 89a updates lane round 3: whether the storage's close was
+      # confirmed (`:closed` or `:unconfirmed`), for the serve's record.
+      with after_close when is_function(after_close, 1) <- Keyword.get(opts, :after_close),
+           do: after_close.(closed)
     end
   end
 
@@ -1570,10 +1615,12 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       Application.stop(:swarm_code_daemon)
     end
 
+    # pass 89a updates lane round 3: `:closed` only when the launcher said
+    # its storage and lease closed; anything else is `:unconfirmed`.
     if Process.alive?(launcher) do
       case RepoLauncher.close(launcher) do
         :ok ->
-          :ok
+          :closed
 
         {:error, :cleanup_unconfirmed} ->
           say(
@@ -1581,12 +1628,19 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
             "ncode closed its database with one native handle still pending; saved data is safe."
           )
 
+          :unconfirmed
+
         other ->
           Logger.error("guarded storage close: #{inspect(other)}")
+          :unconfirmed
       end
+    else
+      :unconfirmed
     end
   catch
-    kind, reason -> Logger.error("closing storage failed: #{Exception.format(kind, reason)}")
+    kind, reason ->
+      Logger.error("closing storage failed: #{Exception.format(kind, reason)}")
+      :unconfirmed
   end
 
   defp stop_quietly(supervisor) do
@@ -2147,10 +2201,18 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       Task.async(fn ->
         try do
           # pass 89a updates lane: the release's own arguments, never the
-          # end of a `-p` prompt (`ServeControl.serve_args?/1`).
+          # end of a `-p` prompt (`ServeControl.serve_kind/1`); a bare
+          # `serve` (a Mac serve an older launcher started) gets the serve's
+          # words too: they only say to wait, never to press Ctrl-C.
           case lookup.(pid) do
-            {command, 0} -> SwarmCodeCLI.Release.ServeControl.serve_args?(String.trim(command))
-            _ -> false
+            {command, 0} ->
+              SwarmCodeCLI.Release.ServeControl.serve_kind(String.trim(command)) in [
+                :serve,
+                :maybe_serve
+              ]
+
+            _ ->
+              false
           end
         rescue
           _ -> false
