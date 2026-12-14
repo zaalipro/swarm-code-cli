@@ -242,7 +242,7 @@ needs_value() {
 # (it checks the download's SHA-256). NCODE_INSTALL_URL points the download
 # elsewhere; it exists for the tests and is not in --help.
 update_cli() {
-  local yes=0 answer="" checked=0
+  local yes=0 answer=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) yes=1 ;;
@@ -252,10 +252,9 @@ update_cli() {
   done
   [[ $yes -eq 1 || -t 0 ]] || die_usage "ncode update needs --yes without a terminal."
   # pass 89a (Q19): no update while an ncode serve may be running. The release
-  # decides before the question and before any download (exit 0: no serve;
-  # otherwise it said why on stderr), and --yes never skips it.
-  "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.Serve.update_check()' || checked=$?
-  [[ $checked -eq 0 ]] || return "$checked"
+  # decides before the question, and again after it (a serve can start while
+  # the question waits), right before the download; --yes never skips it.
+  update_check || return $?
   if [[ $yes -eq 0 ]]; then
     printf '%s' 'This downloads and runs the ncode installer from https://code.llmotions.com/install.sh (it checks the download'\''s SHA-256). Continue? [y/N] ' >&2
     read -r answer || true
@@ -263,8 +262,34 @@ update_cli() {
       y | Y) ;;
       *) echo "ncode: update cancelled." >&2; return 1 ;;
     esac
+    update_check || return $?
   fi
   curl -fsSL "${NCODE_INSTALL_URL:-https://code.llmotions.com/install.sh}" | sh
+}
+
+# pass 89a (Q19, T15-F2): the release's serve check. Only exit 0 together with
+# its one line on stdout (Release.Serve.update_clear_token/0) is a clearance;
+# a refusal (3) was said on stderr; a signal (129, 143) stops the update; any
+# other answer is a release that could not check (C20), and nothing is
+# downloaded. Anything else the check printed on stdout goes to stderr.
+update_check() {
+  local out="" status=0 last=""
+  local token='ncode update check: no ncode serve runs'
+  out=$("$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.Serve.update_check()') || status=$?
+  last="${out##*$'\n'}"
+  if [[ "$last" == "$token" ]]; then
+    [[ "$out" != *$'\n'* ]] || printf '%s\n' "${out%$'\n'*}" >&2
+  else
+    [[ -z "$out" ]] || printf '%s\n' "$out" >&2
+  fi
+  [[ $status -eq 0 && "$last" == "$token" ]] && return 0
+  case "$status" in
+    3 | 129 | 143) return "$status" ;;
+  esac
+  echo "ncode: ncode update could not check whether ncode serve is running (status $status), so nothing was downloaded." >&2
+  echo "  If ncode serve runs, stop it (or end its process), then reinstall ncode: curl -fsSL https://code.llmotions.com/install.sh | sh" >&2
+  [[ $status -eq 0 ]] && return 1
+  return "$status"
 }
 
 # pass74 S1-13/S1-14: `settings` and `config` as the first word are the
@@ -295,6 +320,13 @@ if [[ $# -gt 0 ]]; then
           ;;
         *) die_usage "serve takes --foreground, install, status, stop or logs [--lines N]." ;;
       esac
+      # pass 89a (A4): on macOS a bare `ncode serve` is the serve in the
+      # foreground, so it starts as `serve --foreground`: the command line
+      # `ncode serve stop` and the startup words recognise. Linux keeps its
+      # background start.
+      if [[ $# -eq 0 && "$(uname -s 2>/dev/null || true)" == Darwin ]]; then
+        set -- --foreground
+      fi
       case "$#:${1:-}" in
         0: | 1:--foreground | 1:install)
           # shellcheck source=/dev/null

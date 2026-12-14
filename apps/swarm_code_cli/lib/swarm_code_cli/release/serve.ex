@@ -41,14 +41,20 @@ defmodule SwarmCodeCLI.Release.Serve do
   signal check and the signal is its exit code; `Signals`' watchdog bounds the
   wait. A foreground serve installs its own traps (`foreground/1`).
   """
-  def main(args) do
+  def main(args, opts \\ []) do
     # cli020 B2: UTF-8 on stdout and stderr whatever the locale says.
     SwarmCodeCLI.Release.configure_io()
     if control?(args), do: Signals.install(self())
     code = args |> run() |> signalled()
-    SwarmCodeCLI.Release.flush_logs()
-    System.halt(code)
+    flush(opts)
+    # pass 89a T15-F3: the flush can wait up to 2 s, and a signal that came
+    # meanwhile is the exit code too, never the code from before it.
+    System.halt(signalled(code))
   end
+
+  # `flush:` (child-VM tests only) stands in for `Release.flush_logs/0`, to
+  # hold the VM inside the flush while a signal is sent.
+  defp flush(opts), do: Keyword.get(opts, :flush, &SwarmCodeCLI.Release.flush_logs/0).()
 
   @doc "Runs `ncode serve …` and returns the exit code."
   @spec run([String.t()]) :: non_neg_integer()
@@ -79,16 +85,34 @@ defmodule SwarmCodeCLI.Release.Serve do
     end
   end
 
+  # The one line `update_check/1` prints on stdout, and only when no serve is
+  # detected; `rel/overlays/bin/ncode` goes on only on exit 0 with this line.
+  @clear_token "ncode update check: no ncode serve runs"
+
+  @doc false
+  @spec update_clear_token() :: String.t()
+  def update_clear_token, do: @clear_token
+
   @doc """
-  pass 89a (r3-contracts §1, Q19): `ncode update` runs this before its question
-  and before any download (`bin/swarm_code_cli eval`; not a subcommand). Halts
-  with 0 when no serve is detected, else says why on stderr and halts with the
-  refusal's status (3).
+  pass 89a (r3-contracts §1, Q19): `ncode update` runs this before its question,
+  again after the answer, and before any download (`bin/swarm_code_cli eval`;
+  not a subcommand). When no serve is detected it prints `update_clear_token/0`
+  on stdout and halts with 0; otherwise it says why on stderr and halts with
+  the refusal's status (3).
+
+  The clearance is positive (T15-F2/F6): SIGTERM and SIGHUP are trapped, so
+  OTP's `init:stop/0` (exit 0, no line) never answers them, and a signal that
+  came during the check or the log flush is its exit code (143 or 129) with no
+  line. `opts` (child-VM tests only): `preflight:` as in `update_check_code/1`,
+  `flush:` in place of `Release.flush_logs/0`.
   """
-  def update_check do
+  def update_check(opts \\ []) do
     SwarmCodeCLI.Release.configure_io()
-    code = update_check_code()
-    SwarmCodeCLI.Release.flush_logs()
+    Signals.install(self())
+    code = opts |> Keyword.take([:preflight]) |> update_check_code() |> signalled()
+    flush(opts)
+    code = signalled(code)
+    if code == 0, do: IO.puts(@clear_token)
     System.halt(code)
   end
 
@@ -113,9 +137,14 @@ defmodule SwarmCodeCLI.Release.Serve do
     end
   end
 
-  defp control?(["--foreground"]), do: false
-  defp control?([]), do: linux?()
-  defp control?(_args), do: true
+  @doc false
+  # Whether `main/2` traps SIGTERM and SIGHUP for a control (T15-F7): every
+  # command but a serve in the foreground (`--foreground`, and a bare
+  # `serve` off Linux, which the launcher sends as `--foreground` on macOS).
+  @spec control?([String.t()]) :: boolean()
+  def control?(["--foreground"]), do: false
+  def control?([]), do: linux?()
+  def control?(_args), do: true
 
   defp linux?, do: match?({:unix, :linux}, :os.type())
 
@@ -166,6 +195,52 @@ defmodule SwarmCodeCLI.Release.Serve do
     # with `signals: false` there is no hold and nothing is touched.
     hold_done = fn -> end_hold(hold) end
 
+    # pass 89a C19: asked under the traps (a signal meanwhile is queued, and
+    # `main/2` makes it the exit code).
+    case running_serve(opts) do
+      nil ->
+        open_and_serve(opts, hold_done)
+
+      pid ->
+        hold_done.()
+        already_running(pid)
+    end
+  end
+
+  # pass 89a C19: a serve that already runs here answers its greeting; a
+  # second one would otherwise reach the lease and be told the first is
+  # "starting or stopping", which waiting never changes. Only the production
+  # boot looks (a test boot or a stand-in storage never probes this machine's
+  # runtime folder); `probe:` (tests) stands in for `ServeControl.probe/0`.
+  defp running_serve(opts) do
+    probe =
+      Keyword.get_lazy(opts, :probe, fn ->
+        if is_nil(Keyword.get(opts, :boot)) and not Keyword.has_key?(opts, :storage),
+          do: &ServeControl.probe/0,
+          else: fn -> :stopped end
+      end)
+
+    case probe.() do
+      {:running, %{pid: pid}} -> pid
+      _not_running -> nil
+    end
+  end
+
+  # Exit 3 (startup refused): systemd's `RestartPreventExitStatus=2 3` does
+  # not start it again.
+  defp already_running(pid) do
+    _ = PersistedSession.say(:stderr, "ncode: ncode serve is already running (pid #{pid}).")
+
+    _ =
+      PersistedSession.say(
+        :stderr,
+        "  ncode and ncode -p attach to it; stop it with ncode serve stop before you start another."
+      )
+
+    3
+  end
+
+  defp open_and_serve(opts, hold_done) do
     # `after_hold:` (child-VM tests only, R3-8.12): runs at the storage
     # cleanup's entry, after the hold ended, to stall that cleanup.
     after_hold = Keyword.get(opts, :after_hold, fn -> :ok end)

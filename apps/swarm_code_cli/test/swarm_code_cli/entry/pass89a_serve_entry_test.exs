@@ -93,8 +93,244 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
       assert_received {:code, 0}
     end
 
-    test "with nothing at the canonical paths the real check is clear" do
-      assert release_vm(@update_check, [], scratch_home!()) == {"", 0}
+    test "with nothing at the canonical paths the real check is clear, and says so on stdout" do
+      assert release_vm(@update_check, [], scratch_home!()) ==
+               {Serve.update_clear_token() <> "\n", 0}
+    end
+
+    test "the launcher checks for the same clearance line the release prints" do
+      launcher = File.read!(Path.expand("../../../../../rel/overlays/bin/ncode", __DIR__))
+      assert launcher =~ "local token='#{Serve.update_clear_token()}'"
+      refute Serve.update_clear_token() =~ ~r/['"\\$`]/
+    end
+
+    # pass 89a C14 in a VM of its own: the real manifest reader, kill -0 and
+    # the lease reader against a scratch HOME.
+    @tag timeout: 120_000
+    test "a manifest left by a serve that is gone: update refuses, serve stop removes it, update clears" do
+      home = scratch_home!()
+      {:ok, %{manifest: manifest}} = SwarmCodeCLI.Release.Attach.paths(home)
+      File.mkdir_p!(Path.dirname(manifest))
+      File.chmod!(Path.dirname(manifest), 0o700)
+      # the pid of a shell that has ended (reaped by System.cmd)
+      {gone, 0} = System.cmd("sh", ["-c", "echo $$"])
+
+      File.write!(
+        manifest,
+        Jason.encode!(%{
+          "body_version" => 1,
+          "nonce" => Base.url_encode64(:binary.copy(<<7>>, 32), padding: false),
+          "pid" => String.to_integer(String.trim(gone)),
+          "source_epoch" => "0b0e4c1e-6d1f-4b5e-9c1a-2f6f1d7e8a90",
+          "started_at" => "2026-01-01T00:00:00Z",
+          "version" => "1.0.0"
+        })
+      )
+
+      File.chmod!(manifest, 0o600)
+
+      assert {out, 3} = release_vm(@update_check, [], home, [], stderr: true)
+      assert out =~ "ncode serve is not running, but it left #{manifest} behind."
+      refute out =~ Serve.update_clear_token()
+
+      assert {status, 1} = release_vm(@release_main, ["serve", "status"], home)
+
+      assert status =~
+               "ncode serve: not running (it left #{manifest} behind; ncode serve stop removes it)"
+
+      assert File.exists?(manifest)
+
+      assert release_vm(@release_main, ["serve", "stop"], home) ==
+               {"ncode serve is not running; ncode removed the #{manifest} it left behind.\n", 0}
+
+      refute File.exists?(manifest)
+
+      assert release_vm(@update_check, [], home) == {Serve.update_clear_token() <> "\n", 0}
+    end
+  end
+
+  describe "positive clearance under signals, in a VM of its own (T15-F2, F3, F6, F7)" do
+    @describetag timeout: 120_000
+
+    # The gate prints "ready <os pid>", then waits until the signal has been
+    # delivered to this process (the trap's message), says "delivered" and
+    # puts it back, so the signal arrives inside the gated step. "delivered"
+    # tells a trapped signal from a VM the signal itself ended (SIGHUP's
+    # default also reads 129).
+    @gate ~S"""
+    fn ->
+      IO.puts("ready #{System.pid()}")
+      receive do
+        {:shutdown_signal, _} = message ->
+          IO.puts("delivered")
+          send(self(), message)
+      after
+        20_000 -> raise "signal not delivered"
+      end
+    end
+    """
+
+    for {signal, status} <- [{"-TERM", 143}, {"-HUP", 129}] do
+      test "SIG#{String.trim_leading(signal, "-")} during the update check is #{status}, with no clearance line" do
+        call = """
+        gate = #{@gate}
+        SwarmCodeCLI.Release.Serve.update_check(preflight: fn -> gate.(); :clear end)
+        """
+
+        {code, lines} = gated_vm(call, scratch_home!(), unquote(signal))
+        assert "delivered" in lines
+        assert code == unquote(status)
+        refute Serve.update_clear_token() in lines
+      end
+    end
+
+    test "a SIGTERM during the update check's log flush is 143, with no clearance line" do
+      call = """
+      SwarmCodeCLI.Release.Serve.update_check(preflight: fn -> :clear end, flush: #{@gate})
+      """
+
+      {code, lines} = gated_vm(call, scratch_home!(), "-TERM")
+      assert "delivered" in lines
+      assert code == 143
+      refute Serve.update_clear_token() in lines
+    end
+
+    test "serve stop traps its signals through Serve.main, and one during the log flush is its code" do
+      call = """
+      SwarmCodeCLI.Release.Serve.main(["stop"], flush: #{@gate})
+      """
+
+      {code, lines} = gated_vm(call, scratch_home!(), "-TERM")
+      assert "ncode serve is not running." in lines
+      assert "delivered" in lines
+      assert code == 143
+    end
+
+    test "control?/1: every command but a serve in the foreground traps signals" do
+      for args <- [["stop"], ["status"], ["install"], ["logs"], ["logs", "--lines", "5"], ["x"]] do
+        assert Serve.control?(args), inspect(args)
+      end
+
+      refute Serve.control?(["--foreground"])
+      assert Serve.control?([]) == match?({:unix, :linux}, :os.type())
+    end
+
+    test "Release.main hands serve stop to Serve.main" do
+      assert release_vm(@release_main, ["serve", "stop"], scratch_home!()) ==
+               {"ncode serve is not running.\n", 0}
+    end
+  end
+
+  # pass 89a A4/D27/F41 (OOS14): the command line of a real VM started the way
+  # the release's `eval` starts one (`elixir --eval EXPR -- ARGS`): what
+  # `serve --foreground` looks like to ps, the identity checks and the
+  # lease-holder words; a bare `serve` is not it, which is why the launcher
+  # sends `--foreground` on macOS.
+  describe "the command line ps shows for a serve" do
+    @describetag timeout: 60_000
+
+    test "serve --foreground is this installation's serve and a lease-holding serve; a bare serve is not" do
+      root = List.to_string(:code.root_dir())
+
+      for {args, serve?} <- [{["serve", "--foreground"], true}, {["serve"], false}] do
+        {port, pid} = parked_vm(args)
+        assert {:ok, %{command: command, uid: uid}} = ps(pid)
+        assert ServeControl.serve_command?(command, root) == serve?
+
+        lease = fn -> {:ok, %{pid: pid, acquired_at: DateTime.to_iso8601(DateTime.utc_now())}} end
+
+        preflight =
+          ServeControl.update_preflight(
+            probe: fn -> :stopped end,
+            paths: fn ->
+              {:ok, %{socket: "/nonexistent/daemon.sock", manifest: "/nonexistent/daemon.json"}}
+            end,
+            lease: lease,
+            uid: fn -> {:ok, uid} end,
+            platform: :macos
+          )
+
+        if serve?,
+          do:
+            assert(
+              preflight ==
+                {:refuse,
+                 Words.failure(
+                   3,
+                   "ncode serve (pid #{pid}) is starting or stopping.",
+                   "Run ncode serve stop, then ncode update."
+                 )}
+            ),
+          else: assert(preflight == :clear)
+
+        assert Port.command(port, "\n")
+        assert_receive {^port, {:exit_status, 0}}, 15_000
+      end
+    end
+  end
+
+  # A VM that prints "ready <os pid>" and waits for one line on stdin, with
+  # `args` as its own arguments (`System.argv/0`).
+  defp parked_vm(args) do
+    port =
+      Port.open({:spawn_executable, System.find_executable("elixir")}, [
+        :binary,
+        :exit_status,
+        {:line, 4096},
+        args:
+          vm_paths() ++
+            ["--eval", ~S|IO.puts("ready #{System.pid()}"); IO.gets("")|, "--" | args]
+      ])
+
+    assert_receive {^port, {:data, {:eol, "ready " <> pid}}}, 15_000
+    {port, String.to_integer(pid)}
+  end
+
+  defp ps(pid) do
+    {out, 0} =
+      System.cmd("/bin/ps", [
+        "-ww",
+        "-o",
+        "uid=",
+        "-o",
+        "etime=",
+        "-o",
+        "command=",
+        "-p",
+        "#{pid}"
+      ])
+
+    ServeControl.parse_ps(out)
+  end
+
+  # Runs `call` (an expression that halts the VM) in a VM of its own with
+  # HOME = `home`, waits for its "ready <pid>" line, sends `signal` to that
+  # pid and returns {exit status, the lines it printed}.
+  defp gated_vm(call, home, signal) do
+    expression = "Logger.configure(level: :none)\n" <> call
+
+    port =
+      Port.open({:spawn_executable, System.find_executable("elixir")}, [
+        :binary,
+        :exit_status,
+        {:line, 4096},
+        args: vm_paths() ++ ["-e", expression],
+        env: [{~c"HOME", String.to_charlist(home)}]
+      ])
+
+    assert_receive {^port, {:data, {:eol, "ready " <> pid}}}, 15_000
+    assert pid =~ ~r/\A[1-9][0-9]*\z/
+    assert {_, 0} = System.cmd("kill", [signal, pid])
+    collect(port, [])
+  end
+
+  defp collect(port, lines) do
+    receive do
+      {^port, {:data, {:eol, line}}} -> collect(port, [line | lines])
+      {^port, {:data, {:noeol, line}}} -> collect(port, [line | lines])
+      {^port, {:exit_status, status}} -> {status, Enum.reverse(lines)}
+    after
+      30_000 -> flunk("the VM did not end: #{inspect(Enum.reverse(lines))}")
     end
   end
 
@@ -159,12 +395,14 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
 
   # A VM of its own (the release halts it): this build's CLI, core and daemon
   # code and Jason, with HOME = `home`. Returns {stdout, exit code}; stderr is
-  # not captured (under LC_ALL=C on Linux the elixir launcher warns there).
-  defp release_vm(expression, args, home, env \\ []) do
+  # not captured (under LC_ALL=C on Linux the elixir launcher warns there)
+  # unless `stderr: true`, which merges it.
+  defp release_vm(expression, args, home, env \\ [], opts \\ []) do
     System.cmd(
       System.find_executable("elixir"),
       vm_paths() ++ ["-e", expression, "--" | args],
-      env: [{"HOME", home} | env]
+      env: [{"HOME", home} | env],
+      stderr_to_stdout: Keyword.get(opts, :stderr, false)
     )
   end
 

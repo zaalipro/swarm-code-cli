@@ -130,6 +130,60 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
              "ncode serve could not start: Another ncode session holds your conversations database. Quit it first."
   end
 
+  # pass 89a C19: a second serve is told the first one runs, instead of
+  # reaching the lease and being told it is "starting or stopping".
+  test "a serve that already answers here is said with its pid, exit 3, and nothing opens", c do
+    test = self()
+
+    output =
+      capture_io(:stderr, fn ->
+        send(
+          test,
+          {:code,
+           Serve.foreground(
+             signals: false,
+             probe: fn -> {:running, %{pid: 4242}} end,
+             storage: storage(test),
+             socket_path: c.socket
+           )}
+        )
+      end)
+
+    assert_received {:code, 3}
+    refute_received :storage_opened
+
+    assert output ==
+             "ncode: ncode serve is already running (pid 4242).\n" <>
+               "  ncode and ncode -p attach to it; stop it with ncode serve stop before you start another.\n"
+
+    refute output =~ "starting or stopping"
+
+    # one that does not answer, another version's, or none: the storage
+    # (and its lease) decide, as before
+    for answer <- [:stopped, {:unreachable, %{pid: 9}}, {:incompatible, %{pid: 9}}, :unknown] do
+      refusal = fn _boot, _log, _fun ->
+        send(test, :storage_opened)
+        {:error, Words.failure(3, "held.", "", :data_lease_held)}
+      end
+
+      capture_io(:stderr, fn ->
+        send(
+          test,
+          {:code,
+           Serve.foreground(
+             signals: false,
+             probe: fn -> answer end,
+             storage: refusal,
+             socket_path: c.socket
+           )}
+        )
+      end)
+
+      assert_received :storage_opened
+      assert_received {:code, 3}
+    end
+  end
+
   test "the serve log is in the canonical state folder, whatever XDG_STATE_HOME says" do
     assert Serve.log_path() == Path.join(Serve.state_dir(), "serve.log")
 

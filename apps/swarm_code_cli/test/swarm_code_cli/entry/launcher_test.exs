@@ -31,10 +31,29 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     printf 'SETTINGS_ONLY=%s\\n' "${SWARM_SETTINGS_ONLY-<unset>}"
     printf 'EFFORT=%s\\n' "${SWARM_EFFORT-<unset>}"
   } >"$STUB_LOG"
-  # pass 89a: a stub refusal (the update check's words) goes to stderr.
+  # pass 89a: a stub refusal (the update check's words) goes to stderr, its
+  # clearance line (T15-F2) to stdout.
   [[ -z "${STUB_STDERR-}" ]] || printf '%s\\n' "$STUB_STDERR" >&2
+  [[ -z "${STUB_STDOUT-}" ]] || printf '%s\\n' "$STUB_STDOUT"
   exit "${STUB_EXIT:-0}"
   """
+
+  # pass 89a (Q19, B10/D21/F37, T15-F4): an update check that answers call N
+  # with STUB_EXIT_N and, for "clear", the clearance line; every call is counted.
+  @update_stub """
+  #!/usr/bin/env bash
+  calls=$(( $(cat "$STUB_DIR/calls" 2>/dev/null || echo 0) + 1 ))
+  echo "$calls" >"$STUB_DIR/calls"
+  printf '%s\\n' "$*" >>"$STUB_DIR/args"
+  answer_var="STUB_ANSWER_$calls"
+  case "${!answer_var:-clear}" in
+    clear) printf '%s\\n' "$STUB_TOKEN"; exit 0 ;;
+    refuse) echo "ncode serve is running (pid 4242). Run ncode serve stop, then ncode update, then start ncode serve again." >&2; exit 3 ;;
+  esac
+  exit 9
+  """
+
+  @token SwarmCodeCLI.Release.Serve.update_clear_token()
 
   setup do
     base =
@@ -93,6 +112,58 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
           {"SWARM_CONVERSATION", nil},
           {"PTY_RUN_DEADLINE_S", nil}
         ],
+        cd: context.project,
+        stderr_to_stdout: true
+      )
+
+    {code, output}
+  end
+
+  # pass 89a: `ncode update` on a pseudo-terminal that answers the question
+  # with `answer` once it has been asked. One deadline (20 s) covers the run;
+  # past it the launcher is killed and the status is 124.
+  @answer_tty ~S"""
+  import os, pty, select, signal, sys, time
+
+  answer = sys.argv[1].encode() + b"\n"
+  deadline = time.monotonic() + 20
+  pid, fd = pty.fork()
+  if pid == 0:
+      os.execvp(sys.argv[2], sys.argv[2:])
+  seen, answered, timed_out = b"", False, False
+  while True:
+      left = deadline - time.monotonic()
+      if left <= 0:
+          timed_out = True
+          break
+      ready, _, _ = select.select([fd], [], [], left)
+      if not ready:
+          continue
+      try:
+          data = os.read(fd, 65536)
+      except OSError:
+          data = b""
+      if not data:
+          break
+      seen += data
+      if not answered and b"Continue? [y/N] " in seen:
+          os.write(fd, answer)
+          answered = True
+  if timed_out:
+      os.kill(pid, signal.SIGKILL)
+  _, status = os.waitpid(pid, 0)
+  os.close(fd)
+  sys.stdout.write(seen.decode("utf-8", "replace"))
+  code = os.waitstatus_to_exitcode(status)
+  sys.exit(124 if timed_out else (128 - code if code < 0 else code))
+  """
+
+  defp answer_on_tty(context, answer, env) do
+    {output, code} =
+      System.cmd(
+        "python3",
+        ["-I", "-c", @answer_tty, answer, "bash", context.launcher, "update"],
+        env: [{"STUB_LOG", context.log}, {"TERM", "xterm-256color"} | env],
         cd: context.project,
         stderr_to_stdout: true
       )
@@ -623,7 +694,40 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
 
   # pass 89a: `ncode serve …` and `ncode bridge` go straight to the release.
   describe "serve and bridge" do
+    # A `uname` that names `system`, first on PATH.
+    defp uname_env(context, system) do
+      dir = Path.join(Path.dirname(context.log), "uname-#{system}")
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "uname"), "#!/bin/sh\necho #{system}\n")
+      File.chmod!(Path.join(dir, "uname"), 0o755)
+      [{"PATH", dir <> ":" <> System.get_env("PATH", "/usr/bin:/bin")}]
+    end
+
+    # pass 89a A4/D27/F41: on macOS a bare serve is the foreground serve and
+    # starts as `serve --foreground` (its command line is what stop's and the
+    # startup words' identity checks read); Linux keeps the background start.
+    test "a bare serve starts as serve --foreground on macOS and stays bare on Linux", context do
+      for {system, sent} <- [{"Darwin", "[serve] [--foreground]"}, {"Linux", "[serve]"}] do
+        assert {0, ""} = launch(context, ["serve"], uname_env(context, system) ++ @session_env)
+        log = stub(context)
+        assert log["ARGS"] == "[eval] [SwarmCodeCLI.Release.main(System.argv())] " <> sent
+        for key <- @cleared, do: assert(log[key] == "<unset>", "#{system}: #{key}")
+        assert String.ends_with?(log["BIN"], "/release/bin/ncode")
+      end
+
+      # every other form is sent as written, on both
+      for system <- ["Darwin", "Linux"],
+          args <- [["serve", "--foreground"], ["serve", "status"], ["serve", "stop"]] do
+        assert {0, ""} = launch(context, args, uname_env(context, system))
+
+        assert stub(context)["ARGS"] ==
+                 "[eval] [SwarmCodeCLI.Release.main(System.argv())] " <>
+                   Enum.map_join(args, " ", &"[#{&1}]")
+      end
+    end
+
     test "serve's words reach the release with the installed launcher's path", context do
+      # (a bare serve on macOS: the test above)
       for args <- [
             ["serve"],
             ["serve", "--foreground"],
@@ -636,7 +740,7 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
             ["serve", "logs", "--lines", "0050"],
             ["serve", "logs", "--lines", "5000"]
           ] do
-        assert {0, ""} = launch(context, args, @session_env)
+        assert {0, ""} = launch(context, args, uname_env(context, "Linux") ++ @session_env)
         log = stub(context)
 
         assert log["ARGS"] ==
@@ -782,11 +886,113 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
 
       assert {0, _} =
                launch(context, ["update", "--yes"], [
-                 {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")}
+                 {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")},
+                 {"STUB_STDOUT", @token}
                ])
 
       assert File.read!(marker) == "ran\n"
       assert stub(context)["ARGS"] == "[eval] [SwarmCodeCLI.Release.Serve.update_check()]"
+    end
+
+    # pass 89a T15-F2/F6, C20: only exit 0 with the release's clearance line
+    # goes on; a signal stops the update; a release that could not run the
+    # check says how to repair it; nothing is downloaded on any of them.
+    test "a check that is not a clearance downloads nothing", context do
+      dir = Path.dirname(context.log)
+      marker = Path.join(dir, "installer-ran")
+      File.write!(Path.join(dir, "fake.sh"), "#!/bin/sh\necho ran > \"" <> marker <> "\"\n")
+      url = {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")}
+
+      repair =
+        "  If ncode serve runs, stop it (or end its process), then reinstall ncode: curl -fsSL https://code.llmotions.com/install.sh | sh\n"
+
+      for {env, status, output} <- [
+            # exit 0 without the line: the VM ended, nothing was decided
+            {[], 1,
+             "ncode: ncode update could not check whether ncode serve is running (status 0), so nothing was downloaded.\n" <>
+               repair},
+            {[{"STUB_STDOUT", "something else"}], 1,
+             "something else\nncode: ncode update could not check whether ncode serve is running (status 0), so nothing was downloaded.\n" <>
+               repair},
+            # the line with another status is not a clearance either
+            {[{"STUB_STDOUT", @token}, {"STUB_EXIT", "1"}], 1,
+             "ncode: ncode update could not check whether ncode serve is running (status 1), so nothing was downloaded.\n" <>
+               repair},
+            {[{"STUB_EXIT", "127"}], 127,
+             "ncode: ncode update could not check whether ncode serve is running (status 127), so nothing was downloaded.\n" <>
+               repair},
+            # a signal to the check: its status, nothing more
+            {[{"STUB_EXIT", "143"}], 143, ""},
+            {[{"STUB_EXIT", "129"}], 129, ""}
+          ] do
+        assert {^status, ^output} = launch(context, ["update", "--yes"], [url | env])
+        File.rm!(context.log)
+      end
+
+      # a release whose VM cannot start at all
+      File.rm!(Path.join(Path.dirname(context.launcher), "swarm_code_cli"))
+      assert {127, output} = launch(context, ["update", "--yes"], [url])
+      assert output =~ "(status 127), so nothing was downloaded.\n" <> repair
+      refute File.exists?(marker)
+    end
+
+    test "lines the check printed before its clearance go to stderr, and the update goes on",
+         context do
+      dir = Path.dirname(context.log)
+      marker = Path.join(dir, "installer-ran")
+      File.write!(Path.join(dir, "fake.sh"), "#!/bin/sh\necho ran > \"" <> marker <> "\"\n")
+
+      assert {0, "a log line\n"} =
+               launch(context, ["update", "--yes"], [
+                 {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")},
+                 {"STUB_STDOUT", "a log line\n" <> @token}
+               ])
+
+      assert File.read!(marker) == "ran\n"
+    end
+
+    # pass 89a B10/D21/F37 (T15-F4): the answer can come long after the first
+    # check, so the check runs again after it, right before the download.
+    test "on a terminal the check runs again after the answer; a serve started meanwhile stops the update",
+         context do
+      dir = Path.dirname(context.log)
+      File.write!(Path.join(Path.dirname(context.launcher), "swarm_code_cli"), @update_stub)
+      marker = Path.join(dir, "installer-ran")
+      File.write!(Path.join(dir, "fake.sh"), "#!/bin/sh\necho ran > \"" <> marker <> "\"\n")
+      calls = Path.join(dir, "calls")
+
+      env = [
+        {"NCODE_INSTALL_URL", "file://" <> Path.join(dir, "fake.sh")},
+        {"STUB_DIR", dir},
+        {"STUB_TOKEN", @token}
+      ]
+
+      # clear before the question, a serve running after the answer
+      assert {3, output} = answer_on_tty(context, "y", [{"STUB_ANSWER_2", "refuse"} | env])
+      assert output =~ "Continue? [y/N] "
+      assert output =~ "ncode serve is running (pid 4242)."
+      assert File.read!(calls) == "2\n"
+      refute File.exists?(marker)
+
+      # clear both times: the installer runs
+      File.rm!(calls)
+      assert {0, _} = answer_on_tty(context, "y", env)
+      assert File.read!(calls) == "2\n"
+      assert File.read!(marker) == "ran\n"
+      File.rm!(marker)
+
+      # no: one check, nothing downloaded
+      File.rm!(calls)
+      assert {1, output} = answer_on_tty(context, "n", env)
+      assert output =~ "ncode: update cancelled."
+      assert File.read!(calls) == "1\n"
+      refute File.exists?(marker)
+
+      # --yes: one check, right before the download
+      File.rm!(calls)
+      assert {3, _} = launch(context, ["update", "--yes"], [{"STUB_ANSWER_1", "refuse"} | env])
+      assert File.read!(calls) == "1\n"
+      refute File.exists?(marker)
     end
 
     # pass 89a (r3-contracts §1, Q19): the release's serve check runs first;

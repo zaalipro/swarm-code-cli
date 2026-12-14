@@ -40,14 +40,21 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   --foreground` command line, started no later than its manifest says). A
   serve of another protocol is never signalled. Only a confirmed absence of
   the pid ("No such process"), within `Serve.close_deadline_ms/0` + 10 s, is
-  a stop.
+  a stop. What the probe calls stopped is settled first (`settle/1`): a serve
+  holding the data lease without a manifest, systemd between states, a stale
+  manifest (`stop` removes it) or something undecided (exit 1, no signal).
 
   Every system command goes through `Command.run/3`, bounded in time and
   bytes; every dependency is injectable for the tests. On macOS install is
   refused: `ncode serve` there stays in the foreground. Every failure is
   exit 1 with a sentence; `update_preflight/1` refuses with status 3.
   """
-  @compile {:no_warn_undefined, [SwarmCode.Daemon.Files.AtomicReplace]}
+  @compile {:no_warn_undefined,
+            [
+              SwarmCode.Daemon.Files.AtomicReplace,
+              SwarmCode.Daemon.Platform.Paths,
+              SwarmCode.Daemon.Serve.Manifest
+            ]}
   alias SwarmCode.Protocol.JsonLimits
   alias SwarmCodeCLI.Release.{Attach, Serve, Signals, Words}
   alias SwarmCodeCLI.Release.ServeControl.{Command, Plan}
@@ -61,6 +68,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   @window 4_194_304
   @unit_bytes 65_536
   @record_bytes 4_096
+  # The lease's owner record (`CrossAppLease`; `PersistedSession` reads it with the same bound).
+  @lease_bytes 32_768
   # Command.run/3's default output limit: a table written can be listed again.
   @crontab_bytes 65_536
   # The pid range the manifest accepts, without 1 (init is never the serve).
@@ -124,6 +133,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       |> Map.put_new_lazy(:state_dir, fn ->
         if usable_home?(home), do: Serve.state_dir(home)
       end)
+      |> Map.put_new(:read_manifest, &SwarmCode.Daemon.Serve.Manifest.read/1)
+
+    # The data lease's owner record, where the serve's own boot keeps it
+    # (`BootConfig.canonical/3`: production paths, `env: %{}`).
+    d = Map.put_new_lazy(d, :lease, fn -> fn -> read_lease(d.platform, home) end end)
 
     # The default probes resolve the runtime folder through `d.paths`, so an
     # injected resolver is the one every probe uses. An injected `probe`
@@ -196,11 +210,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   @doc """
   r3-contracts §1 Q19: whether `ncode update` may go on. `:clear` only on a
-  confirmed absence: the probe says stopped, there is no manifest (`lstat`
-  answers `:enoent`) and a dial of the socket finds nobody there
-  (`{:error, :enoent}` or `{:error, :econnrefused}`). Every other answer,
-  a stale or unreadable manifest included, is `{:refuse, failure}` with
-  status 3. Runs no command. `failure` is the `Words.failure/4` map (CQ-14.5).
+  confirmed absence (`settle/1`): the probe says stopped, there is no
+  manifest (`lstat` answers `:enoent`), a dial of the socket finds nobody
+  there (`{:error, :enoent}` or `{:error, :econnrefused}`), no live serve
+  holds the data lease (pass 89a C15: it holds it before it publishes its
+  manifest and after it withdraws it) and, on Linux with ncode's own unit,
+  systemd is not starting or stopping one. Every other answer is
+  `{:refuse, failure}` with status 3: a stale manifest says that
+  `ncode serve stop` removes it (C14). Runs only bounded commands (`kill
+  -0`, `ps`, one `systemctl show`) and never takes the lease. `failure` is
+  the `Words.failure/4` map (CQ-14.5).
   """
   @spec update_preflight(keyword()) :: :clear | {:refuse, map()}
   def update_preflight(overrides \\ []) do
@@ -208,7 +227,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
     case d.probe.() do
       :stopped ->
-        if confirmed_absent?(d), do: :clear, else: {:refuse, update_refusal(:indeterminate)}
+        case settle(d) do
+          :absent -> :clear
+          other -> {:refuse, update_refusal(other)}
+        end
 
       {:running, probe} ->
         {:refuse, update_refusal({:running, probe})}
@@ -220,22 +242,338 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         {:refuse, update_refusal({:incompatible, probe})}
 
       _unknown ->
-        {:refuse, update_refusal(:indeterminate)}
+        {:refuse, update_refusal({:indeterminate, :paths})}
     end
   end
 
-  # `Attach.live/2` answers `:none` for a manifest it cannot read and for a
-  # stale one beside a socket nobody accepts on, so both are checked here:
-  # Q19's "no manifest and no listening socket".
-  defp confirmed_absent?(d) do
-    with {:ok, %{socket: socket, manifest: manifest}} <- d.paths.(),
-         {:error, :enoent} <- File.lstat(manifest),
-         {:error, reason} when reason in [:enoent, :econnrefused] <- d.dial.(socket) do
-      true
+  # -- what "stopped" hides (pass 89a C14, C15, T14-F3, T14-F8) --------------------
+
+  # `Attach.live/2` answers `:none` for no manifest, for one it cannot read
+  # and for a stale one beside a socket nobody accepts on; and a serve holds
+  # the data lease while it opens its storage (backup, migrations, boot
+  # recovery) before it publishes its manifest, and during its close after
+  # it withdrew it. What the probe called stopped is one of:
+  #
+  #   * `:absent`: no manifest, nobody on the socket, no live serve holding
+  #     the lease, and no ncode unit that systemd is starting or stopping;
+  #   * `{:transitional, pid, linked?}`: the lease's owner record names a
+  #     live `serve --foreground` of this uid; `linked?` when it is this
+  #     installation's and started no later than it took the lease (only
+  #     then is it ever signalled);
+  #   * `{:unit, state}`: systemd is starting, restarting or stopping
+  #     ncode's own unit (Linux);
+  #   * `{:stale, manifest, stat}`: a manifest of this protocol whose serve is
+  #     gone (its pid ended, or now belongs to a process that started after
+  #     the manifest's `started_at`), with nobody on the socket and no serve
+  #     holding the lease;
+  #   * `{:indeterminate, why}`: anything else.
+  #
+  # Never takes the lease: a probe holding it would make a starting serve
+  # exit 3 (`data_lease_held`), which systemd does not restart.
+  defp settle(d) do
+    case d.paths.() do
+      {:ok, %{socket: socket, manifest: manifest}} ->
+        case holder(d) do
+          {:serve, pid, linked?} -> {:transitional, pid, linked?}
+          holder -> settle_unit(d, socket, manifest, holder)
+        end
+
+      _no_paths ->
+        {:indeterminate, :paths}
+    end
+  end
+
+  defp settle_unit(d, socket, manifest, holder) do
+    case unit_state(d) do
+      {:busy, state} ->
+        {:unit, state}
+
+      unit ->
+        case {listener(d.dial.(socket)), holder, unit} do
+          {:listening, _holder, _unit} -> {:indeterminate, {:listening, socket}}
+          {:unknown, _holder, _unit} -> {:indeterminate, {:socket_unknown, socket}}
+          {:absent, {:unknown, pid}, _unit} -> {:indeterminate, {:lease, pid}}
+          {:absent, _holder, :unknown} -> {:indeterminate, :unit}
+          {:absent, _none_or_other, :idle} -> manifest_state(d, manifest)
+        end
+    end
+  end
+
+  # B31: only a definite answer is absence; a timeout or a local error is not.
+  defp listener({:error, reason}) when reason in [:enoent, :econnrefused], do: :absent
+  defp listener(:ok), do: :listening
+
+  defp listener({:ok, handle}) do
+    _ = :gen_tcp.close(handle)
+    :listening
+  end
+
+  defp listener(_other), do: :unknown
+
+  defp manifest_state(d, manifest) do
+    case File.lstat(manifest) do
+      {:error, :enoent} ->
+        :absent
+
+      {:ok, %File.Stat{} = stat} ->
+        case d.read_manifest.(manifest) do
+          {:ok, %{pid: pid, started_at: started_at}} ->
+            if writer_gone?(d, pid, started_at),
+              do: {:stale, manifest, stat},
+              else: {:indeterminate, {:alive, pid, manifest}}
+
+          {:error, :absent} ->
+            :absent
+
+          {:error, {:other_version, other}} ->
+            {:indeterminate, {:foreign, manifest, Map.get(other, :version)}}
+
+          _unreadable ->
+            {:indeterminate, {:manifest, manifest}}
+        end
+
+      _cannot_tell ->
+        {:indeterminate, {:manifest, manifest}}
+    end
+  end
+
+  # The process that wrote a manifest is gone when its pid answers "No such
+  # process", or when the pid now belongs to a process that started more than
+  # a second after the manifest's `started_at` (a serve writes its manifest
+  # after it started; ps counts whole seconds). Anything undecided is not.
+  defp writer_gone?(d, pid, started_at) when is_integer(pid) and pid in @pids do
+    case d.liveness.(pid, @check_ms) do
+      :gone -> true
+      :alive -> started_later?(d, pid, started_at)
+      _unknown -> false
+    end
+  end
+
+  defp writer_gone?(_d, _pid, _started_at), do: false
+
+  defp started_later?(d, pid, at) do
+    with unix when is_integer(unix) <- unix_time(at),
+         {:ok, %{elapsed_s: elapsed}} <- d.identify.(pid) do
+      System.os_time(:second) - elapsed > unix + 1
     else
       _ -> false
     end
   end
+
+  defp unix_time(at) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, time, _offset} -> DateTime.to_unix(time)
+      _ -> nil
+    end
+  end
+
+  defp unix_time(_at), do: nil
+
+  # Who holds the data lease, from its owner record (`read_lease/2`): `:none`
+  # (no record, or its process is gone or is not the one that took it),
+  # `{:serve, pid, linked?}`, `:other` (a live session that is not a serve:
+  # `ncode`, `-p`) or `{:unknown, pid | nil}`. A serve is a process of this uid whose
+  # command line ends with `serve --foreground`; `linked?` adds this
+  # installation (`serve_command?/2`) and a start no later than the record's
+  # `acquired_at`. A pid that started more than a second after it is reused.
+  defp holder(d) do
+    case d.lease.() do
+      :none ->
+        :none
+
+      {:ok, %{pid: pid, acquired_at: at}} when is_integer(pid) and pid in @pids ->
+        holder(d, pid, at)
+
+      _unreadable ->
+        {:unknown, nil}
+    end
+  end
+
+  defp holder(d, pid, at) do
+    case d.liveness.(pid, @check_ms) do
+      :gone -> :none
+      :alive -> identify_holder(d, pid, at)
+      _unknown -> {:unknown, pid}
+    end
+  end
+
+  defp identify_holder(d, pid, at) do
+    with {:ok, uid} <- d.uid.(),
+         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <- d.identify.(pid) do
+      started = System.os_time(:second) - elapsed
+      acquired = unix_time(at)
+
+      cond do
+        # Another uid's process cannot hold a lease in this uid's private folder.
+        owner != uid ->
+          :none
+
+        String.ends_with?(command, " -- serve --foreground") ->
+          {:serve, pid,
+           serve_command?(command, d.root) and is_integer(acquired) and started <= acquired}
+
+        is_integer(acquired) and started > acquired + 1 ->
+          :none
+
+        true ->
+          :other
+      end
+    else
+      _ -> {:unknown, pid}
+    end
+  end
+
+  # systemd's view of ncode's own unit (Linux, with systemctl and the unit
+  # file `serve install` wrote): `:idle` (inactive or failed, or no such
+  # unit), `{:busy, state}` (active, activating, which includes its
+  # auto-restart wait, deactivating or reloading) or `:unknown`.
+  defp unit_state(%{platform: :linux} = d) do
+    with systemctl when is_binary(systemctl) <- d.find.("systemctl"),
+         {:own, _text} <- previous_unit(unit_path(d)) do
+      case d.run.(
+             systemctl,
+             ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", @unit],
+             timeout_ms: @check_ms
+           ) do
+        {output, 0} ->
+          case unit_props(output)["ActiveState"] do
+            state when state in ["inactive", "failed"] ->
+              :idle
+
+            state when state in ["active", "activating", "deactivating", "reloading"] ->
+              {:busy, state}
+
+            _other ->
+              :unknown
+          end
+
+        _failed ->
+          :unknown
+      end
+    else
+      _no_unit -> :idle
+    end
+  end
+
+  defp unit_state(_d), do: :idle
+
+  defp unit_props(output) when is_binary(output) do
+    for line <- String.split(output, "\n"),
+        [key, value] <- [String.split(line, "=", parts: 2)],
+        into: %{},
+        do: {key, String.trim(value)}
+  end
+
+  defp unit_props(_output), do: %{}
+
+  # The lease's owner record (`CrossAppLease`), read like the other records
+  # here: a regular file (never a link) of at most 32 KiB holding a JSON
+  # object with an integer `pid`. `:none` only when nothing is there.
+  defp read_lease(platform, home) do
+    with true <- usable_home?(home),
+         {:ok, paths} <-
+           SwarmCode.Daemon.Platform.Paths.resolve(
+             platform: platform,
+             mode: :production,
+             home: home,
+             env: %{}
+           ) do
+      case read_bounded(paths.owner_record, @lease_bytes) do
+        :absent -> :none
+        {:ok, bytes} -> lease_fields(bytes)
+        :unsafe -> :error
+      end
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp lease_fields(bytes) do
+    case JsonLimits.decode(bytes, max_bytes: @lease_bytes, max_depth: 1, max_entries: 64) do
+      {:ok, %{"pid" => pid} = record} when is_integer(pid) ->
+        at = record["acquired_at"]
+        {:ok, %{pid: pid, acquired_at: if(is_binary(at), do: at)}}
+
+      _ ->
+        :error
+    end
+  end
+
+  # Removes a stale manifest (C14), asking again right before: nobody on the
+  # socket, no serve holding the lease, and the file there is the one that
+  # was read (device, inode, size and mtime; a serve that started since
+  # cleared it and wrote its own). The socket file is left: a stale one
+  # refuses (absence to every check) and the next serve's start clears it,
+  # while unlinking it could take a socket a starting serve just bound.
+  defp remove_stale(d, manifest, %File.Stat{} = before) do
+    with {:ok, %{socket: socket}} <- d.paths.(),
+         :absent <- listener(d.dial.(socket)),
+         holder when holder in [:none, :other] <- holder(d),
+         {:ok, %File.Stat{} = now} <- File.lstat(manifest),
+         true <- same_file?(before, now) do
+      case File.rm(manifest) do
+        :ok -> :ok
+        {:error, :enoent} -> :ok
+        {:error, _reason} -> :failed
+      end
+    else
+      {:error, :enoent} -> :ok
+      _changed -> :changed
+    end
+  end
+
+  defp same_file?(a, b),
+    do:
+      a.type == :regular and b.type == :regular and a.inode == b.inode and
+        a.major_device == b.major_device and a.minor_device == b.minor_device and
+        a.size == b.size and a.mtime == b.mtime
+
+  # One sentence and one action for what could not be decided; never a
+  # signal (r3-contracts R1).
+  defp indeterminate_words(:paths),
+    do: {"ncode serve could not locate its runtime folder.", "Check HOME, then try again."}
+
+  defp indeterminate_words({:listening, socket}),
+    do:
+      {"something answers on #{socket}, but ncode could not read its manifest.",
+       "If ps -A -o pid=,command= lists an ncode serve --foreground, end that process with kill, then try again."}
+
+  defp indeterminate_words({:socket_unknown, socket}),
+    do:
+      {"ncode could not tell whether something answers on #{socket}.",
+       "Run ncode serve status again in a moment."}
+
+  defp indeterminate_words({:lease, nil}),
+    do:
+      {"ncode could not read which process is using your conversations.",
+       "Run ncode serve status again in a moment."}
+
+  defp indeterminate_words({:lease, pid}),
+    do:
+      {"ncode could not tell what process #{pid}, which is using your conversations, is.",
+       "Check it with ps -p #{pid} -o command=; if it is ncode serve, wait for it or end it with kill #{pid}."}
+
+  defp indeterminate_words(:unit),
+    do:
+      {"systemd did not say whether #{@unit} is running.",
+       "See systemctl --user status #{@unit}."}
+
+  defp indeterminate_words({:alive, pid, manifest}),
+    do:
+      {"process #{pid}, named in #{manifest}, may still run, and nothing answers on its socket.",
+       "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then try again."}
+
+  defp indeterminate_words({:foreign, manifest, version}),
+    do:
+      {"#{manifest} names ncode serve version #{shown(version)}, and nothing answers on its socket.",
+       "Stop that serve with the ncode that started it; if none runs, start ncode serve once and stop it with ncode serve stop."}
+
+  defp indeterminate_words({:manifest, manifest}),
+    do:
+      {"ncode could not read #{manifest}, and nothing answers on its socket.",
+       "If no ncode serve runs, start ncode serve once and stop it with ncode serve stop, or remove that file."}
 
   defp update_refusal({:running, probe}),
     do:
@@ -261,7 +599,33 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         "Stop it with the ncode that started it, then run ncode update."
       )
 
-  defp update_refusal(:indeterminate),
+  # pass 89a C15: the lease held without a manifest, or systemd between states.
+  defp update_refusal({:transitional, pid, _linked?}),
+    do:
+      Words.failure(
+        3,
+        "ncode serve (pid #{pid}) is starting or stopping.",
+        "Run ncode serve stop, then ncode update."
+      )
+
+  defp update_refusal({:unit, state}),
+    do:
+      Words.failure(
+        3,
+        "ncode serve is starting or stopping under systemd (#{state}).",
+        "Run ncode serve stop, then ncode update."
+      )
+
+  # pass 89a C14: what `ncode serve stop` removes.
+  defp update_refusal({:stale, manifest, _stat}),
+    do:
+      Words.failure(
+        3,
+        "ncode serve is not running, but it left #{manifest} behind.",
+        "Run ncode serve stop to remove it, then run ncode update again."
+      )
+
+  defp update_refusal({:indeterminate, _why}),
     do:
       Words.failure(
         3,
@@ -978,7 +1342,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             1
 
           :stopped ->
-            d.say.("ncode serve: not running")
+            d.say.("ncode serve: " <> settled_status(settle(d)))
             1
 
           :unknown ->
@@ -993,6 +1357,22 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       d.say.("Logs: " <> log_path(d))
       code
     end
+  end
+
+  # pass 89a C14, C15, T14-F3/F8: what "stopped" turned out to be. Status
+  # changes nothing: a stale manifest is named, and `serve stop` removes it.
+  defp settled_status(:absent), do: "not running"
+
+  defp settled_status({:stale, manifest, _stat}),
+    do: "not running (it left #{manifest} behind; ncode serve stop removes it)"
+
+  defp settled_status({:transitional, pid, _linked?}), do: "starting or stopping (pid #{pid})"
+
+  defp settled_status({:unit, state}), do: "starting or stopping under systemd (#{state})"
+
+  defp settled_status({:indeterminate, why}) do
+    {message, _action} = indeterminate_words(why)
+    "unknown (" <> String.trim_trailing(message, ".") <> ")"
   end
 
   defp installed({:ok, %{"method" => "systemd"}}, _d),
@@ -1049,8 +1429,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     control(overrides, fn d ->
       case d.probe.() do
         :stopped ->
-          d.say.("ncode serve is not running.")
-          0
+          stop_settled(d, settle(d))
 
         {:running, running} ->
           stop_pid(d, running.pid)
@@ -1065,6 +1444,85 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           fail(d, busy_words(:unknown))
       end
     end)
+  end
+
+  # pass 89a: only a confirmed absence is "not running" (T14-F3/F8); a serve
+  # starting or stopping holds the lease without a manifest, or systemd is
+  # between states (C15); a stale manifest is removed (C14). Nothing
+  # undecided is ever signalled (r3-contracts R1).
+  defp stop_settled(d, :absent) do
+    d.say.("ncode serve is not running.")
+    0
+  end
+
+  defp stop_settled(d, {:stale, manifest, stat}) do
+    case remove_stale(d, manifest, stat) do
+      :ok ->
+        d.say.("ncode serve is not running; ncode removed the #{manifest} it left behind.")
+        0
+
+      :changed ->
+        fail(
+          d,
+          "#{manifest} changed while ncode checked it, so it was left as it is.",
+          "Run ncode serve status, then try again."
+        )
+
+      :failed ->
+        fail(
+          d,
+          "ncode serve is not running, but ncode could not remove the #{manifest} it left behind.",
+          "Remove that file, then try again."
+        )
+    end
+  end
+
+  defp stop_settled(d, {:transitional, pid, true}), do: stop_pid(d, pid)
+
+  defp stop_settled(d, {:transitional, pid, false}),
+    do:
+      fail(
+        d,
+        "ncode serve (pid #{pid}) is starting or stopping, and ncode could not confirm that process is it.",
+        "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, or wait and run ncode serve stop again."
+      )
+
+  defp stop_settled(d, {:unit, state}), do: stop_unit(d, state)
+
+  defp stop_settled(d, {:indeterminate, why}) do
+    {message, action} = indeterminate_words(why)
+    fail(d, message, action)
+  end
+
+  # systemd is starting (its auto-restart wait included), reloading or
+  # stopping ncode's own unit with no serve to signal yet: `systemctl --user
+  # stop` ends the job (and a pending restart), and only systemd's own
+  # "inactive" or "failed" afterwards is a stop.
+  defp stop_unit(d, state) do
+    systemctl = d.find.("systemctl")
+    budget = stop_wait_ms()
+    deadline = d.now_ms.() + budget
+
+    case d.run.(systemctl, ["--user", "stop", @unit], timeout_ms: budget) do
+      {_, 0} ->
+        if left(d, deadline) > 0 and unit_state(d) == :idle do
+          d.say.("ncode serve stopped.")
+          0
+        else
+          fail(
+            d,
+            "ncode serve was starting or stopping under systemd (#{state}), and ncode could not confirm it stopped.",
+            "See systemctl --user status #{@unit}."
+          )
+        end
+
+      _failed ->
+        fail(
+          d,
+          "systemctl --user stop #{@unit} failed.",
+          "See journalctl --user -u #{@unit} and #{log_path(d)}."
+        )
+    end
   end
 
   # systemd stops the pid only when it is systemd's own main process;

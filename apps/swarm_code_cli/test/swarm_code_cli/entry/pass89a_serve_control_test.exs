@@ -1370,4 +1370,392 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     refute_received {:run, _, _}
   end
+
+  # -- what "stopped" hides (pass 89a C14, C15, T14-F3/F8) ------------------------
+
+  @serve_line "/opt/ncode/erts-16.3.1/bin/beam.smp -- -root /opt/ncode -bindir /opt/ncode/erts-16.3.1/bin " <>
+                "-progname erl -- -noshell -extra --eval SwarmCodeCLI.Release.main(System.argv()) -- serve --foreground"
+
+  defp iso_ago(seconds),
+    do: (System.os_time(:second) - seconds) |> DateTime.from_unix!() |> DateTime.to_iso8601()
+
+  # A file where the manifest goes; what it says comes from `read_manifest`.
+  defp manifest!(c) do
+    path = Path.join(c.state, "daemon.json")
+    File.write!(path, ~s({"stand-in": true}))
+    File.chmod!(path, 0o600)
+    path
+  end
+
+  test "C14: a stale manifest is named by status, refused by update with stop's words, removed by stop; then update clears",
+       c do
+    manifest = manifest!(c)
+    read = fn ^manifest -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end
+
+    d =
+      deps(c,
+        probe: fn -> :stopped end,
+        dial: fn _ -> {:error, :econnrefused} end,
+        read_manifest: read,
+        liveness: fn 9, _ -> :gone end
+      )
+
+    assert ServeControl.status(d) == 1
+
+    assert hd(said()) ==
+             "ncode serve: not running (it left #{manifest} behind; ncode serve stop removes it)"
+
+    assert File.exists?(manifest)
+
+    assert ServeControl.update_preflight(d) ==
+             {:refuse,
+              %{
+                status: 3,
+                message: "ncode serve is not running, but it left #{manifest} behind.",
+                action: "Run ncode serve stop to remove it, then run ncode update again."
+              }}
+
+    assert ServeControl.stop(d) == 0
+    assert said() == ["ncode serve is not running; ncode removed the #{manifest} it left behind."]
+    refute File.exists?(manifest)
+    refute_received {:signal, _}
+    assert ServeControl.update_preflight(d) == :clear
+  end
+
+  test "C14: a pid a later process took is stale; a live writer, or a pid it cannot check, is never removed",
+       c do
+    manifest = manifest!(c)
+
+    base = [
+      probe: fn -> :stopped end,
+      dial: fn _ -> {:error, :econnrefused} end,
+      read_manifest: fn _ -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end
+    ]
+
+    seen = fn elapsed ->
+      fn 9 -> {:ok, %{uid: 1000, elapsed_s: elapsed, command: "/bin/zsh"}} end
+    end
+
+    for {state, identify} <- [
+          # started before the manifest says: its writer
+          {:alive, seen.(3_660)},
+          {:alive, fn 9 -> :error end},
+          {:unknown, seen.(5)}
+        ] do
+      d = deps(c, base ++ [liveness: fn 9, _ -> state end, identify: identify])
+      assert ServeControl.stop(d) == 1
+
+      assert said() == [
+               "ncode: process 9, named in #{manifest}, may still run, and nothing answers on its socket.",
+               "  Check it with ps -p 9 -o command=; if it is ncode serve, end it with kill 9, then try again."
+             ]
+
+      assert File.exists?(manifest)
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d)
+    end
+
+    refute_received {:signal, _}
+
+    # started an hour after the manifest: the pid was reused
+    assert ServeControl.stop(
+             deps(c, base ++ [liveness: fn 9, _ -> :alive end, identify: seen.(5)])
+           ) ==
+             0
+
+    refute File.exists?(manifest)
+    refute_received {:signal, _}
+  end
+
+  test "C14: another version's manifest, one it cannot read, one replaced while checked, or a serve that took the lease meanwhile stays",
+       c do
+    manifest = manifest!(c)
+    base = [probe: fn -> :stopped end, dial: fn _ -> {:error, :enoent} end]
+
+    for {read, words} <- [
+          {fn _ -> {:error, {:other_version, %{body_version: 2, version: "0.9.0", pid: 9}}} end,
+           "#{manifest} names ncode serve version 0.9.0, and nothing answers on its socket."},
+          {fn _ -> {:error, :unsafe} end,
+           "ncode could not read #{manifest}, and nothing answers on its socket."},
+          {fn _ -> {:error, :invalid} end,
+           "ncode could not read #{manifest}, and nothing answers on its socket."}
+        ] do
+      assert ServeControl.stop(deps(c, base ++ [read_manifest: read])) == 1
+      assert hd(said()) == "ncode: " <> words
+      assert ServeControl.status(deps(c, base ++ [read_manifest: read])) == 1
+      assert hd(said()) == "ncode serve: unknown (" <> String.trim_trailing(words, ".") <> ")"
+      assert File.read!(manifest) == ~s({"stand-in": true})
+    end
+
+    # a serve that started since cleared it and wrote its own (atomic replace)
+    replace = fn path ->
+      File.write!(path <> ".new", ~s({"its": "own"}))
+      File.rename!(path <> ".new", path)
+      {:ok, %{pid: 9, started_at: iso_ago(3_600)}}
+    end
+
+    gone = fn 9, _ -> :gone end
+    assert ServeControl.stop(deps(c, base ++ [read_manifest: replace, liveness: gone])) == 1
+
+    assert said() == [
+             "ncode: #{manifest} changed while ncode checked it, so it was left as it is.",
+             "  Run ncode serve status, then try again."
+           ]
+
+    assert File.read!(manifest) == ~s({"its": "own"})
+
+    # a serve that took the lease between the check and the removal
+    stale = fn _ -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end
+
+    d =
+      deps(
+        c,
+        base ++
+          [
+            read_manifest: stale,
+            lease: sequence([:none, {:ok, %{pid: 77, acquired_at: iso_ago(60)}}]),
+            liveness: fn
+              9, _ -> :gone
+              77, _ -> :alive
+            end,
+            identify: fn 77 -> {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}} end
+          ]
+      )
+
+    assert ServeControl.stop(d) == 1
+    assert hd(said()) =~ "changed while ncode checked it"
+    assert File.read!(manifest) == ~s({"its": "own"})
+    refute_received {:signal, _}
+  end
+
+  test "C15: a serve that holds the lease with no manifest is starting or stopping; only a confirmed one is signalled",
+       c do
+    lease = fn -> {:ok, %{pid: 77, acquired_at: iso_ago(60)}} end
+
+    seen = fn uid, elapsed, cmd ->
+      fn 77 -> {:ok, %{uid: uid, elapsed_s: elapsed, command: cmd}} end
+    end
+
+    base = [probe: fn -> :stopped end, lease: lease]
+    alive = fn 77, _ -> :alive end
+    linked = seen.(1000, 120, @serve_line)
+
+    transitional =
+      {:refuse,
+       %{
+         status: 3,
+         message: "ncode serve (pid 77) is starting or stopping.",
+         action: "Run ncode serve stop, then ncode update."
+       }}
+
+    assert ServeControl.update_preflight(deps(c, base ++ [liveness: alive, identify: linked])) ==
+             transitional
+
+    assert ServeControl.status(deps(c, base ++ [liveness: alive, identify: linked])) == 1
+    assert hd(said()) == "ncode serve: starting or stopping (pid 77)"
+
+    # this installation's, started before it took the lease: SIGTERM, then its end
+    ends = sequence([:alive, :gone])
+
+    assert ServeControl.stop(
+             deps(c, base ++ [liveness: fn 77, _ -> ends.() end, identify: linked])
+           ) ==
+             0
+
+    assert_received {:signal, 77}
+    assert said() == ["ncode serve stopped."]
+
+    # a serve it cannot link to the lease: refused by update, never signalled
+    for identify <- [
+          seen.(1000, 5, @serve_line),
+          seen.(1000, 120, String.replace(@serve_line, "/opt/ncode", "/srv/other"))
+        ] do
+      d = deps(c, base ++ [liveness: alive, identify: identify])
+      assert ServeControl.update_preflight(d) == transitional
+      assert ServeControl.stop(d) == 1
+
+      assert said() == [
+               "ncode: ncode serve (pid 77) is starting or stopping, and ncode could not confirm that process is it.",
+               "  Check it with ps -p 77 -o command=; if it is ncode serve, end it with kill 77, or wait and run ncode serve stop again."
+             ]
+    end
+
+    refute_received {:signal, _}
+
+    # a session that is not a serve, a holder that is gone, another uid's
+    # process: nothing of a serve
+    for {liveness, identify} <- [
+          {alive,
+           seen.(1000, 120, "/opt/ncode/erts-16.3.1/bin/beam.smp -- -root /opt/ncode -- tui")},
+          {fn 77, _ -> :gone end, linked},
+          {alive, seen.(0, 120, @serve_line)}
+        ] do
+      d = deps(c, base ++ [liveness: liveness, identify: identify])
+      assert ServeControl.update_preflight(d) == :clear
+      assert ServeControl.stop(d) == 0
+      assert said() == ["ncode serve is not running."]
+    end
+
+    # a holder it cannot tell: undecided, never signalled
+    for {extra, words} <- [
+          {[liveness: fn 77, _ -> :unknown end, identify: linked],
+           "ncode: ncode could not tell what process 77, which is using your conversations, is."},
+          {[liveness: alive, identify: fn 77 -> :error end],
+           "ncode: ncode could not tell what process 77, which is using your conversations, is."},
+          {[lease: fn -> :error end],
+           "ncode: ncode could not read which process is using your conversations."}
+        ] do
+      d = deps(c, base ++ extra)
+
+      assert {:refuse, %{message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d)
+
+      assert ServeControl.stop(d) == 1
+      assert hd(said()) == words
+    end
+
+    refute_received {:signal, _}
+  end
+
+  test "C15: the lease's owner record is read where the serve keeps it, bounded, never through a link",
+       c do
+    # The canonical Linux data folder (`deps` says platform :linux), XDG ignored.
+    data = Path.join([c.home, ".local", "share", "swarm-code"])
+    record = Path.join(data, "instance_owner.json")
+    File.mkdir_p!(data)
+    # no `lease:` stand-in: the default reader
+    d = fn extra -> deps(c, [probe: fn -> :stopped end] ++ extra) end
+    serve = fn 77 -> {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}} end
+
+    File.write!(record, Jason.encode!(%{"pid" => 77, "acquired_at" => iso_ago(60), "x" => "y"}))
+
+    assert {:refuse, %{message: "ncode serve (pid 77) is starting or stopping."}} =
+             ServeControl.update_preflight(d.(liveness: fn 77, _ -> :alive end, identify: serve))
+
+    for bytes <- ["not json", ~s({"pid": "77"}), ~s({"acquired_at": "x"})] do
+      File.write!(record, bytes)
+
+      assert {:refuse, %{message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d.([]))
+    end
+
+    File.rm!(record)
+    File.ln_s!("/etc/hosts", record)
+
+    assert {:refuse, %{message: "ncode could not tell whether ncode serve is running."}} =
+             ServeControl.update_preflight(d.([]))
+
+    File.rm!(record)
+    assert ServeControl.update_preflight(d.([])) == :clear
+  end
+
+  test "C15: systemd starting, restarting or stopping ncode's own unit: update refuses, stop asks systemd",
+       c do
+    own_unit!(c)
+    base = [probe: fn -> :stopped end]
+
+    for state <- ["activating", "deactivating", "active", "reloading"] do
+      d = deps(c, base ++ [run: runner(self(), [unit_state(state, 1)])])
+
+      assert ServeControl.update_preflight(d) ==
+               {:refuse,
+                %{
+                  status: 3,
+                  message: "ncode serve is starting or stopping under systemd (#{state}).",
+                  action: "Run ncode serve stop, then ncode update."
+                }}
+
+      assert ServeControl.status(d) == 1
+      assert hd(said()) == "ncode serve: starting or stopping under systemd (#{state})"
+    end
+
+    after_stop = fn states ->
+      next = sequence(states)
+
+      {&match?(
+         {"systemctl",
+          ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]},
+         &1
+       ), fn -> {"ActiveState=#{next.()}\nNRestarts=1\n", 0} end}
+    end
+
+    _ = runs()
+
+    assert ServeControl.stop(
+             deps(c, base ++ [run: runner(self(), [after_stop.(["activating", "inactive"])])])
+           ) == 0
+
+    assert said() == ["ncode serve stopped."]
+    assert {"systemctl", ["--user", "stop", "ncode.service"]} in runs()
+
+    assert ServeControl.stop(
+             deps(c, base ++ [run: runner(self(), [after_stop.(["activating"])])])
+           ) == 1
+
+    assert hd(said()) ==
+             "ncode: ncode serve was starting or stopping under systemd (activating), and ncode could not confirm it stopped."
+
+    refute_received {:signal, _}
+
+    # systemd that does not answer: undecided; inactive or failed: clear
+    failing =
+      {&match?({"systemctl", ["--user", "show", "-p", "ActiveState" | _]}, &1),
+       {"Failed to connect to bus\n", 1}}
+
+    d = deps(c, base ++ [run: runner(self(), [failing])])
+
+    assert {:refuse, %{message: "ncode could not tell whether ncode serve is running."}} =
+             ServeControl.update_preflight(d)
+
+    assert ServeControl.stop(d) == 1
+    assert hd(said()) == "ncode: systemd did not say whether ncode.service is running."
+
+    for state <- ["inactive", "failed"] do
+      assert ServeControl.update_preflight(
+               deps(c, base ++ [run: runner(self(), [unit_state(state, 0)])])
+             ) ==
+               :clear
+    end
+
+    # no unit of ncode's own, or macOS: systemd is never asked
+    _ = runs()
+    assert ServeControl.update_preflight(deps(c, base ++ [platform: :macos])) == :clear
+    File.rm!(c.unit)
+    assert ServeControl.update_preflight(deps(c, base)) == :clear
+    refute_received {:run, "systemctl", _}
+  end
+
+  test "T14-F3/F8: no manifest, or one it cannot read, beside a socket that answers or cannot be ruled out is never 'not running'",
+       c do
+    manifest = Path.join(c.state, "daemon.json")
+    socket = Path.join(c.state, "daemon.sock")
+    on_exit(fn -> File.chmod(manifest, 0o600) end)
+
+    for dial <- [fn _ -> :ok end, fn _ -> {:error, :timeout} end, fn _ -> {:error, :eacces} end],
+        unreadable? <- [false, true] do
+      if unreadable? do
+        File.write!(manifest, "x")
+        File.chmod!(manifest, 0o000)
+      else
+        _ = File.rm(manifest)
+      end
+
+      d = deps(c, probe: fn -> :stopped end, dial: dial)
+      assert ServeControl.stop(d) == 1
+      [first | _] = said()
+      refute first =~ "not running"
+      assert first =~ socket
+      assert ServeControl.status(d) == 1
+      assert hd(said()) =~ "ncode serve: unknown ("
+
+      assert {:refuse,
+              %{status: 3, message: "ncode could not tell whether ncode serve is running."}} =
+               ServeControl.update_preflight(d)
+    end
+
+    refute_received {:signal, _}
+    refute_received {:run, _, _}
+  end
 end
