@@ -77,6 +77,11 @@ defmodule SwarmCodeCLI.Release.Words do
         {"ncode serve (process #{pid}) is using your conversations; it is starting or stopping.",
          "Wait a moment, then run ncode again."}
 
+      # pass 89a updates lane round 7: a record naming process 1, in both
+      # modes; never looked up, never "Ctrl-C" or "close it".
+      :init ->
+        PersistedSession.init_holder_words()
+
       message ->
         if PersistedSession.settings_only?(),
           do: {PersistedSession.lease_words(boot, :settings), ""},

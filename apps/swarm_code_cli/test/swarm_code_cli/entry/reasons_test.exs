@@ -171,6 +171,54 @@ defmodule SwarmCodeCLI.Release.ReasonsTest do
         assert settings.action == ""
       end
     end
+
+    # pass 89a updates lane round 7 (R3-14.3): a record naming process 1 (a
+    # serve that is a container's first process records itself so) is never
+    # looked up with ps, and no words claim what process 1 is or say to end
+    # or close it, in an ordinary start, a settings start or ncode config.
+    test "a record naming process 1 is never looked up, and its words never say to end it",
+         %{boot: boot, error: error} do
+      {:ok, paths} = SwarmCode.Daemon.Platform.Paths.resolve(boot)
+      test = self()
+
+      Application.put_env(:swarm_code_cli, :lease_command, fn pid ->
+        send(test, {:lookup, pid})
+        {" #{@release_beam} -- serve --foreground\n", 0}
+      end)
+
+      message =
+        "Your conversations are in use by a process recorded as process 1, which ncode never checks; it may be an ncode serve that is a container's first process."
+
+      action = "Wait a moment, then run ncode again; if it stays, run ncode serve status."
+
+      for record <- [%{pid: 1}, %{pid: 1, acquired_at: "2026-12-14T10:00:00Z"}],
+          mode <- ["0", "1"] do
+        File.write!(paths.owner_record, Jason.encode!(record))
+        System.put_env("SWARM_SETTINGS_ONLY", mode)
+        failure = startup(error, boot)
+
+        assert {failure.message, failure.action} == {message, action}
+        assert failure.status == 3
+        assert Reasons.for_failure(failure) == "data_lease_held"
+        refute failure.message <> failure.action =~ ~r/Ctrl-C|kill|close it/i
+      end
+
+      words =
+        "Your conversations are in use by a process recorded as process 1, which ncode never checks; wait a moment and try again, or run ncode serve status."
+
+      assert PersistedSession.lease_words(boot, :settings) == words
+      assert PersistedSession.lease_words(boot, :config) == words
+      refute_received {:lookup, _}
+
+      # the control: another pid is still looked up
+      File.write!(paths.owner_record, Jason.encode!(%{pid: 4242}))
+      System.put_env("SWARM_SETTINGS_ONLY", "0")
+
+      assert startup(error, boot).message ==
+               "ncode serve (process 4242) is using your conversations; it is starting or stopping."
+
+      assert_received {:lookup, 4242}
+    end
   end
 
   describe "a startup refusal" do

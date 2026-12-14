@@ -140,6 +140,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         end,
         mkdir: &private_dir/1,
         now_ms: fn -> System.monotonic_time(:millisecond) end,
+        # The wall clock in seconds, read before and after each ps sample
+        # (`sampled/2`); `now_ms` stays the budgets' monotonic clock.
+        wall: fn -> System.os_time(:second) end,
         wait: fn ms ->
           receive do
             {:shutdown_signal, signal} -> throw({:shutdown_signal, signal})
@@ -153,7 +156,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       |> Map.put_new_lazy(:state_dir, fn ->
         if usable_home?(home), do: Serve.state_dir(home)
       end)
-      |> Map.put_new(:read_manifest, &SwarmCode.Daemon.Serve.Manifest.read/1)
+      # Given this uid (from a bounded `id -u`, `manifest_of/2`), never
+      # `Manifest.read/1`, whose own uid lookup has no time limit.
+      |> Map.put_new(:read_manifest, fn path, uid ->
+        SwarmCode.Daemon.Serve.Manifest.read(path, uid: uid)
+      end)
 
     # The data lease's owner record, where the serve's own boot keeps it
     # (`BootConfig.canonical/3`: production paths, `env: %{}`), and the
@@ -166,13 +173,37 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     # injected resolver is the one every probe uses. An injected `probe`
     # without a `ready_probe` also answers the readiness waits.
     d
-    |> Map.put_new_lazy(:probe, fn -> fn -> probe_with(d.paths, []) end end)
+    |> Map.put_new_lazy(:probe, fn ->
+      fn -> probe_with(d.paths, read_manifest: probe_reader(d, fn -> @check_ms end)) end
+    end)
     |> Map.put_new_lazy(:ready_probe, fn ->
       case given do
         %{probe: probe} -> fn _budget_ms -> probe.() end
-        _defaults -> fn budget_ms -> probe_with(d.paths, within_budget(budget_ms)) end
+        _defaults -> fn budget_ms -> probe_with(d.paths, within_budget(d, budget_ms)) end
       end
     end)
+  end
+
+  # `Attach.live/2`'s manifest read for these default probes (round 7): with
+  # the uid from a bounded `id -u` (`uid_of/2`, at most `limit.()`), as in
+  # the settle (`manifest_of/2`), never `Manifest.read/1`'s own unbounded
+  # lookup. No uid reads no manifest (the probe then says stopped, and the
+  # settle that follows finds the file it could not read: undecided).
+  defp probe_reader(d, limit) do
+    fn manifest ->
+      case d.read_manifest do
+        read when is_function(read, 2) ->
+          with ms when ms > 0 <- limit.(),
+               {:ok, uid} <- uid_of(d, ms) do
+            read.(manifest, uid)
+          else
+            _ -> {:error, :identity_unavailable}
+          end
+
+        read ->
+          read.(manifest)
+      end
+    end
   end
 
   @doc """
@@ -208,12 +239,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # A readiness probe inside what is left of its wait: `live/2`'s greeting
   # gets its usual 2 s or what is left, whichever is less, and its fallback
   # dial its usual 1 s or what the greeting left (task-7-addendum R3-7.3:
-  # `timeout:` and `dial:`; no T7 change). `probe/0` keeps T7's defaults.
-  defp within_budget(budget_ms) do
+  # `timeout:` and `dial:`; no T7 change), and its manifest read's uid
+  # lookup at most 1 s or what is left (`probe_reader/2`). `probe/0` keeps
+  # T7's defaults.
+  defp within_budget(d, budget_ms) do
     deadline = System.monotonic_time(:millisecond) + budget_ms
+    left = fn -> deadline - System.monotonic_time(:millisecond) end
 
     dial = fn socket ->
-      case deadline - System.monotonic_time(:millisecond) do
+      case left.() do
         left when left > 0 ->
           try do
             :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], min(left, 1_000))
@@ -226,7 +260,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       end
     end
 
-    [timeout: min(budget_ms, 2_000), dial: dial]
+    [
+      timeout: min(budget_ms, 2_000),
+      dial: dial,
+      read_manifest: probe_reader(d, fn -> min(left.(), 1_000) end)
+    ]
   end
 
   # -- update preflight ----------------------------------------------------------
@@ -320,15 +358,20 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   # One check of a settle (kill -0, ps, id, the socket's dial, systemctl
-  # show): at most @check_ms, and inside a stop's deadline (`:until`, which
-  # `after_systemd_stop/4` sets) at most what is left of it. Once that has
-  # passed nothing starts: the check answers `:expired`, which every caller
-  # takes as undecided, never as absence (pass 89a updates lane round 5,
-  # task-14-addendum R3-14.9).
+  # show, the manifest's read): at most @check_ms, and inside a stop's
+  # deadline (`:until`, which `after_systemd_stop/4` sets) at most what is
+  # left of it. Once that has passed nothing starts, and an answer that came
+  # back at or after it is not taken (round 7): the check answers
+  # `:expired`, which every caller takes as undecided, never as absence
+  # (pass 89a updates lane round 5, task-14-addendum R3-14.9).
   defp checked(d, ask) do
     case check_ms(d) do
-      0 -> :expired
-      ms -> ask.(ms)
+      0 ->
+        :expired
+
+      ms ->
+        answer = ask.(ms)
+        if check_ms(d) == 0, do: :expired, else: answer
     end
   end
 
@@ -348,6 +391,43 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp dial_of(%{dial: dial}, socket, ms) when is_function(dial, 2), do: dial.(socket, ms)
   defp dial_of(%{dial: dial}, socket, _ms), do: dial.(socket)
 
+  # One ps sample of `pid` with the wall clock read just before and just
+  # after it (round 7). ps prints whole seconds (procps truncates the
+  # elapsed time, macOS subtracts whole seconds) at a moment between the two
+  # readings, so the process started after `earliest - 1` and before
+  # `latest + 1`; a late answer widens that span and never moves it.
+  defp sampled(d, pid) do
+    before = d.wall.()
+
+    case checked(d, &identity_of(d, pid, &1)) do
+      {:ok, %{elapsed_s: elapsed} = seen} ->
+        {:ok, Map.merge(seen, %{earliest: before - elapsed, latest: d.wall.() - elapsed})}
+
+      other ->
+        other
+    end
+  end
+
+  # Started after the record (written in second `at`) beyond doubt: a pid
+  # some later process took.
+  defp later?(%{earliest: earliest}, at), do: earliest > at + 1
+  # Started no later than the record beyond doubt: only then is it signalled.
+  defp no_later?(%{latest: latest}, at), do: latest < at
+
+  # The manifest, read with this process's uid from a bounded `id -u`
+  # (never from a file; `Manifest.read/2` still checks the folder's and the
+  # file's owner against it), as a check of its own: nothing is read once a
+  # stop's deadline passed and an answer after it is not taken (R3-14.9).
+  defp manifest_of(%{read_manifest: read} = d, manifest) when is_function(read, 2) do
+    case checked(d, &uid_of(d, &1)) do
+      {:ok, uid} -> checked(d, fn _ms -> read.(manifest, uid) end)
+      expired_or_error -> expired_or_error
+    end
+  end
+
+  defp manifest_of(%{read_manifest: read} = d, manifest),
+    do: checked(d, fn _ms -> read.(manifest) end)
+
   defp settle_rest(d, socket, manifest) do
     case listener(checked(d, &dial_of(d, socket, &1))) do
       :listening ->
@@ -357,12 +437,19 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         {:indeterminate, {:socket_unknown, socket}}
 
       :absent ->
-        # B3: the manifest is reconciled before a busy unit is ever acted on.
-        case {unit_state(d), manifest_state(d, manifest)} do
-          {{:unknown, why}, _found} -> {:indeterminate, why}
-          {_unit, {:indeterminate, _why} = undecided} -> undecided
-          {{:busy, state}, _absent_or_stale} -> {:unit, state}
-          {:idle, settled} -> settled
+        # B3: the manifest is reconciled before a busy unit is ever acted on;
+        # a unit it could not ask about is undecided whatever the manifest
+        # says, so the manifest is not read then (round 7).
+        case unit_state(d) do
+          {:unknown, why} ->
+            {:indeterminate, why}
+
+          unit ->
+            case {unit, manifest_state(d, manifest)} do
+              {_unit, {:indeterminate, _why} = undecided} -> undecided
+              {{:busy, state}, _absent_or_stale} -> {:unit, state}
+              {:idle, settled} -> settled
+            end
         end
     end
   end
@@ -381,12 +468,16 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         {:transitional, pid, linked?}
 
       {:ok, %File.Stat{}} ->
-        case d.read_manifest.(manifest) do
+        case manifest_of(d, manifest) do
           {:error, :absent} ->
             {:transitional, pid, linked?}
 
           {:ok, %{pid: ^pid}} ->
             {:transitional, pid, linked?}
+
+          # round 7: process 1 is never checked, and never named to be ended.
+          {:ok, %{pid: 1}} ->
+            {:indeterminate, {:held_init, pid, manifest}}
 
           {:ok, %{pid: other} = found} ->
             if writer_gone?(d, other, Map.get(found, :started_at)),
@@ -422,7 +513,13 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         :absent
 
       {:ok, %File.Stat{}} ->
-        case d.read_manifest.(manifest) do
+        case manifest_of(d, manifest) do
+          # round 7 (C14/D26, R3-14.3): a manifest naming process 1 (a serve
+          # that was a container's first process) is never resolved by
+          # checking process 1; its words give the guarded way out.
+          {:ok, %{pid: 1}} ->
+            {:indeterminate, {:init_manifest, manifest}}
+
           {:ok, %{pid: pid} = found} ->
             if writer_gone?(d, pid, Map.get(found, :started_at)),
               do: {:stale, manifest},
@@ -444,9 +541,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   # The process that wrote a manifest is gone when its pid answers "No such
-  # process", or when the pid now belongs to a process that started more than
-  # a second after the manifest's `started_at` (a serve writes its manifest
-  # after it started; ps counts whole seconds). Anything undecided is not.
+  # process", or when the pid now belongs to a process that started after the
+  # manifest's `started_at` beyond doubt (`later?/2`; a serve writes its
+  # manifest after it started). Anything undecided is not.
   defp writer_gone?(d, pid, started_at) when is_integer(pid) and pid in @pids do
     case checked(d, &d.liveness.(pid, &1)) do
       :gone -> true
@@ -459,8 +556,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp started_later?(d, pid, at) do
     with unix when is_integer(unix) <- unix_time(at),
-         {:ok, %{elapsed_s: elapsed}} <- checked(d, &identity_of(d, pid, &1)) do
-      System.os_time(:second) - elapsed > unix + 1
+         {:ok, seen} <- sampled(d, pid) do
+      later?(seen, unix)
     else
       _ -> false
     end
@@ -501,8 +598,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # arguments are `serve --foreground` (`serve_kind/1`: read from the
   # release's own boundary, never the end of a `-p` prompt); `linked?` adds
   # this installation (`serve_command?/2`) and a start no later than the
-  # record's `acquired_at`. A pid that started more than a second after it
-  # is reused.
+  # record's `acquired_at` beyond doubt (`no_later?/2`). A pid that started
+  # after it beyond doubt (`later?/2`) is reused.
   defp holder(d) do
     case d.lease.() do
       :none ->
@@ -532,9 +629,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp identify_holder(d, pid, at) do
     with {:ok, uid} <- checked(d, &uid_of(d, &1)),
-         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <-
-           checked(d, &identity_of(d, pid, &1)) do
-      started = System.os_time(:second) - elapsed
+         {:ok, %{uid: owner, command: command} = seen} <- sampled(d, pid) do
       acquired = unix_time(at)
       kind = serve_kind(command)
 
@@ -545,12 +640,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
         kind == :serve ->
           {:serve, pid,
-           serve_command?(command, d.root) and is_integer(acquired) and started <= acquired}
+           serve_command?(command, d.root) and is_integer(acquired) and no_later?(seen, acquired)}
 
         kind == :maybe_serve ->
           {:undecided, {:maybe_serve, pid}}
 
-        is_integer(acquired) and started > acquired + 1 ->
+        is_integer(acquired) and later?(seen, acquired) ->
           :none
 
         kind == :not_serve ->
@@ -568,9 +663,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # each record names its writer's pid and was written (its mtime) after
   # that process started and before it asked for the lease. `:none` (no
   # record, or each one's process is gone, belongs to another uid or started
-  # more than a second after the record was written), `{:serve, pid,
-  # linked?}` (the process that wrote it, whatever its arguments say;
-  # `linked?` only for this installation's `serve --foreground`) or
+  # after the record was written beyond doubt), `{:serve, pid, linked?}`
+  # (the process that wrote it, whatever its arguments say; `linked?` only
+  # for this installation's `serve --foreground` that started no later than
+  # the record beyond doubt) or
   # `{:undecided, why}` (a pid it cannot check, a record that is not a
   # regular file, or a folder it cannot read).
   defp lifecycle(d) do
@@ -610,14 +706,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp identify_storage(d, pid, written) do
     with true <- is_integer(written),
          {:ok, uid} <- checked(d, &uid_of(d, &1)),
-         {:ok, %{uid: owner, elapsed_s: elapsed, command: command}} <-
-           checked(d, &identity_of(d, pid, &1)) do
-      started = System.os_time(:second) - elapsed
-
+         {:ok, %{uid: owner, command: command} = seen} <- sampled(d, pid) do
       cond do
         owner != uid -> :none
-        started > written + 1 -> :none
-        true -> {:serve, pid, serve_command?(command, d.root)}
+        later?(seen, written) -> :none
+        true -> {:serve, pid, serve_command?(command, d.root) and no_later?(seen, written)}
       end
     else
       _ -> {:undecided, {:lifecycle, pid}}
@@ -803,6 +896,19 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     do:
       {"process #{pid}, named in #{manifest}, may still run, and nothing answers on its socket.",
        "Check it with ps -p #{pid} -o command=; if it is ncode serve, end it with kill #{pid}, then try again."}
+
+  # round 7 (C14/D26, R3-14.3): process 1 is never checked, so retrying
+  # cannot settle this; once the user has checked that no serve runs, the
+  # serve's own start (under the lease) removes the file.
+  defp indeterminate_words({:init_manifest, manifest}),
+    do:
+      {"#{manifest} names process 1 as its ncode serve, and nothing answers on its socket; ncode never checks process 1.",
+       "If you have checked that no ncode serve runs, here or in a container that shares this folder, start ncode serve once (it removes that file when it starts) and stop it with ncode serve stop, then try again."}
+
+  defp indeterminate_words({:held_init, pid, manifest}),
+    do:
+      {"ncode serve (pid #{pid}) is starting or stopping, and #{manifest} names process 1, which ncode never checks.",
+       "Wait and run ncode serve stop again; if it stays, check it with ps -p #{pid} -o command= and, if it is ncode serve, end it with kill #{pid}."}
 
   defp indeterminate_words({:foreign, manifest, version}),
     do:
@@ -1673,6 +1779,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp owner(%{platform: :macos}, pid), do: "a terminal or another process (pid #{pid})"
 
+  # R3-14.3, round 7: systemd is never asked about process 1.
+  defp owner(_d, pid) when not (is_integer(pid) and pid in @pids),
+    do:
+      "unknown (ncode serve answers as process #{shown(pid)}, and ncode does not ask systemd about process #{shown(pid)})"
+
   defp owner(d, pid) do
     case systemd_main_pid(d) do
       {:ok, ^pid} -> "systemd (#{@unit})"
@@ -1994,15 +2105,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # uid; its command line is this installation's `serve --foreground`; it
   # started no later than the manifest's started_at (a reused pid starts
   # later). No allowance: a start time that cannot be shown to be no later
-  # is refused, which only ever sends the user to the manual words.
+  # (`no_later?/2` on the span ps allows, round 7) is refused, which only
+  # ever sends the user to the manual words.
   defp serve_identity?(d, %{pid: pid, started_at: started_at})
        when is_integer(pid) and pid in @pids and is_binary(started_at) do
     with {:ok, uid} <- uid_of(d, @check_ms),
-         {:ok, %{uid: ^uid, elapsed_s: elapsed, command: command}} <-
-           identity_of(d, pid, @check_ms),
+         {:ok, %{uid: ^uid, command: command} = seen} <- sampled(d, pid),
          true <- serve_command?(command, d.root),
          {:ok, started, _offset} <- DateTime.from_iso8601(started_at) do
-      System.os_time(:second) - elapsed <= DateTime.to_unix(started)
+      no_later?(seen, DateTime.to_unix(started))
     else
       _ -> false
     end

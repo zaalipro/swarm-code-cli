@@ -2145,20 +2145,37 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # pass74 S1-13/S1-14: a settings change while another session holds the
   # data. The owner record names its process, not its folder.
   @spec lease_words(term(), :settings | :config) :: String.t()
-  def lease_words(boot, :settings),
-    do:
-      "A ncode session is open (#{lease_process(boot)}); change settings there with /settings, or close it first."
-
-  def lease_words(boot, :config),
-    do:
-      "A ncode session is open (#{lease_process(boot)}); change it there with /settings, or close it first."
-
-  defp lease_process(boot) do
+  def lease_words(boot, how) do
     case lease_record(boot) do
-      %{"pid" => pid} -> "process #{pid}"
-      _ -> "another process"
+      # pass 89a updates lane round 7 (R3-14.3): see `lease_holder/1`.
+      %{"pid" => 1} ->
+        "Your conversations are in use by a process recorded as process 1, which ncode never checks; wait a moment and try again, or run ncode serve status."
+
+      record ->
+        session_words(lease_process(record), how)
     end
   end
+
+  defp session_words(process, :settings),
+    do:
+      "A ncode session is open (#{process}); change settings there with /settings, or close it first."
+
+  defp session_words(process, :config),
+    do: "A ncode session is open (#{process}); change it there with /settings, or close it first."
+
+  defp lease_process(%{"pid" => pid}), do: "process #{pid}"
+  defp lease_process(_record), do: "another process"
+
+  @doc false
+  # pass 89a updates lane round 7: the words of a lease whose record names
+  # process 1 (a serve that is a container's first process records itself
+  # so). Process 1 is never looked up (R3-14.3), so they claim nothing about
+  # it and never say to end or close it.
+  @spec init_holder_words() :: {String.t(), String.t()}
+  def init_holder_words,
+    do:
+      {"Your conversations are in use by a process recorded as process 1, which ncode never checks; it may be an ncode serve that is a container's first process.",
+       "Wait a moment, then run ncode again; if it stays, run ncode serve status."}
 
   defp lease_record(boot) do
     with {:ok, paths} <- paths_for(boot),
@@ -2175,11 +2192,15 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   @doc false
-  @spec lease_holder(term()) :: {:serve, pos_integer()} | String.t()
+  @spec lease_holder(term()) :: {:serve, pos_integer()} | :init | String.t()
   def lease_holder(boot) do
     case lease_record(boot) do
+      # round 7: never `ps -p 1` (R3-14.3); `init_holder_words/0`.
+      %{"pid" => 1} ->
+        :init
+
       %{"pid" => pid} = record ->
-        if pid > 0 and foreground_serve?(pid),
+        if pid in 2..2_147_483_647 and foreground_serve?(pid),
           do: {:serve, pid},
           else: session_holder(pid, record)
 
