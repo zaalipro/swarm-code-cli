@@ -59,19 +59,37 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   # ready only when the serve that answers is its own), and linger, which
   # was off before (`loginctl show-user <uid> -p Linger`). Every call is
   # reported, then again with its options.
+  #
+  # pass 89a gate C (integrated): install and start settle what the probe
+  # called stopped before they change anything, which, with ncode's own unit
+  # there, asks systemd for its state before any other systemctl command.
+  # Unless the answers say otherwise, that first question is answered
+  # "inactive" (no serve runs under it); every later one as before.
   defp runner(test, answers) do
+    first = :atomics.new(1, [])
+
     fn exe, args, opts ->
       key = {Path.basename(exe), args}
       send(test, {:run, elem(key, 0), args})
       send(test, {:run_opts, elem(key, 0), args, opts})
+      first? = elem(key, 0) == "systemctl" and :atomics.compare_exchange(first, 1, 0, 1) == :ok
 
       case Enum.find(answers, fn {match, _answer} -> match.(key) end) do
         {_match, answer} when is_function(answer, 0) -> answer.()
         {_match, answer} -> answer
+        nil when first? -> settle_answer(key)
         nil -> default_answer(key)
       end
     end
   end
+
+  defp settle_answer(
+         {"systemctl",
+          ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]}
+       ),
+       do: {"ActiveState=inactive\nNRestarts=0\n", 0}
+
+  defp settle_answer(key), do: default_answer(key)
 
   defp default_answer({"sh", _args}), do: {"7\n", 0}
   defp default_answer({"loginctl", ["show-user", _uid, "-p", "Linger"]}), do: {"Linger=no\n", 0}
@@ -291,20 +309,29 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert Enum.join(said(), "\n") =~ "was not written by ncode"
   end
 
+  # pass 89a gate C (integrated): a unit file ncode cannot read as its own
+  # is also one whose serve it cannot rule out, so install refuses it while
+  # it settles what the probe called stopped, before anything runs, with the
+  # settle's words (they end in moving that file away too); before, it got as
+  # far as the unit check ("was not written by ncode").
   test "a link, or a unit too large to be ours, is never replaced", c do
+    words =
+      "ncode: ncode could not read #{c.unit}, so it could not tell whether systemd runs ncode serve."
+
     File.mkdir_p!(Path.dirname(c.unit))
     File.ln_s!(Path.join(c.home, "nowhere"), c.unit)
     assert ServeControl.install(deps(c, [])) == 1
     assert {:ok, %File.Stat{type: :symlink}} = File.lstat(c.unit)
-    assert Enum.join(said(), "\n") =~ "was not written by ncode"
+    assert [^words, "  " <> action] = said()
+    assert action =~ "move that file away"
 
     File.rm!(c.unit)
     big = Plan.unit_text("/old/ncode", 60) <> String.duplicate("#\n", 40_000)
     File.write!(c.unit, big)
     assert ServeControl.install(deps(c, [])) == 1
     assert File.read!(c.unit) == big
-    assert Enum.join(said(), "\n") =~ "was not written by ncode"
-    refute_received {:run, "loginctl", _}
+    assert [^words, "  " <> _action] = said()
+    refute_received {:run, _, _}
   end
 
   test "a failed enable puts the previous unit and its enablement back, exit 1", c do
@@ -1557,14 +1584,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
         _name, _nth -> :publish
       end)
 
-    run =
+    # One runner for each install: a runner answers its first systemctl
+    # question (the settle's) "inactive" only once.
+    run = fn ->
       runner(self(), [
         enabled_answer("enabled", 0),
         linger_refused(),
         {&match?({"crontab", ["-l"]}, &1), {"", 0}}
       ])
+    end
 
-    assert ServeControl.install(deps(c, run: run, create: create)) == 1
+    assert ServeControl.install(deps(c, run: run.(), create: create)) == 1
     refute File.exists?(c.unit)
     refute File.exists?(path)
     trace = runs()
@@ -1594,7 +1624,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     code =
       try do
-        ServeControl.install(deps(c, run: run, write: write, mkdir: fn _dir -> :ok end))
+        ServeControl.install(deps(c, run: run.(), write: write, mkdir: fn _dir -> :ok end))
       after
         File.chmod!(c.state, 0o700)
       end
@@ -3582,6 +3612,175 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     File.rm!(c.unit)
     assert ServeControl.update_preflight(deps(c, base)) == :clear
     refute_received {:run, "systemctl", _}
+  end
+
+  # pass 89a gate C (integrated): `install` and `start` acted on the raw
+  # probe's "stopped", which a serve that holds the lease or has its storage
+  # open (no manifest yet), a unit systemd is starting, or a manifest ncode
+  # cannot read also gives. Install then enabled the unit again (a no-op on an
+  # active one), waited, and its rollback ran `disable --now`, which stopped
+  # the live serve and its clients' runs; start launched a second serve. They
+  # now settle it first, and only a confirmed absence goes on.
+  test "gate C: install and start change nothing while a serve may be starting or stopping, or cannot be told",
+       c do
+    written = System.os_time(:second) - 30
+    alive = fn 77, _ -> :alive end
+    serve = fn 77 -> {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}} end
+    show = ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]
+
+    cases = [
+      # (a) a live serve's owner record (it holds the lease, no manifest yet)
+      {:lease,
+       [
+         lease: fn -> {:ok, %{pid: 77, acquired_at: iso_ago(60)}} end,
+         liveness: alive,
+         identify: serve
+       ], "ncode: ncode serve (pid 77) is starting or stopping."},
+      # (a) its storage record alone (the moments the lease has no owner record)
+      {:storage,
+       [
+         lifecycle: fn -> {:ok, [{77, written, ServeLifecycle.path(c.state, 77)}]} end,
+         liveness: alive,
+         identify: serve
+       ], "ncode: ncode serve (pid 77) is starting or stopping."},
+      # (b) systemd is starting ncode's own unit
+      {:unit, [run: runner(self(), [unit_state("activating", 0)])],
+       "ncode: ncode serve is starting or stopping under systemd (activating)."},
+      # (c) a manifest whose read fails: the bounded `id -u` gave no uid, so
+      # the controls' own probe (no stand-in) reads nothing and says stopped
+      # (`:identity_unavailable`)
+      {:manifest, [uid: fn -> :error end],
+       "ncode: ncode could not read #{Path.join(c.state, "daemon.json")}, "}
+    ]
+
+    for {kind, extra, first} <- cases, control <- [:install, :start] do
+      if kind == :unit, do: own_unit!(c)
+      if kind == :manifest, do: manifest!(c)
+      before = File.ls!(c.state)
+      unit_before = File.read(c.unit)
+
+      d =
+        if kind == :manifest,
+          do: Keyword.delete(deps(c, extra), :probe),
+          else: deps(c, [probe: fn -> :stopped end] ++ extra)
+
+      if kind == :manifest, do: assert(ServeControl.probe(d) == :stopped)
+      code = apply(ServeControl, control, [d])
+
+      # Nothing changed: no write, linger, crontab, systemctl change or launch;
+      # only systemd's own answer about the unit was asked for (b).
+      expected = if kind == :unit, do: [{"systemctl", show}], else: []
+      assert {control, kind, runs()} == {control, kind, expected}
+      assert code == 1
+      {out, err} = streams()
+      assert out == []
+      assert [line, "  " <> _action] = err
+      assert String.starts_with?(line, first), "#{control} #{kind}: #{inspect(err)}"
+
+      refute_received {:signal, _}
+      assert File.ls!(c.state) == before
+      assert File.read(c.unit) == unit_before
+      refute File.exists?(Path.join(c.state, "serve_install.json"))
+      File.rm(c.unit)
+      File.rm(Path.join(c.state, "daemon.json"))
+    end
+  end
+
+  test "gate C: install and start go on when nothing runs, and start also over a stale manifest",
+       c do
+    manifest = manifest!(c)
+    stale = [read_manifest: fn _path -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end]
+
+    gone = [
+      liveness: fn
+        9, _ms -> :gone
+        _pid, _ms -> :alive
+      end
+    ]
+
+    # a stale manifest: the serve's own start removes it, under the lease
+    assert ServeControl.start(
+             deps(c, stale ++ gone ++ [probe: sequence([:stopped, {:running, %{pid: 7}}])])
+           ) == 0
+
+    assert_received {:run, "sh", _launch}
+    assert File.exists?(manifest)
+    _ = said()
+    _ = runs()
+
+    assert ServeControl.install(deps(c, stale ++ gone ++ [run: runner(self(), [main_pid("7")])])) ==
+             0
+
+    assert_received {:run, "systemctl", ["--user", "enable", "--now", "ncode.service"]}
+  end
+
+  # The words of a manifest naming process 1, or a pid that may still run,
+  # send the user to start ncode serve once (its own start removes it under
+  # the lease): start goes on there while nobody holds the lease, records its
+  # storage or answers, and the unit is idle; install does not.
+  test "gate C: start goes on over a leftover manifest its words send to it; install and a held serve do not",
+       c do
+    manifest = manifest!(c)
+    show = ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]
+
+    init = [read_manifest: fn _path -> {:ok, %{pid: 1}} end]
+
+    alive = [
+      read_manifest: fn _path -> {:ok, %{pid: 9, started_at: iso_ago(3_600)}} end,
+      liveness: fn 9, _ms -> :alive end,
+      identify: fn 9 -> :error end
+    ]
+
+    for extra <- [init, alive] do
+      launched = [probe: sequence([:stopped, {:running, %{pid: 7}}])]
+      assert ServeControl.start(deps(c, extra ++ launched)) == 0
+      assert_received {:run, "sh", _launch}
+      assert File.exists?(manifest)
+      _ = said()
+      _ = runs()
+
+      # install refuses with the manifest's own words, before any change
+      assert ServeControl.install(deps(c, extra ++ [probe: fn -> :stopped end])) == 1
+      refute_received {:run, _, _}
+      refute File.exists?(c.unit)
+      _ = said()
+
+      # systemd is starting ncode's unit: start refuses too, saying so
+      own_unit!(c)
+      busy = [probe: fn -> :stopped end, run: runner(self(), [unit_state("activating", 0)])]
+      assert ServeControl.start(deps(c, extra ++ busy)) == 1
+
+      assert said() == [
+               "ncode: ncode serve is starting or stopping under systemd (activating).",
+               "  Wait a moment, then run ncode serve status."
+             ]
+
+      # asked twice: once before the manifest, once more for start
+      assert runs() == [{"systemctl", show}, {"systemctl", show}]
+      File.rm!(c.unit)
+    end
+
+    # a serve holding the lease beside a manifest naming a pid that may run:
+    # refused, nothing launched
+    held =
+      alive ++
+        [
+          probe: fn -> :stopped end,
+          lease: fn -> {:ok, %{pid: 77, acquired_at: iso_ago(60)}} end,
+          liveness: fn
+            77, _ms -> :alive
+            9, _ms -> :alive
+          end,
+          identify: fn
+            77 -> {:ok, %{uid: 1000, elapsed_s: 120, command: @serve_line}}
+            9 -> :error
+          end
+        ]
+
+    assert ServeControl.start(deps(c, held)) == 1
+    assert hd(said()) =~ "ncode: process 9, named in #{manifest}, may still run"
+    refute_received {:run, _, _}
+    refute_received {:signal, _}
   end
 
   test "T14-F3/F8: no manifest, or one it cannot read, beside a socket that answers or cannot be ruled out is never 'not running'",
@@ -6012,7 +6211,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           [
             probe: sequence([:stopped, answer]),
             run: runner(test, [main_pid("7"), states.(["failed"])])
-          ] ++ timed.([0, start_ms])
+          ] ++ timed.([0, 0, start_ms])
         )
 
       assert ServeControl.start(d) == 1
@@ -6029,11 +6228,16 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     end
 
     # ... and part of it: MainPID gets the 1,200 ms left, and the serve is ready
+    # (gate C: the settle before the start asks systemd about the unit first,
+    # with its own lookup, which spends nothing here)
     d =
       deps(
         c,
-        [probe: sequence([:stopped, {:running, %{pid: 7}}]), run: runner(test, [main_pid("7")])] ++
-          timed.([0, start_ms - 1_200])
+        [
+          probe: sequence([:stopped, {:running, %{pid: 7}}]),
+          run: runner(test, [main_pid("7"), states.(["inactive"])])
+        ] ++
+          timed.([0, 0, start_ms - 1_200])
       )
 
     assert ServeControl.start(d) == 0
@@ -6047,13 +6251,14 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       deps(
         c,
         [probe: sequence([:stopped, :stopped]), run: runner(test, [states.(["failed"])])] ++
-          timed.([0, start_ms - 1_200])
+          timed.([0, 0, start_ms - 1_200])
       )
 
     assert ServeControl.start(d) == 1
     assert Enum.join(said(), "\n") =~ "ncode serve stopped before it was ready under systemd."
     _ = runs()
-    assert timeouts.(drain_opts(), show) == [1_200]
+    # the settle's check (its own 5 s), then the readiness's (what was left)
+    assert timeouts.(drain_opts(), show) == [5_000, 1_200]
   end
 
   # -- updates lane round 10 ------------------------------------------------------

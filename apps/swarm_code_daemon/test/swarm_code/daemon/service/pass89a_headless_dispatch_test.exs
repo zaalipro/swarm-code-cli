@@ -25,8 +25,8 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
   @moduletag timeout: 120_000
   @moduletag :capture_log
 
-  alias SwarmCode.Daemon.Service.RunProcesses
-  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers}
+  alias SwarmCode.Daemon.Service.{CommandLedger, PersistedBackend, RunProcesses}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers, Repo}
   alias SwarmCode.Test.C020Backend, as: Fixture
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
@@ -468,6 +468,298 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       refute Map.has_key?(by_id[compact_id], "chained")
       refute Enum.any?(Map.values(by_id), &(&1["continues_run_id"] == compact_id))
       settle(c)
+    end
+
+    # pass 89a gate C (GCS5): the lookup that links the turn to the
+    # compaction can fail (a busy database, a pool timeout). That is not "no
+    # chain": the compaction stays `chained` until the lookup answers, so
+    # `ncode -p` never reports the compaction alone (its lost-chain branch,
+    # one_shot_follow_test), and the link is made once the lookup works.
+    test "a chain lookup that fails keeps the compaction chained until it answers", c do
+      c = provider!(c, [:compaction])
+      failing = start_supervised!({Agent, fn -> true end})
+
+      lookup = fn run_id, conversation_id ->
+        # a busy database as the backend meets it: the query raises
+        if Agent.get(failing, & &1),
+          do: raise("database busy"),
+          else: PersistedBackend.chained_message_for_test(run_id, conversation_id)
+      end
+
+      backend = Fixture.start_backend(c.world, c.conversation, chain_lookup: lookup)
+      first_turn(c, backend)
+      :ok = Conversations.mark_compact_due(c.conversation.id)
+
+      assert %{"disposition" => "started", "identifiers" => [compact_id]} =
+               send_text(backend, c.scope, "next", %{"queue" => false})
+
+      assert Conversations.get_run(compact_id).kind == "compact"
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      # Unknown: chained, and nothing continues it yet.
+      by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+      assert by_id[compact_id]["chained"] == true
+      refute Enum.any?(Map.values(by_id), &(&1["continues_run_id"] == compact_id))
+
+      send(compactor, :release)
+
+      assert Fixture.eventually(fn ->
+               all_done?(c) and length(Conversations.list_runs(c.conversation.id)) == 3
+             end)
+
+      # Still failing after the compaction and its turn ended: still chained,
+      # with no turn named, which `ncode -p` reports as a turn it could not
+      # follow (exit 1), never as the compaction's success.
+      by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+      assert by_id[compact_id]["chained"] == true
+      refute Enum.any?(Map.values(by_id), &(&1["continues_run_id"] == compact_id))
+
+      # The lookup works again: the next projection links the turn.
+      :ok = Agent.update(failing, fn _ -> false end)
+      turn = chained_turn(c, backend, compact_id)
+      assert Conversations.get_run(turn["id"]).kind == "chat"
+      settle(c)
+    end
+
+    test "a /compact the user typed is not chained when the lookup fails either", c do
+      c = provider!(c, [])
+      lookup = fn _run_id, _conversation_id -> raise "database busy" end
+      backend = Fixture.start_backend(c.world, c.conversation, chain_lookup: lookup)
+      first_turn(c, backend)
+
+      assert %{"disposition" => "started", "identifiers" => [compact_id]} =
+               send_text(backend, c.scope, "/compact", %{"queue" => false})
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+      by_id = Map.new(summaries(backend, c.scope), &{&1["id"], &1})
+      refute Map.has_key?(by_id[compact_id], "chained")
+      settle(c)
+    end
+  end
+
+  # -- pass 89a gate C (integrated) ------------------------------------------
+
+  @png <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
+
+  defp png!(c, name) do
+    File.write!(Path.join(c.world.root, name), @png)
+    name
+  end
+
+  defp staged(c, backend),
+    do:
+      {Enum.sort(:sys.get_state(backend).attachment_ids),
+       Enum.sort(CommandLedger.staged_attachments(c.world.project.id, c.conversation.id))}
+
+  defp attach!(backend, scope, name, extra) do
+    assert %{"status" => "accepted", "result" => %{"kind" => "attachment"}, "identifiers" => [id]} =
+             send_text(backend, scope, "/attach " <> name, extra)
+
+    id
+  end
+
+  describe "gate C: an ncode -p send with images" do
+    # GCS1: README says an attached -p prompt sent while a compaction runs is
+    # refused and not stored; with an image it used to start a turn beside
+    # the compaction. GCS2: what it staged for that prompt is unstaged, and
+    # the screen's draft image stays.
+    test "is refused behind a compaction, and only its own image is unstaged", c do
+      c = provider!(c, [:compaction])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+
+      {:ok, compact_id} = Engine.start_compact(c.conversation, "")
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      try do
+        own = attach!(backend, c.scope, png!(c, "own.png"), %{"queue" => false})
+        assert staged(c, backend) == {Enum.sort([draft, own]), Enum.sort([draft, own])}
+
+        assert %{"status" => "rejected", "reason" => %{"code" => "would_queue"}} =
+                 send_text(backend, c.scope, "IMAGE-MARK", %{"queue" => false})
+
+        assert staged(c, backend) == {[draft], [draft]}
+        assert queued(c) == []
+
+        refute Enum.any?(
+                 Conversations.list_messages(c.conversation.id),
+                 &(&1.content == "IMAGE-MARK")
+               )
+
+        assert Enum.map(Conversations.list_runs(c.conversation.id), & &1.kind) |> Enum.sort() == [
+                 "chat",
+                 "compact"
+               ]
+
+        assert RunProcesses.alive?(compact_id)
+
+        # The screen's send (no `queue` key) with its draft image still starts
+        # its turn at once, beside the compaction, as before.
+        assert %{"status" => "accepted", "disposition" => "started"} =
+                 send_text(backend, c.scope, "SCREEN-MARK")
+
+        assert staged(c, backend) == {[], []}
+      after
+        send(compactor, :release)
+      end
+
+      settle(c)
+    end
+
+    # GCS2: a second `/attach` that fails ends the -p before its prompt; the
+    # image the first one staged is unstaged, so no later send carries it.
+    test "a failed /attach unstages the images it staged before", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      _first = attach!(backend, c.scope, png!(c, "one.png"), %{"queue" => false})
+
+      assert %{"status" => "rejected"} =
+               send_text(backend, c.scope, "/attach missing.png", %{"queue" => false})
+
+      assert staged(c, backend) == {[], []}
+
+      assert %{"status" => "accepted", "disposition" => "started"} =
+               send_text(backend, c.scope, "LATER-MARK", %{"queue" => false})
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+
+      [message] =
+        Enum.filter(Conversations.list_messages(c.conversation.id), &(&1.content == "LATER-MARK"))
+
+      assert message.attachments in [nil, []]
+      settle(c)
+    end
+  end
+
+  describe "gate C: GCS7, a chat turn that ends before the steer" do
+    # The chat runs are read once; a turn that ends after that read answers
+    # the steer `{:error, :not_running}`. Here a registered stand-in for a
+    # chat run leaves the registry and ends when the steer reaches it: the
+    # send gets an ordinary answer and the backend lives on.
+    test "the send gets an ordinary answer, and the backend answers the next request", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      run_id = Ecto.UUID.generate()
+      test = self()
+
+      stand_in =
+        start_supervised!(
+          {Task,
+           fn ->
+             {:ok, _} =
+               Registry.register(
+                 SwarmCode.Domain.Registry,
+                 {:run, run_id},
+                 {c.conversation.id, "chat"}
+               )
+
+             send(test, :registered)
+
+             receive do
+               {:"$gen_call", _from, _steer} ->
+                 Registry.unregister(SwarmCode.Domain.Registry, {:run, run_id})
+             end
+           end},
+          restart: :temporary
+        )
+
+      ref = Process.monitor(stand_in)
+      assert_receive :registered
+
+      assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [started]} =
+               send_text(backend, c.scope, "STEER-MARK")
+
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      assert started != run_id
+      assert %{"runs" => _} = Fixture.workspace(backend, c.scope)
+      settle(c)
+    end
+  end
+
+  describe "gate C: resuming under the session's own --approval" do
+    defp stopped_chat!(c) do
+      {:ok, run} =
+        Conversations.insert_run_row(%{
+          conversation_id: c.conversation.id,
+          kind: "chat",
+          status: "stopped",
+          prompt: "stopped turn",
+          started_at: DateTime.utc_now()
+        })
+
+      run
+    end
+
+    test "/resume-run is refused before it resumes anything, and without --approval it resumes",
+         c do
+      {:ok, project} = Projects.update(c.world.project, %{approval_mode: "full_access"})
+      c = provider!(%{c | world: %{c.world | project: project}}, [])
+      run = stopped_chat!(c)
+      backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+
+      assert %{
+               "status" => "rejected",
+               "identifiers" => [],
+               "reason" => %{"code" => "approval_mismatch", "text" => words}
+             } = send_text(backend, c.scope, "/resume-run", %{"queue" => false})
+
+      assert words =~ "/resume-run resumes the run under the project's approval mode"
+      assert Enum.map(Conversations.list_runs(c.conversation.id), & &1.id) == [run.id]
+      assert :sys.get_state(backend).started_runs == []
+
+      # The screen (no --approval) resumes it, under the project's mode.
+      screen = Fixture.start_backend(c.world, c.conversation)
+
+      assert %{"status" => "accepted", "disposition" => "started"} =
+               send_text(screen, c.scope, "/resume-run")
+
+      assert Fixture.eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(c.conversation.id),
+                 &(&1.resumed_from_run_id == run.id)
+               )
+             end)
+
+      settle(c)
+    end
+
+    test "/workflow resume goes on only for a workflow launched with this --approval", c do
+      backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+
+      for {stored, code} <- [
+            {nil, "approval_mismatch"},
+            {"auto", "approval_mismatch"},
+            {"read_only", nil}
+          ] do
+        {:ok, run} =
+          Conversations.insert_run_row(%{
+            conversation_id: c.conversation.id,
+            kind: "workflow",
+            status: "done",
+            prompt: "/flow",
+            started_at: DateTime.utc_now()
+          })
+
+        wf =
+          Repo.insert!(%SwarmCode.Domain.Workflows.Run{
+            run_id: run.id,
+            conversation_id: c.conversation.id,
+            display_name: "flow-" <> String.slice(run.id, 0, 8),
+            source: "meta = %{name: \"flow\"}",
+            budget: 10,
+            max_live: 2,
+            approval_override: stored
+          })
+
+        assert %{"status" => "rejected", "reason" => %{"code" => answer}} =
+                 send_text(backend, c.scope, "/workflow resume " <> wf.run_id, %{"queue" => false})
+
+        # A workflow launched with this mode passes the check and gets the
+        # command's own answer (this one finished, so it is not paused).
+        if code, do: assert(answer == code), else: refute(answer == "approval_mismatch")
+        assert Conversations.get_run(run.id).status == "done"
+      end
     end
   end
 end

@@ -433,21 +433,94 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # Never takes the lease: a probe holding it would make a starting serve
   # fail with exit 3 (`data_lease_held`), a failed start that systemd only
   # retries until the unit's start limit (`Plan.unit_text/2`).
-  defp settle(d) do
+  defp settle(d), do: d |> settle_seen() |> elem(1)
+
+  # `settle/1` with where its answer came from: `:held` when a process holds
+  # the lease or records its storage (or that could not be told), `:free`
+  # when no such process was found and the rest decided it.
+  defp settle_seen(d) do
     case d.paths.() do
       {:ok, %{socket: socket, manifest: manifest}} ->
         case occupant(d) do
-          {:serve, pid, linked?} -> held(d, manifest, pid, linked?)
+          {:serve, pid, linked?} -> {:held, held(d, manifest, pid, linked?)}
           # round 9: never linked, so never signalled; its words add the record's way out
-          {:not_serve, pid, marker} -> held(d, manifest, pid, {:not_serve, marker})
-          {:undecided, why} -> {:indeterminate, why}
-          _none_or_other -> settle_rest(d, socket, manifest)
+          {:not_serve, pid, marker} -> {:held, held(d, manifest, pid, {:not_serve, marker})}
+          {:undecided, why} -> {:held, {:indeterminate, why}}
+          _none_or_other -> {:free, settle_rest(d, socket, manifest)}
         end
 
       _no_paths ->
-        {:indeterminate, :paths}
+        {:held, {:indeterminate, :paths}}
     end
   end
+
+  # pass 89a gate C (integrated): install and start act on what the probe
+  # called stopped only once it is settled. Install goes on only when no serve
+  # runs (`:absent`, or a stale manifest, which the serve's own start removes
+  # under the lease): a serve that is starting or stopping, a unit systemd is
+  # between states, or anything undecided would have its unit enabled again,
+  # waited for and, on a timeout, disabled with `disable --now`, which stops
+  # it and its clients' runs. Start goes on in those two cases too, and for a
+  # manifest whose words send the user to start ncode serve once (one naming
+  # process 1, or a pid that may still run, with nobody holding the lease or
+  # recording its storage, nobody on the socket and the unit idle): the
+  # serve's own start, under the lease, removes it. Everything else is
+  # refused before any write, linger, crontab, systemctl change or launch.
+  defp clear_to(d, command) do
+    case settle_seen(d) do
+      {_seen, :absent} ->
+        :clear
+
+      {_seen, {:stale, _manifest}} ->
+        :clear
+
+      {:free, {:indeterminate, {kind, _, _} = why}} when command == :start and kind == :alive ->
+        unit_idle(d, why)
+
+      {:free, {:indeterminate, {:init_manifest, _} = why}} when command == :start ->
+        unit_idle(d, why)
+
+      {_seen, settled} ->
+        {:unsettled, settled}
+    end
+  end
+
+  # The unit's state was asked before the manifest's, and an undecided
+  # manifest outweighs it (`settle_rest/3`): asked again here.
+  defp unit_idle(d, why) do
+    case unit_state(d) do
+      :idle -> :clear
+      {:busy, state} -> {:unsettled, {:unit, state}}
+      {:unknown, _unit} -> {:unsettled, {:indeterminate, why}}
+    end
+  end
+
+  # What install and start say of what `clear_to/2` would not clear; nothing
+  # has changed when they say it.
+  defp unsettled(d, {:transitional, pid, {:not_serve, marker}}, _command),
+    do: fail(d, "ncode serve (pid #{pid}) is starting or stopping.", storage_way_out(pid, marker))
+
+  defp unsettled(d, {:transitional, pid, _linked?}, command),
+    do: fail(d, "ncode serve (pid #{pid}) is starting or stopping.", unsettled_action(command))
+
+  defp unsettled(d, {:unit, state}, command),
+    do:
+      fail(
+        d,
+        "ncode serve is starting or stopping under systemd (#{state}).",
+        unsettled_action(command)
+      )
+
+  defp unsettled(d, {:indeterminate, why}, _command) do
+    {message, action} = indeterminate_words(why)
+    fail(d, message, action)
+  end
+
+  defp unsettled_action(:install),
+    do:
+      "Wait a moment and run ncode serve status; stop the serve with ncode serve stop, then run ncode serve install again."
+
+  defp unsettled_action(:start), do: "Wait a moment, then run ncode serve status."
 
   # One check of a settle (kill -0, ps, id, the socket's dial, systemctl
   # show, the manifest's read): at most @check_ms, and inside a stop's
@@ -1561,6 +1634,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       with :ok <- linux(d),
            :ok <- installable(d),
            :stopped <- d.probe.(),
+           :clear <- clear_to(d, :install),
            {:dir, :ok} <- {:dir, d.mkdir.(d.state_dir)} do
         # The record as it was: what a record this attempt cannot write
         # leaves, or is put back to (T14-F4/F12).
@@ -1594,6 +1668,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         end
       else
         {:refused, sentence} -> fail(d, sentence)
+        {:unsettled, settled} -> unsettled(d, settled, :install)
         {:dir, _} -> fail(d, "ncode serve could not create its private folder #{d.state_dir}.")
         other -> fail(d, busy_words(other))
       end
@@ -2562,7 +2637,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           0
 
         :stopped ->
-          start_stopped(d)
+          case clear_to(d, :start) do
+            :clear -> start_stopped(d)
+            {:unsettled, settled} -> unsettled(d, settled, :start)
+          end
 
         other ->
           fail(d, busy_words(other))

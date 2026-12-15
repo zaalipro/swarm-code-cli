@@ -25,7 +25,7 @@ defmodule SwarmCodeCLI.Release.Headless do
 
   alias SwarmCode.Daemon.Service.{PersistedBackend, RunProcesses}
   alias SwarmCodeCLI.Plain.{OneShot, Options}
-  alias SwarmCodeCLI.Release.{Attach, PersistedSession, Reasons, ServeClient}
+  alias SwarmCodeCLI.Release.{Attach, PersistedSession, Reasons, ServeClient, Signals}
   alias SwarmCodeCLI.UI.DataSource.Daemon
 
   @type mode :: {:prompt, binary(), :text | :json} | {:plain, :text | :ndjson}
@@ -186,20 +186,39 @@ defmodule SwarmCodeCLI.Release.Headless do
       {:ok, opened} ->
         attached_session(probe, opened, mode, approval, options)
 
-      {:error, {:refused, :untrusted_approval, _detail}} ->
-        IO.puts(:stderr, "ncode: " <> @untrusted_approval)
-        json_failure(mode, @untrusted_approval, 3, Reasons.get(:untrusted_approval))
-
-      {:error, {:refused, reason, detail}} ->
-        failed(mode, Attach.refusal(reason, detail, selection))
-
-      # r3-contracts R3: bad session options are a usage error, not a dead serve.
-      {:error, :invalid_request} ->
-        failed(mode, Attach.invalid_request())
-
-      {:error, _} ->
-        failed(mode, Attach.unavailable())
+      # pass 89a gate C (GCS3): a SIGTERM or SIGHUP that came while the open
+      # waited is the exit's cause when the open then failed, as on the own
+      # path (an open that worked leaves it to the one-shot, which ends with
+      # it). Nothing is stopped: the open failed, and runs in the serve are
+      # never this one's.
+      {:error, failure} ->
+        receive do
+          {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
+            opening_signal(mode, signal)
+        after
+          0 -> open_failed(mode, failure, selection)
+        end
     end
+  end
+
+  defp open_failed(mode, {:refused, :untrusted_approval, _detail}, _selection) do
+    IO.puts(:stderr, "ncode: " <> @untrusted_approval)
+    json_failure(mode, @untrusted_approval, 3, Reasons.get(:untrusted_approval))
+  end
+
+  defp open_failed(mode, {:refused, reason, detail}, selection),
+    do: failed(mode, Attach.refusal(reason, detail, selection))
+
+  # r3-contracts R3: bad session options are a usage error, not a dead serve.
+  defp open_failed(mode, :invalid_request, _selection), do: failed(mode, Attach.invalid_request())
+  defp open_failed(mode, _failure, _selection), do: failed(mode, Attach.unavailable())
+
+  # The words and the code of a signal that ended the attempt to open.
+  defp opening_signal(mode, signal) do
+    name = if signal == :sigterm, do: "SIGTERM", else: "SIGHUP"
+    sentence = "closed by #{name} while opening the session in ncode serve."
+    IO.puts(:stderr, "ncode: " <> sentence)
+    json_failure(mode, sentence, Signals.exit_code(signal), Reasons.get(signal))
   end
 
   defp attached_session(probe, opened, mode, approval, options) do

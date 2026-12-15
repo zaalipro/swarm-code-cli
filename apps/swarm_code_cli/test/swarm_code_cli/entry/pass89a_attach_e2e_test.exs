@@ -850,12 +850,17 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   # E31: an attached -p with its own --approval never adds its message to a
   # turn another session started (that turn keeps its own mode); refused
   # before any steer, both ways round.
-  defp approval_mismatch_case(c, run_mode, asked) do
-    c = start_stack(c)
+  #
+  # pass 89a gate C (GCS2): with `images`, the refused -p staged them first;
+  # they go with the refusal, so a later prompt (the same backend, or a new
+  # one reading the staging back) carries none of them.
+  defp approval_mismatch_case(c, run_mode, asked, images \\ []) do
+    c = start_stack(c, grace_ms: 10_000)
     test = self()
     {:ok, other} = Conversations.create(c.world.project.id)
     {other, _provider, _server} = Fixture.provider!(c.world, other, held_reply(test))
     {:ok, run_id} = Engine.start_chat_turn(other, "held turn", [], approval_mode: run_mode)
+    Enum.each(images, &png!(c, &1))
 
     try do
       assert_receive {:held, handler}, 30_000
@@ -867,7 +872,12 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
              result =
                headless_with_stderr(
                  {:prompt, "MISMATCH-MARK", :json},
-                 opts(c, conversation: other.id, approval_mode: asked, tracked_hook: hook(test))
+                 opts(c,
+                   conversation: other.id,
+                   approval_mode: asked,
+                   tracked_hook: hook(test),
+                   images: images
+                 )
                )
 
              send(test, {:done, result})
@@ -894,6 +904,17 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
       # No steer reached the run, before or after it ended.
       refute Enum.any?(Conversations.list_messages(other.id), &(&1.content == "MISMATCH-MARK"))
+
+      if images != [] do
+        {code, out} =
+          headless(
+            {:prompt, "LATER-MARK", :json},
+            opts(c, conversation: other.id, approval_mode: asked)
+          )
+
+        assert {code, Jason.decode!(out)["reason"]} == {0, nil}
+        assert no_attachments?(other.id, "LATER-MARK")
+      end
     after
       Engine.stop_all(other.id)
     end
@@ -906,6 +927,54 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
   test("--approval full does not join a read-only turn another session started", c,
     do: approval_mismatch_case(c, "read_only", "full_access")
   )
+
+  test("gate C: a refused -p with --image leaves no image for a later prompt", c,
+    do: approval_mismatch_case(c, "full_access", "read_only", ["one.png", "two.png"])
+  )
+
+  @png <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
+
+  # A minimal PNG in the project folder, which `--image` reads by its relative path.
+  defp png!(c, name) do
+    File.write!(Path.join(c.world.root, name), @png)
+    name
+  end
+
+  # The user row with `text` exists once, and carries no image.
+  defp no_attachments?(conversation_id, text) do
+    case Enum.filter(Conversations.list_messages(conversation_id), &(&1.content == text)) do
+      [message] -> message.attachments in [nil, []]
+      _none_or_more -> false
+    end
+  end
+
+  # pass 89a gate C (GCS2): the second `--image` cannot be attached, so the -p
+  # ends before its prompt; the first image, already staged, goes with it.
+  test "gate C: a -p whose second --image fails leaves its first one staged for nothing", c do
+    c = start_stack(c, grace_ms: 10_000)
+    png!(c, "first.png")
+
+    {code, stdout, stderr} =
+      headless_with_stderr(
+        {:prompt, "NEVER-MARK", :json},
+        opts(c, conversation: c.conversation.id, images: ["first.png", "missing.png"])
+      )
+
+    assert code == 1
+    assert %{"reason" => "prompt_not_sent"} = Jason.decode!(stdout)
+    assert stderr =~ "missing.png could not be attached"
+
+    refute Enum.any?(
+             Conversations.list_messages(c.conversation.id),
+             &(&1.content == "NEVER-MARK")
+           )
+
+    {code, out} =
+      headless({:prompt, "LATER-MARK", :json}, opts(c, conversation: c.conversation.id))
+
+    assert {code, Jason.decode!(out)["reason"]} == {0, nil}
+    assert no_attachments?(c.conversation.id, "LATER-MARK")
+  end
 
   # A loopback model that answers by what it is asked: a compaction ("Compact
   # this conversation", held when :compaction is in `hold`), a message with
@@ -1004,6 +1073,59 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
       assert Fixture.eventually(fn -> Conversations.get_run(compact_id).status == "done" end)
       assert (Conversations.get(conversation.id).queued || []) == []
       refute Enum.any?(Conversations.list_messages(conversation.id), &(&1.content == "second"))
+    after
+      Engine.stop_all(conversation.id)
+    end
+  end
+
+  # pass 89a gate C (GCS1): with an image too. Its `/attach` used to stage
+  # it, and the prompt then started a turn beside the compaction (images
+  # cannot wait in the queue) instead of being refused as README says.
+  test "an attached -p with --image during a held /compact is refused, and nothing starts", c do
+    c = start_stack(c, grace_ms: 10_000)
+    conversation = content_provider!(c, c.conversation, [:compaction])
+    png!(c, "shot.png")
+
+    {code, out} = headless({:prompt, "first", :json}, opts(c, conversation: conversation.id))
+    assert code == 0 and Jason.decode!(out)["text"] =~ "plain-ok"
+
+    {:ok, compact_id} = Engine.start_compact(conversation, "")
+
+    try do
+      assert_receive {:held, :compaction, compactor}, 30_000
+
+      try do
+        {code, stdout, stderr} =
+          headless_with_stderr(
+            {:prompt, "IMAGE-MARK", :json},
+            opts(c, conversation: conversation.id, images: ["shot.png"])
+          )
+
+        assert {code, Jason.decode!(stdout)["reason"]} == {1, "prompt_not_sent"}
+        assert stderr =~ "ncode -p does not wait on the queue"
+        assert (Conversations.get(conversation.id).queued || []) == []
+
+        refute Enum.any?(
+                 Conversations.list_messages(conversation.id),
+                 &(&1.content == "IMAGE-MARK")
+               )
+
+        assert conversation.id |> Conversations.list_runs() |> Enum.map(& &1.kind) |> Enum.sort() ==
+                 ["chat", "compact"]
+
+        assert RunProcesses.alive?(compact_id)
+      after
+        send(compactor, :release)
+      end
+
+      assert Fixture.eventually(fn -> Conversations.get_run(compact_id).status == "done" end)
+
+      # GCS2: the refused prompt's image is not carried by the next one.
+      {code, out} =
+        headless({:prompt, "AFTER-MARK", :json}, opts(c, conversation: conversation.id))
+
+      assert {code, Jason.decode!(out)["reason"]} == {0, nil}
+      assert no_attachments?(conversation.id, "AFTER-MARK")
     after
       Engine.stop_all(conversation.id)
     end
@@ -1134,6 +1256,134 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert_receive {:fake_serve, :hello}, 2_000
     assert_receive {:fake_serve, :closed}, 2_000
     refute_received {:fake_serve, {:request, _}}
+  end
+
+  # pass 89a gate C (GCS3): a SIGTERM or SIGHUP while session.open waits,
+  # then a refused open: the signal decides the exit and its reason, not the
+  # refusal (as on the own path); nothing but the open is asked of the serve.
+  test "a signal while the open waits is the exit's cause when the open then fails", c do
+    test = self()
+
+    busy =
+      {:ok,
+       %{
+         "op" => "result",
+         "response_kind" => "session",
+         "value" => %{
+           "status" => "refused",
+           "reason" => "conversation_busy",
+           "detail" => %{"why" => "open"}
+         }
+       }}
+
+    for {signal, code, word, name} <- [
+          {:sigterm, 143, "sigterm", "SIGTERM"},
+          {:sighup, 129, "sighup", "SIGHUP"}
+        ] do
+      fake = FakeServe.start(fn _request -> {:wait_for, test, busy} end, events: self())
+
+      probe = %{
+        socket: fake.socket,
+        nonce: fake.nonce,
+        source_epoch: fake.source_epoch,
+        version: "1.0.0",
+        pid: 1,
+        body_version: 1,
+        started_at: "2026-12-11T10:00:00Z"
+      }
+
+      caller =
+        start_supervised!(
+          {Task,
+           fn ->
+             send(
+               test,
+               {:done,
+                headless_with_stderr(
+                  {:prompt, "x", :json},
+                  opts(c, attach: fn nil -> {:attach, probe} end)
+                )}
+             )
+           end},
+          id: {:signal_open, signal}
+        )
+
+      assert_receive {:fake_serve_waiting, serve, ref}, 10_000
+      :ok = SwarmCodeCLI.Release.Signals.notify(caller, signal)
+      send(serve, {:fake_serve_release, ref})
+      assert_receive {:done, {^code, stdout, stderr}}, 10_000
+
+      assert %{"exit_code" => ^code, "reason" => ^word, "state" => "not_started"} =
+               Jason.decode!(stdout)
+
+      assert stderr =~ "closed by #{name} while opening the session in ncode serve."
+      refute stderr =~ "open in another"
+
+      assert_receive {:fake_serve, {:request, :session_open}}
+      refute_received {:fake_serve, {:request, _other}}
+    end
+  end
+
+  # pass 89a gate C (integrated): `/resume-run` resumes a chat under the
+  # project's mode (`Engine.resume_run/1` takes none), so an attached -p with
+  # its own --approval refuses it before anything starts; it never becomes a
+  # run of that session, and a later -p of the same mode starts its own turn
+  # instead of joining a turn of another mode.
+  test "an attached -p --approval read-only refuses /resume-run in a full-access project", c do
+    c = start_stack(c, grace_ms: 10_000)
+    test = self()
+    {:ok, project} = Projects.update(c.world.project, %{approval_mode: "full_access"})
+    c = %{c | world: %{c.world | project: project}}
+
+    reply = fn
+      1 ->
+        send(test, {:held, self()})
+        receive(do: (:release -> {:text, "first"}))
+
+      _turn ->
+        {:text, "ok"}
+    end
+
+    {conversation, _provider, _server} = Fixture.provider!(c.world, c.conversation, reply)
+    {:ok, stopped} = Engine.start_chat_turn(conversation, "held turn", [])
+
+    try do
+      assert_receive {:held, handler}, 30_000
+      :ok = Engine.stop_all(conversation.id)
+      send(handler, :release)
+      assert Fixture.eventually(fn -> Conversations.get_run(stopped).status == "stopped" end)
+
+      {code, stdout, stderr} =
+        headless_with_stderr(
+          {:prompt, "/resume-run", :json},
+          opts(c, conversation: conversation.id, approval_mode: "read_only")
+        )
+
+      assert {code, Jason.decode!(stdout)["reason"]} == {1, "prompt_not_sent"}
+      assert stderr =~ "/resume-run resumes the run under the project's approval mode"
+      assert Enum.map(Conversations.list_runs(conversation.id), & &1.id) == [stopped]
+
+      {code, out} =
+        headless(
+          {:prompt, "NEXT-MARK", :json},
+          opts(c, conversation: conversation.id, approval_mode: "read_only")
+        )
+
+      summary = Jason.decode!(out)
+      assert {code, summary["state"]} == {0, "done"}
+      assert summary["run_id"] != stopped
+      assert Conversations.get_run(summary["run_id"]).resumed_from_run_id == nil
+
+      assert [message] =
+               Enum.filter(
+                 Conversations.list_messages(conversation.id),
+                 &(&1.content == "NEXT-MARK")
+               )
+
+      assert message.run_id == summary["run_id"]
+    after
+      Engine.stop_all(conversation.id)
+    end
   end
 
   # C25/C54: the client's effort reaches the serve; the same effort opens.

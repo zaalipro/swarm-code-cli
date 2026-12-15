@@ -154,7 +154,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :home_monitors,
     :slash_extras,
     :started_runs,
-    :chain_links
+    :chain_links,
+    :one_shot_staged
   ]
 
   @errors %{
@@ -211,6 +212,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                        "--approval out to add to it, or use --new."
   @would_queue "A turn or a compaction is still running in this conversation, and " <>
                  "ncode -p does not wait on the queue. Send it again once it ends, or use --new."
+  # pass 89a gate C (integrated): resuming under a session's own `--approval`.
+  @resume_run_mismatch "/resume-run resumes the run under the project's approval mode, and " <>
+                         "--approval does not apply to it. Leave --approval out to resume it."
+  @workflow_resume_mismatch "That workflow resumes under the approval mode it was launched with " <>
+                              "(the project's when it was launched without --approval), and " <>
+                              "this --approval is not that mode. Leave --approval out to resume it."
 
   def start_link(opts) do
     if Keyword.keyword?(opts) and opts[:mode] == :persisted and opts[:repo] == Repo and
@@ -1125,7 +1132,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # started, each with the user message the engine stored for the turn it
         # chained onto it and, once that turn exists, its run (newest first, at
         # most @chain_links).
-        chain_links: []
+        chain_links: [],
+        # pass 89a gate C (GCS2): the images an `ncode -p` (`"queue" => false`)
+        # staged with its `--image` `/attach`es for its own prompt, and only
+        # those (an id staged before is the screen's draft): what is left of
+        # them once that prompt is answered or refused is unstaged.
+        one_shot_staged: []
       }
 
       # cli020 C1 (bugs-7): a prompt queued before a restart drains now (after
@@ -2064,33 +2076,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp execute(%{operation: :dispatch_send, params: params}, _scope, id, state) do
-    state = prune_staged(state)
-    text = params["text"]
-    conversation_id = state.opts[:conversation_id]
-    command = command_name(text)
-
-    cond do
-      # pass 77 C-FEAT-12: a session setting, never a turn: it works at once.
-      command == "add-dir" ->
-        add_read_root(state, id, text)
-
-      command in @waits_for_turn and turn_runs(conversation_id) != [] ->
-        enqueue_or_refuse(state, id, params)
-
-      command != nil ->
-        send_command(state, id, params)
-
-      chat_runs(conversation_id) != [] ->
-        steer_or_queue(state, id, params)
-
-      turn_runs(conversation_id) != [] and params["attachment_refs"] == [] and
-          state.attachment_ids == [] ->
-        # A compaction is running: the message waits for its summary.
-        enqueue_or_refuse(state, id, params)
-
-      true ->
-        start_turn(state, id, params)
-    end
+    if params["queue"] == false,
+      do: one_shot_send(state, id, params),
+      else: dispatch_send(state, id, params)
   end
 
   defp execute(%{operation: :query, params: params}, scope, id, state) do
@@ -2732,6 +2720,82 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp execute(_, _, id, state), do: {reject(id, :not_allowed), state}
 
+  defp dispatch_send(state, id, params) do
+    state = prune_staged(state)
+    text = params["text"]
+    conversation_id = state.opts[:conversation_id]
+    command = command_name(text)
+
+    cond do
+      # pass 77 C-FEAT-12: a session setting, never a turn: it works at once.
+      command == "add-dir" ->
+        add_read_root(state, id, text)
+
+      command in @waits_for_turn and turn_runs(conversation_id) != [] ->
+        enqueue_or_refuse(state, id, params)
+
+      command != nil ->
+        send_command(state, id, params)
+
+      true ->
+        # pass 89a gate C (GCS7): the chat runs are read once, here, and the
+        # steer is given what was read; a turn that ends after this read
+        # answers the steer `{:error, :not_running}`, which is handled.
+        case chat_runs(conversation_id) do
+          [] -> without_chat(state, id, params)
+          runs -> steer_or_queue(state, id, params, runs)
+        end
+    end
+  end
+
+  # A message with no chat turn running: it starts one, unless a compaction
+  # (or its chain) runs, where it waits for the summary. With images it
+  # starts at once (they cannot wait in the queue), beside the compaction;
+  # pass 89a gate C (GCS1): not a send that asked never to wait (`ncode -p`,
+  # `"queue" => false`), which is refused there with or without images.
+  defp without_chat(state, id, params) do
+    if turn_runs(state.opts[:conversation_id]) != [] and
+         (params["queue"] == false or
+            (params["attachment_refs"] == [] and state.attachment_ids == [])),
+       do: enqueue_or_refuse(state, id, params),
+       else: start_turn(state, id, params)
+  end
+
+  # pass 89a gate C (GCS2): a send of `ncode -p` (`"queue" => false`). Its
+  # `--image` files come first, each as an `/attach` whose image is staged
+  # for its prompt; the images it staged that way are its own
+  # (`one_shot_staged`; an id already staged before is someone else's, such
+  # as the screen's draft). Once its prompt (or the `/attach` that failed, after
+  # which the prompt is never sent) is answered, whatever of its own images
+  # the answer did not take is unstaged: a refused or failed prompt leaves no
+  # image staged for the next, unrelated send of this conversation.
+  defp one_shot_send(state, id, params) do
+    before = state.attachment_ids
+    {reply, next} = dispatch_send(state, id, params)
+
+    if command_name(params["text"]) == "attach" and staged_image?(reply) do
+      own = Enum.reject(next.attachment_ids, &(&1 in before))
+      {reply, %{next | one_shot_staged: Enum.uniq(next.one_shot_staged ++ own)}}
+    else
+      {reply, unstage_one_shot(next)}
+    end
+  end
+
+  defp staged_image?(
+         {:ok, %{"value" => %{"status" => "accepted", "result" => %{"kind" => "attachment"}}}}
+       ),
+       do: true
+
+  defp staged_image?(_reply), do: false
+
+  defp unstage_one_shot(%{one_shot_staged: []} = state), do: state
+
+  defp unstage_one_shot(state) do
+    left = Enum.filter(state.one_shot_staged, &(&1 in state.attachment_ids))
+    consume_staged(state, left)
+    %{state | attachment_ids: state.attachment_ids -- left, one_shot_staged: []}
+  end
+
   defp command_name(text) do
     case String.trim_leading(text) do
       "/" <> rest ->
@@ -2768,13 +2832,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     ) || hd(ids)
   end
 
-  defp steer_or_queue(state, id, params) do
+  defp steer_or_queue(state, id, params, runs) do
     conversation_id = state.opts[:conversation_id]
     text = params["text"]
     refs = Enum.uniq(state.attachment_ids ++ params["attachment_refs"])
 
     with {:ok, attachments} <- attachment_payloads(refs),
-         target = newest_run(chat_runs(conversation_id)),
+         target = newest_run(runs),
          false <- foreign_turn?(state, target) do
       case Engine.steer(conversation_id, text, attachments, run_id: target) do
         :ok ->
@@ -2790,8 +2854,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {:error, _not_running} ->
           # The turn finished between the check and the steer: the message
           # waits for the turn's end, or (with images, which cannot wait)
-          # starts its own turn.
-          if refs == [] and turn_runs(conversation_id) != [],
+          # starts its own turn; never `ncode -p`'s behind a compaction.
+          if turn_runs(conversation_id) != [] and (refs == [] or params["queue"] == false),
             do: enqueue_or_refuse(state, id, params),
             else: start_turn(state, id, params)
       end
@@ -2852,20 +2916,76 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # still noted (`message: nil`): `ncode -p` then knows a turn was chained
   # onto it that it cannot follow, and does not report the compaction as the
   # answer.
+  #
+  # pass 89a gate C (GCS5): a lookup that fails (a busy database, a pool
+  # timeout) is not "no chain": the link is noted as `message: :unknown` and
+  # asked again at each projection (`recheck_unknown/1`), and until then the
+  # run counts as chained when it is a compaction (`build_projection/5`), so
+  # `ncode -p` never takes the compaction alone for the answer. A `/compact`
+  # the user typed is never chained (its own row is the user's), whatever the
+  # lookup does. `opts[:chain_lookup]` (tests only) stands in for
+  # `chained_message/2`.
   @chain_links 16
 
-  defp note_chain(state, answer, conversation_id) do
+  defp note_chain(state, answer, conversation_id, text) do
     with run_id when is_binary(run_id) <- started_id(answer),
          true <- is_binary(conversation_id),
-         {:ok, message} <- chained_message(run_id, conversation_id) do
-      link = %{compact: run_id, message: message, chat: nil}
-      others = Enum.reject(state.chain_links, &(&1.compact == run_id))
-      %{state | chain_links: Enum.take([link | others], @chain_links)}
+         false <- command_name(text || "") == "compact" do
+      case chain_lookup(state, run_id, conversation_id) do
+        {:ok, message} -> put_link(state, %{compact: run_id, message: message, chat: nil})
+        :error -> state
+        :unknown -> put_link(state, unknown_link(run_id, conversation_id))
+      end
     else
       _ -> state
     end
+  end
+
+  defp put_link(state, link) do
+    others = Enum.reject(state.chain_links, &(&1.compact == link.compact))
+    %{state | chain_links: Enum.take([link | others], @chain_links)}
+  end
+
+  defp unknown_link(run_id, conversation_id),
+    do: %{compact: run_id, message: :unknown, chat: nil, conversation_id: conversation_id}
+
+  @doc false
+  # Tests only: the real lookup, for an `opts[:chain_lookup]` that fails first.
+  def chained_message_for_test(run_id, conversation_id),
+    do: chained_message(run_id, conversation_id)
+
+  # `chained_message/2`, or `:unknown` when it could not be asked.
+  defp chain_lookup(state, run_id, conversation_id) do
+    lookup = Keyword.get(state.opts, :chain_lookup, &chained_message/2)
+    lookup.(run_id, conversation_id)
   rescue
-    _ -> state
+    _ -> :unknown
+  catch
+    :exit, _ -> :unknown
+  end
+
+  # The links whose lookup failed are asked again: found, they become links
+  # like any other; a run that turns out not to be an automatic compaction
+  # drops out; still failing, they stay unknown.
+  defp recheck_unknown(%{chain_links: links} = state) do
+    if Enum.any?(links, &(&1.message == :unknown)) do
+      links =
+        Enum.flat_map(links, fn
+          %{message: :unknown, compact: run_id, conversation_id: conversation_id} = link ->
+            case chain_lookup(state, run_id, conversation_id) do
+              {:ok, message} -> [%{compact: run_id, message: message, chat: nil}]
+              :error -> []
+              :unknown -> [link]
+            end
+
+          link ->
+            [link]
+        end)
+
+      %{state | chain_links: links}
+    else
+      state
+    end
   end
 
   # `{:ok, message id | nil}` when `run_id` is an automatic compaction of the
@@ -2917,7 +3037,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # A link whose turn is not known yet asks which run its message belongs to
   # now; one still unlinked is asked again at the next projection. The turn
   # joins `started_runs`: it runs with this backend's options.
-  defp resolve_chain_links(%{chain_links: links} = state) do
+  defp resolve_chain_links(state) do
+    state = recheck_unknown(state)
+    links = state.chain_links
+
     case for(%{chat: nil, message: id} <- links, is_binary(id), do: id) do
       [] ->
         state
@@ -2974,7 +3097,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         )
       end
 
-    state = note_chain(state, answer, state.opts[:conversation_id])
+    state = note_chain(state, answer, state.opts[:conversation_id], text)
     settle_send(answer, id, text, state)
   end
 
@@ -3035,6 +3158,70 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def chat_turn_opts_for_test(state, extra \\ []), do: chat_turn_opts(state, extra)
 
   defp send_command(state, id, params) do
+    case resume_mismatch(state, params["text"]) do
+      nil -> dispatch_command(state, id, params)
+      words -> {refuse(id, {:approval_mismatch, words}, params["text"]), state}
+    end
+  end
+
+  # pass 89a gate C (integrated): a session with its own `--approval` starts
+  # only runs that run under it (E31), so it resumes none whose mode it
+  # cannot set. `/resume-run` resumes a chat or swarm turn under the
+  # project's mode (`Engine.resume_run/1` takes none): refused.
+  # `/workflow resume` resumes a workflow under the mode it was launched
+  # with, checked again against the project (`Workflows.resume_override/2`):
+  # refused unless that is this session's mode (a workflow ncode cannot find
+  # is left to the command's own answer). Refused before anything is written
+  # or launched; nil when the command may go on.
+  defp resume_mismatch(state, text) do
+    with mode when is_binary(mode) <- state.opts[:approval_mode],
+         {:ok, command} <- SwarmCode.Commands.parse(text, []) do
+      case command do
+        %{action: :resume_last} ->
+          @resume_run_mismatch
+
+        %{action: :control_workflow, control: :resume, run: handle} ->
+          workflow_resume_mismatch(state, handle, mode)
+
+        _other ->
+          nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp workflow_resume_mismatch(state, handle, mode) do
+    alias SwarmCode.Domain.Workflows
+    conversation_id = state.opts[:conversation_id]
+
+    direct =
+      case Ecto.UUID.cast(handle) do
+        {:ok, run_id} -> Workflows.get_run(run_id)
+        :error -> nil
+      end
+
+    found =
+      if direct,
+        do: {:ok, direct},
+        else: Workflows.resolve_run(handle, state.opts[:project_id])
+
+    case found do
+      {:ok, %{conversation_id: ^conversation_id, approval_override: stored}} ->
+        project = SwarmCode.Domain.Projects.get(state.opts[:project_id])
+
+        if Workflows.resume_override(stored, project) == mode,
+          do: nil,
+          else: @workflow_resume_mismatch
+
+      _not_this_conversations ->
+        nil
+    end
+  rescue
+    _ -> @workflow_resume_mismatch
+  end
+
+  defp dispatch_command(state, id, params) do
     text = params["text"]
 
     answer =
@@ -3053,7 +3240,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     # pass 89a (E36): a command's chat turn can be chained onto an automatic
     # compaction too (`/plan`, `/review`, `/goal`, a custom command, …).
-    state = note_chain(state, answer, state.opts[:conversation_id])
+    state = note_chain(state, answer, state.opts[:conversation_id], text)
     settle_send(answer, id, text, state)
   end
 
@@ -3541,7 +3728,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
         state =
           %{state | queues: queues}
-          |> note_chain(answer, conversation_id)
+          |> note_chain(answer, conversation_id, text)
           |> note_started(answer)
           |> refresh_queue(conversation_id)
 
@@ -5754,7 +5941,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           continues_run_id: Map.get(continues, row.id),
           # An automatic compaction a send's turn was chained onto: that turn,
           # not this run, is the send's answer.
-          chained: MapSet.member?(chained, row.id),
+          # (gate C, GCS5: only a compaction; a link whose lookup failed is
+          # one until it is known)
+          chained: row.kind == "compact" and MapSet.member?(chained, row.id),
           prompt: row.label || row.prompt || "",
           status: runtime_status(row.status),
           created: stamp(row.inserted_at),
