@@ -3211,7 +3211,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def chat_turn_opts_for_test(state, extra \\ []), do: chat_turn_opts(state, extra)
 
   defp send_command(state, id, params) do
-    case resume_mismatch(state, params["text"]) do
+    case resume_mismatch(state, state.opts[:conversation_id], params["text"]) do
       nil -> dispatch_command(state, id, params)
       words -> {refuse(id, {:approval_mismatch, words}, params["text"]), state}
     end
@@ -3227,8 +3227,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (`Operation.current_mode/1` reads the project when the override is nil):
   # refused unless that is this session's mode (a workflow ncode cannot find
   # is left to the command's own answer). Refused before anything is written
-  # or launched; nil when the command may go on.
-  defp resume_mismatch(state, text) do
+  # or launched; nil when the command may go on. `conversation_id` is the
+  # conversation the command runs in: the shown one for a send, the queue's
+  # for a drained item (`note_queued/4`).
+  defp resume_mismatch(state, conversation_id, text) do
     with mode when is_binary(mode) <- state.opts[:approval_mode],
          {:ok, command} <- SwarmCode.Commands.parse(text, []) do
       case command do
@@ -3236,7 +3238,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           @resume_run_mismatch
 
         %{action: :control_workflow, control: :resume, run: handle} ->
-          workflow_resume_mismatch(state, handle, mode)
+          workflow_resume_mismatch(state, conversation_id, handle, mode)
 
         _other ->
           nil
@@ -3246,9 +3248,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  defp workflow_resume_mismatch(state, handle, mode) do
+  defp workflow_resume_mismatch(state, conversation_id, handle, mode) do
     alias SwarmCode.Domain.Workflows
-    conversation_id = state.opts[:conversation_id]
 
     direct =
       case Ecto.UUID.cast(handle) do
@@ -3789,8 +3790,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
         state =
           %{state | queues: queues}
-          |> note_chain(answer, conversation_id, text)
-          |> note_started(answer)
+          |> note_queued(answer, conversation_id, text)
           |> refresh_queue(conversation_id)
 
         drain_queue(state, conversation_id, generation)
@@ -3819,6 +3819,26 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> toast("error", "Queue", "A queued message did not start: " <> words, nil)
         |> refresh_queue(conversation_id)
         |> drain_queue(conversation_id, generation)
+    end
+  end
+
+  # pass 89a gate C (round 3): a drained item's run is this backend's own
+  # (E31: its messages may join it) and its chain is followed (E36) only when
+  # it runs under this session's `--approval`. A queued `/resume-run` (left
+  # by another session, say the desktop's Option-Enter before it quit)
+  # resumes under the project's mode, and a queued `/workflow resume` under
+  # the workflow's own (`resume_mismatch/3`): it still starts, as whoever
+  # queued it asked, but it is another session's turn, so a message of this
+  # session is refused there instead of steered into it. A chained turn joins
+  # `started_runs` through its link (`resolve_chain_links/1`), so neither is
+  # noted.
+  defp note_queued(state, answer, conversation_id, text) do
+    if resume_mismatch(state, conversation_id, text) == nil do
+      state
+      |> note_chain(answer, conversation_id, text)
+      |> note_started(answer)
+    else
+      state
     end
   end
 

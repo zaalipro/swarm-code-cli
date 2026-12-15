@@ -40,8 +40,9 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
   end
 
   # Answers by what the request asks. A compaction (when `:compaction` is in
-  # `hold`) and a message containing HOLD (when `:turn` is) tell the test
-  # `{:held, tag, pid}` and wait for `:release`; everything else answers at once.
+  # `hold`), a message containing HOLD (when `:turn` is) and a resumed turn
+  # (when `:resume` is) tell the test `{:held, tag, pid}` and wait for
+  # `:release`; everything else answers at once.
   defp provider!(c, hold) do
     test = self()
 
@@ -62,6 +63,11 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
           String.contains?(last, "HOLD") ->
             held(test, :turn in hold, :turn)
             sse(socket, "held-ok")
+
+          # `Engine.resume_prompt/3`: what a resumed chat turn reads.
+          String.contains?(last, "Continue the interrupted turn") ->
+            held(test, :resume in hold, :resume)
+            sse(socket, "resumed-ok")
 
           true ->
             sse(socket, "plain-ok")
@@ -788,6 +794,52 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
                  &(&1.resumed_from_run_id == run.id)
                )
              end)
+
+      settle(c)
+    end
+
+    # Round 3: a `/resume-run` another session left queued (the desktop's
+    # Option-Enter, then a quit) is drained at this backend's start. It still
+    # resumes, under the project's mode, but it is not this backend's own
+    # turn: a message of this --approval session is refused there instead of
+    # steered into a full-access turn (it was steered at 239787e0).
+    test "a queued /resume-run it drains is not its own turn", c do
+      {:ok, project} = Projects.update(c.world.project, %{approval_mode: "full_access"})
+      c = provider!(%{c | world: %{c.world | project: project}}, [:resume])
+      run = stopped_chat!(c)
+      {:ok, _} = Conversations.append_queued(c.conversation.id, "/resume-run")
+
+      backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
+      assert_receive {:held, :resume, handler}, 30_000
+
+      try do
+        assert [resumed] =
+                 Enum.filter(
+                   Conversations.list_runs(c.conversation.id),
+                   &(&1.resumed_from_run_id == run.id)
+                 )
+
+        assert RunProcesses.alive?(resumed.id)
+        assert queued(c) == []
+
+        assert %{
+                 "status" => "rejected",
+                 "identifiers" => [],
+                 "reason" => %{"code" => "approval_mismatch", "text" => words}
+               } = send_text(backend, c.scope, "AFTER-RESUME", %{"queue" => false})
+
+        assert words =~ "--approval does not apply to it"
+
+        refute Enum.any?(
+                 Conversations.list_messages(c.conversation.id),
+                 &(&1.content == "AFTER-RESUME")
+               )
+
+        assert queued(c) == []
+        assert :sys.get_state(backend).started_runs == []
+      after
+        send(handler, :release)
+      end
 
       settle(c)
     end
