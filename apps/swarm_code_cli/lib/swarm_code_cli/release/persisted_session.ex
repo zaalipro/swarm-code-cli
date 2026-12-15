@@ -133,8 +133,12 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   calls `fun.(session)` with `%{project: _, conversation: _, notice: _}`, then
   stops live runs and closes storage. `options`: `:project_root` (default
   `SWARM_PROJECT_ROOT` or cwd), `:conversation` (`:latest | :new | uuid`,
-  default from `SWARM_CONVERSATION`). Returns `{:ok, fun_result}` or
-  `{:error, failure}`; print a failure with `report/1`. Never raises.
+  default from `SWARM_CONVERSATION`), `:boot_config` (as
+  `with_foundation/2`'s; default the canonical one). Returns
+  `{:ok, fun_result}` or `{:error, failure}`; print a failure with
+  `report/1`. Never raises. The live runs stop once (`Daemon.Shutdown`, its
+  `session_end` hooks included): after `fun`, or by the storage's close
+  when `fun` raised or the session never opened.
   """
   @spec with_saved_session(keyword(), (map() -> term())) :: {:ok, term()} | {:error, failure()}
   def with_saved_session(options \\ [], fun) when is_list(options) and is_function(fun, 1) do
@@ -146,9 +150,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       start_applications!()
 
       with_storage(
-        nil,
+        Keyword.get(options, :boot_config),
         fn session ->
           result = fun.(session)
+          # pass 89a gate C (B05): this stop is the session's one shutdown.
+          :ok = mark_shutdown_taken()
           {:ok, result, %{stopped: stop_live_runs()}}
         end,
         root,
@@ -494,8 +500,10 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     {outcome, current} = run_ui(session, executable, opts[:opening])
     detached? = detach(outcome)
     shown = %{session | conversation: %{session.conversation | id: current}}
-    # Read the summary while storage and the runs are still up, then stop them.
+    # Read the summary while storage and the runs are still up, then stop them
+    # (pass 89a gate C, B05: once; the storage's close does not run it again).
     summary = query_worker(fn -> summary(shown, started_at) end)
+    :ok = mark_shutdown_taken()
     stopped = stop_live_runs()
 
     {:ok, outcome,
@@ -757,17 +765,25 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   # Starts storage, selects and configures the session, runs `fun`, and always
   # closes the owned runtime. `fun` returns `{:ok, outcome, summary}`.
+  # pass 89a gate C (B05): like the serve's storage, inside
+  # `with_shutdown_once/1`: `fun` marks the shutdown it runs itself (the
+  # TUI's and `-p`'s stop after the session), and the close then skips its
+  # own; a refusal, a session that never opened or a raise before that mark
+  # keeps the close's `Daemon.Shutdown`. Either way it runs once, and so do
+  # the `session_end` hooks.
   defp with_storage(test_boot, fun, root, options) do
     {interactive?, selection} = Keyword.pop(options, :interactive, false)
 
     version = Application.spec(:swarm_code_daemon, :vsn) |> to_string()
     boot = test_boot || BootConfig.canonical(platform(), System.user_home!(), version)
 
-    with_launcher(boot, [], fn ->
-      with :ok <- boot_runtime(),
-           {:ok, session} <- open_session(root, selection, interactive?) do
-        fun.(session)
-      end
+    with_shutdown_once(fn ->
+      with_launcher(boot, [], fn ->
+        with :ok <- boot_runtime(),
+             {:ok, session} <- open_session(root, selection, interactive?) do
+          fun.(session)
+        end
+      end)
     end)
   end
 
@@ -993,12 +1009,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # on a session of `ncode serve` (`{:attached, socket, opened}`). Gate B
   # B10: `seams` is for tests only: `:start_source` (supervisor, options →
   # pid) and `:screen` (supervisor, setup, source → {owner, runtime}) replace
-  # start_source!/2 and start_screen/6.
+  # start_source!/2 and start_screen/6; `:sweep` (0-arity) replaces the
+  # socket sweep, which a test must not point at the user's live sessions
+  # in /tmp (GB3-F104).
   @spec run_ui(map(), term(), opening(), :own | {:attached, Path.t(), map()}, keyword()) ::
           {:ok | {:signal, :sigterm | :sighup} | {:failed, failure()}, String.t()}
   def run_ui(session, executable, opening, transport \\ :own, seams \\ []) do
     # cli020 B10: folders a hard exit left behind go first.
-    _ = SwarmCodeCLI.Release.SocketSweep.sweep()
+    _ = Keyword.get(seams, :sweep, &SwarmCodeCLI.Release.SocketSweep.sweep/0).()
     {dir, stat} = private_directory!()
     {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_all, max_restarts: 0)
     Process.unlink(supervisor)
@@ -1490,9 +1508,10 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # Returns the live runs it stopped (pass71 S4: `%{id, kind, title}` each).
   @doc false
   # pass 89a: also the close of `ncode serve` (`Release.Serve`), between
-  # `Stack.stop_accepting/1` and `Stack.stop/1`. The serve marks the
-  # shutdown as taken first (`mark_shutdown_taken/0`), so the storage's
-  # close does not call this a second time.
+  # `Stack.stop_accepting/1` and `Stack.stop/1`. The serve, and (gate C,
+  # B05) the TUI and `-p` after their session, mark the shutdown as taken
+  # first (`mark_shutdown_taken/0`), so the storage's close does not call
+  # this a second time.
   def stop_live_runs do
     if Process.whereis(SwarmCode.Domain.Registry) do
       stop_live_runs(
@@ -1535,8 +1554,9 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   @shutdown_once {__MODULE__, :shutdown_once}
 
   @doc false
-  # pass 89a (B42): runs `fun` with a serve-only mark for this process.
-  # Inside it, `mark_shutdown_taken/0` records that the serve's close owns
+  # pass 89a (B42): runs `fun` with a mark for this process (the serve's
+  # storage, and since gate C, B05, the TUI's and `-p`'s). Inside it,
+  # `mark_shutdown_taken/0` records that the caller's own stop owns
   # `Daemon.Shutdown`, and `close_owned_runtime/1` then skips its own call.
   # The previous mark comes back after, on every way out.
   @spec with_shutdown_once((-> result)) :: result when result: term()
@@ -1553,10 +1573,10 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   end
 
   @doc false
-  # pass 89a (B42): called by the serve's close before it calls
-  # `stop_live_runs/0`, so the mark is set even when that shutdown raises
-  # or times out (it is never run a second time). Outside
-  # `with_shutdown_once/1` it does nothing.
+  # pass 89a (B42): called by the serve's close (and the TUI's and `-p`'s
+  # stop, gate C B05) before it calls `stop_live_runs/0`, so the mark is set
+  # even when that shutdown raises or times out (it is never run a second
+  # time). Outside `with_shutdown_once/1` it does nothing.
   @spec mark_shutdown_taken() :: :ok
   def mark_shutdown_taken do
     if Process.get(@shutdown_once) == :pending, do: Process.put(@shutdown_once, :taken)
@@ -1605,10 +1625,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   defp close_owned_runtime(launcher) do
     if Process.whereis(SwarmCode.Domain.Registry) do
-      # pass 89a (B42): the fallback. The serve's close already ran
-      # `Daemon.Shutdown` when it marked it; otherwise (a socket failure, a
-      # Repo gone at start, a storage refusal, a raise before the close, and
-      # every non-serve caller) it runs here, as before.
+      # pass 89a (B42): the fallback. The serve's close (and since gate C,
+      # B05, the TUI's and `-p`'s stop) already ran `Daemon.Shutdown` when it
+      # marked it; otherwise (a socket failure, a Repo gone at start, a
+      # storage refusal, a session that never opened, a raise before the
+      # stop, `with_foundation/2`) it runs here, as before.
       unless shutdown_taken?(), do: _ = stop_live_runs()
       # This process owns the VM runtime. Stop agents, tasks, research and
       # caches before retiring the guarded storage pool.
@@ -2090,13 +2111,18 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
              :prim_tty.isatty(:stdin) == true and
              :prim_tty.isatty(:stdout) == true and
              System.get_env("TERM") not in [nil, "", "dumb"],
-           do:
-             fail!(
-               @exit_usage,
-               "ncode needs an interactive terminal.",
-               ~s(In pipes and scripts use ncode -p "prompt" or ncode --plain.)
-             )
+           do: fail!(@exit_usage, "ncode needs an interactive terminal.", pipes_advice())
   end
+
+  @doc false
+  # pass 89a gate C (launcher advice, parked by Gate B): the preflight's way out.
+  # `ncode --plain` is refused while ncode serve runs (`Attach.plain_refusal/0`,
+  # exit 2) and this check runs before ncode knows whether one does, so it
+  # names `-p` (which attaches) first and says when `--plain` works.
+  @spec pipes_advice() :: String.t()
+  def pipes_advice,
+    do:
+      ~s(In pipes and scripts use ncode -p "prompt"; ncode --plain works only while no ncode serve runs.)
 
   defp check_root!(root) do
     unless is_binary(root) and File.dir?(root),

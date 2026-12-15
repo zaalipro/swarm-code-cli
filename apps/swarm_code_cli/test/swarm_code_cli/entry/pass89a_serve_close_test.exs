@@ -29,6 +29,15 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     dir
   end
 
+  # pass 89a gate C (launcher advice, parked by Gate B): the full-screen view's preflight
+  # names `-p` first, since `--plain` is refused while a serve runs.
+  test "the no-terminal advice names -p and says when --plain works" do
+    advice = PersistedSession.pipes_advice()
+    assert advice =~ ~s(ncode -p "prompt")
+    assert advice =~ "ncode --plain works only while no ncode serve runs"
+    assert SwarmCodeCLI.Release.Attach.plain_refusal().action =~ "Use ncode -p"
+  end
+
   describe "a live run" do
     # T8-F10: only this test needs the fixture world (git, Repo, migrations,
     # loopback HTTP, a provider).
@@ -236,8 +245,13 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   test "recover_strictly/2 with a worker ended by a linked exit refuses; its caller lives on" do
     test = self()
 
+    # GB1a-F102: the worker waits for `:go`, sent once both monitors are
+    # set, so neither can miss its process's end. The `spawn_link` is the
+    # linked exit under test (GB1a-F101: it ends at once, nothing outlives
+    # the test).
     linked_exit = fn ->
       send(test, {:worker, self()})
+      receive(do: (:go -> :ok))
       _ = spawn_link(fn -> exit(:recovery_broke) end)
       receive(do: (:ncode_test_never -> :ok))
     end
@@ -246,6 +260,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     caller_ref = Process.monitor(caller.pid)
     assert_receive {:worker, worker}, 2_000
     worker_ref = Process.monitor(worker)
+    send(worker, :go)
     assert Task.await(caller, 5_000) == {:error, :recovery_timeout}
     assert_receive {:DOWN, ^worker_ref, :process, ^worker, _}, 1_000
     # The caller ended by returning, not through the worker's link.
@@ -550,6 +565,82 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       # The close was never reached, so nothing marked the shutdown: the
       # fallback ran it, once.
       assert File.read!(s.marker) |> String.split("\n", trim: true) == ["session_end"]
+    end
+
+    # Gate C (B05, pre-existing): `ncode -p`'s own storage
+    # (`with_saved_session/2`) stopped the live runs after the session and
+    # then again in the storage's close, so a trusted project's session_end
+    # hooks ran twice. Now once; a session whose callback raised (before its
+    # own stop) still gets the close's fallback, once. A keyless loopback
+    # provider lets the session open; nothing is sent to it.
+    test "B05: -p's own storage runs Daemon.Shutdown once, and its fallback once after a raise",
+         c do
+      s = scratch(c)
+      project_root = Path.dirname(s.marker)
+
+      port =
+        start_child(s, """
+        for name <- ~w(SWARM_MODEL_OVERRIDE NCODE_EFFORT SWARM_EFFORT SWARM_CONVERSATION SWARM_SETTINGS_ONLY),
+            do: System.delete_env(name)
+
+        alias SwarmCode.Domain.{Projects, Providers}
+        project_root = #{inspect(project_root)}
+        marker = #{inspect(s.marker)}
+        File.mkdir_p!(Path.join(project_root, ".swarm_code"))
+
+        File.write!(
+          Path.join(project_root, ".swarm_code/config.json"),
+          ~s({"hooks":{"session_end":[{"command":"echo \\\\"$NCODE_EVENT\\\\" >> '#{s.marker}'"}]}})
+        )
+
+        hooks = fn ->
+          case File.read(marker) do
+            {:ok, text} -> length(String.split(text, "\\n", trim: true))
+            {:error, :enoent} -> 0
+          end
+        end
+
+        step.("setup",
+          PersistedSession.with_foundation([boot_config: boot.(none)], fn ->
+            {:ok, _} =
+              Providers.create(%{
+                name: "loopback",
+                kind: "openai_compatible",
+                base_url: "http://127.0.0.1:9/v1",
+                models: ["fixture"],
+                default_model: "fixture"
+              })
+
+            :ready
+          end) == {:ok, :ready})
+
+        options = [boot_config: boot.(none), project_root: project_root, conversation: :new]
+        before = hooks.()
+
+        step.("own",
+          PersistedSession.with_saved_session(options, fn session ->
+            {:ok, _} = Projects.trust(session.project)
+            :done
+          end) == {:ok, :done})
+
+        IO.puts("own hooks " <> Integer.to_string(hooks.() - before))
+        before = hooks.()
+
+        step.("raised",
+          match?(
+            {:error, %{reason: :unexpected_error}},
+            PersistedSession.with_saved_session(options, fn _session -> raise "callback failed" end)
+          ))
+
+        IO.puts("raised hooks " <> Integer.to_string(hooks.() - before))
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+      for name <- ~w(setup own raised), do: assert(output =~ "step #{name} ok")
+      refute output =~ "FAILED"
+      assert output =~ "own hooks 1\n"
+      assert output =~ "raised hooks 1\n"
     end
 
     # B45: a TERM while the storage opens, then a refusal whose cleanup

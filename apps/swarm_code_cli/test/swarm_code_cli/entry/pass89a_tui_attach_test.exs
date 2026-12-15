@@ -235,7 +235,9 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
           else: System.delete_env("SWARM_CONVERSATION")
 
         {selection, opening} = PersistedSession.tui_selection()
-        env = System.get_env()
+        # GB4-F102: only the keys this test sets; an inherited
+        # SWARM_MODEL_OVERRIDE (or effort, or --add-dir) is not its subject.
+        env = Map.take(System.get_env(), Map.keys(saved))
         opts = PersistedSession.attach_open_opts(selection, opening, env)
 
         PersistedSession.attached_run(probe(serve), "/p", selection, env, opts, fn opened ->
@@ -594,8 +596,20 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
 
       # What the runtime says when its data source goes away.
       send(launcher, {:session_closed, :source_unavailable})
-      # No runtime: current_conversation/2 falls back to the opening id.
-      {owner, :p89a_no_runtime}
+      # GB3-F105: a runtime pid that has already ended (not a name), so
+      # current_conversation/2 falls back to the opening id.
+      {:ok, runtime} =
+        Supervisor.start_child(
+          sup,
+          Supervisor.child_spec({Task, fn -> :ok end},
+            id: :p89a_ended_runtime,
+            restart: :temporary
+          )
+        )
+
+      ref = Process.monitor(runtime)
+      assert_receive {:DOWN, ^ref, :process, ^runtime, _}, 5_000
+      {owner, runtime}
     end
 
     result =
@@ -605,10 +619,13 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
         nil,
         {:attached, probe.socket, opened},
         start_source: start_source,
-        screen: screen
+        screen: screen,
+        # GB3-F104: no probe of the user's sessions in /tmp.
+        sweep: fn -> send(test, :swept) && [] end
       )
 
     assert result == {{:failed, PersistedSession.serve_closed_failure()}, @id}
+    assert_received :swept
 
     assert_received {:source_options, true, false, epoch, socket}
     assert epoch == opened.source_epoch

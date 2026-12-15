@@ -16,6 +16,15 @@ defmodule SwarmCodeCLI.Release.Serve do
   lease launcher or its Repo ends. Ctrl-C (SIGINT, untrappable under `+Bd`)
   ends the VM at once; use `ncode serve stop`.
 
+  The projects' `session_end` hooks belong to that one `Daemon.Shutdown`:
+  they run when the serve closes, never when a client leaves, once for the
+  trusted projects opened since the serve's VM started, at most the 20
+  opened most recently (`@session_end_projects`, the same cap as a
+  session's close), each hook cut at 5 s and all of them ended within
+  about 15 s (`Daemon.Shutdown`'s hook phases). A serve that ran for days and
+  opened more projects runs no `session_end` hook for the older ones
+  (pass 89a B12: kept as it is, an owner decision).
+
   Before the runs stop, every session stops draining its queue
   (`Stack.quiesce/1`), so a stopped turn starts no queued prompt. The socket
   path is asked of the launcher right before the stack starts, and only a

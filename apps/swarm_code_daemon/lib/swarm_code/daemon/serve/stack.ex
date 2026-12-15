@@ -67,7 +67,9 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   alias SwarmCode.Protocol.Envelope
 
   # The shutdown of each child; their sum plus a margin is the stop budget.
-  @service_ms 5_000
+  # The Service's is its own child spec's (gate C: its `terminate/2` stops
+  # its clients within `Service.terminate_ms/0` of it, then its socket).
+  @service_ms Service.shutdown_ms()
   @sessions_ms 5_000
   # A backend's own shutdown is 10_000 (`Sessions.backend_spec/4`); its
   # supervisor gets one second more.

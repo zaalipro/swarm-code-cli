@@ -2627,4 +2627,99 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
   test "max_connections leaves room for a lobby and a session connection each" do
     assert Sessions.max_connections(Sessions.default_max_sessions()) == 2 * 32 + 16
   end
+
+  # Gate C (OOS05): `quiesce/2`'s workers are linked to its caller (the
+  # serve's close). A raise inside one (here a backends supervisor whose
+  # children are not a list) is its answer, never the caller's end through
+  # the link.
+  test "OOS05: a raise inside quiesce's worker is a timeout; the caller lives on" do
+    answering = fn reply ->
+      fn ->
+        loop = fn loop ->
+          receive do
+            {:"$gen_call", from, _request} ->
+              GenServer.reply(from, reply.())
+              loop.(loop)
+          end
+        end
+
+        loop.(loop)
+      end
+    end
+
+    backends = start_supervised!({Task, answering.(fn -> :not_a_list end)}, id: :fake_backends)
+    table = start_supervised!({Task, answering.(fn -> backends end)}, id: :fake_table)
+    callers = start_supervised!({Task.Supervisor, []}, id: :callers)
+
+    log =
+      capture_log(fn ->
+        caller = Task.Supervisor.async_nolink(callers, fn -> Sessions.quiesce(table, 2_000) end)
+        send(self(), {:answer, Task.yield(caller, 5_000) || Task.shutdown(caller, :brutal_kill)})
+      end)
+
+    assert_received {:answer, answer}
+    answered? = answer == {:ok, {:error, :timeout}}
+    assert answered?, "the caller ended without answering {:error, :timeout}"
+    assert log =~ "its sessions could not be listed"
+  end
+
+  # Gate C (Service.terminate): the clients' stop got 5 s of the Service's
+  # own 5 s shutdown, so a client that does not stop ended the Service
+  # before it removed its socket. Now the clients (then the desktop watch)
+  # get `terminate_ms/0` of it and are killed past it; the socket goes.
+  test "Service.terminate: clients that do not stop are killed in time and the socket is removed" do
+    assert Service.terminate_ms() < Service.shutdown_ms()
+    assert Service.child_spec([]).shutdown == Service.shutdown_ms()
+
+    backend = start_supervised!({Agent, fn -> :backend end}, id: :fake_backend)
+
+    dir =
+      Path.join(
+        "/tmp",
+        "p89t-#{:os.getpid()}-#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}"
+      )
+
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    path = Path.join(dir, "s")
+
+    service =
+      start_supervised!(
+        {Service,
+         socket_path: path, nonce: @lobby, source_epoch: Ecto.UUID.generate(), backend: backend},
+        id: :service
+      )
+
+    test = self()
+
+    stuck = fn ->
+      Process.flag(:trap_exit, true)
+      send(test, {:stuck, self()})
+      receive(do: (:ncode_test_never -> :ok))
+    end
+
+    clients = :sys.get_state(service).clients
+
+    {:ok, _} =
+      DynamicSupervisor.start_child(clients, %{
+        id: :stuck,
+        start: {Task, :start_link, [stuck]},
+        restart: :temporary,
+        shutdown: :infinity
+      })
+
+    assert_receive {:stuck, client}, 2_000
+    on_exit(fn -> Process.exit(client, :kill) end)
+    assert File.exists?(path)
+    clients_ref = Process.monitor(clients)
+
+    started = System.monotonic_time(:millisecond)
+    assert :ok = stop_supervised(:service)
+    elapsed = System.monotonic_time(:millisecond) - started
+
+    refute File.exists?(path), "the socket was left behind"
+    assert elapsed < Service.shutdown_ms(), "the Service outlived its shutdown"
+    assert_receive {:DOWN, ^clients_ref, :process, ^clients, _}, 1_000
+  end
 end

@@ -67,9 +67,7 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
   test "killing a checkout holder keeps the pool live and close settles within 3 s", %{
     boot: boot
   } do
-    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: 4)
-    Process.unlink(launcher)
-    on_exit(fn -> if Process.alive?(launcher), do: Process.exit(launcher, :kill) end)
+    launcher = start_owned_launcher!(boot, 4)
     assert {:ok, repo} = RepoLauncher.await_ready(launcher, 60_000)
 
     # Warm Ecto's query cache through every pooled connection, exactly like
@@ -121,9 +119,7 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
 
   @tag timeout: 120_000
   test "a disconnect of every pooled connection still closes cleanly", %{boot: boot} do
-    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: 2)
-    Process.unlink(launcher)
-    on_exit(fn -> if Process.alive?(launcher), do: Process.exit(launcher, :kill) end)
+    launcher = start_owned_launcher!(boot, 2)
     assert {:ok, repo} = RepoLauncher.await_ready(launcher, 60_000)
 
     Task.async(fn ->
@@ -142,9 +138,7 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
   test "a replaced connection's refused handle is retired, then closed at cleanup", %{
     boot: boot
   } do
-    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: 2)
-    Process.unlink(launcher)
-    on_exit(fn -> if Process.alive?(launcher), do: Process.exit(launcher, :kill) end)
+    launcher = start_owned_launcher!(boot, 2)
     assert {:ok, _repo} = RepoLauncher.await_ready(launcher, 60_000)
     lease = :sys.get_state(launcher).lease
     %{pid: old_pid, db: db} = :sys.get_state(lease).slots[1]
@@ -163,6 +157,28 @@ defmodule SwarmCode.Daemon.RepoLauncherTest do
     {elapsed, result} = :timer.tc(fn -> RepoLauncher.close(launcher) end)
     assert result == :ok
     assert elapsed < 3_000_000, "close took #{div(elapsed, 1000)} ms"
+  end
+
+  # OOS02 (T8-F103): unlinked, since these tests assert the launcher's own
+  # `:normal` end after `close/1`; a test that fails before it has its
+  # launcher killed and its end awaited, so the next test's Repo never
+  # meets this one's.
+  defp start_owned_launcher!(boot, pool_size) do
+    {:ok, launcher} = RepoLauncher.start_link(boot_config: boot, pool_size: pool_size)
+    Process.unlink(launcher)
+
+    on_exit(fn ->
+      ref = Process.monitor(launcher)
+      Process.exit(launcher, :kill)
+
+      receive do
+        {:DOWN, ^ref, :process, ^launcher, _} -> :ok
+      after
+        5_000 -> :ok
+      end
+    end)
+
+    launcher
   end
 
   defp await_slot(lease, slot, old_pid, attempts) do

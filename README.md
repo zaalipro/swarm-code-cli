@@ -486,6 +486,8 @@ invalid value, 3 startup refused, 4 changed elsewhere (`--expect`).
 
 Each client gets its own session, and one conversation is open in one session at a time. A client leaving stops nothing: the runs keep going in the serve, and the next `ncode --resume ID` picks them up. Run it from the same project; while another client still has that conversation open, the open is refused (exit 1, `session_unavailable`): use `ncode --new` or pick another conversation. Home, the bare `ncode --resume` picker and `ncode settings` open the newest conversation of the project that no other session has open (else a new one); naming a conversation another session has open (`--resume ID`, `-c`) is refused as above.
 
+A project's `session_end` hooks run when the serve closes, not when a client leaves: once for each trusted project opened since the serve started, at most the 20 opened most recently, each hook cut at 5 s and all of them ended within about 15 s.
+
 While it runs, the serve holds your conversations database:
 
 - A local `ncode` or `ncode -p` attaches to it instead of being refused.

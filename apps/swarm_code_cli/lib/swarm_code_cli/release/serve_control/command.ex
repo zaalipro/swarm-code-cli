@@ -12,7 +12,13 @@ defmodule SwarmCodeCLI.Release.ServeControl.Command do
   `OSProcess.kill_tree/1`, which uses `ps` and `kill` found on the PATH of
   the VM that runs it: without `ps` it finds no descendants (the command
   itself gets SIGTERM only), and without `kill` it signals nothing (OSProcess
-  moduledoc). A caller that dies takes the tree with it on the same terms.
+  moduledoc). A caller that dies takes the tree with it on the same terms
+  once the runner's guardian watches it. The runner opens the port before
+  it spawns that guardian, so a caller killed between the two leaves the
+  command running, untracked, with its pipes closed (pass 89a T13-F1: a
+  defect of the synced runner, owed to a desktop pass and its os_process
+  test, not patched here).
+
   `timeout_ms` bounds the wait for output; the tree cleanup (TERM, up to
   500 ms grace, KILL, and up to about 2 s of group sweep when the command
   leads its own process group) runs after it, so a call can return about

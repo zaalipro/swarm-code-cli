@@ -119,7 +119,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     )
   end
 
-  defp open(sessions, c, conversation, extra \\ %{}) do
+  defp open(sessions, c, conversation, extra \\ %{}, timeout_ms \\ 5_000) do
     params =
       Map.merge(
         %{
@@ -139,12 +139,23 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
            self(),
            Ecto.UUID.generate(),
            @global,
-           %ServiceRequest{operation: :session_open, params: params, timeout_ms: 5_000}
+           %ServiceRequest{operation: :session_open, params: params, timeout_ms: timeout_ms}
          ) do
       {:ok, %{"response_kind" => "session", "value" => value}} -> value
       _ -> flunk("expected a session result")
     end
   end
+
+  # Gate C runtime lane (F38): an open that runs again behind a journal
+  # hand-over the test holds waits for that journal's lock in its own
+  # restore (`QueueRecovery.restore/0`, `:global.trans/3`), which retries
+  # after random sleeps that double from 250 ms up to 8 s (OTP's
+  # `global:random_sleep/1`). Its 5 s request (about 4 s to answer,
+  # `Sessions.answer_within/1`) could pass its deadline after the hold ended
+  # and answer `session_unavailable` (updates-r12/green7-claim.log;
+  # runtime-r1/claim-repeat4.log, seed 4045). These opens get room for the
+  # longest of those sleeps, so their answer is the decision's alone.
+  @journal_open_ms 30_000
 
   # pass 89a admission lane (A2): an answered open reserves its session for
   # its own client until that client's first hello. A test that models a
@@ -1472,8 +1483,11 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     assert_receive {:admitted, ^backend}
     # A stop paused the queue with a prompt stored behind it, nothing held.
-    {:ok, _} = Conversations.append_queued(x.id, "queued")
+    # Paused first (gate C, T8-F105): `hold_paused!/3`'s `:sys` call is
+    # answered only after the start's own `{:drain_queue, id}`, which would
+    # drain a prompt stored before it.
     hold_paused!(backend, x.id, [])
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
     Agent.update(gate, fn _ -> true end)
     ref = Process.monitor(backend)
     send(client, :leave)
@@ -1590,8 +1604,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       )
 
     assert_receive {:admitted, a} when is_pid(a), 2_000
-    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    # Paused first (T8-F105), so the start's own drain cannot take "tail".
     hold_paused!(a, c.x.id, ["head"])
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
     busy_requeue!()
 
     Application.put_env(:swarm_code_daemon, :queue_recovery_seam, fn
@@ -1698,9 +1713,12 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
     ^holder = visit(sessions, first)
-    # Its client left a stored prompt behind a paused queue.
-    {:ok, _} = Conversations.append_queued(x.id, "queued")
+    # Its client left a stored prompt behind a paused queue. Paused first
+    # (gate C, T8-F105): the open answers once the backend's init returned,
+    # before it handled its own `{:drain_queue, id}`; `hold_paused!/3`'s
+    # `:sys` call is answered after it, so that drain cannot take the prompt.
     hold_paused!(holder, x.id, [])
+    {:ok, _} = Conversations.append_queued(x.id, "queued")
 
     params = %{
       "project_root" => c.world.root,
@@ -1971,7 +1989,11 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     for conversation <- held, do: {:ok, _} = start_backend(c, conversation)
 
     result = Sessions.open_session(skip_params(c, %{}), %{})
-    assert {:ok, id} = opened_shape(result), "expected a new conversation id"
+    # GB6-F101: `assert/2` is a function, so a pattern given to it fails as
+    # a MatchError and never shows its message; match? keeps the message.
+    opened = opened_shape(result)
+    assert match?({:ok, _id}, opened), "expected a new conversation id"
+    {:ok, id} = opened
     refute id in Enum.map(held, & &1.id)
     created? = match?({:ok, %{created: %{conversation: true}}}, result)
     assert created?, "expected a new conversation"
@@ -2876,7 +2898,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     reopen =
       Task.Supervisor.async_nolink(tasks, fn ->
-        open(sessions, c, x.id, %{"extra_read_roots" => [extra]})
+        open(sessions, c, x.id, %{"extra_read_roots" => [extra]}, @journal_open_ms)
       end)
 
     # At the commit the hand-over is under way: `b` is stored, `a` waits.
@@ -2893,9 +2915,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     # Released: the open hears busy, nothing stopped, and the journal is
     # stored whole and drained, in order, once.
     send(storer, :go)
-    reply = Task.await(reopen, 10_000)
+    reply = Task.await(reopen, @journal_open_ms + 5_000)
     refused? = reply["status"] == "refused" and reply["reason"] == "conversation_busy"
-    assert refused?, "expected conversation_busy"
+    assert refused?, "expected conversation_busy, got #{answer_words(reply)}"
     refute_received {:DOWN, ^ref, :process, ^holder, _}
     assert Claim.holder(x.id) == holder
     assert eventually(fn -> user_texts(x.id) == ["a", "b"] end, 600)
@@ -3000,6 +3022,13 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end
   end
 
+  # An open's answer in words for a failure message: its status and reason
+  # only, never the nonce an opened answer carries.
+  defp answer_words(%{"status" => status} = reply) when is_binary(status),
+    do: "#{status}/#{inspect(Map.get(reply, "reason"))}"
+
+  defp answer_words(_other), do: "an answer of another shape"
+
   # Everything queued has run: nothing stored or journaled is left, at least
   # `turns` user messages exist, and no run of the conversation is live.
   defp settled?(conversation_id, turns) do
@@ -3033,7 +3062,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     reopen =
       Task.Supervisor.async_nolink(tasks, fn ->
-        open(sessions, c, x.id, %{"extra_read_roots" => [extra]})
+        open(sessions, c, x.id, %{"extra_read_roots" => [extra]}, @journal_open_ms)
       end)
 
     # The retry ahead of any stop starts the holder's hand-over of the
@@ -3051,7 +3080,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
       end
 
     send(storer, :go)
-    reply = Task.await(reopen, 10_000)
+    reply = Task.await(reopen, @journal_open_ms + 5_000)
 
     # Every accepted prompt runs exactly once, in order.
     assert eventually(fn -> settled?(x.id, 2) end, 600)
@@ -3059,7 +3088,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     refute answer, "the holder handed over while its journal waited to be stored"
     assert fate == :kept, "the holder was stopped with its journal hand-over in flight"
     refused? = reply["status"] == "refused" and reply["reason"] == "conversation_busy"
-    assert refused?, "expected conversation_busy"
+    assert refused?, "expected conversation_busy, got #{answer_words(reply)}"
     assert Claim.holder(x.id) == holder
     # The journal stored and drained, the holder may hand over again.
     assert eventually(fn -> Backend.handoff?(holder, x.id, 5_000) end)
@@ -3583,6 +3612,12 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     holder = Claim.holder(x.id)
     ref = Process.monitor(holder)
     ^holder = visit(sessions, first)
+    # Barrier (gate C runtime lane, E30 round 3): the open answers once the
+    # backend's init returned, which only sent itself `{:drain_queue, id}`.
+    # Handled after the prompt below was stored, that drain started it as a
+    # turn before the double failure was set (updates-r12/green6-daemon.log:
+    # the provider's request in the mailbox, no `:decided` in 10 s).
+    _ = :sys.get_state(holder)
     {:ok, _} = Conversations.append_queued(x.id, "p")
     Agent.update(decide, fn _ -> held_after_commit(test, holder, x.id) end)
 
@@ -3602,7 +3637,7 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
 
     # Kept: a stop now would leave the prompt to a hand-over that fails.
     refused? = reply["status"] == "refused" and reply["reason"] == "conversation_busy"
-    assert refused?, "expected conversation_busy"
+    assert refused?, "expected conversation_busy, got #{answer_words(reply)}"
     refute_received {:DOWN, ^ref, :process, ^holder, _}
     assert Claim.holder(x.id) == holder
     assert QueueState.held(entry(holder, x.id)) == ["p"]

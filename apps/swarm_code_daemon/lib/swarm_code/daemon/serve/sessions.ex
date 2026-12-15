@@ -269,7 +269,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
           {:ok, pids}
         catch
-          :exit, _reason -> :failed
+          # Gate C (OOS05): any kind, so a raise ends this linked worker
+          # with an answer, never the caller (the serve's close) through
+          # the link.
+          _kind, _reason -> :failed
         end
       end)
 
@@ -289,6 +292,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
           catch
             :exit, {:timeout, _} -> :timeout
             :exit, _gone -> :gone
+            # Gate C (OOS05): not confirmed, and never the caller's end.
+            _kind, _reason -> :timeout
           end
         end)
       end)

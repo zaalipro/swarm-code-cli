@@ -16,7 +16,13 @@ defmodule SwarmCode.Daemon.Service do
   `socket_path_max_bytes/0` bytes. A refused option makes `start_link/1`
   answer `{:error, :service_unavailable}` before the socket is opened.
   """
-  use GenServer
+  # pass 89a gate C (Service.terminate): the shutdown its supervisors give
+  # it (this child spec's; `Serve.Stack` gives it the same), and the part of
+  # it `terminate/2` may spend stopping the clients and the desktop watch, so
+  # the socket's cleanup always runs inside it.
+  @shutdown_ms 5_000
+  @terminate_ms 4_000
+  use GenServer, shutdown: @shutdown_ms
   import Bitwise
   require Logger
   @test_build Mix.env() == :test
@@ -36,6 +42,18 @@ defmodule SwarmCode.Daemon.Service do
   @doc "The `:max_connections` values the Service accepts (pass 89a)."
   @spec max_connections_range() :: Range.t()
   def max_connections_range, do: @max_connections_range
+
+  @doc """
+  pass 89a gate C: the shutdown a supervisor gives the Service (its child
+  spec's); `terminate/2` ends its clients and desktop watch within
+  `terminate_ms/0` of it, then removes its socket.
+  """
+  @spec shutdown_ms() :: pos_integer()
+  def shutdown_ms, do: @shutdown_ms
+
+  @doc false
+  @spec terminate_ms() :: pos_integer()
+  def terminate_ms, do: @terminate_ms
 
   def start_link(opts) do
     if validate(opts) == :ok,
@@ -132,12 +150,31 @@ defmodule SwarmCode.Daemon.Service do
 
   @impl true
   def terminate(_, state) do
+    deadline = System.monotonic_time(:millisecond) + @terminate_ms
     :gen_tcp.close(state.socket)
     if Process.alive?(state.acceptor), do: Process.exit(state.acceptor, :shutdown)
-    if Process.alive?(state.clients), do: Supervisor.stop(state.clients, :normal, 5000)
-    stop_desktop_watch(state[:desktop_watch])
+    stop_within(state.clients, &Supervisor.stop(&1, :normal, &2), deadline)
+    stop_within(state[:desktop_watch], &GenServer.stop(&1, :normal, &2), deadline)
     cleanup(state.path, state.stat)
   end
+
+  # Gate C (Service.terminate): the clients and then the watch share one
+  # deadline (the clients' 5 s and the watch's 5 s once added up past the
+  # Service's own shutdown, which ended it before its cleanup). One that has
+  # not stopped by then, or whose stop exits (`:timeout`), is killed.
+  defp stop_within(pid, stop, deadline) when is_pid(pid) do
+    if Process.alive?(pid) do
+      try do
+        stop.(pid, max(deadline - System.monotonic_time(:millisecond), 1))
+      catch
+        :exit, _reason -> Process.exit(pid, :kill)
+      end
+    end
+
+    :ok
+  end
+
+  defp stop_within(_none, _stop, _deadline), do: :ok
 
   # cli020 C4 (bugs-6): a saved session watches for the ncode app opening on
   # the same database (`DesktopWatch`, every 10 s); its backend tells the
@@ -153,14 +190,6 @@ defmodule SwarmCode.Daemon.Service do
       _ -> nil
     end
   end
-
-  defp stop_desktop_watch(watch) when is_pid(watch) do
-    if Process.alive?(watch), do: GenServer.stop(watch, :normal, 5_000)
-  catch
-    :exit, _ -> :ok
-  end
-
-  defp stop_desktop_watch(_watch), do: :ok
 
   @doc """
   The capabilities a connection is granted unless the launcher names others:
