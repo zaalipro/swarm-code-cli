@@ -86,6 +86,35 @@ defmodule SwarmCodeCLI.Plain.OneShotImageOutputTest do
                "the image a.png could not be attached (it must be a PNG, JPEG, GIF or WebP inside the project folder)."
     end
 
+    # pass 89a gate C-1: `/attach` as the prompt would stage an image for a
+    # later message, which a one-shot never sends; it is refused before
+    # anything is sent, its own `--image` files included.
+    test "a prompt that is /attach is refused before any image or prompt is sent", context do
+      session = open(context, prompt: "  /ATTACH later.png", images: ["a.png"], format: :json)
+
+      assert code(session) == 1
+      refute_received {:source, {:request, :command, _}}
+
+      summary = context.output |> text() |> String.split("\n", trim: true) |> List.last()
+      object = Jason.decode!(summary)
+      assert object["reason"] == "prompt_not_sent"
+      assert object["error"] =~ "give the image to the prompt with --image"
+    end
+
+    test "a prompt that only mentions /attach, or another command, is sent", context do
+      for prompt <- ["what does /attach do?", "/attachments"] do
+        session = start(context, prompt: prompt)
+        assert {:dispatch, :send, ^prompt, :main, []} = session.dispatch.kind
+
+        respond(session, session.dispatch, %DTO.Outcome{
+          status: :rejected,
+          error: AdmissionError.new(:not_allowed)
+        })
+
+        assert code(session) == 1
+      end
+    end
+
     test "an accepted command that staged nothing is not an attachment", context do
       session = start(context, images: ["a.png"])
 

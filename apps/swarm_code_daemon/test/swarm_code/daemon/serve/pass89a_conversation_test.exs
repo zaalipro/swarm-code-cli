@@ -750,4 +750,63 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert %{"total" => 1, "live" => 1, "waiting" => [wait]} = watch_shell!(standalone)
     assert wait["conversation_id"] == two.id
   end
+
+  # The shell deltas already sent to the test (each acknowledged, so the
+  # backend sends what the watch's credit held back) that are "Finished"
+  # toasts, without waiting for any new one.
+  defp finished_toasts(backend, found \\ []) do
+    receive do
+      {:service_delta, ^backend, "shell", delta} ->
+        send(backend, {:service_credit, self(), "shell", delta["sequence"]})
+        :sys.get_state(backend)
+
+        case delta do
+          %{"kind" => "toast", "body" => %{"title" => "Finished"} = toast} ->
+            finished_toasts(backend, found ++ [toast])
+
+          _other ->
+            finished_toasts(backend, found)
+        end
+    after
+      0 -> found
+    end
+  end
+
+  # Gate C-1 (B11 class): one serve hosts the sessions of several projects. A
+  # run's end is toasted ("Finished", in the engine's own words) in its own
+  # project's attached sessions only; a session outside serve still toasts
+  # every project's, as before.
+  test "B11: a run's end is toasted in its own project's attached sessions only", c do
+    {root2, _project2, two} = project_two!(c)
+    {two, _provider, _server} = C020Backend.provider!(c.world, two, fn _turn -> {:text, "ok"} end)
+
+    one = attach!(c, c.a.id)
+    backend_two = attach!(c, two.id, root2)
+    standalone = standalone!(c)
+    for backend <- [one, backend_two, standalone], do: watch_shell!(backend)
+
+    # What the engine says when a run ends: the VM-wide notice and the typed one.
+    SwarmCode.Domain.PubSub.subscribe(SwarmCode.Domain.PubSub, "notifications")
+    SwarmCode.Domain.Engine.Events.ui_subscribe()
+
+    assert %{"status" => "accepted", "disposition" => "started"} =
+             dispatch(backend_two, two.id, "FINISH-MARK")
+
+    assert eventually(fn -> drained?(two.id) end)
+    [run] = Conversations.list_runs(two.id)
+    run_id = run.id
+    assert_receive {:notification, :finished, text}, 15_000
+    assert_receive {:run_notice, %{run_id: ^run_id, status: :done}}, 15_000
+    assert text =~ "finished: FINISH-MARK"
+
+    # Project one's session heard both notices, and toasts neither.
+    :sys.get_state(one)
+    assert finished_toasts(one) == []
+
+    # Project two's session: the engine's words, about that run.
+    toast = toast_until!(backend_two, "Finished")
+    assert {toast["text"], toast["run_id"], toast["conversation_id"]} == {text, run_id, two.id}
+    # Outside serve: as before, from the VM-wide notice.
+    assert toast_until!(standalone, "Finished")["text"] == text
+  end
 end

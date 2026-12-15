@@ -1138,7 +1138,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # pass 89a gate C (GCS2): the images an `ncode -p` (`"queue" => false`)
         # staged with its `--image` `/attach`es for its own prompt, and only
         # those (an id staged before is the screen's draft): what is left of
-        # them once that prompt is answered or refused is unstaged.
+        # them once that prompt is answered or refused is unstaged. Gate C-1:
+        # each as `{conversation id, attachment id}`, the conversation it was
+        # staged in, so a prompt that switches conversation (`/new`, `/clear`,
+        # `/resume <id>`) leaves nothing staged in the one it left.
         one_shot_staged: [],
         # pass 89a gate C (GCS2, round 2): the connections that ever watched
         # here, each with one monitor of its own (a watch's monitor goes with
@@ -1641,16 +1644,40 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # orbit int (lane S issue 6): a swarm, workflow or research run that finished
   # in any conversation (the notice is global) is also a Home trigger, so a
   # Home left open sees a background run end.
+  #
+  # pass 89a gate C-1 (B11 class): the notice names no project, and one
+  # `ncode serve` runs the sessions of several. A serve backend toasts a run's
+  # end from the typed `{:run_notice, …}` below instead; the notice still
+  # moves Home, which lists every project.
   def handle_info({:notification, kind, message}, state) when is_binary(message) do
     case kind do
       :finished ->
-        {:noreply, state |> toast("success", "Finished", message, nil) |> arm_home_stale()}
+        if elsewhere_project(state),
+          do: {:noreply, arm_home_stale(state)},
+          else:
+            {:noreply, state |> toast("success", "Finished", message, nil) |> arm_home_stale()}
 
       :info ->
         {:noreply, toast(state, "info", "ncode", message, nil)}
 
       _waiting ->
         {:noreply, state}
+    end
+  end
+
+  # pass 89a gate C-1 (B11 class): a run's end (`RunServer.notify_end/6`) is
+  # toasted in a serve backend for its own project's runs only, in the words
+  # of the engine's notice (`Elsewhere.finished_words/2`). Outside serve the
+  # notice above toasts it, so this one says nothing.
+  def handle_info(
+        {:run_notice, %{run_id: run_id, conversation_id: conversation_id} = notice},
+        state
+      ) do
+    with project_id when is_binary(project_id) <- elsewhere_project(state),
+         {:ok, text} <- Elsewhere.finished_words(notice, project_id) do
+      {:noreply, toast(state, "success", "Finished", text, run_id, conversation_id)}
+    else
+      _ -> {:noreply, state}
     end
   end
 
@@ -1851,14 +1878,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @impl true
   def terminate(_, state) do
     Enum.each(state.queues.entries, fn {_id, entry} -> cancel_queue_effects(entry) end)
-    # pass 89a gate C (GCS2, round 2): a -p's own images no prompt took go
-    # with the backend, so the next backend of the conversation never reads
-    # them back as staged.
-    unstage_on_stop(state)
     # Gate C (F38): a journal hand-over in flight holds its conversation's
     # journal lock; it ends (or is stopped) before the held prompts' own.
     join_queue_journals(state)
     keep_held_prompts(state)
+    # pass 89a gate C (GCS2, round 2): a -p's own images no prompt took go
+    # with the backend, so the next backend of the conversation never reads
+    # them back as staged. Gate C-1: after the held prompts' journal, which a
+    # database wait here (up to its busy timeout) must not delay.
+    unstage_on_stop(state)
     # pass 89a (A1): a command a cancelled job answers settles here too; its
     # ledger write (and any still running) gets a short join.
     state = cancel_jobs(state, wire_error(:source_unavailable))
@@ -2789,13 +2817,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # as the screen's draft). Once its prompt (or the `/attach` that failed, after
   # which the prompt is never sent) is answered, whatever of its own images
   # the answer did not take is unstaged: a refused or failed prompt leaves no
-  # image staged for the next, unrelated send of this conversation.
+  # image staged for the next, unrelated send of this conversation. Gate C-1:
+  # nor does a prompt that switched this session to another conversation;
+  # its images go from the conversation they were staged in.
   defp one_shot_send(state, id, params) do
     before = state.attachment_ids
     {reply, next} = dispatch_send(state, id, params)
 
     if command_name(params["text"]) == "attach" and staged_image?(reply) do
-      own = Enum.reject(next.attachment_ids, &(&1 in before))
+      conversation_id = next.opts[:conversation_id]
+
+      own =
+        for attachment_id <- next.attachment_ids,
+            attachment_id not in before,
+            do: {conversation_id, attachment_id}
+
       {reply, %{next | one_shot_staged: Enum.uniq(next.one_shot_staged ++ own)}}
     else
       {reply, unstage_one_shot(next)}
@@ -2811,10 +2847,24 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp unstage_one_shot(%{one_shot_staged: []} = state), do: state
 
+  # In the conversation shown, what a send already took is no longer staged
+  # (only the rest goes); in one the session left, the -p's images are all
+  # left over, since its prompt went elsewhere.
   defp unstage_one_shot(state) do
-    left = Enum.filter(state.one_shot_staged, &(&1 in state.attachment_ids))
-    consume_staged(state, left)
-    %{state | attachment_ids: state.attachment_ids -- left, one_shot_staged: []}
+    shown = state.opts[:conversation_id]
+
+    state.one_shot_staged
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.reduce(%{state | one_shot_staged: []}, fn
+      {^shown, ids}, acc ->
+        left = Enum.filter(ids, &(&1 in acc.attachment_ids))
+        consume_staged(acc, shown, left)
+        %{acc | attachment_ids: acc.attachment_ids -- left}
+
+      {left_behind, ids}, acc ->
+        consume_staged(acc, left_behind, ids)
+        acc
+    end)
   end
 
   # pass 89a gate C (GCS2, round 2): each connection that watches here is
@@ -5067,12 +5117,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :exit, _ -> nil
   end
 
-  defp consume_staged(state, attachment_ids) when is_list(attachment_ids) do
-    CommandLedger.consume_attachments(
-      state.opts[:project_id],
-      state.opts[:conversation_id],
-      attachment_ids
-    )
+  defp consume_staged(state, attachment_ids) when is_list(attachment_ids),
+    do: consume_staged(state, state.opts[:conversation_id], attachment_ids)
+
+  defp consume_staged(state, conversation_id, attachment_ids) when is_list(attachment_ids) do
+    CommandLedger.consume_attachments(state.opts[:project_id], conversation_id, attachment_ids)
   end
 
   defp feature_scope(%{kind: :global, generation: generation}, state),

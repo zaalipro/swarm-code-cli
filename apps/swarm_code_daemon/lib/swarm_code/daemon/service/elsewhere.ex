@@ -23,14 +23,17 @@ defmodule SwarmCode.Daemon.Service.Elsewhere do
   pass 89a (B11): one VM of `ncode serve` runs the sessions of several
   projects. An attached session names its project (`facts/2`, `of_project/2`)
   and then hears only that project's conversations: its counts and waits, and
-  the notices built from them. Outside serve (no project) they stay the whole
-  VM's, which is what an own session's quit stops.
+  the notices built from them; gate C-1: also the end of a run
+  (`finished_words/2`). Outside serve (no project) they stay the whole VM's,
+  which is what an own session's quit stops.
   """
   import Ecto.Query, only: [from: 2]
 
   alias SwarmCode.Daemon.Service.LiveRuns
-  alias SwarmCode.Domain.Conversations.Conversation
+  alias SwarmCode.Domain.Conversations.{Conversation, Run}
   alias SwarmCode.Domain.Engine.Questions
+  alias SwarmCode.Domain.Research.Research
+  alias SwarmCode.Domain.Workflows.Run, as: WorkflowRun
 
   @waits 32
   @title_bytes 256
@@ -92,6 +95,66 @@ defmodule SwarmCode.Daemon.Service.Elsewhere do
   def of_project(items, project_id) do
     ours = owned(Enum.map(items, & &1.conversation_id), project_id)
     Enum.filter(items, &ours?(ours, &1.conversation_id))
+  end
+
+  @doc """
+  pass 89a gate C-1 (B11 class): the words of a run's end for a session of
+  `project_id`, from the engine's typed notice (`{:run_notice, notice}`,
+  `RunServer.notify_end/6`): the sentence of its VM-wide notice ("Swarm
+  finished: <prompt>"), or `:none` when the run is not one of the project's
+  (a research's hidden conversation counts for the project its research
+  names). One read; a failed read is `:none`, so another project's run is
+  never told as this one's.
+  """
+  @spec finished_words(map(), binary()) :: {:ok, String.t()} | :none
+  def finished_words(
+        %{run_id: run_id, conversation_id: conversation_id, status: status},
+        project_id
+      )
+      when is_binary(run_id) and is_binary(conversation_id) and is_binary(project_id) and
+             status in [:done, :failed] do
+    from(r in Run,
+      join: c in Conversation,
+      on: c.id == r.conversation_id,
+      left_join: q in Research,
+      on: q.id == c.research_id,
+      left_join: w in WorkflowRun,
+      on: w.run_id == r.id,
+      where:
+        r.id == ^run_id and c.id == ^conversation_id and
+          (c.project_id == ^project_id or q.project_id == ^project_id),
+      select: {r, w.display_name}
+    )
+    |> SwarmCode.Domain.Repo.one()
+    |> case do
+      {run, workflow} -> {:ok, run_words(run, workflow, status)}
+      nil -> :none
+    end
+  rescue
+    _ -> :none
+  end
+
+  def finished_words(_notice, _project_id), do: :none
+
+  # `RunServer.notify_end/6`'s sentence, read back from the run's row: the
+  # name its callers give (`notify_run_end/2`, the workflow's and the
+  # research's ends), the verb, and the prompt's first 60 characters (none
+  # for a workflow).
+  defp run_words(run, workflow, status) do
+    verb = if status == :done, do: "finished", else: "failed"
+
+    {name, detail} =
+      case run.kind do
+        "swarm" -> {"Swarm", run.prompt}
+        "workflow" -> {"Workflow #{workflow}", nil}
+        "research" -> {"Deep research", run.prompt}
+        _chat -> {Run.display_name(run), run.prompt}
+      end
+
+    case String.slice(to_string(detail || ""), 0, 60) do
+      "" -> "#{name} #{verb}"
+      detail -> "#{name} #{verb}: #{detail}"
+    end
   end
 
   # The ids among `ids` whose conversation belongs to `project_id`, read in

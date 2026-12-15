@@ -42,7 +42,18 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
 
   @doc "Starts a one-shot and answers its two watches; returns the session map."
   def start(context, options \\ [], workspace_extra \\ []) do
+    session = open(context, options, workspace_extra)
+    assert_receive {:source, {:request, :command, %Request{} = dispatch}}, 5_000
+    Map.put(session, :dispatch, dispatch)
+  end
+
+  @doc """
+  As `start/3`, up to the answers of its two watches: the test reads what the
+  one-shot sends next, if anything. `prompt:` replaces the default prompt.
+  """
+  def open(context, options \\ [], workspace_extra \\ []) do
     parent = self()
+    {prompt, options} = Keyword.pop(options, :prompt, "list the notes")
 
     task =
       Task.async(fn ->
@@ -51,7 +62,7 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
             data_source: context.source,
             source_epoch: @epoch,
             conversation_id: @conversation,
-            prompt: "list the notes",
+            prompt: prompt,
             output: context.output,
             error: context.error,
             clock: fn -> 1_000 end
@@ -86,8 +97,7 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
       )
     )
 
-    assert_receive {:source, {:request, :command, %Request{} = dispatch}}, 5_000
-    Map.put(session, :dispatch, dispatch)
+    session
   end
 
   def ready(owner, watch, body) do

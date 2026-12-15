@@ -78,6 +78,9 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # pass 89a: an attached one-shot whose serve did not say whether a finished
   # workflow still launches its continuation.
   @launch_unknown "ncode serve stopped answering whether a finished workflow still starts its next turn."
+  # pass 89a gate C-1: `/attach` as the prompt (`send_prompt/1`).
+  @attach_words "/attach stages an image for a later message, which ncode -p never sends; " <>
+                  "give the image to the prompt with --image."
   # A model that keeps asking for what nobody can approve is stopped rather
   # than denied forever.
   @max_denials 8
@@ -766,10 +769,33 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   # cli74: the settings layer needs the full-screen terminal; a one-shot
   # says so and sends nothing.
+  # pass 89a gate C-1: so does `/attach` as the prompt. It stages an image for
+  # a later message, which a one-shot never sends (the images it staged go
+  # when it leaves, `PersistedBackend.one_shot_send/3`), so it used to say
+  # "staged" and keep nothing; nothing is sent, its `--image` files included.
   defp send_prompt(%{prompt: prompt} = state) when is_binary(prompt) do
-    if SwarmCodeCLI.UI.Keymap.settings_command?(prompt),
-      do: finish_with(state, :prompt_not_sent, 1, SwarmCodeCLI.Plain.Command.settings_words()),
-      else: attach_next(state)
+    cond do
+      SwarmCodeCLI.UI.Keymap.settings_command?(prompt) ->
+        finish_with(state, :prompt_not_sent, 1, SwarmCodeCLI.Plain.Command.settings_words())
+
+      attach_prompt?(prompt) ->
+        finish_with(state, :prompt_not_sent, 1, @attach_words)
+
+      true ->
+        attach_next(state)
+    end
+  end
+
+  # The command's name as the parser reads it (`SwarmCode.Commands.parse/2`:
+  # trimmed, the first word after `/`, any case).
+  defp attach_prompt?(prompt) do
+    case String.trim(prompt) do
+      "/" <> rest ->
+        rest |> String.split(~r/\s/u, parts: 2) |> hd() |> String.downcase() == "attach"
+
+      _other ->
+        false
+    end
   end
 
   # pass 77 C-FEAT-10: each `--image` goes out as `/attach <path>`, one at a

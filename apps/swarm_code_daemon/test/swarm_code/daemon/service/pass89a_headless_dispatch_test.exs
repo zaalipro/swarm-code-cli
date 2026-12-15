@@ -704,6 +704,47 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       fresh = Fixture.start_backend(c.world, c.conversation)
       assert :sys.get_state(fresh).attachment_ids == [draft]
     end
+
+    # Gate C-1: a -p whose prompt switches the session to another conversation
+    # (`/new`; `/clear` and `/resume <id>` answer the same way). Its own image
+    # was staged in the conversation it leaves, and it goes from there; the
+    # screen's draft stays, the other conversation gets nothing, and the next
+    # message of the first conversation carries the draft only.
+    test "its own images go from the conversation it leaves when its prompt switches", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+      own = attach!(backend, c.scope, png!(c, "own.png"), %{"queue" => false})
+      assert staged(c, backend) == {Enum.sort([draft, own]), Enum.sort([draft, own])}
+
+      assert %{"status" => "accepted", "identifiers" => [other]} =
+               send_text(backend, c.scope, "/new", %{"queue" => false})
+
+      assert other != c.conversation.id
+      assert :sys.get_state(backend).opts[:conversation_id] == other
+      assert :sys.get_state(backend).attachment_ids == []
+      assert CommandLedger.staged_attachments(c.world.project.id, c.conversation.id) == [draft]
+      assert CommandLedger.staged_attachments(c.world.project.id, other) == []
+
+      # Nothing of it is left to unstage when the backend stops.
+      :ok = GenServer.stop(backend)
+      assert CommandLedger.staged_attachments(c.world.project.id, c.conversation.id) == [draft]
+
+      fresh = Fixture.start_backend(c.world, c.conversation)
+      assert :sys.get_state(fresh).attachment_ids == [draft]
+
+      assert %{"status" => "accepted", "disposition" => "started"} =
+               send_text(fresh, c.scope, "AFTER-MARK")
+
+      assert Fixture.eventually(fn -> all_done?(c) end)
+
+      [message] =
+        Enum.filter(Conversations.list_messages(c.conversation.id), &(&1.content == "AFTER-MARK"))
+
+      assert Enum.map(message.attachments, & &1["id"]) == [draft]
+      assert CommandLedger.staged_attachments(c.world.project.id, c.conversation.id) == []
+      settle(c)
+    end
   end
 
   describe "gate C: GCS7, a chat turn that ends before the steer" do

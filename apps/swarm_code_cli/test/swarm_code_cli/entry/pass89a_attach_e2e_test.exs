@@ -1029,6 +1029,38 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert no_attachments?(c.conversation.id, "LATER-MARK")
   end
 
+  # pass 89a gate C-1: `/attach` as the -p's own prompt would stage an image
+  # for a later message, which a -p never sends (its own images go when it
+  # leaves). It is refused before anything is sent (exit 1, prompt_not_sent),
+  # its `--image` included: nothing is staged, and the next -p of the
+  # conversation carries no image.
+  test "gate C: a -p whose prompt is /attach is refused and stages nothing", c do
+    c = start_stack(c, grace_ms: 10_000)
+    png!(c, "shot.png")
+    png!(c, "first.png")
+
+    {code, stdout, stderr} =
+      headless_with_stderr(
+        {:prompt, "/attach shot.png", :json},
+        opts(c, conversation: c.conversation.id, images: ["first.png"])
+      )
+
+    assert code == 1
+    assert %{"reason" => "prompt_not_sent"} = Jason.decode!(stdout)
+    assert stderr =~ "give the image to the prompt with --image"
+
+    assert SwarmCode.Daemon.Service.CommandLedger.staged_attachments(
+             c.world.project.id,
+             c.conversation.id
+           ) == []
+
+    {code, out} =
+      headless({:prompt, "LATER-MARK", :json}, opts(c, conversation: c.conversation.id))
+
+    assert {code, Jason.decode!(out)["reason"]} == {0, nil}
+    assert no_attachments?(c.conversation.id, "LATER-MARK")
+  end
+
   # A loopback model that answers by what it is asked: a compaction ("Compact
   # this conversation", held when :compaction is in `hold`), a message with
   # HOLD (held when :turn is), anything else at once. A held call tells the
