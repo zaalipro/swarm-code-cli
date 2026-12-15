@@ -407,6 +407,10 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
       {:ok, uid} when is_integer(uid) and uid >= 0 ->
         {:ok, uid}
 
+      # T1-F7: a value that is no uid names no owner to check against.
+      {:ok, _not_a_uid} ->
+        {:error, :unsafe}
+
       :error ->
         identity = Keyword.get(opts, :identity, &ProcessIdentity.current/0)
 

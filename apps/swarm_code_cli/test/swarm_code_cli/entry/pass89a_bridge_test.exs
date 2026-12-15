@@ -974,16 +974,20 @@ defmodule SwarmCodeCLI.Release.Pass89aBridgeTest do
         end
       end
 
-      start_supervised!(
-        {SwarmCode.Daemon.Service,
-         socket_path: c.path,
-         nonce: nonce,
-         source_epoch: epoch,
-         backend: backend,
-         capabilities: caps,
-         admit: admit}
-      )
+      # GA5-OOS-a (OOS26): start_supervised!/1 would print the child spec,
+      # generated nonce included, if the start failed.
+      started =
+        start_supervised(
+          {SwarmCode.Daemon.Service,
+           socket_path: c.path,
+           nonce: nonce,
+           source_epoch: epoch,
+           backend: backend,
+           capabilities: caps,
+           admit: admit}
+        )
 
+      unless match?({:ok, _}, started), do: flunk("the Service did not start")
       nonce
     end
 

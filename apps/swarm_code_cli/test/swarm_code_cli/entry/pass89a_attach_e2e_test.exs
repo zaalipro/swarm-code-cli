@@ -735,14 +735,22 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert {:ok, opened} = answer
     assert opened.conversation_id == conversation_id
 
-    source =
-      start_supervised!(
+    # GA5-OOS-a: start_supervised!/1 would print the spec, session nonce
+    # included, if the source did not start.
+    started =
+      start_supervised(
         Supervisor.child_spec(
           {DataSource.Daemon,
            socket_path: c.probe.socket, nonce: opened.nonce, source_epoch: opened.source_epoch},
           id: :reopened_source
         )
       )
+
+    source =
+      case started do
+        {:ok, source} -> source
+        _other -> flunk("the reopened data source did not start")
+      end
 
     assert {:ok, "reopen"} = DataSource.bind_owner(source, self(), "reopen")
     source

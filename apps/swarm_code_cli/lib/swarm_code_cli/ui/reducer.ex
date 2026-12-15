@@ -2148,7 +2148,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # A quit the user asked for confirms unsent work and live runs: the release
   # stops every run it owns on the way out, in every conversation (counted from
   # the daemon's `elsewhere` fact, not from the cached run rows). A terminal
-  # that failed or is closing only confirms unsent work, as before.
+  # that failed or is closing only confirms unsent work, as before, and so
+  # does a screen attached to `ncode serve`, whose quit stops no run.
   defp exit_requested(state, kind, count_live? \\ true) do
     # pass 89a: attached to `ncode serve`, a quit leaves its runs running
     # there, so only unsent work is confirmed.

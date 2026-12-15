@@ -336,6 +336,55 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     refute File.exists?(c.socket)
   end
 
+  # B0/C26: the nonce is in the Sessions and Service child specs. The Stack
+  # adds its children with `Supervisor.start_child/2`, whose failure the
+  # supervisor answers without a report (the test above). A child that dies
+  # once started is reported by the one_for_all supervisor with its spec, in
+  # a report of domain [:otp, :sasl], which Elixir's translator filter drops
+  # while `handle_sasl_reports` is off (the next test). With SASL reports on,
+  # this test fails: the report's start call holds the nonce.
+  test "B0/C26: a serve child that dies leaves no nonce in the log", c do
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    {:ok, stack, _info} =
+      Stack.start(socket_path: c.socket, version: "1.0.0", env: %{}, nonce: nonce)
+
+    ref = Process.monitor(stack)
+    sessions = child(stack, :sessions)
+
+    log =
+      capture_log(fn ->
+        Process.exit(sessions, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^stack, {:shutdown, :serve_failed}}, 10_000
+      end)
+
+    found? = log =~ "ncode serve: a part of the serve ended; the serve closes"
+    assert found?, "unexpected serve log content"
+    found? = log =~ nonce
+    refute found?, "the log holds the serve's nonce"
+    refute File.exists?(Manifest.path(c.socket))
+  end
+
+  # B0/C26: the drop the test above relies on, read from the running logger
+  # and from this repository's config files for the test VM and the release
+  # (prod), never assumed from a default.
+  test "B0/C26: OTP's SASL reports, which name a child's spec, are dropped" do
+    %{filters: filters} = :logger.get_primary_config()
+    {_fun, translator} = Keyword.fetch!(filters, :logger_translator)
+    dropped? = Map.fetch(translator, :sasl) == {:ok, false}
+    assert dropped?, "the logger keeps OTP's SASL reports"
+
+    root = Path.expand("../../../../../..", __DIR__)
+
+    for file <- ["config.exs", "runtime.exs"], env <- [:test, :prod] do
+      path = Path.join([root, "config", file])
+      assert File.regular?(path)
+      config = Config.Reader.read!(path, env: env, target: :host)
+      turned_on? = get_in(config, [:logger, :handle_sasl_reports]) not in [nil, false]
+      refute turned_on?, "#{file} (#{env}) turns SASL reports on"
+    end
+  end
+
   test "max_sessions outside 1..504, or not an integer, is refused before anything is touched",
        c do
     {:ok, stale} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])

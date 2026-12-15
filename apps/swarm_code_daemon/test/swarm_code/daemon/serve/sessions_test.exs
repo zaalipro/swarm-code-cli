@@ -891,7 +891,10 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     end)
 
     assert DynamicSupervisor.count_children(backends).active == 0
-    assert :sys.get_state(sessions).job_table == %{}
+    # GA5-OOS-a (OOS33): an open job holds a raw nonce, so a failure here
+    # never prints the table.
+    no_jobs? = :sys.get_state(sessions).job_table == %{}
+    assert no_jobs?, "jobs left in the table"
   end
 
   defp only_task(tasks) do
@@ -1826,12 +1829,13 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     b = open_async(callers, sessions, %{@params | "conversation" => "b"})
     assert eventually(fn -> :queue.len(:sys.get_state(sessions).jobs) == 1 end)
     send(a_opener, :go)
-    assert_receive {:opening, "b", b_opener}, 2_000
-    send(b_opener, :go)
-
+    # GA5-OOS-a (OOS28/29/31/32): A's answer holds its session nonce, so it is
+    # taken before any wait whose failure would list this mailbox.
     reply = Task.yield(a, 5_000)
     opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
     assert opened?, "A did not answer opened"
+    assert_receive {:opening, "b", b_opener}, 2_000
+    send(b_opener, :go)
     reply = Task.yield(b, 5_000)
 
     refused? =
@@ -1862,11 +1866,12 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
 
     refute_received {:opening, "c", _}
     send(a_opener, :go)
-    assert_receive {:opening, "b", b_opener}, 2_000
-    send(b_opener, :go)
+    # GA5-OOS-a: A's nonce-bearing answer leaves the mailbox before the wait.
     reply = Task.yield(a, 5_000)
     opened? = match?({:ok, {:ok, %{"value" => %{"status" => "opened"}}}}, reply)
     assert opened?, "A did not answer opened"
+    assert_receive {:opening, "b", b_opener}, 2_000
+    send(b_opener, :go)
     reply = Task.yield(b, 5_000)
     refused? = match?({:ok, {:ok, %{"value" => %{"reason" => "capacity_exceeded"}}}}, reply)
     assert refused?, "B was not refused with capacity_exceeded"

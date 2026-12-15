@@ -17,10 +17,17 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     %ChildVM{port: make_ref(), os_pid: 0, marker: "unused", armed: armed}
   end
 
-  defp flood(port, last) do
-    for _ <- 1..1024, do: send(self(), {port, {:data, @chunk}})
+  defp flood(port, last, chunks \\ 1024) do
+    for _ <- 1..chunks, do: send(self(), {port, {:data, @chunk}})
     send(self(), last)
   end
+
+  # GB0-F101: 4 MiB queued. Each message read copies up to 64 KiB of kept
+  # output (and `output_until/3` scans it), so 4,096 of them take far longer
+  # than a 1 ms deadline: it passes while the queue is being read. A reader
+  # that checked its deadline only on entry would read on to the late match
+  # or the late exit.
+  @mid_read_chunks 4096
 
   defp queued, do: elem(Process.info(self(), :message_queue_len), 1)
 
@@ -55,6 +62,29 @@ defmodule SwarmCodeCLI.Pass89aChildVMTest do
     end
 
     assert queued() > 0
+  end
+
+  test "output_until/3 stops at a deadline that passes mid-read, before a late match" do
+    child = child()
+    flood(child.port, {child.port, {:data, "late match\n"}}, @mid_read_chunks)
+
+    assert_raise ExUnit.AssertionError, ~r/no "late match" from the VM/, fn ->
+      ChildVM.output_until(child, "late match", 1)
+    end
+
+    assert queued() > 0
+  end
+
+  test "exit_status/2 stops at a deadline that passes mid-read, before a late exit" do
+    child = child()
+    flood(child.port, {child.port, {:exit_status, 0}}, @mid_read_chunks)
+
+    assert_raise ExUnit.AssertionError, ~r/the VM did not end/, fn ->
+      ChildVM.exit_status(child, 1)
+    end
+
+    assert queued() > 0
+    assert :atomics.get(child.armed, 1) == 1
   end
 
   test "within its deadline a reader takes the queued output and its end" do

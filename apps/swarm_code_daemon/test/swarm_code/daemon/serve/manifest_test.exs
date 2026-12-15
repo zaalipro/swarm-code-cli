@@ -71,6 +71,10 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     :ok = Manifest.write(c.path, @good)
     File.chmod!(c.path, 0o644)
     assert {:error, :unsafe} = Manifest.read(c.path)
+    # T1-F5/F9: a setuid bit beside 0600 is not 0600.
+    File.chmod!(c.path, 0o4600)
+    assert band(File.stat!(c.path).mode, 0o7777) == 0o4600
+    assert {:error, :unsafe} = Manifest.read(c.path)
     File.chmod!(c.path, 0o600)
     File.chmod!(c.dir, 0o755)
     assert {:error, :unsafe} = Manifest.read(c.path)
@@ -92,6 +96,20 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:ok, @good} = Manifest.read(path, uid: uid)
     assert {:error, :unsafe} = Manifest.read(path, uid: uid + 1)
     assert {:error, :unsafe} = Manifest.write(path, @good, uid: uid + 1)
+  end
+
+  # T1-F7 (OOS13): a `uid:` that is not a non-negative integer is a refusal,
+  # never a raise, and nothing is written.
+  test "a uid option that is not a non-negative integer is :unsafe", %{path: path} do
+    :ok = Manifest.write(path, @good)
+
+    for uid <- [-1, "501", nil, 1.5] do
+      assert {:error, :unsafe} = Manifest.read(path, uid: uid)
+      assert {:error, :unsafe} = Manifest.read_file(path, uid: uid)
+      assert {:error, :unsafe} = Manifest.write(path, Map.put(@good, :pid, 4343), uid: uid)
+    end
+
+    assert {:ok, @good} = Manifest.read(path)
   end
 
   test "a file replaced between the check and the open is :unsafe", c do

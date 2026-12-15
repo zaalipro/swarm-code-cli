@@ -59,8 +59,9 @@ defmodule SwarmCodeCLI.Release.Signals do
   @doc """
   Traps SIGTERM and SIGHUP for `owner`; safe to call again (the newest owner
   wins). `opts[:signals]` names the signals to trap (default both): pass 89a's
-  `ncode serve` without a terminal traps SIGTERM only, so SIGHUP keeps the VM's
-  own answer (ignored). The other `opts` go to `deliver/3`.
+  `ncode serve` traps SIGHUP only when both its stdin and its stdout are
+  terminals (`Serve.hangup_signals/2`); otherwise it traps SIGTERM only and
+  SIGHUP is ignored. The other `opts` go to `deliver/3`.
   """
   @spec install(pid(), keyword()) :: :ok
   def install(owner \\ self(), opts \\ []) when is_pid(owner) and is_list(opts) do
@@ -74,7 +75,8 @@ defmodule SwarmCodeCLI.Release.Signals do
 
     # pass 89a: a signal not wanted any more loses an earlier install's trap.
     # `System.untrap_signal/2` leaves it at `:default` (SIGHUP's ends the VM),
-    # so SIGHUP is set to `:ignore`, the answer a serve without a terminal needs.
+    # so SIGHUP is set to `:ignore`, the answer a serve needs unless both its
+    # stdin and its stdout are terminals.
     for {signal, id} <- @signals, signal not in wanted do
       _ = System.untrap_signal(signal, id)
       if signal == :sighup, do: :os.set_signal(:sighup, :ignore)

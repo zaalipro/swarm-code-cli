@@ -193,7 +193,9 @@ defmodule SwarmCode.Daemon.Service do
 
   @doc """
   The capabilities a connection is granted unless the launcher names others:
-  every capability of the handshake's closed set (pass74 S1-5 adds `settings`).
+  every capability of the handshake's closed set (pass74 S1-5 adds `settings`)
+  except `session` (pass 89a: `ncode serve`'s lobby connection holds only
+  that one; a serve session's connection gets this default set).
   """
   @spec default_capabilities() :: [atom()]
   def default_capabilities,

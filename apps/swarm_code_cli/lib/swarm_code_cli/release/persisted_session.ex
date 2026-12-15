@@ -1514,7 +1514,10 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   over it. A flag or `SWARM_CONVERSATION` chooses (and opens nothing); else
   cli.json's `startup_conversation` (`dashboard`, the default, opens Home over
   the latest; `ask` the resume picker; `latest` neither). A settings-only
-  session opens the latest and nothing over it (it never starts a new one).
+  session asks for the latest and opens nothing over it (it never asks for a
+  new one). Attached to `ncode serve` without a conversation override, it
+  sends `skip_held` (`attach_open_opts/3`), so the serve opens the newest
+  conversation no session holds, or a new one when every one is held.
   """
   @spec tui_selection() :: {:latest | :new | String.t(), opening()}
   def tui_selection do
@@ -2570,15 +2573,18 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         Supervisor.child_spec({module, options}, restart: :temporary, shutdown: 10_000)
       )
     rescue
-      exception -> child_failed!(module, exception.__struct__)
+      exception -> child_failed!(module, inspect(exception.__struct__))
     catch
-      kind, _ -> child_failed!(module, kind)
+      kind, _ -> child_failed!(module, Atom.to_string(kind))
     else
       {:ok, pid} -> pid
-      {:error, _} -> child_failed!(module, :exit)
+      # GB2-F101: the start answered an error; nothing exited.
+      {:error, _} -> child_failed!(module, "start_failed")
     end
   end
 
+  # Only a category word (an exception's module, `exit`, `throw` or
+  # `start_failed`), never the reason: it can hold the options, nonce included.
   defp child_failed!(module, category) do
     Logger.error("#{inspect(module)} did not start (#{category})")
     fail!(@exit_failure, "ncode could not start its session.", "Run it again.")

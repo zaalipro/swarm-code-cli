@@ -8,8 +8,10 @@ defmodule SwarmCodeCLI.Release.Words do
 
   The words live here, apart from the session's storage-open sequence, so that
   the sentences and the code that opens storage change on their own. Nothing
-  here starts a process or writes a file; the lease owner record is read only
-  to name the holder (`PersistedSession.lease_holder/1`).
+  here writes a file. To name the holder of the data lease
+  (`PersistedSession.lease_holder/1`), the lease owner record and the serve's
+  storage records are read, and the holder's command line is looked up with
+  one bounded `ps` (a task of that call, never for process 1).
   """
 
   # The daemon app is not a compile-time dependency of this one.

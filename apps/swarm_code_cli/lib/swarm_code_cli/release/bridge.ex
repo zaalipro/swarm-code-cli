@@ -51,8 +51,10 @@ defmodule SwarmCodeCLI.Release.Bridge do
     coordinator crash; a dial that fails without showing that the serve is
     absent.
   - 2: arguments.
-  - 3: the socket path could not be determined or validated, or the serve is
-    absent (decided only once the first stdin frame is complete).
+  - 3: the socket path could not be determined or validated, the socket's
+    folder is not a private one (a 0700 folder owned by this uid, or the uid
+    could not be read), or the serve is absent (decided only once the first
+    stdin frame is complete).
   - 143 and 129: SIGTERM and SIGHUP to the packaged bridge (`main/1` only).
 
   Stdout is the protocol, relayed byte for byte, so the logs go to cli.log

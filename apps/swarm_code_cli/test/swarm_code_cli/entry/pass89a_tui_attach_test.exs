@@ -682,7 +682,33 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
       end)
 
     if :binary.match(log, canary) != :nomatch, do: flunk("child start logged its options")
-    assert log =~ "#{inspect(__MODULE__)} did not start (exit)"
+    # GB2-F101: the start answered an error and nothing exited, so the line
+    # says `start_failed` (as `start_source!/2` does), not `exit`.
+    assert log =~ "#{inspect(__MODULE__)} did not start (start_failed)"
+  end
+
+  test "an own child whose spec raises logs the exception's name, never its options" do
+    sup =
+      start_supervised!(%{
+        id: :own_sup,
+        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+        type: :supervisor
+      })
+
+    canary = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    log =
+      capture_log(fn ->
+        # `String` has no child_spec/1, so the spec itself raises ArgumentError.
+        result = catch_throw(PersistedSession.child!(sup, String, nonce: canary))
+        failed? = match?({PersistedSession, %{status: 1}}, result)
+        assert failed?
+      end)
+
+    if :binary.match(log, canary) != :nomatch, do: flunk("child start logged its options")
+    # GB2-F101: the exception's module as Elixir writes it, not "Elixir.ArgumentError".
+    assert log =~ "String did not start (ArgumentError)"
+    refute log =~ "Elixir.ArgumentError"
   end
 
   test "a data source that does not start logs no nonce" do
