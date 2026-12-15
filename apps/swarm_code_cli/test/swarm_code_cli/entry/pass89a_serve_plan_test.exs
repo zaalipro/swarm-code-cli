@@ -249,6 +249,14 @@ defmodule SwarmCodeCLI.Release.Pass89aServePlanTest do
     end
   end
 
+  # A process other than the test monitors `caller`: the runner's guardian.
+  defp watched?(caller) do
+    case Process.info(caller, :monitored_by) do
+      {:monitored_by, by} -> Enum.any?(by, &(is_pid(&1) and &1 != self()))
+      nil -> false
+    end
+  end
+
   defp eventually(fun, n \\ 100) do
     cond do
       fun.() -> true
@@ -290,6 +298,13 @@ defmodule SwarmCodeCLI.Release.Pass89aServePlanTest do
     ref = Process.monitor(caller)
     assert eventually(fn -> complete_pid?(file) end)
     assert running?(pid!(file))
+    # residuals r2: the runner opens the port before it spawns the guardian
+    # that watches the caller (T13-F1, a parked defect of the synced runner,
+    # command.ex's moduledoc), so a written pid file does not mean the caller
+    # is watched (under the full CLI set at seed 12345 the tree twice ran on
+    # after the kill). This test's case is a watched caller, so it waits for
+    # the guardian's monitor (the test's own is the other one).
+    assert eventually(fn -> watched?(caller) end)
     Process.exit(caller, :kill)
     assert_receive {:DOWN, ^ref, :process, ^caller, :killed}, 5_000
     assert eventually(fn -> not running?(pid!(file)) end)

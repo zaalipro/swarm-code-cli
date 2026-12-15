@@ -655,6 +655,186 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
     end
   end
 
+  # pass 89a (residuals, packaging 2 item g): the overlay copies are removed
+  # on every way out, by a trap set before the first copy (Git tracks
+  # rel/overlays/bin and does not ignore the copies). A copy of the script in
+  # a scratch checkout (a port check stub that passes, the port it copies)
+  # fails at its second copy when the provider loader is missing and leaves
+  # nothing in rel/overlays/bin; with the loader there, a TERM that reaches
+  # the script while `mix release` runs (a `mise` stub writes the cookie,
+  # then sends TERM to its parent) ends the build with 143, the overlays
+  # removed, never "Release ready".
+  test "build_release.sh removes its overlay copies on every way out" do
+    first_copy = index_of(~r{^cp -- .*"\$overlay_root/bin/})
+    assert is_integer(first_copy)
+
+    for trap <- ["trap cleanup_overlay EXIT", "trap 'exit 130' INT", "trap 'exit 143' TERM"] do
+      at = index_of(~r/^#{Regex.escape(trap)}$/)
+      assert is_integer(at) and at < first_copy, trap
+    end
+
+    base = tmp_base()
+    mark = Path.join(base, "mark")
+
+    mise =
+      {"mise",
+       """
+       #!/bin/sh
+       case "$*" in
+         *"mix release"*)
+           mkdir -p "_build/$MIX_ENV/rel/swarm_code_cli/releases"
+           printf cookie >"_build/$MIX_ENV/rel/swarm_code_cli/releases/COOKIE"
+           printf ' release' >>"$P89A_MARK"
+           kill -TERM "$PPID"
+           ;;
+         *) printf ' helpers' >>"$P89A_MARK" ;;
+       esac
+       exit 0
+       """}
+
+    path = stub_env(base, {"Darwin", "arm64"}, [mise])
+
+    for {label, loader?, code, ran} <- [
+          {"no-loader", false, 1, {:error, :enoent}},
+          {"term", true, 143, {:ok, " helpers release"}}
+        ] do
+      root = Path.join(base, label)
+      dev = Path.join(root, "scripts/dev")
+      port = Path.join(root, "_build/terminal-port/release")
+      File.mkdir_p!(dev)
+      File.mkdir_p!(port)
+      File.mkdir_p!(Path.join(root, "apps/swarm_code_daemon"))
+      File.cp!(@script, Path.join(dev, "build_release.sh"))
+      File.chmod!(Path.join(dev, "build_release.sh"), 0o755)
+      executable(Path.join(dev, "check_terminal_port.sh"), "#!/bin/sh\nexit 0\n")
+      if loader?, do: File.write!(Path.join(dev, "load_provider_env.sh"), "# provider env\n")
+      executable(Path.join(port, "swarm-terminal-port"), "port")
+      File.rm_rf!(mark)
+
+      {output, status} =
+        System.cmd("/bin/bash", ["-c", "scripts/dev/build_release.sh"],
+          cd: root,
+          env:
+            path ++
+              [
+                {"CDPATH", nil},
+                {"MIX_ENV", "prod"},
+                {"NCODE_ALLOW_DRIFT", "1"},
+                {"P89A_MARK", mark}
+              ],
+          stderr_to_stdout: true
+        )
+
+      assert status == code, "#{label}: #{output}"
+      assert File.read(mark) == ran, "#{label}: #{output}"
+      assert File.ls!(Path.join(root, "rel/overlays/bin")) == [], "#{label}: #{output}"
+      refute output =~ "Release ready", label
+    end
+  end
+
+  # pass 89a (residuals, packaging 2 item g): install.sh makes the new copy
+  # beside the install and swaps it in only once it is whole. A copy that
+  # fails (a file it cannot read), a release without its cookie and a swap
+  # that fails (an `mv` first on PATH refuses to rename the new copy) each
+  # end non-zero with the previous install exactly as it was (the same
+  # entries, inodes, modes and bytes), no shim written and nothing left
+  # beside it. A good release then replaces it whole, in the mode mkdir
+  # gives under the shell's umask.
+  test "install.sh keeps the previous install until the new copy is whole" do
+    base = tmp_base()
+    root = Path.join(base, "repo")
+    scripts = Path.join(root, "scripts")
+    File.mkdir_p!(Path.join(scripts, "dev"))
+    File.cp!(@install, Path.join(scripts, "install.sh"))
+    File.chmod!(Path.join(scripts, "install.sh"), 0o755)
+    executable(Path.join(scripts, "dev/build_release.sh"), "#!/bin/sh\nexit 0\n")
+    rel = Path.join(root, "_build/prod/rel/swarm_code_cli")
+    prefix = Path.join(base, "prefix")
+    share = Path.join(prefix, "share/ncode")
+
+    File.mkdir_p!(Path.join(share, "bin"))
+    File.mkdir_p!(Path.join(share, "releases"))
+    File.mkdir_p!(Path.join(prefix, "bin"))
+    executable(Path.join(share, "bin/ncode"), "#!/bin/sh\n# previous\n")
+    File.write!(Path.join(share, "releases/COOKIE"), "previous cookie")
+    File.chmod!(Path.join(share, "releases/COOKIE"), 0o600)
+    File.write!(Path.join(share, "previous-only"), "kept")
+    previous = tree(share)
+
+    release = fn change ->
+      File.rm_rf!(rel)
+      File.mkdir_p!(Path.join(rel, "bin"))
+      File.mkdir_p!(Path.join(rel, "releases"))
+      File.mkdir_p!(Path.join(rel, "lib"))
+      executable(Path.join(rel, "bin/ncode"), "#!/bin/sh\n# new\n")
+      File.write!(Path.join(rel, "releases/COOKIE"), "cookie")
+      File.write!(Path.join(rel, "lib/app.beam"), "beam")
+      change.()
+    end
+
+    real_mv = System.find_executable("mv")
+
+    mv =
+      {"mv", "#!/bin/sh\ncase \"$*\" in *.ncode-new.*) exit 1 ;; esac\nexec #{real_mv} \"$@\"\n"}
+
+    install = fn stubs ->
+      System.cmd("/bin/bash", ["-c", "umask 022; scripts/install.sh"],
+        cd: root,
+        env:
+          stub_env(base, {"Darwin", "arm64"}, stubs) ++
+            [
+              {"CDPATH", nil},
+              {"MIX_ENV", nil},
+              {"NCODE_PREFIX", prefix},
+              {"SWARMCODE_PREFIX", nil},
+              {"HOME", Path.join(base, "home")}
+            ],
+        stderr_to_stdout: true
+      )
+    end
+
+    unreadable = fn ->
+      File.write!(Path.join(rel, "lib/unreadable.beam"), "beam")
+      File.chmod!(Path.join(rel, "lib/unreadable.beam"), 0o000)
+    end
+
+    for {label, change, stubs} <- [
+          {"a file it cannot read", unreadable, []},
+          {"no cookie", fn -> File.rm!(Path.join(rel, "releases/COOKIE")) end, []},
+          {"the swap fails", fn -> :ok end, [mv]}
+        ] do
+      release.(change)
+      {output, status} = install.(stubs)
+      assert status != 0, "#{label}: #{output}"
+      assert tree(share) == previous, "#{label}: #{output}"
+      assert File.ls!(Path.join(prefix, "share")) == ["ncode"], "#{label}: #{output}"
+      assert File.ls!(Path.join(prefix, "bin")) == [], label
+    end
+
+    release.(fn -> :ok end)
+    {output, 0} = install.([])
+    assert output =~ "Installed ncode"
+    assert File.read!(Path.join(share, "bin/ncode")) == "#!/bin/sh\n# new\n"
+    assert File.read!(Path.join(share, "lib/app.beam")) == "beam"
+    refute File.exists?(Path.join(share, "previous-only"))
+    assert File.ls!(Path.join(prefix, "share")) == ["ncode"]
+    assert Bitwise.band(File.stat!(share).mode, 0o777) == 0o755
+    assert Bitwise.band(File.stat!(Path.join(share, "releases/COOKIE")).mode, 0o777) == 0o600
+    assert File.read!(Path.join(prefix, "bin/ncode")) =~ ~s(exec "#{share}/bin/ncode" "$@")
+  end
+
+  # The entries under `dir` (and `dir` itself as "."): type, mode, inode and
+  # the bytes of each regular file.
+  defp tree(dir) do
+    [dir | Path.wildcard(Path.join(dir, "**"), match_dot: true)]
+    |> Map.new(fn path ->
+      stat = File.lstat!(path)
+      bytes = if stat.type == :regular, do: File.read!(path)
+      name = if path == dir, do: ".", else: Path.relative_to(path, dir)
+      {name, {stat.type, Bitwise.band(stat.mode, 0o7777), stat.inode, bytes}}
+    end)
+  end
+
   defp tmp_base do
     base = Path.join(System.tmp_dir!(), "p89pkg-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(base) end)

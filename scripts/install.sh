@@ -6,7 +6,8 @@
 #   scripts/install.sh              -> ~/.local/share/ncode and ~/.local/bin/ncode
 #   NCODE_PREFIX=/opt/x scripts/install.sh   (SWARMCODE_PREFIX is still read)
 #
-# Re-running replaces the previous install. Nothing outside the prefix is
+# Re-running replaces the previous install once the new copy is whole; a run
+# that fails keeps the previous one. Nothing outside the prefix is
 # touched, and the user's conversations live in the canonical database, not
 # under the prefix, so a reinstall never loses them. `swarmcode`, the old
 # name, stays as a command that runs ncode.
@@ -31,10 +32,34 @@ MIX_ENV=prod "$root/scripts/dev/build_release.sh"
 release="$root/_build/prod/rel/swarm_code_cli"
 [[ -x "$release/bin/ncode" ]] || { echo "install: the release has no bin/ncode" >&2; exit 1; }
 
-rm -rf -- "$share"
-mkdir -p -- "$share" "$bin"
-cp -R -- "$release/." "$share/"
-chmod 0600 "$share/releases/COOKIE"
+# pass 89a (residuals): the new copy is made beside the install and swapped
+# in only once it is whole, so a copy that fails (a full disk, a file it
+# cannot read, no cookie) or an interrupted run leaves the previous install
+# as it was. The folder gets the mode mkdir would give it (mktemp's is 0700).
+stage=
+old=
+restore_install() {
+  if [[ -n $old && ( -e $old/ncode || -L $old/ncode ) && ! -e $share && ! -L $share ]]; then
+    mv -- "$old/ncode" "$share" || echo "install: the previous install is in $old/ncode" >&2
+  fi
+  if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+  if [[ -n $old ]]; then rmdir -- "$old" 2>/dev/null || true; fi
+}
+trap restore_install EXIT
+mkdir -p -- "$prefix/share" "$bin"
+stage="$(mktemp -d -- "$prefix/share/.ncode-new.XXXXXX")"
+chmod -- "$(umask -S)" "$stage"
+cp -R -- "$release/." "$stage/"
+chmod 0600 "$stage/releases/COOKIE"
+if [[ -e $share || -L $share ]]; then
+  old="$(mktemp -d -- "$prefix/share/.ncode-old.XXXXXX")"
+  mv -- "$share" "$old/ncode"
+fi
+mv -- "$stage" "$share"
+stage=
+if [[ -n $old ]]; then
+  rm -rf -- "$old" || echo "install: the previous install could not be removed from $old" >&2
+fi
 
 cat > "$bin/ncode" <<SHIM
 #!/bin/sh

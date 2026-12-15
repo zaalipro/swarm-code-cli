@@ -28,16 +28,24 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 scripts/dev/check_terminal_port.sh
 export MIX_ENV="${MIX_ENV:-prod}"
 overlay_root="$root/rel/overlays"
+# pass 89a (residuals): the overlay copies are removed on every way out, so
+# the trap is set before the first copy (Git tracks rel/overlays/bin and does
+# not ignore the copies: a failed second copy or chmod must not leave the port
+# copy behind). INT and TERM end the build: a trap that only cleaned up let
+# bash go on to `mix release` without the overlays and report the release
+# ready.
+cleanup_overlay() {
+  rm -f -- "$overlay_root/bin/swarm-terminal-port" "$overlay_root/bin/load_provider_env.sh"
+}
+trap cleanup_overlay EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$overlay_root/bin"
 cp -- "${root}/_build/terminal-port/release/swarm-terminal-port" "$overlay_root/bin/swarm-terminal-port"
 chmod 0755 "$overlay_root/bin/swarm-terminal-port"
 # The installed `ncode` launcher loads provider settings with the same
 # rules as the development launchers, from the same file.
 cp -- "${root}/scripts/dev/load_provider_env.sh" "$overlay_root/bin/load_provider_env.sh"
-cleanup_overlay() {
-  rm -f -- "$overlay_root/bin/swarm-terminal-port" "$overlay_root/bin/load_provider_env.sh"
-}
-trap cleanup_overlay EXIT INT TERM
 # The daemon's C and Objective-C helpers (priv/native) are shared by every
 # MIX_ENV and rebuilt only when their source changes, so a dev or test build
 # leaves helpers compiled for the host's macOS. Rebuild them under

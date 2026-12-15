@@ -124,6 +124,37 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:ok, @good} = Manifest.read_checked(c.path, same, uid)
   end
 
+  # residuals r2 (T1-F5/F9): the checks made on the opened handle, reached
+  # directly, since `read/2` refuses another uid at the folder and a changed
+  # mode at the first look, before any open. The very file looked at is
+  # refused for another owner; a mode changed between the look and the open
+  # (readable by others, setuid beside 0600) and a file grown past 4 KiB
+  # since the look are refused on the handle. The control reads it back.
+  test "the opened handle is checked again for its owner, mode and size", c do
+    :ok = Manifest.write(c.path, @good)
+    {:ok, %{uid: uid}} = ProcessIdentity.current()
+    {:ok, looked} = File.lstat(c.path)
+    assert {:error, :unsafe} = Manifest.read_checked(c.path, looked, uid + 1)
+
+    for mode <- [0o644, 0o640, 0o4600] do
+      File.chmod!(c.path, 0o600)
+      {:ok, looked} = File.lstat(c.path)
+      File.chmod!(c.path, mode)
+      assert band(File.stat!(c.path).mode, 0o7777) == mode
+
+      assert {:error, :unsafe} = Manifest.read_checked(c.path, looked, uid),
+             Integer.to_string(mode, 8)
+    end
+
+    File.chmod!(c.path, 0o600)
+    {:ok, looked} = File.lstat(c.path)
+    assert {:ok, @good} = Manifest.read_checked(c.path, looked, uid)
+
+    File.write!(c.path, String.duplicate(" ", 5_000), [:append])
+    assert File.lstat!(c.path).inode == looked.inode
+    assert {:error, :unsafe} = Manifest.read_checked(c.path, looked, uid)
+  end
+
   test "started_at must be UTC ISO 8601 ending in Z", %{path: path} do
     for bad <- ["2026-12-11T10:00:00+01:00", "2026-12-11 10:00:00", "yesterday"] do
       assert {:error, :invalid} = Manifest.write(path, Map.put(@good, :started_at, bad))

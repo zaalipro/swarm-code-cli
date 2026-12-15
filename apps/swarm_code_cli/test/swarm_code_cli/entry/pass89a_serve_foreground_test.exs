@@ -249,10 +249,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
       |> Enum.filter(&String.ends_with?(&1, ".removing"))
 
   # updates lane round 13 (review item 3): the stack's `:manifest_unverified`
-  # is exit 3 (systemd's RestartPreventExitStatus=2 3 does not start it
-  # again) with its two lines, and the manifest it could not verify (a mode
-  # it does not keep, or no manifest inside) and a stale socket beside it
-  # are left exactly as they were.
+  # is exit 3 (the unit's `RestartPreventExitStatus=2` lets systemd start
+  # it again, within its start limit) with its two lines, and the manifest
+  # it could not verify (a mode it does not keep, or no manifest inside)
+  # and a stale socket beside it are left exactly as they were.
   @tag :r13
   @tag timeout: 30_000
   test "a manifest the start cannot verify is exit 3 with its words, and everything stays", c do
