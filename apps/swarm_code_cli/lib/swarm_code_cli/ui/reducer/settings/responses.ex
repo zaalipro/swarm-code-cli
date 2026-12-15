@@ -101,6 +101,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
   defp handle(state, %{kind: kind} = meta, {:settings_failed, _id, words})
        when kind in [:command, :task] do
     state = restore_command_step(state, Map.get(meta, :opts, %{}))
+    state = if kind == :task, do: ask_ended(state, meta), else: state
     {Commit.status(state, Commit.couldnt_save(words), :error), []}
   end
 
@@ -113,9 +114,11 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
         {state |> track(task_id, meta, task) |> bind_page(meta, task_id), []}
 
       %{status: status} when status in [:accepted, :unchanged] ->
-        {state, []}
+        {ask_ended(state, meta), []}
 
       _ ->
+        state = ask_ended(state, meta)
+
         {Commit.status(state, "Couldn't start that: " <> (result.message || "refused"), :error),
          []}
     end
@@ -604,6 +607,35 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
       end)
 
     %{state | settings: %{layer | stack: stack}}
+  end
+
+  # pass 89a (B13 round 5): an ask that started no task (refused: the settings
+  # pool or the task set full, a refusal, a ledger outcome or a deadline;
+  # failed in the data source; or answered without a task) ends its part of
+  # the page's wait as an answer does. When no other ask of that
+  # `{action, target}` is on its way, a page that holds answers binds the one
+  # `kept/2` picks, as `bind_page/3` does after the last answer; it waited for
+  # this ask and kept its own answers apart (the preview of the first ask of
+  # the file never showed). A page with no answer stays as it is: its file
+  # row, and the status says why. This ask is already out of `layer.requests`.
+  defp ask_ended(%{settings: %Layer{stack: stack} = layer} = state, meta) do
+    wanted = {Map.get(meta, :action), Map.get(meta, :target)}
+
+    if asked_again?(layer, wanted) do
+      state
+    else
+      stack =
+        Enum.map(stack, fn
+          %Page{sub: {kind, %{awaiting: ^wanted, answered: [_ | _] = answered} = sub}} = page ->
+            sub = Map.merge(sub, %{awaiting: nil, task_id: kept(layer.tasks, answered)})
+            %{page | sub: {kind, sub}}
+
+          page ->
+            page
+        end)
+
+      %{state | settings: %{layer | stack: stack}}
+    end
   end
 
   # `answered` is newest answer first.

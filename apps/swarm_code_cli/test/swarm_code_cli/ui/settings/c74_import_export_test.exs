@@ -639,6 +639,153 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     no_table!(state)
   end
 
+  # Answers to an import.preview request that start no task: the settings
+  # pool full (`Jobs.busy_reply/2`), the task set full (`Tasks.start/2`, a
+  # `busy` error), a refusal, a ledger outcome or a Connection deadline
+  # (`SettingsResult.from_outcome/2`), a request the data source could not
+  # complete (`{:settings_failed, …}`), and an answer that names no task.
+  @no_task [:pool_busy, :tasks_busy, :rejected, :outcome, :failed, :unchanged]
+
+  defp no_task(:pool_busy, request),
+    do: refusal(request, :busy, "Settings is busy; try again in a moment.")
+
+  defp no_task(:tasks_busy, request),
+    do:
+      refusal(
+        request,
+        :busy,
+        "Eight settings checks are already running; wait for one to finish."
+      )
+
+  defp no_task(:rejected, request), do: refusal(request, :rejected, "name a file")
+
+  defp no_task(:outcome, request),
+    do: DTO.SettingsResult.from_outcome(%{"status" => "unavailable"}, request.request_id)
+
+  defp no_task(:failed, request),
+    do: {:settings_failed, request.request_id, "Couldn't read settings right now."}
+
+  defp no_task(:unchanged, request),
+    do: %DTO.SettingsResult{request_id: request.request_id, status: :unchanged}
+
+  defp refusal(request, status, message),
+    do: %DTO.SettingsResult{request_id: request.request_id, status: status, message: message}
+
+  # pass 89a (B13 round 5): the first ask of a file answered while the second
+  # was on its way, so the page kept the answer and waited on; only an answer
+  # that named a task ended that wait. When the second was refused or failed,
+  # the page kept its path row alone for good and never showed the preview the
+  # first one started, even once it had read the file.
+  test "a refused or failed second ask of one file shows the preview the first one started" do
+    for name <- @no_task, ended_first? <- [false, true] do
+      label = "#{name}, t1 ended first: #{ended_first?}"
+      {state, {_first, second} = requests} = ask_twice("a.json")
+      state = step(state, requests, {:answer, :first, "t1"})
+      state = if ended_first?, do: step(state, requests, {:ended, "t1", :done}), else: state
+      assert {:import, %{task_id: nil, awaiting: {"import.preview", _}}} = page_sub(state)
+      no_table!(state)
+
+      {state, _} = deliver(state, second, no_task(name, second))
+
+      assert match?({:import, %{task_id: "t1", awaiting: nil}}, page_sub(state)),
+             "#{label}: #{inspect(page_sub(state))}"
+
+      state =
+        if ended_first? do
+          state
+        else
+          assert page_text(state) =~ "◷ reading a.json", label
+          step(state, requests, {:ended, "t1", :done})
+        end
+
+      assert %{label: "Apply 2 changes", target: {:import, {:apply, "t1"}}} =
+               row(state, "imp:apply")
+
+      refute row(state, "imp-failed"), label
+
+      {_state, effects} = press(state, "imp:apply", :enter)
+      assert [%{"attributes" => %{"preview_id" => "t1"}}] = commands(effects, "import.apply")
+
+      # Opened again from the section, the page shows the same preview.
+      {reopened, _} = verb(state, :back)
+      {reopened, _} = press(reopened, "key:transfer.import", :enter)
+      assert {:import, %{path: "", task_id: nil, awaiting: nil}} = page_sub(reopened)
+      assert %{target: {:import, {:apply, "t1"}}} = row(reopened, "imp:apply")
+    end
+  end
+
+  # The task set was full when the second ask came: the service stopped the
+  # first one's task before it refused the second (`Tasks.start/2`), and the
+  # page says so instead of nothing.
+  test "a second ask refused after it stopped the first one's preview says it stopped" do
+    {state, {_first, second} = requests} = ask_twice("a.json")
+    state = step(state, requests, {:answer, :first, "t1"})
+    state = step(state, requests, {:ended, "t1", :cancelled})
+    {state, _} = deliver(state, second, no_task(:tasks_busy, second))
+
+    assert {:import, %{task_id: "t1", awaiting: nil}} = page_sub(state)
+    assert page_text(state) =~ "✗ stopped before it finished reading a.json"
+    no_table!(state)
+  end
+
+  # The other order already settled: the refusal comes while the first ask is
+  # still on its way, so the page waits for it and binds its answer.
+  test "a second ask of one file refused before the first answers binds the first's preview" do
+    {state, {first, second}} = ask_twice("a.json")
+
+    for name <- @no_task do
+      {refused, _} = deliver(state, second, no_task(name, second))
+      assert {:import, %{task_id: nil, awaiting: {"import.preview", _}}} = page_sub(refused)
+
+      {refused, _} = answer(refused, first, "t1")
+
+      assert match?({:import, %{task_id: "t1", awaiting: nil}}, page_sub(refused)),
+             "#{name}: #{inspect(page_sub(refused))}"
+
+      {refused, _} = refused |> task_delta("t1", :done) |> load_view("t1", preview_rows())
+      assert %{target: {:import, {:apply, "t1"}}} = row(refused, "imp:apply")
+    end
+  end
+
+  # With no answer that started a task the page stays as it is, its path row
+  # alone: never the table of an older preview (here one of another file that
+  # read it), never an empty one.
+  test "a refused ask with no other answer leaves the page with no table" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "good.json")
+    {state, _} = answer(state, preview_request(effects), "pg")
+    {state, _} = state |> task_delta("pg", :done) |> load_view("pg", preview_rows())
+    assert %{target: {:import, {:apply, "pg"}}} = row(state, "imp:apply")
+
+    {state, effects} = type_path(state, "a.json")
+    single = preview_request(effects)
+
+    for name <- @no_task do
+      {refused, _} = deliver(state, single, no_task(name, single))
+
+      assert match?(
+               {:import, %{path: "a.json", task_id: nil, awaiting: {_, _}, answered: []}},
+               page_sub(refused)
+             ),
+             "#{name}: #{inspect(page_sub(refused))}"
+
+      no_table!(refused)
+      refute page_text(refused) =~ "good.json", "#{name}"
+      refute row(refused, "imp-failed"), "#{name}"
+    end
+
+    # Both asks of one file refused: nothing to show either.
+    {state, {first, second}} = ask_twice("a.json")
+
+    for name <- @no_task do
+      {refused, _} = deliver(state, first, no_task(name, first))
+      {refused, _} = deliver(refused, second, no_task(name, second))
+      assert {:import, %{task_id: nil, awaiting: {_, _}, answered: []}} = page_sub(refused)
+      no_table!(refused)
+    end
+  end
+
   # pass 89a (B13 round 4): a page opened afresh shows this terminal's newest
   # preview again at every draw, and its ticks were kept apart from it, so a
   # newer preview that read its file while the page was open (a file typed on
