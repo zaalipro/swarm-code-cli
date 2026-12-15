@@ -271,8 +271,12 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert unit =~ "ExecStart=#{c.bin} serve --foreground\n"
     refute unit =~ "%h"
     assert unit =~ "SuccessExitStatus=129 143"
-    stop_s = div(Serve.close_deadline_ms(), 1_000) + 5
+    # pass 89a gate C (Q-13.3, option B): the unit's stop timeout covers the
+    # storage's opening (a signal is held while it lasts) and then the close,
+    # so systemd's SIGKILL never cuts a serve that is still inside its bounds.
+    stop_s = div(Serve.stop_window_ms(), 1_000) + 5
     assert unit =~ "TimeoutStopSec=#{stop_s}\n"
+    assert stop_s * 1_000 > Serve.opening_bound_ms() + Serve.close_deadline_ms()
     assert record(c)["method"] == "systemd"
     assert record(c)["cron"] == false
     assert Bitwise.band(File.stat!(Path.join(c.state, "serve_install.json")).mode, 0o777) == 0o600
@@ -2620,7 +2624,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
   test "stop uses systemd only when its MainPID is the serve's pid, whatever the record says",
        c do
-    stop_timeout = Serve.close_deadline_ms() + 10_000
+    stop_timeout = Serve.stop_window_ms() + 10_000
     serve = fn -> {:running, greeting(7)} end
 
     File.write!(Path.join(c.state, "serve_install.json"), ~s({"method":"systemd"}))
@@ -2726,7 +2730,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     clock = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
 
     late = fn _socket ->
-      Agent.update(clock, &(&1 + Serve.close_deadline_ms() + 60_000))
+      Agent.update(clock, &(&1 + Serve.stop_window_ms() + 60_000))
       {:error, :enoent}
     end
 
@@ -2806,7 +2810,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     ]
 
     assert ServeControl.stop(deps(c, frozen)) == 1
-    assert length(liveness_seen()) == div(Serve.close_deadline_ms() + 10_000, 250) + 1
+    assert length(liveness_seen()) == div(Serve.stop_window_ms() + 10_000, 250) + 1
     assert Enum.join(said(), "\n") =~ "still stopping"
 
     # the deadline passes during a check that then says :gone
@@ -2817,7 +2821,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
       identify: confirms(7),
       now_ms: fn -> Agent.get(clock, & &1) end,
       liveness: fn _pid, _ms ->
-        Agent.update(clock, &(&1 + Serve.close_deadline_ms() + 20_000))
+        Agent.update(clock, &(&1 + Serve.stop_window_ms() + 20_000))
         :gone
       end
     ]
@@ -2827,14 +2831,17 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     refute text =~ "ncode serve stopped."
     assert text =~ "ncode serve could not verify that process 7 stopped."
 
-    # the deadline passes during a sleep: no check starts after it
+    # the deadline passes during a sleep: no check starts after it. pass 89a
+    # gate C (Q-13.3 option B): the stop's window grew past 250 s, so the
+    # sleep no longer stretches by a fixed factor (250 ms × 1,000) but
+    # passes the whole budget (`stop_window_ms/0` + 10 s) at once.
     Agent.update(clock, fn _ -> 0 end)
 
     sleepy = [
       probe: running,
       identify: confirms(7),
       now_ms: fn -> Agent.get(clock, & &1) end,
-      wait: fn ms -> Agent.update(clock, &(&1 + ms * 1_000)) end,
+      wait: fn ms -> Agent.update(clock, &(&1 + ms + Serve.stop_window_ms() + 10_000)) end,
       liveness: fn pid, _ms ->
         send(test, {:liveness, pid})
         :alive
@@ -4563,7 +4570,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
        c do
     test = self()
     own_unit!(c)
-    budget = Serve.close_deadline_ms() + 10_000
+    budget = Serve.stop_window_ms() + 10_000
     manifest = Path.join(c.state, "daemon.json")
     File.write!(manifest, "{}")
     serve = fn -> {:running, greeting(7)} end
@@ -4931,7 +4938,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
        c do
     test = self()
     own_unit!(c)
-    budget = Serve.close_deadline_ms() + 10_000
+    budget = Serve.stop_window_ms() + 10_000
     manifest = Path.join(c.state, "daemon.json")
     File.write!(manifest, "{}")
 
@@ -5891,7 +5898,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
        c do
     test = self()
     own_unit!(c)
-    budget = Serve.close_deadline_ms() + 10_000
+    budget = Serve.stop_window_ms() + 10_000
 
     show =
       {"systemctl", ["--user", "show", "-p", "ActiveState", "-p", "NRestarts", "ncode.service"]}
@@ -6060,7 +6067,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   test "round 10: SIGTERM gets only what the systemctl lookup and MainPID left of the stop's deadline",
        c do
     test = self()
-    budget = Serve.close_deadline_ms() + 10_000
+    budget = Serve.stop_window_ms() + 10_000
     main = {"systemctl", ["--user", "show", "-p", "MainPID", "--value", "ncode.service"]}
 
     stop = fn lookup, found?, query, answer ->

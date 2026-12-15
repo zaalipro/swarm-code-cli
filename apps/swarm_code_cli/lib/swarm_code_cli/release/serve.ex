@@ -214,6 +214,26 @@ defmodule SwarmCodeCLI.Release.Serve do
   @spec close_deadline_ms() :: pos_integer()
   def close_deadline_ms, do: Signals.deadline_ms() + Stack.stop_budget_ms()
 
+  @doc """
+  pass 89a gate C (Q-13.3, option B): the longest a serve keeps its close
+  deadline held while it opens its storage: the lease launcher's readiness
+  (`PersistedSession.storage_ready_ms/0`, the verified backup and the
+  migrations) plus the boot recovery (`PersistedSession.recovery_timeout_ms/0`).
+  """
+  @spec opening_bound_ms() :: pos_integer()
+  def opening_bound_ms,
+    do: PersistedSession.storage_ready_ms() + PersistedSession.recovery_timeout_ms()
+
+  @doc """
+  pass 89a gate C (Q-13.3, option B): the longest a stop can take, whenever it
+  is asked for: a signal during the opening waits for it (`opening_bound_ms/0`)
+  and then gets the whole `close_deadline_ms/0`. systemd's `TimeoutStopSec`
+  and `ncode serve stop`'s wait derive from it, so systemd's SIGKILL does not
+  end a serve that is still inside its own bounds.
+  """
+  @spec stop_window_ms() :: pos_integer()
+  def stop_window_ms, do: opening_bound_ms() + close_deadline_ms()
+
   # Set once `Stack.start/1` answered `{:ok, …}` in this process (T8-F9).
   @started {__MODULE__, :stack_started}
 

@@ -318,6 +318,19 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert Serve.close_deadline_ms() == Signals.deadline_ms() + Stack.stop_budget_ms()
   end
 
+  # pass 89a gate C (Q-13.3, option B): a signal during the storage's opening
+  # is held until the opening ends (the launcher's readiness, then the boot
+  # recovery), so a stop may take that bound and then the whole close.
+  test "a stop's window is the storage's opening bound plus the close deadline" do
+    assert PersistedSession.storage_ready_ms() == 120_000
+    assert PersistedSession.recovery_timeout_ms() == 30_000
+
+    assert Serve.opening_bound_ms() ==
+             PersistedSession.storage_ready_ms() + PersistedSession.recovery_timeout_ms()
+
+    assert Serve.stop_window_ms() == Serve.opening_bound_ms() + Serve.close_deadline_ms()
+  end
+
   test "the serve's shutdown mark is scoped to with_shutdown_once/1 and restored after" do
     refute PersistedSession.shutdown_taken?()
     # Outside the scope the mark does nothing: every other caller keeps its
@@ -345,10 +358,11 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   describe "the real storage in a child VM" do
     @describetag timeout: 180_000
 
-    # A scratch database of the current schema, its own HOME, XDG roots,
-    # config folder and socket folder (0700). Nothing points at real data.
-    defp scratch(_c) do
-      source = SchemaFixture.database!(:current, SwarmCode.Daemon.Test.LeaseFixture.build_root())
+    # A scratch database of the current schema (or of `lineage`), its own
+    # HOME, XDG roots, config folder and socket folder (0700). Nothing points
+    # at real data.
+    defp scratch(_c, lineage \\ :current) do
+      source = SchemaFixture.database!(lineage, SwarmCode.Daemon.Test.LeaseFixture.build_root())
       database = Path.join(Path.dirname(source), "swarm_code.db")
       File.rename!(source, database)
       root = Path.dirname(database)
@@ -641,6 +655,352 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       refute output =~ "FAILED"
       assert output =~ "own hooks 1\n"
       assert output =~ "raised hooks 1\n"
+    end
+
+    # Gate C (B05, the TUI's own path): the full screen on the session's own
+    # backend stopped the live runs once the screen closed (`tui/3`) and then
+    # again in the storage's close, so a trusted project's session_end hooks
+    # ran twice. `tui_session_for_test/3` runs the real `with_storage/4` and
+    # `tui/3`; `run_ui/5` starts the session's own PersistedBackend and
+    # Service. Only the terminal side is a stand-in (`run_ui/5`'s seams): a
+    # source, an owner that ends normally once it is watched, a runtime that
+    # has already ended, and no sweep of /tmp.
+    test "B05: the TUI's own path runs Daemon.Shutdown once", c do
+      s = scratch(c)
+      project_root = Path.dirname(s.marker)
+
+      port =
+        start_child(s, """
+        for name <- ~w(SWARM_MODEL_OVERRIDE NCODE_EFFORT SWARM_EFFORT SWARM_CONVERSATION SWARM_SETTINGS_ONLY SWARM_RESUME_PICKER),
+            do: System.delete_env(name)
+
+        # `tui_session_for_test/3` (like `run_for_test/1`) asks Mix for the
+        # test environment; this child VM has no Mix running of its own.
+        {:ok, _} = Application.ensure_all_started(:mix)
+        Mix.env(:test)
+
+        alias SwarmCode.Domain.{Projects, Providers}
+        project_root = #{inspect(project_root)}
+        marker = #{inspect(s.marker)}
+        File.mkdir_p!(Path.join(project_root, ".swarm_code"))
+
+        File.write!(
+          Path.join(project_root, ".swarm_code/config.json"),
+          ~s({"hooks":{"session_end":[{"command":"echo \\\\"$NCODE_EVENT\\\\" >> '#{s.marker}'"}]}})
+        )
+
+        hooks = fn ->
+          case File.read(marker) do
+            {:ok, text} -> length(String.split(text, "\\n", trim: true))
+            {:error, :enoent} -> 0
+          end
+        end
+
+        step.("setup",
+          PersistedSession.with_foundation([boot_config: boot.(none)], fn ->
+            {:ok, _} =
+              Providers.create(%{
+                name: "loopback",
+                kind: "openai_compatible",
+                base_url: "http://127.0.0.1:9/v1",
+                models: ["fixture"],
+                default_model: "fixture"
+              })
+
+            :ready
+          end) == {:ok, :ready})
+
+        start_source = fn sup, _options ->
+          {:ok, pid} =
+            Supervisor.start_child(
+              sup,
+              Supervisor.child_spec({Task, fn -> receive(do: (:ncode_test_never -> :ok)) end},
+                id: :b05_source,
+                restart: :temporary
+              )
+            )
+
+          pid
+        end
+
+        screen = fn sup, _setup, _source ->
+          launcher = self()
+
+          watched = fn again ->
+            {:monitored_by, by} = Process.info(self(), :monitored_by)
+
+            if launcher in by,
+              do: :ok,
+              else: receive(do: (:ncode_test_never -> :ok), after: (5 -> again.(again)))
+          end
+
+          {:ok, owner} =
+            Supervisor.start_child(
+              sup,
+              Supervisor.child_spec({Task, fn -> watched.(watched) end},
+                id: :b05_owner,
+                restart: :temporary
+              )
+            )
+
+          {:ok, runtime} =
+            Supervisor.start_child(
+              sup,
+              Supervisor.child_spec({Task, fn -> :ok end}, id: :b05_runtime, restart: :temporary)
+            )
+
+          ref = Process.monitor(runtime)
+          receive(do: ({:DOWN, ^ref, :process, ^runtime, _} -> :ok))
+          {owner, runtime}
+        end
+
+        before = hooks.()
+
+        answer =
+          PersistedSession.tui_session_for_test(boot.(none), project_root,
+            on_session: fn session -> {:ok, _} = Projects.trust(session.project) end,
+            start_source: start_source,
+            screen: screen,
+            sweep: fn -> [] end
+          )
+
+        case answer do
+          {:ok, {:ok, outcome, summary}} ->
+            IO.puts("tui outcome " <> inspect(outcome) <> " stopped " <> inspect(is_list(summary.stopped)))
+
+          other ->
+            IO.puts("tui other " <> inspect(other, limit: 12))
+        end
+
+        IO.puts("tui hooks " <> Integer.to_string(hooks.() - before))
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+      assert output =~ "step setup ok"
+      refute output =~ "FAILED"
+      assert output =~ "tui outcome :ok stopped true\n"
+      assert output =~ "tui hooks 1\n"
+    end
+
+    # pass 89a gate C (Q-13.3): a SIGKILL while the storage opens and makes
+    # its verified backup, at a test hook of the backup (FoundationGate's
+    # `backup_options`): `:after_snapshot` (the VACUUM's copy made, not yet
+    # verified; a kill inside the VACUUM itself is not reachable through these
+    # seams, the broker's pause fault being a `DirectoryHelper` option the
+    # backup never passes) and `:after_database_link` (the final database
+    # linked, its manifest not yet). Each point twice, on fresh scratch data:
+    # the VM alone (its directory broker sees its input close and removes what
+    # it owns), then the VM and every process below it, broker first (systemd's
+    # final SIGKILL to the unit's cgroup under KillMode=mixed). Records what is
+    # left in the backups folder and what the next start answers.
+    for point <- [:after_snapshot, :after_database_link] do
+      @tag point: point
+      test "Q-13.3: a SIGKILL at #{point} of the verified backup, the VM alone and the VM with everything below it",
+           c do
+        alone = sigkill_round(c, c.point, :vm)
+        # The broker outlived the VM, cleaned up and ended: nothing is left,
+        # the lease came back and the next start backs up and migrates.
+        assert alone.lingering == []
+        assert alone.left == []
+        assert alone.answer == "ok"
+        assert alone.migrated?
+
+        all = sigkill_round(c, c.point, :vm_and_below)
+        assert all.lingering == []
+        # Nothing of the canonical database changed while nothing migrated.
+        assert all.canonical_unchanged?
+        hidden = Enum.filter(all.left, &String.starts_with?(&1, "."))
+        assert hidden != []
+
+        case c.point do
+          :after_snapshot ->
+            # Only hidden staging names (the copy, the source pins): the next
+            # start ignores them, makes its own backup and migrates; they stay
+            # (no sweep) and cost disk only.
+            assert hidden == all.left
+            assert all.answer == "ok"
+            assert all.migrated?
+            assert Enum.all?(hidden, &(&1 in all.after_start))
+
+          :after_database_link ->
+            # A database-only final path: the next start that needs the
+            # migration is refused (backup_failed), the canonical database
+            # unchanged, until that one file is moved away by hand.
+            final = Enum.reject(all.left, &String.starts_with?(&1, "."))
+            assert [database_only] = final
+            assert String.ends_with?(database_only, ".sqlite3")
+            refute (Path.basename(database_only, ".sqlite3") <> ".manifest.json") in all.left
+            assert all.answer == "error backup_failed"
+            refute all.migrated?
+            assert all.after_start == all.left
+
+            File.rm!(Path.join(all.backups, database_only))
+            assert %{answer: "ok", migrations: n} = start_again(all.s)
+            assert n > all.migrations_before
+        end
+      end
+    end
+
+    # One Q-13.3 round on fresh scratch data: a child VM opens the storage
+    # with a backup hook that parks at `point` and prints the broker's OS pid;
+    # the test SIGKILLs the VM alone (`:vm`) or every process below it first
+    # and then the VM (`:vm_and_below`); waits (bounded) until everything
+    # below it has gone; lists the backups folder; starts again.
+    defp sigkill_round(c, point, mode) do
+      s = scratch(c, {:prefix, 20_261_015_000_003})
+      backups = Path.join(s.root, "backups")
+      canonical = File.read!(s.database)
+      migrations_before = migration_count(s.database)
+
+      port =
+        start_child(s, """
+        point = #{inspect(point)}
+
+        hook = fn
+          ^point, context ->
+            IO.puts("parked broker " <> Integer.to_string(context.anchor.helper.os_pid))
+            receive(do: (:ncode_test_never -> :ok))
+
+          _point, _context ->
+            :ok
+        end
+
+        _ =
+          PersistedSession.with_foundation(
+            [boot_config: Keyword.put(boot.(none), :backup_options, test_hook: hook)],
+            fn -> :never end
+          )
+
+        IO.puts("never parked")
+        System.halt(1)
+        """)
+
+      seen = child_output(port, ~r/parked broker \d+\n/)
+      [_, broker] = Regex.run(~r/parked broker (\d+)\n/, seen)
+      below = descendants(port.os_pid)
+      assert String.to_integer(broker) in below
+
+      case mode do
+        :vm -> kill!([port.os_pid])
+        :vm_and_below -> kill!(below ++ [port.os_pid])
+      end
+
+      # 128 + SIGKILL
+      assert {137, _} = child_exit(port)
+      lingering = await_gone(below, System.monotonic_time(:millisecond) + 15_000)
+      left = Enum.sort(File.ls!(backups))
+      canonical_unchanged? = File.read!(s.database) == canonical
+      again = start_again(s)
+
+      %{
+        s: s,
+        backups: backups,
+        lingering: lingering,
+        left: left,
+        canonical_unchanged?: canonical_unchanged?,
+        answer: again.answer,
+        migrations_before: migrations_before,
+        migrated?: is_integer(again.migrations) and again.migrations > migrations_before,
+        after_start: Enum.sort(File.ls!(backups))
+      }
+    end
+
+    # A plain start of the storage (the lease, the verified backup, the
+    # migrations); `answer` is "ok" or "error <startup code>".
+    defp start_again(s) do
+      port =
+        start_child(s, """
+        answer =
+          PersistedSession.with_foundation([boot_config: boot.(none)], fn ->
+            [[n]] = SwarmCode.Domain.Repo.query!("SELECT count(*) FROM schema_migrations").rows
+            n
+          end)
+
+        case answer do
+          {:ok, n} -> IO.puts("answer ok migrations " <> Integer.to_string(n))
+          {:error, failure} -> IO.puts("answer error " <> inspect(Map.get(failure, :code)))
+        end
+
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+
+      case Regex.run(~r/answer (ok migrations (\d+)|error :?(\w+))\n/, output) do
+        [_, _, n] -> %{answer: "ok", migrations: String.to_integer(n)}
+        [_, _, "", code] -> %{answer: "error " <> code, migrations: nil}
+        nil -> flunk("no answer from the start: #{String.slice(output, -2_000, 2_000)}")
+      end
+    end
+
+    defp migration_count(database) do
+      {:ok, conn} = Exqlite.Sqlite3.open(database, mode: :readonly)
+
+      try do
+        {:ok, statement} = Exqlite.Sqlite3.prepare(conn, "SELECT count(*) FROM schema_migrations")
+        {:row, [n]} = Exqlite.Sqlite3.step(conn, statement)
+        :ok = Exqlite.Sqlite3.release(conn, statement)
+        n
+      after
+        :ok = Exqlite.Sqlite3.close(conn)
+      end
+    end
+
+    # The OS processes below `os_pid` (its ports' programs: the directory
+    # broker, erl_child_setup, …), from one `ps` listing.
+    defp descendants(os_pid) do
+      {out, 0} = System.cmd("/bin/ps", ["-axo", "pid=,ppid="])
+
+      edges =
+        for line <- String.split(out, "\n", trim: true),
+            [pid, ppid] <- [String.split(line)],
+            do: {String.to_integer(pid), String.to_integer(ppid)}
+
+      below(edges, [os_pid], [])
+    end
+
+    defp below(_edges, [], found), do: Enum.reverse(found)
+
+    defp below(edges, [parent | rest], found) do
+      children = for {pid, ^parent} <- edges, pid not in found, do: pid
+      below(edges, rest ++ children, Enum.reverse(children) ++ found)
+    end
+
+    defp kill!(pids) do
+      args = ["-KILL" | Enum.map(pids, &Integer.to_string/1)]
+      {_, _} = System.cmd("/bin/kill", args, stderr_to_stdout: true)
+      :ok
+    end
+
+    # The pids of `pids` still alive at `deadline` (ms, monotonic); [] once
+    # all have gone. Bounded; a lingering one is killed afterwards, as it is
+    # this test's own.
+    defp await_gone([], _deadline), do: []
+
+    defp await_gone(pids, deadline) do
+      alive =
+        Enum.filter(pids, fn pid ->
+          match?(
+            {_, 0},
+            System.cmd("/bin/kill", ["-0", Integer.to_string(pid)], stderr_to_stdout: true)
+          )
+        end)
+
+      left = deadline - System.monotonic_time(:millisecond)
+
+      cond do
+        alive == [] ->
+          []
+
+        left <= 0 ->
+          kill!(alive)
+          alive
+
+        true ->
+          receive(do: (:ncode_test_never -> :ok), after: (min(50, left) -> :ok))
+          await_gone(alive, deadline)
+      end
     end
 
     # B45: a TERM while the storage opens, then a refusal whose cleanup

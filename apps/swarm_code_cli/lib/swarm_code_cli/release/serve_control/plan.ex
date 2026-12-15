@@ -38,11 +38,11 @@ defmodule SwarmCodeCLI.Release.ServeControl.Plan do
   The systemd user unit. `exec` is the absolute path of the installed ncode
   (T13-F4: systemd's `%h` is the home of the user manager, not the HOME
   install ran with, so it is never written). `stop_seconds` comes from
-  `Serve.close_deadline_ms/0` (the close's own deadline) plus slack, so
-  `TimeoutStopSec` covers the normal close of a serve that has started.
-  While the serve opens its storage (backup, migrations) it holds its own
-  close deadline, but systemd's stop timer is not held with it: a stop asked
-  for then can end in SIGKILL when the opening outlasts `TimeoutStopSec`.
+  `Serve.stop_window_ms/0` plus slack: the storage's opening (backup,
+  migrations, boot recovery), during which the serve holds its own close
+  deadline, then that close (pass 89a gate C, Q-13.3 option B), so
+  `TimeoutStopSec` also covers a stop asked for while the serve opens its
+  storage, and systemd's SIGKILL comes only after the serve's own bounds.
   129 and 143 are serve's own exit codes after SIGHUP and SIGTERM, a clean
   stop, not a failure to restart. A failure restarts after 5 s, except exit
   2 (usage); `StartLimitIntervalSec` and `StartLimitBurst` (in `[Unit]`,

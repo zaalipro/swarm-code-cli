@@ -92,7 +92,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   process 1 is never asked about, checked or signalled, even when it
   greets. Only a confirmed
   absence of the pid ("No such process"), within
-  `Serve.close_deadline_ms/0` + 10 s, is a stop. What the probe calls stopped is settled first (`settle/1`): a serve
+  `Serve.stop_window_ms/0` + 10 s, is a stop. What the probe calls stopped is settled first (`settle/1`): a serve
   holding the data lease or recording its storage (`ServeLifecycle`)
   without a manifest (or with one that agrees), systemd between states, a
   stale manifest (named, never moved or removed by a control: the serve's
@@ -3927,8 +3927,11 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   defp record_path(d), do: Path.join(d.state_dir, @record)
   defp unit_path(d), do: Path.join([d.home, ".config", "systemd", "user", @unit])
 
-  defp stop_seconds, do: div(Serve.close_deadline_ms(), 1_000) + 5
-  defp stop_timeout_ms, do: Serve.close_deadline_ms() + 5_000
+  # pass 89a gate C (Q-13.3, option B): from `Serve.stop_window_ms/0` (the
+  # storage's opening, during which a signal is held, plus the close), so a
+  # stop asked for while a serve opens its storage is not ended by SIGKILL.
+  defp stop_seconds, do: div(Serve.stop_window_ms(), 1_000) + 5
+  defp stop_timeout_ms, do: Serve.stop_window_ms() + 5_000
   # A stop's whole budget: systemctl stop's own timeout, which outlasts
   # TimeoutStopSec by 5 s, so a confirmed exit can still be checked.
   defp stop_wait_ms, do: stop_timeout_ms() + 5_000

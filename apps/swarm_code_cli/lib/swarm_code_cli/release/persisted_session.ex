@@ -63,6 +63,13 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   @log_bytes 2_097_152
   @log_files 3
 
+  # pass 89a gate C (Q-13.3, option B): the bounds of the storage's opening,
+  # the lease launcher's readiness (the verified backup and the migrations)
+  # and the serve's boot recovery. `Serve.opening_bound_ms/0` adds them to a
+  # stop's window, so systemd's TimeoutStopSec covers the opening too.
+  @storage_ready_ms 120_000
+  @recovery_timeout_ms 30_000
+
   @typedoc """
   A failure the user reads: exit status, one sentence, one action. `:code` is
   the `StartupError` code of a startup refusal (`:cause` its typed cause, when
@@ -126,6 +133,39 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       else: report(failure(@exit_usage, "Test boot configuration requires MIX_ENV=test.", ""))
   end
 
+  @doc false
+  # pass 89a gate C (B05, the TUI's own path): the TUI's storage and close
+  # (`with_storage/4` around `tui/3`) for a test that has no terminal.
+  # `ui_seams` go to `run_ui/5` (`:start_source`, `:screen`, `:sweep`; the
+  # transport is `:own`, so the session's own backend and Service start), and
+  # `:on_session` (session → any) runs first, inside the opened session.
+  # Returns `with_storage/4`'s answer, the summary's `stopped` included.
+  # Refused outside MIX_ENV=test.
+  @spec tui_session_for_test(keyword() | struct(), Path.t(), keyword()) :: term()
+  def tui_session_for_test(boot_config, root, ui_seams) when is_list(ui_seams) do
+    if mix_test?() do
+      {on_session, ui_seams} = Keyword.pop(ui_seams, :on_session, fn _session -> :ok end)
+
+      guarded(fn ->
+        route_logger!(log_path(boot_config))
+        start_applications!()
+
+        with_storage(
+          boot_config,
+          fn session ->
+            _ = on_session.(session)
+            tui(session, nil, ui_seams: ui_seams)
+          end,
+          root,
+          conversation: :new,
+          interactive: true
+        )
+      end)
+    else
+      {:error, failure(@exit_usage, "Test boot configuration requires MIX_ENV=test.", "")}
+    end
+  end
+
   @doc """
   Contract for headless entry points (owner E, `ncode -p` / `--plain`):
   boots guarded storage and the saved runtime exactly like the TUI (log file,
@@ -176,6 +216,20 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   """
   @spec route_logs(Path.t()) :: :ok
   def route_logs(path \\ log_path(nil)), do: route_logger!(path)
+
+  @doc """
+  pass 89a gate C (Q-13.3): how long the storage's opening may wait for the
+  lease launcher (the verified backup and the migrations), in ms.
+  """
+  @spec storage_ready_ms() :: pos_integer()
+  def storage_ready_ms, do: @storage_ready_ms
+
+  @doc """
+  pass 89a gate C (Q-13.3): the serve's boot recovery bound (`:recovery_timeout_ms`
+  of `with_serve_storage/4`'s options, by default), in ms.
+  """
+  @spec recovery_timeout_ms() :: pos_integer()
+  def recovery_timeout_ms, do: @recovery_timeout_ms
 
   @doc """
   pass74 S1-14: the foundation-only boot of `ncode config` — the log file,
@@ -249,7 +303,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
               # serve publishes anything; past its bound the serve refuses.
               case recover_strictly(
                      Keyword.get(opts, :boot_run, &SwarmCode.Daemon.Boot.run/0),
-                     Keyword.get(opts, :recovery_timeout_ms, 30_000)
+                     Keyword.get(opts, :recovery_timeout_ms, @recovery_timeout_ms)
                    ) do
                 :ok ->
                   {:ok, fun.(launcher)}
@@ -497,7 +551,10 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     if opts[:label] == :dev,
       do: IO.puts(:stderr, "ncode (dev) — conversation #{session.conversation.id}")
 
-    {outcome, current} = run_ui(session, executable, opts[:opening])
+    # `opts[:ui_seams]` is set only by `tui_session_for_test/3`.
+    {outcome, current} =
+      run_ui(session, executable, opts[:opening], :own, Keyword.get(opts, :ui_seams, []))
+
     detached? = detach(outcome)
     shown = %{session | conversation: %{session.conversation | id: current}}
     # Read the summary while storage and the runs are still up, then stop them
@@ -831,7 +888,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   defp before_close(_none), do: :ok
 
   defp await_storage(launcher, boot) do
-    case RepoLauncher.await_ready(launcher, 120_000) do
+    case RepoLauncher.await_ready(launcher, @storage_ready_ms) do
       {:ok, _repo} -> :ok
       {:error, reason} -> {:error, Words.startup_failure(reason, boot)}
     end
