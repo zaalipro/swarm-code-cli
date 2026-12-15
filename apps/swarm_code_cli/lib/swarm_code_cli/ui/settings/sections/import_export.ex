@@ -25,8 +25,9 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   alias SwarmCodeCLI.UI.Settings.IntegrationRows, as: R
 
   # pass 89a (B13): `awaiting` is the `{action, target}` of the preview this
-  # page asked for until its answer binds `task_id` (`Responses.bind_page/3`).
-  @fresh_import %{path: "", awaiting: nil, task_id: nil, ticks: nil, cursor: nil}
+  # page asked for until its answer binds `task_id` (`Responses.bind_page/3`);
+  # `answered` holds the task ids of that wait's answers, newest first.
+  @fresh_import %{path: "", awaiting: nil, answered: [], task_id: nil, ticks: nil, cursor: nil}
   @name_export "Type the file to export"
 
   @scopes [
@@ -255,6 +256,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
           Map.merge(state, %{
             path: path,
             awaiting: {"import.preview", target},
+            answered: [],
             task_id: nil,
             ticks: nil
           })
@@ -433,23 +435,26 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   defp import_act(ctx, row, part, verb) do
     state = sub_state(ctx, :import)
 
-    case {part, verb} do
-      {{:tick, id}, v} when v in [:toggle, :open, :enter, :open_row] ->
-        {_task, rows, _} = preview(ctx, state) || {nil, [], nil}
+    # pass 89a (B13 round 4): ticks belong to the preview shown, so a tick
+    # binds the page to it (`task_id`): a page opened afresh draws this
+    # terminal's newest preview at every draw, and a newer one arriving later
+    # took the ticks, which name rows by their place. With no preview shown
+    # there is nothing to tick.
+    case {part, verb, preview(ctx, state)} do
+      {{:tick, id}, v, {shown, rows, _}} when v in [:toggle, :open, :enter, :open_row] ->
         ticks = ticks(state, rows)
 
         ticks =
           if MapSet.member?(ticks, id), do: MapSet.delete(ticks, id), else: MapSet.put(ticks, id)
 
-        reopen(:import, %{state | ticks: ticks}, row.id)
+        reopen(:import, %{state | ticks: ticks, task_id: shown}, row.id)
 
-      {_, :all_on} ->
-        {_task, rows, _} = preview(ctx, state) || {nil, [], nil}
+      {_, :all_on, {shown, rows, _}} ->
         ids = for r <- rows, r.status == "change", into: MapSet.new(), do: r.id
-        reopen(:import, %{state | ticks: ids}, row.id)
+        reopen(:import, %{state | ticks: ids, task_id: shown}, row.id)
 
-      {{:apply, task_id}, v} when v in [:open, :enter, :open_row] ->
-        {_task, rows, _} = preview(ctx, state) || {nil, [], nil}
+      {{:apply, task_id}, v, shown} when v in [:open, :enter, :open_row] ->
+        {_task, rows, _} = shown || {nil, [], nil}
 
         ids =
           for r <- rows, r.status == "change", MapSet.member?(ticks(state, rows), r.id), do: r.id
@@ -510,7 +515,8 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   # pass 89a (B13): the preview is the task the page's own answer bound
   # (`task_id`); while that answer is awaited, none (never an older one of
   # this file or of the file typed before); on a page opened afresh, this
-  # terminal's newest preview that read its file.
+  # terminal's newest preview that read its file, until a tick binds the page
+  # to the one shown (`import_act/4`).
   #
   # A table is drawn only for a preview whose task is done (B13 round 3): the
   # end of a task that failed, timed out or was stopped also asks for its

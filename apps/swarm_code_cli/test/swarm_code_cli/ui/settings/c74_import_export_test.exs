@@ -484,7 +484,7 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
   # second's task. The service runs one preview per file: the second start
   # cancels the first (`Tasks.start/2`), and the page stayed on a cancelled
   # task with no rows, or on the older preview of a file edited since.
-  test "the same file asked twice binds the answer that comes last, never the earlier one" do
+  test "the same file asked twice binds the preview the service kept, never the one it stopped" do
     {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
     {state, _} = press(state, "key:transfer.import", :enter)
     {state, effects} = type_path(state, "a.json")
@@ -512,11 +512,10 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     assert %{label: "Apply 1 change", target: {:import, {:apply, "t2"}}} = row(state, "imp:apply")
   end
 
-  # Answers reach the terminal in the order the service started their tasks,
-  # and of one file only the task started last runs (it cancels the one
-  # before), so the page binds the answer that arrives last, whichever
-  # request it answers.
-  test "answers of one file that come back the other way round bind the last one" do
+  # The answer that arrives last is not the one started last (round 4 below);
+  # here the service started t2, then t1, which stopped t2, and the page
+  # binds t1 however the answers are ordered against the requests.
+  test "answers of one file that come back the other way round bind the one still running" do
     {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
     {state, _} = press(state, "key:transfer.import", :enter)
     {state, effects} = type_path(state, "a.json")
@@ -534,6 +533,198 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     {state, _} = state |> task_delta("t1", :done) |> load_view("t1", preview_rows())
 
     assert %{label: "Apply 2 changes", target: {:import, {:apply, "t1"}}} =
+             row(state, "imp:apply")
+  end
+
+  # The import page with one file typed twice before either answer came.
+  defp ask_twice(path) do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, path)
+    first = preview_request(effects)
+    {state, effects} = type_path(state, path)
+    {state, {first, preview_request(effects)}}
+  end
+
+  defp step(state, {first, _second}, {:answer, :first, task_id}),
+    do: state |> answer(first, task_id) |> elem(0)
+
+  defp step(state, {_first, second}, {:answer, :second, task_id}),
+    do: state |> answer(second, task_id) |> elem(0)
+
+  defp step(state, _requests, {:ended, task_id, task_state}) do
+    {state, effects} = task_delta(state, task_id, task_state)
+
+    case task_state do
+      :done -> load_view({state, effects}, task_id, preview_rows())
+      other -> load_stopped_view({state, effects}, task_id, other)
+    end
+    |> elem(0)
+  end
+
+  # pass 89a (B13 round 4): the service started tA, then tB, which stopped tA
+  # (`Tasks.start/2`). Each request runs in its own process on the service
+  # (`Connection.start_request/3`), so the two answers, and tA's `cancelled`
+  # delta, can reach the terminal in any order. The page bound the answer that
+  # arrived last: with tA's last it said "stopped before it finished reading"
+  # and never showed tB's preview, which had read the file.
+  test "two answers of one file bind the preview the service kept, in whatever order they come" do
+    orders = [
+      answers_then_stop: [
+        {:answer, :first, "tB"},
+        {:answer, :second, "tA"},
+        {:ended, "tA", :cancelled}
+      ],
+      stop_first: [{:ended, "tA", :cancelled}, {:answer, :first, "tB"}, {:answer, :second, "tA"}],
+      stop_between: [
+        {:answer, :first, "tB"},
+        {:ended, "tA", :cancelled},
+        {:answer, :second, "tA"}
+      ],
+      start_order: [{:answer, :first, "tA"}, {:answer, :second, "tB"}, {:ended, "tA", :cancelled}]
+    ]
+
+    for {name, steps} <- orders do
+      {state, requests} = ask_twice("a.json")
+      state = Enum.reduce(steps, state, &step(&2, requests, &1))
+
+      assert match?({:import, %{task_id: "tB", awaiting: nil}}, page_sub(state)),
+             "#{name}: #{inspect(page_sub(state))}"
+
+      refute row(state, "imp-failed"), "#{name}"
+      refute page_text(state) =~ "stopped before", "#{name}"
+      assert page_text(state) =~ "◷ reading a.json", "#{name}"
+
+      state = step(state, requests, {:ended, "tB", :done})
+
+      assert %{label: "Apply 2 changes", target: {:import, {:apply, "tB"}}} =
+               row(state, "imp:apply")
+
+      # (the table's invalid row draws its own ✗ mark; the ✗ line is `imp-failed`)
+      refute row(state, "imp-failed"), "#{name}"
+      refute page_text(state) =~ "stopped before", "#{name}"
+      {_state, effects} = press(state, "imp:apply", :enter)
+      assert [%{"attributes" => %{"preview_id" => "tB"}}] = commands(effects, "import.apply")
+    end
+  end
+
+  # The first preview read the file before the second started (so the service
+  # stopped nothing), and its answer came last: the second, which reads the
+  # file again, is the newer one, and the page follows it once the first ends.
+  test "a file asked twice follows the newer preview when the older one had already read the file" do
+    {state, requests} = ask_twice("a.json")
+    state = step(state, requests, {:answer, :second, "t2"})
+    state = step(state, requests, {:answer, :first, "t1"})
+    state = step(state, requests, {:ended, "t1", :done})
+    assert {:import, %{task_id: "t2"}} = page_sub(state)
+    assert page_text(state) =~ "◷ reading a.json"
+    refute row(state, "imp:apply")
+
+    {state, _} = state |> task_delta("t2", :done) |> load_view("t2", tl(preview_rows()))
+    assert %{label: "Apply 1 change", target: {:import, {:apply, "t2"}}} = row(state, "imp:apply")
+  end
+
+  # A user's own stop of the preview the page shows keeps its ✗ line: the
+  # other answer of the same file had already read it, and it is the older.
+  test "a stop of the bound preview keeps its line when the other one of its file had ended" do
+    {state, requests} = ask_twice("a.json")
+    state = step(state, requests, {:answer, :first, "t1"})
+    state = step(state, requests, {:ended, "t1", :done})
+    state = step(state, requests, {:answer, :second, "t2"})
+    assert {:import, %{task_id: "t2"}} = page_sub(state)
+
+    state = step(state, requests, {:ended, "t2", :cancelled})
+    assert {:import, %{task_id: "t2"}} = page_sub(state)
+    assert page_text(state) =~ "✗ stopped before it finished reading a.json"
+    no_table!(state)
+  end
+
+  # pass 89a (B13 round 4): a page opened afresh shows this terminal's newest
+  # preview again at every draw, and its ticks were kept apart from it, so a
+  # newer preview that read its file while the page was open (a file typed on
+  # a page the user had left) took the table and the ticks: row ids are the
+  # rows' places, so the ticks then picked other keys of another file.
+  test "ticks on a page opened afresh stay with the preview they were made on" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "a.json")
+    {state, _} = answer(state, preview_request(effects), "pa")
+    {state, _} = state |> task_delta("pa", :done) |> load_view("pa", preview_rows())
+
+    # b.json is typed, and the page is left while its preview reads it.
+    {state, effects} = type_path(state, "b.json")
+    {state, _} = answer(state, preview_request(effects), "pb")
+    {state, _} = verb(state, :back)
+    {state, _} = press(state, "key:transfer.import", :enter)
+    assert {:import, %{path: "", task_id: nil, awaiting: nil}} = page_sub(state)
+    assert %{target: {:import, {:apply, "pa"}}} = row(state, "imp:apply")
+
+    # A tick binds the page to the preview it was made on.
+    {state, _} = press(state, "imp:1", :toggle)
+    assert {:import, %{task_id: "pa"}} = page_sub(state)
+    assert %{label: "Apply 1 change"} = row(state, "imp:apply")
+
+    other = [
+      %{
+        "id" => "1",
+        "scope" => "global",
+        "key_or_record" => "research.max_live",
+        "now" => 12,
+        "after" => 4,
+        "status" => "change"
+      },
+      %{
+        "id" => "2",
+        "scope" => "global",
+        "key_or_record" => "limits.max_turns",
+        "now" => 50,
+        "after" => 80,
+        "status" => "change"
+      }
+    ]
+
+    state = %{state | now: state.now + 1_000}
+    {state, _} = state |> task_delta("pb", :done) |> load_view("pb", other)
+
+    assert state.settings.tasks["pb"]["received_at_ms"] >
+             state.settings.tasks["pa"]["received_at_ms"]
+
+    assert %{label: "Apply 1 change", target: {:import, {:apply, "pa"}}} =
+             row(state, "imp:apply")
+
+    assert page_text(state) =~ "Import · /nc-term/work/a.json"
+    refute page_text(state) =~ "limits.max_turns"
+
+    {_state, effects} = press(state, "imp:apply", :enter)
+
+    assert [%{"attributes" => %{"preview_id" => "pa", "rows" => ["2"]}}] =
+             commands(effects, "import.apply")
+
+    # Tick all binds too; untouched, a page opened afresh still follows the
+    # newest preview.
+    {fresh, _} = verb(state, :back)
+    {fresh, _} = press(fresh, "key:transfer.import", :enter)
+    assert %{target: {:import, {:apply, "pb"}}} = row(fresh, "imp:apply")
+    {all, _} = press(fresh, "imp:1", :all_on)
+    assert {:import, %{task_id: "pb"}} = page_sub(all)
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pb"}}} = row(all, "imp:apply")
+  end
+
+  # While the page waits for its preview there are no rows to tick: tick all
+  # (A works on any row) stored an empty set, so the preview then showed with
+  # nothing ticked.
+  test "tick all while the preview is on its way leaves the preview's own ticks" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "a.json")
+    request = preview_request(effects)
+    {state, _} = press(state, "imp:path", :all_on)
+    assert {:import, %{ticks: nil}} = page_sub(state)
+
+    {state, _} = answer(state, request, "pa")
+    {state, _} = state |> task_delta("pa", :done) |> load_view("pa", preview_rows())
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pa"}}} =
              row(state, "imp:apply")
   end
 

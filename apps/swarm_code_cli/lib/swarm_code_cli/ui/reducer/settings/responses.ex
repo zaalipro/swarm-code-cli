@@ -565,29 +565,77 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
   # `{action, target}` (the import page after a file is typed) takes the task
   # id its answer names, the newest page first, so it reads that task and no
   # other. While another request for the same `{action, target}` is still on
-  # its way (the file asked again), the page waits for that one: the service
-  # runs one task per target and the later start cancels the earlier
-  # (`Tasks.start/2`), and the terminal hears the answers in the order the
-  # service started them, so the answer that comes last names the task that
-  # runs. The answered request is already out of `layer.requests`.
+  # its way (the file asked again), the page keeps the id in `answered` and
+  # waits for that one. The answered request is already out of
+  # `layer.requests`.
+  #
+  # Round 4: the answers can reach the terminal in any order (each request
+  # runs in its own process on the service, `Connection.start_request/3`), so
+  # the last one does not name the task started last. What does: the service
+  # runs one task per target and a start stops the one running
+  # (`Tasks.start/2`, its `cancelled` delta before the new task's `running`),
+  # so of the answered tasks one still running is the newest, and one stopped
+  # was replaced. The page binds one running, else one not stopped, else the
+  # last answer; `follow_newer/2` moves it when it ends while another one of
+  # its answers still runs.
   defp bind_page(%{settings: %Layer{stack: stack} = layer} = state, meta, task_id) do
     wanted = {Map.get(meta, :action), Map.get(meta, :target)}
+    again? = asked_again?(layer, wanted)
 
-    if asked_again?(layer, wanted) do
-      state
-    else
-      {stack, _bound?} =
-        Enum.map_reduce(stack, false, fn
-          %Page{sub: {kind, %{awaiting: ^wanted} = sub}} = page, false ->
-            {%{page | sub: {kind, Map.merge(sub, %{awaiting: nil, task_id: task_id})}}, true}
+    {stack, _bound?} =
+      Enum.map_reduce(stack, false, fn
+        %Page{sub: {kind, %{awaiting: ^wanted} = sub}} = page, false ->
+          answered = [task_id | Map.get(sub, :answered) || []]
 
-          page, bound? ->
-            {page, bound?}
-        end)
+          sub =
+            if again?,
+              do: Map.put(sub, :answered, answered),
+              else:
+                Map.merge(sub, %{
+                  awaiting: nil,
+                  answered: answered,
+                  task_id: kept(layer.tasks, answered)
+                })
 
-      %{state | settings: %{layer | stack: stack}}
-    end
+          {%{page | sub: {kind, sub}}, true}
+
+        page, bound? ->
+          {page, bound?}
+      end)
+
+    %{state | settings: %{layer | stack: stack}}
   end
+
+  # `answered` is newest answer first.
+  defp kept(tasks, [last | _] = answered) do
+    Enum.find(answered, &(task_state(tasks, &1) == "running")) ||
+      Enum.find(answered, last, &(task_state(tasks, &1) != "cancelled"))
+  end
+
+  # A page's bound task ended while another task of its answers still runs:
+  # that one started after it (one task runs per target), so the page follows
+  # it. A stop of the only one, or of the newest after the other had ended
+  # (the user's own `c`), keeps its line.
+  defp follow_newer(%{settings: %Layer{stack: stack, tasks: tasks} = layer} = state, id) do
+    stack =
+      Enum.map(stack, fn
+        %Page{sub: {kind, %{task_id: ^id, answered: [_, _ | _] = answered} = sub}} = page ->
+          case Enum.find(answered, &(&1 != id and task_state(tasks, &1) == "running")) do
+            nil ->
+              page
+
+            newer ->
+              %{page | sub: {kind, sub |> Map.put(:task_id, newer) |> Map.replace(:ticks, nil)}}
+          end
+
+        page ->
+          page
+      end)
+
+    %{state | settings: %{layer | stack: stack}}
+  end
+
+  defp task_state(tasks, id), do: tasks |> Map.get(id, %{}) |> Map.get("state") |> wire_state()
 
   defp asked_again?(%Layer{requests: requests}, {action, target}) do
     Enum.any?(requests, fn
@@ -652,7 +700,10 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
 
     state =
       if ended?,
-        do: PasteTarget.task_ended(state, id, task.state, task.summary || task.message),
+        do:
+          state
+          |> PasteTarget.task_ended(id, task.state, task.summary || task.message)
+          |> follow_newer(id),
         else: state
 
     if ended?,
