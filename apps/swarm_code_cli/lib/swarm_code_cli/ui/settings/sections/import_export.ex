@@ -383,6 +383,19 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
       %{state: s} when s in ["running", :running] ->
         [Row.info("imp-running", "◷ reading #{state.path}", role: :info)]
 
+      # pass 89a: the "reading" line went away without a word when its
+      # preview ran out of time (the service's 10 s) or was stopped (a later
+      # start for the same file, `Tasks.start/2`, or a `task.cancel`).
+      %{state: "timeout", message: message} ->
+        [Row.info("imp-failed", "✗ " <> (message || "no answer in time"), role: :error)]
+
+      %{state: "cancelled"} ->
+        [
+          Row.info("imp-failed", "✗ stopped before it finished reading #{state.path}",
+            role: :error
+          )
+        ]
+
       _ ->
         []
     end
@@ -564,14 +577,37 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
     {:desktop_keys, "desktop key", "desktop keys"}
   ]
 
-  @doc "The preview's header words: `Import · <path> · 71 values, 3 providers, 1 MCP server`."
+  # pass 89a: the service's import preview summary is the rows by status
+  # (`Transfer`'s `%{"counts" => %{status => n}, "rows" => n}`).
+  @status_words [
+    {"change", "change", "changes"},
+    {"same", "same", "same"},
+    {"invalid", "not applied", "not applied"},
+    {"secret_skipped", "key to paste", "keys to paste"}
+  ]
+
+  @doc """
+  The preview's header words: `Import · <path> · 2 changes, 1 same` from the
+  service's counts by status, or `· 71 values, 3 providers` from counts by kind.
+  """
   @spec summary_words(map() | nil, String.t()) :: String.t()
   def summary_words(summary, path) do
+    summary = summary || %{}
+    by_status = get(summary, :counts)
+    by_status = if is_map(by_status), do: by_status, else: %{}
+
     counts =
       for {key, one, many} <- @count_words,
-          n = get(summary || %{}, key),
+          n = get(summary, key),
           is_integer(n) and n > 0,
           do: "#{n} #{if n == 1, do: one, else: many}"
+
+    counts =
+      counts ++
+        for {status, one, many} <- @status_words,
+            n = Map.get(by_status, status),
+            is_integer(n) and n > 0,
+            do: "#{n} #{if n == 1, do: one, else: many}"
 
     Enum.join(
       ["Import", path] ++ if(counts == [], do: [], else: [Enum.join(counts, ", ")]),

@@ -312,7 +312,10 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     )
   end
 
-  # The task view the delta's end asked for, answered with `rows`.
+  # The task view the delta's end asked for, answered with `rows` and the
+  # summary the service keeps for an import preview (`Transfer`'s TaskSpec
+  # `summary`: the rows by status and their number; the view of a task that
+  # holds secrets shows that summary, `Tasks.view_body/2`).
   defp load_view({state, effects}, task_id, rows) do
     assert [request] = for(r <- sent(effects), params(r)["view"] == "task", do: r)
     assert params(request)["id"] == task_id
@@ -321,7 +324,10 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
       task_id: task_id,
       action: "import.preview",
       state: :done,
-      summary: %{"values" => 3},
+      summary: %{
+        "counts" => Enum.frequencies_by(rows, & &1["status"]),
+        "rows" => length(rows)
+      },
       rows: rows,
       total: length(rows)
     }
@@ -359,7 +365,10 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
 
     {state, _} = state |> task_delta("pv1", :done) |> load_view("pv1", preview_rows())
 
-    assert page_text(state) =~ "Import · in/s.json · 3 values"
+    # The header counts what the service's summary carries (the rows by
+    # status); it read only per-kind counts, which the service never sends,
+    # so against the service it said no count at all.
+    assert page_text(state) =~ "Import · in/s.json · 2 changes, 1 same, 1 not applied"
 
     assert %{label: "Apply 2 changes", target: {:import, {:apply, "pv1"}}} =
              row(state, "imp:apply")
@@ -422,6 +431,82 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
 
     assert page_text(state) =~ "✗ that is not an ncode settings file"
     refute row(state, "imp:apply")
+  end
+
+  # pass 89a (B13 round 2): the page matched an answer by `{action, target}`
+  # alone, so the same file asked twice bound the first answer and dropped the
+  # second's task. The service runs one preview per file: the second start
+  # cancels the first (`Tasks.start/2`), and the page stayed on a cancelled
+  # task with no rows, or on the older preview of a file edited since.
+  test "the same file asked twice binds the answer that comes last, never the earlier one" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "a.json")
+    first = preview_request(effects)
+    {state, effects} = type_path(state, "./a.json")
+    second = preview_request(effects)
+    target = %{"path" => "/nc-term/work/a.json"}
+    assert params(first)["target"] == target
+    assert params(second)["target"] == target
+
+    # The first answer, while the second is on its way: the page waits on.
+    {state, _} = answer(state, first, "t1")
+    assert {:import, %{task_id: nil, awaiting: {"import.preview", ^target}}} = page_sub(state)
+
+    # The service replaced the first task with the second one's.
+    {state, _} = task_delta(state, "t1", :cancelled)
+    assert {:import, %{task_id: nil, awaiting: {"import.preview", ^target}}} = page_sub(state)
+    refute page_text(state) =~ "✗"
+
+    {state, _} = answer(state, second, "t2")
+    assert {:import, %{task_id: "t2", awaiting: nil}} = page_sub(state)
+    assert page_text(state) =~ "◷ reading ./a.json"
+
+    {state, _} = state |> task_delta("t2", :done) |> load_view("t2", tl(preview_rows()))
+    assert %{label: "Apply 1 change", target: {:import, {:apply, "t2"}}} = row(state, "imp:apply")
+  end
+
+  # Answers reach the terminal in the order the service started their tasks,
+  # and of one file only the task started last runs (it cancels the one
+  # before), so the page binds the answer that arrives last, whichever
+  # request it answers.
+  test "answers of one file that come back the other way round bind the last one" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "a.json")
+    first = preview_request(effects)
+    {state, effects} = type_path(state, "a.json")
+    second = preview_request(effects)
+
+    {state, _} = answer(state, second, "t2")
+    assert {:import, %{task_id: nil}} = page_sub(state)
+
+    {state, _} = answer(state, first, "t1")
+    {state, _} = task_delta(state, "t2", :cancelled)
+    assert {:import, %{task_id: "t1", awaiting: nil}} = page_sub(state)
+
+    {state, _} = state |> task_delta("t1", :done) |> load_view("t1", preview_rows())
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "t1"}}} =
+             row(state, "imp:apply")
+  end
+
+  # The "reading" line went away without a word when its preview timed out or
+  # was stopped.
+  test "a preview that times out or is stopped says so on the page" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "slow.json")
+    {state, _} = answer(state, preview_request(effects), "ts")
+    {timed_out, _} = task_delta(state, "ts", :timeout, "no answer in 10 s")
+
+    assert page_text(timed_out) =~ "✗ no answer in 10 s"
+    refute page_text(timed_out) =~ "◷ reading"
+    refute row(timed_out, "imp:apply")
+
+    {stopped, _} = task_delta(state, "ts", :cancelled)
+    assert page_text(stopped) =~ "✗ stopped before it finished reading slow.json"
+    refute page_text(stopped) =~ "◷ reading"
   end
 
   test "the preview (sketch): key · now · after with ticks, same and invalid rows" do
@@ -541,5 +626,17 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
   test "summary words" do
     assert ImportExport.summary_words(nil, "a.json") == "Import · a.json"
     assert ImportExport.summary_words(%{values: 1}, "a.json") == "Import · a.json · 1 value"
+
+    # The service's preview summary: the rows by status (`Transfer`).
+    summary = %{
+      "counts" => %{"change" => 1, "same" => 4, "invalid" => 2, "secret_skipped" => 1},
+      "rows" => 8
+    }
+
+    assert ImportExport.summary_words(summary, "a.json") ==
+             "Import · a.json · 1 change, 4 same, 2 not applied, 1 key to paste"
+
+    assert ImportExport.summary_words(%{"counts" => %{"change" => 0}, "rows" => 0}, "a.json") ==
+             "Import · a.json"
   end
 end

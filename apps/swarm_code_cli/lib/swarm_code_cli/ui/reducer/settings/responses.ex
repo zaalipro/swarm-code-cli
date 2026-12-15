@@ -564,20 +564,39 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
   # pass 89a (B13): a page whose sub state is `awaiting` this task's
   # `{action, target}` (the import page after a file is typed) takes the task
   # id its answer names, the newest page first, so it reads that task and no
-  # other. A page that asked again since waits for its own answer.
+  # other. While another request for the same `{action, target}` is still on
+  # its way (the file asked again), the page waits for that one: the service
+  # runs one task per target and the later start cancels the earlier
+  # (`Tasks.start/2`), and the terminal hears the answers in the order the
+  # service started them, so the answer that comes last names the task that
+  # runs. The answered request is already out of `layer.requests`.
   defp bind_page(%{settings: %Layer{stack: stack} = layer} = state, meta, task_id) do
     wanted = {Map.get(meta, :action), Map.get(meta, :target)}
 
-    {stack, _bound?} =
-      Enum.map_reduce(stack, false, fn
-        %Page{sub: {kind, %{awaiting: ^wanted} = sub}} = page, false ->
-          {%{page | sub: {kind, Map.merge(sub, %{awaiting: nil, task_id: task_id})}}, true}
+    if asked_again?(layer, wanted) do
+      state
+    else
+      {stack, _bound?} =
+        Enum.map_reduce(stack, false, fn
+          %Page{sub: {kind, %{awaiting: ^wanted} = sub}} = page, false ->
+            {%{page | sub: {kind, Map.merge(sub, %{awaiting: nil, task_id: task_id})}}, true}
 
-        page, bound? ->
-          {page, bound?}
-      end)
+          page, bound? ->
+            {page, bound?}
+        end)
 
-    %{state | settings: %{layer | stack: stack}}
+      %{state | settings: %{layer | stack: stack}}
+    end
+  end
+
+  defp asked_again?(%Layer{requests: requests}, {action, target}) do
+    Enum.any?(requests, fn
+      {_ref, %{kind: :task} = other} ->
+        Map.get(other, :action) == action and Map.get(other, :target) == target
+
+      _ ->
+        false
+    end)
   end
 
   # ---------------------------------------------------------------- deltas
