@@ -15,6 +15,13 @@ exit code is 124. The exit status is read only after the output has ended
 pseudo-terminal open past the deadline is a timeout, not a success. The pseudo-terminal is closed and the command reaped on
 every path (end of output, the deadline, an error writing stdout, an
 interruption). 127: the command could not start; 2: a usage error.
+
+Copying to stdout never waits past the deadline either (T17-F4): each write
+goes only to a stdout select() calls writable, and is at most PIPE_BUF bytes,
+which a pipe with room for PIPE_BUF takes whole without blocking; a reader
+that stops draining a full pipe therefore leads to 124, not to a hang. The
+flags of stdout, which other processes may share, are never changed. The
+final sentence on stderr gets one more second the same way, then is dropped.
 """
 import errno
 import os
@@ -33,9 +40,25 @@ def deadline_seconds():
     return seconds if 0 < seconds <= 3600 else None
 
 
+def emit(out, data, deadline):
+    """Writes all of `data` to the descriptor `out` before `deadline`, in
+    pieces of at most PIPE_BUF bytes, each only once select() says `out` is
+    writable. False when the deadline came first."""
+    view = memoryview(data)
+    while view:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        _, ready, _ = select.select([], [out], [], left)
+        if not ready:
+            return False
+        view = view[os.write(out, view[:select.PIPE_BUF]):]
+    return True
+
+
 def copy(fd, deadline):
     """True at the end of output (EOF or EIO), False when the deadline came first."""
-    out = sys.stdout.buffer
+    out = sys.stdout.fileno()
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
@@ -51,8 +74,8 @@ def copy(fd, deadline):
             raise
         if not data:
             return True
-        out.write(data)
-        out.flush()
+        if not emit(out, data, deadline):
+            return False
 
 
 def wait_until(pid, deadline):
@@ -104,7 +127,11 @@ def main():
         if status is None:
             end(pid)
     if status is None:
-        sys.stderr.write("pty_run.py: the command ran past %g s\n" % seconds)
+        words = ("pty_run.py: the command ran past %g s\n" % seconds).encode()
+        try:
+            emit(sys.stderr.fileno(), words, time.monotonic() + 1)
+        except OSError:
+            pass
         return 124
     code = os.waitstatus_to_exitcode(status)
     return code if code >= 0 else 128 - code

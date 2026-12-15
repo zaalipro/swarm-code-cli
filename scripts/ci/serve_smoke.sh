@@ -15,10 +15,14 @@
 # `ncode serve --foreground` gets the fake provider. Every wait has a
 # deadline. Sourced, the file only defines its functions and changes no shell
 # option: `set -euo pipefail` runs in smoke() and in the direct-run guard.
+# RELEASE_DIR is a release tree: the build's, or (CI) the uploaded archive
+# unpacked by unpack_release.sh.
 
-# bash reaps its finished background jobs itself, so `kill -0` fails once
-# the job has ended; `wait` still returns its status afterwards.
-gone() { ! kill -0 "$1" 2>/dev/null; }
+# Whether job $1 of this shell has ended. bash reaps its finished background
+# jobs itself, after which the number may be another process's, so this asks
+# the job table (`running`), never the pid; `wait` still returns the job's
+# status afterwards.
+gone() { ! running "$1"; }
 
 # Waits up to $1 seconds for the test in the remaining words.
 await() {
@@ -31,30 +35,14 @@ await() {
   return 1
 }
 
-# Runs a command with a deadline (macOS has no coreutils timeout): TERM at
-# the deadline, KILL 10 s later, and 124 for a command that ran out of
-# time, whatever it then exited with.
+# Runs a command with a deadline (macOS has no coreutils timeout) through
+# bounded.py: the command gets a process group of its own, which gets TERM at
+# the deadline and KILL once the command has ended or 10 s later, while the
+# command is still unreaped (so the group is still its own); 124 for a
+# command that ran out of time, whatever it then exited with, else its own
+# status. Nothing is signalled after the command was reaped.
 bounded() {
-  local seconds=$1 pid i code=0
-  shift
-  "$@" &
-  pid=$!
-  for ((i = 0; i < seconds * 4; i++)); do
-    gone "$pid" && break
-    sleep 0.25
-  done
-  if ! gone "$pid"; then
-    kill -TERM "$pid" 2>/dev/null || true
-    for ((i = 0; i < 40; i++)); do
-      gone "$pid" && break
-      sleep 0.25
-    done
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    return 124
-  fi
-  wait "$pid" || code=$?
-  return "$code"
+  python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/bounded.py" "$@"
 }
 
 # Whether $1 is a running job of this shell (`jobs -pr`). A numeric signal
@@ -83,80 +71,18 @@ manifest_pid() {
   python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["pid"]))' "$manifest" 2>/dev/null || true
 }
 
-# Linux, after a background start was attempted: a leftover serve is not this
-# shell's child, so it is signalled only through a pidfd whose process
-# matches daemon.json and the scratch instance_owner.json (pid, boot id,
-# process start; owner_record.ex, process_identity.ex). Never a numeric kill;
-# on anything unsupported, missing, malformed or different it signals nothing.
-# Neither file is printed.
+# Linux: a serve started in the background is not this shell's child, and one
+# still opening its storage has written neither daemon.json nor
+# instance_owner.json (D25). settle_scratch.py ends every process of this
+# smoke that still runs, each found through a pidfd whose process carries this
+# scratch HOME or matches daemon.json and the scratch instance_owner.json
+# (pid, boot id, process start; owner_record.ex, process_identity.ex), and
+# waits until it has ended. Never a numeric kill; neither file is printed.
+# Non-zero when something outlived the waits or could not be checked: cleanup
+# then keeps the scratch folder and fails.
 stop_owned() {
-  [[ -f "$manifest" ]] || return 0
-  python3 -I - "$manifest" "$scratch/home/$data_rel/instance_owner.json" <<'PY'
-import json, os, select, signal, sys
-
-
-def load(path):
-    with open(path, "rb") as handle:
-        raw = handle.read(65537)
-    if len(raw) > 65536:
-        raise ValueError("too large")
-    document = json.loads(raw)
-    if not isinstance(document, dict):
-        raise ValueError("not an object")
-    return document
-
-
-def skip(why):
-    sys.stderr.write("serve_smoke: not signalled (%s)\n" % why)
-    return 0
-
-
-def ended(fd, seconds):
-    ready, _, _ = select.select([fd], [], [], seconds)
-    return bool(ready)
-
-
-def main():
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        return skip("no pidfd on this platform")
-    try:
-        manifest, owner = load(sys.argv[1]), load(sys.argv[2])
-    except (OSError, ValueError):
-        return skip("daemon.json or instance_owner.json is missing or malformed")
-    pid = manifest.get("pid")
-    if type(pid) is not int or pid <= 1 or type(owner.get("pid")) is not int or owner["pid"] != pid:
-        return skip("daemon.json and instance_owner.json do not name one pid above 1")
-    try:
-        fd = os.pidfd_open(pid)
-    except OSError:
-        return skip("no such process")
-    try:
-        try:
-            with open("/proc/sys/kernel/random/boot_id") as handle:
-                boot_id = handle.read().strip()
-            with open("/proc/%d/stat" % pid) as handle:
-                stat = handle.read()
-            start = "linux-proc-start:" + stat.rsplit(")", 1)[1].split()[19]
-        except (OSError, IndexError):
-            return skip("the process identity could not be read")
-        if owner.get("boot_id") != boot_id or owner.get("process_start_id") != start:
-            return skip("the process is not this smoke's serve")
-        signal.pidfd_send_signal(fd, signal.SIGTERM)
-        if ended(fd, 30):
-            return 0
-        signal.pidfd_send_signal(fd, signal.SIGKILL)
-        if ended(fd, 10):
-            return 0
-        sys.stderr.write("serve_smoke: pid %d outlived the smoke\n" % pid)
-        return 1
-    except ProcessLookupError:
-        return 0
-    finally:
-        os.close(fd)
-
-
-sys.exit(main())
-PY
+  python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/settle_scratch.py" \
+    "$scratch/home" "$manifest" "$scratch/home/$data_rel/instance_owner.json"
 }
 
 manifest_or_gone() { [[ -s "$manifest" ]] || gone "$serve_pid"; }
@@ -175,13 +101,38 @@ stop_proxy() {
   return "$code"
 }
 
+# The scratch folder goes only once nothing of this smoke can still use it:
+# the proxy, then the children, then (Linux) every other process of this
+# smoke. If that cannot be settled, the folder stays and the smoke fails.
 cleanup() {
   stop_proxy || true
-  if [[ "${bg_attempted:-0}" == 1 ]]; then stop_owned || true; fi
   reap "$serve_pid"
   reap "$model_pid"
+  if [[ "${settle_needed:-0}" == 1 ]] && ! stop_owned; then
+    echo "serve_smoke: kept $scratch, which a process of this smoke may still use" >&2
+    exit 1
+  fi
   rm -rf -- "$scratch"
 }
+
+# T17-F3: the number of distinct bridges in proxy.out ($1) numbered $2 to $3
+# that forwarded bytes both ways.
+forwarded_count() {
+  local n count=0
+  for n in $(sed -n -E 's/^bridge ([0-9]+) forwarded both ways$/\1/p' "$1" | sort -n -u); do
+    if ((n >= $2 && n <= $3)); then count=$((count + 1)); fi
+  done
+  echo "$count"
+}
+
+# The number of the last connection the proxy accepted (proxy.out, $1), 0 for none.
+last_bridge() {
+  local n
+  n="$(sed -n -E 's/^bridge ([0-9]+) (started|failed to start after [0-9]+ ms)$/\1/p' "$1" | sort -n | tail -n 1)"
+  echo "${n:-0}"
+}
+
+three_forwarded() { [[ "$(forwarded_count "$scratch/proxy.out" 1 2147483647)" -ge 3 ]]; }
 
 fail() {
   local log
@@ -210,12 +161,16 @@ smoke() {
       runtime_rel="Library/Caches/swarm-code"
       state_rel="Library/Logs/SwarmCode"
       data_rel="Library/Application Support/SwarmCode"
+      # Every process the smoke starts on macOS is one of its children.
+      settle_needed=0
       ;;
     *)
       base=/tmp
       runtime_rel=".local/state/swarm-code/run"
       state_rel=".local/state/swarm-code"
       data_rel=".local/share/swarm-code"
+      # The background start's serve is not (stop_owned, D25).
+      settle_needed=1
       ;;
   esac
   scratch="$(mktemp -d "$base/ncode-smoke.XXXXXX")"
@@ -223,7 +178,6 @@ smoke() {
   serve_pid=""
   model_pid=""
   proxy_pid=""
-  bg_attempted=0
   export HOME="$scratch/home"
   home2="$scratch/home2"
   manifest="$HOME/$runtime_rel/daemon.json"
@@ -252,29 +206,44 @@ smoke() {
 
   # A second client, in another HOME, whose serve socket is the proxy: each of
   # its connections is one `ncode bridge` to the real serve (89b's remote path).
+  # The proxy outlives every wait it serves (T17-F8): the listen wait, turn 2,
+  # the markers' wait and the version check, plus 180 s for bounded's KILL
+  # graces and the copies. stop_proxy always ends it before that.
   dir2="$home2/$runtime_rel"
-  python3 -I "$here/bridge_proxy.py" "$dir2/daemon.sock" "$rel/bin/ncode" 300 \
+  listen_s=25 turn2_s=180 markers_s=10 mismatch_s=120
+  proxy_s=$((listen_s + turn2_s + markers_s + mismatch_s + 180))
+  python3 -I "$here/bridge_proxy.py" "$dir2/daemon.sock" "$rel/bin/ncode" "$proxy_s" \
     >"$scratch/proxy.out" 2>&1 &
   proxy_pid=$!
-  await 25 test -S "$dir2/daemon.sock" || fail "the bridge proxy did not listen"
+  await "$listen_s" test -S "$dir2/daemon.sock" || fail "the bridge proxy did not listen"
   cp -- "$manifest" "$dir2/daemon.json"
   chmod 0600 "$dir2/daemon.json"
   (cd "$home2/project" && unset NCODE_MODEL NCODE_BASE_URL NCODE_API_KEY && export HOME="$home2" &&
-    bounded 180 "$rel/bin/ncode" -p "say the smoke word" --json \
+    bounded "$turn2_s" "$rel/bin/ncode" -p "say the smoke word" --json \
     </dev/null >"$scratch/turn2.json" 2>"$scratch/turn2.err") || fail "the -p turn through ncode bridge failed"
   check_turn "$scratch/turn2.json" || fail "the -p turn through ncode bridge did not answer smoke-ok"
   [[ ! -e "$home2/$data_rel/swarm_code.db" ]] ||
     fail "the second HOME opened its own database instead of going through ncode bridge"
+  # One marker per bridge that carried bytes both ways. Turn 2's own bridges
+  # (its probe, its lobby and its session; a minimum, pending checks open
+  # more) are counted before the version check (T17-F3), and the last
+  # connection accepted so far is noted, so that no bridge of the check can
+  # make up a missing one.
+  await "$markers_s" three_forwarded ||
+    fail "only $(forwarded_count "$scratch/proxy.out" 1 2147483647) bridges carried bytes both ways for the second client; its probe, its lobby and its session need 3 or more"
+  turn2_last="$(last_bridge "$scratch/proxy.out")"
+  running "$proxy_pid" || fail "the bridge proxy ended before the version check"
   # R3-17.20 (4): another body version beside a listening socket is never
   # greeted. With only body_version changed in the second HOME's copy (the
   # file rewritten in place, so its mode 0600 stays), -p --json exits 3 with
   # reason serve_version_mismatch. The proxy still listens here; this check
-  # stays out of the forwarded-bridges minimum.
+  # stays out of the forwarded-bridges minimum, and once the proxy has stopped
+  # no bridge it opened may have forwarded both ways.
   python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); assert d["body_version"] != 2; d["body_version"]=2; open(p,"w").write(json.dumps(d))' \
     "$dir2/daemon.json" || fail "could not rewrite body_version in the second HOME's daemon.json"
   code=0
   (cd "$home2/project" && unset NCODE_MODEL NCODE_BASE_URL NCODE_API_KEY && export HOME="$home2" &&
-    bounded 120 "$rel/bin/ncode" -p hi --json </dev/null >"$scratch/mismatch.json" 2>"$scratch/mismatch.err") || code=$?
+    bounded "$mismatch_s" "$rel/bin/ncode" -p hi --json </dev/null >"$scratch/mismatch.json" 2>"$scratch/mismatch.err") || code=$?
   [[ "$code" -eq 3 ]] || fail "-p against another body version ended with $code, not 3"
   grep -qF '"reason":"serve_version_mismatch"' "$scratch/mismatch.json" ||
     fail "-p against another body version did not give reason serve_version_mismatch"
@@ -282,11 +251,12 @@ smoke() {
   chmod 0600 "$dir2/daemon.json"
   echo "serve_version_mismatch ok"
   stop_proxy || fail "the bridge proxy did not stop cleanly"
-  # One marker per bridge that carried bytes both ways (a minimum: pending
-  # checks open more connections).
-  forwarded="$(grep -cE '^bridge [0-9]+ forwarded both ways$' "$scratch/proxy.out" || true)"
+  forwarded="$(forwarded_count "$scratch/proxy.out" 1 "$turn2_last")"
   [[ "$forwarded" -ge 3 ]] ||
     fail "only $forwarded bridges carried bytes both ways for the second client; its probe, its lobby and its session need 3 or more"
+  added="$(forwarded_count "$scratch/proxy.out" "$((turn2_last + 1))" 2147483647)"
+  [[ "$added" -eq 0 ]] ||
+    fail "$added bridges carried bytes both ways for the client of another body version, which must never greet"
   echo "attached -p through ncode bridge ok"
   grep -E '^bridge [0-9]+ (replied|closed|failed) ' "$scratch/proxy.out" | sed 's/^/  /' || true
 
@@ -360,8 +330,8 @@ smoke() {
 
   if [[ "$(uname -s)" == Linux ]]; then
     # `ncode serve` on Linux starts it in the background (setsid nohup). It
-    # opens no session, so it gets no provider.
-    bg_attempted=1
+    # opens no session, so it gets no provider. Its serve leaves bounded's
+    # process group; if this step fails, cleanup's stop_owned settles it.
     (cd "$HOME/project" && bounded 120 "$rel/bin/ncode" serve \
       </dev/null >"$scratch/bg.out" 2>&1) || fail "the background start failed"
     grep -q "ncode serve is running" "$scratch/bg.out" || fail "the background start did not say running"

@@ -10,8 +10,10 @@ frame built from MANIFEST's nonce and keeps its stdin open, waits for the
 serve's hello_ok (60 s), then sends the signal to that bridge's own pid and
 requires end of file on its stdout and the exit code (30 s). It reaps that
 bridge on every path and touches no other process. Exit 0 when all of that
-held, 1 otherwise (one sentence on stderr), 2 on a usage error. It never
-prints the nonce, the frame or a byte of the reply.
+held, 1 otherwise (one sentence on stderr, never a traceback: an NCODE that
+cannot start, or an error reading the bridge's output, is one sentence too,
+T17-F5), 2 on a usage error. It never prints the nonce, the frame or a byte
+of the reply.
 """
 import json
 import os
@@ -132,9 +134,14 @@ def main():
         frame = None
     if frame is None:
         return fail("could not build a hello from the serve's daemon.json")
-    bridge = subprocess.Popen([ncode, "bridge"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        bridge = subprocess.Popen([ncode, "bridge"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except (OSError, ValueError):
+        return fail("could not start ncode bridge")
     try:
         return check(bridge, frame, name, sig, expected)
+    except (OSError, ValueError):
+        return fail("could not read what ncode bridge sent")
     finally:
         if bridge.poll() is None:
             bridge.kill()
