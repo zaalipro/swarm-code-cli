@@ -42,7 +42,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   (G5: a client that never comes), and then that open's nonce admits
   nobody any more: the session is like any other nobody is connected to
   (reusable with a later open's own nonce, or retired). A client that was
-  admitted once keeps its nonce while the backend lives (it may reconnect).
+  admitted once keeps its nonce (it may reconnect) until the backend ends or
+  a later open reuses it: that open's nonce then takes its place (F117,
+  `attach/5`).
 
   An open of a conversation held by a backend of this table that no client is
   connected to (a client that left while its runs go on, an `ncode -p` run
