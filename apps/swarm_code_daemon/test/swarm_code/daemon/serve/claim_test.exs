@@ -2313,6 +2313,78 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     end
   end
 
+  # pass 89a docs-sync lane: the README and AGENTS.md say the words follow the
+  # holder's extra read folders now, not how it was opened. A holder opened
+  # without --add-dir that added a folder with `/add-dir` names its folders,
+  # a plain `ncode --resume ID` does not take it over while its `!cmd` runs,
+  # and an open given that folder with --add-dir does.
+  test "A1: a folder added with /add-dir counts like an --add-dir one", c do
+    extra = Path.join(c.world.root, "extra-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(extra)
+    release = Path.join(c.world.root, "release-#{System.unique_integer([:positive])}")
+    sessions = sessions(c, retirable?: fn _ -> false end)
+
+    target = conversation!(c)
+    first = open(sessions, c, target.id)
+    assert first["status"] == "opened", "expected session.open to succeed"
+    holder = Claim.holder(target.id)
+    ^holder = visit(sessions, first)
+    assert :sys.get_state(holder).extra_read_roots == []
+
+    target_scope = %Scope{kind: :conversation, id: target.id, generation: 1}
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             call(
+               holder,
+               :dispatch_send,
+               %{
+                 "action" => "send",
+                 "text" => "/add-dir #{extra}",
+                 "target" => %{"kind" => "main", "id" => nil},
+                 "attachment_refs" => []
+               },
+               target_scope
+             )
+
+    roots = :sys.get_state(holder).extra_read_roots
+    assert [_one] = roots
+
+    own = conversation!(c)
+    other = open(sessions, c, own.id)
+    assert other["status"] == "opened", "expected session.open to succeed"
+    switcher = Claim.holder(own.id)
+
+    try do
+      command = "while [ ! -e #{release} ]; do sleep 0.05; done"
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               call(holder, :shell_run, %{"command" => command}, target_scope)
+
+      assert {:ok, %{"value" => outcome}} =
+               call(switcher, :conversation_open, %{"conversation_id" => target.id})
+
+      assert %{"status" => "rejected", "reason" => %{"code" => "busy", "text" => text}} = outcome
+      assert text == Backend.resume_words(target.id, {:folders, roots})
+      refute text == Backend.resume_words(target.id, :plain)
+
+      # A plain open (no --add-dir) is not a reuse: refused, the holder and
+      # its command go on.
+      assert %{"status" => "refused", "reason" => "conversation_busy"} =
+               open(sessions, c, target.id)
+
+      assert Claim.holder(target.id) == holder
+      assert :sys.get_state(holder).shell != nil
+
+      # An open given the folder with --add-dir reuses it; its command goes on.
+      now = open(sessions, c, target.id, %{"extra_read_roots" => [extra]})
+      assert now["status"] == "opened", "expected the open with the folder to succeed"
+      assert ^holder = visit(sessions, now)
+      assert :sys.get_state(holder).shell != nil
+    after
+      File.write!(release, "")
+    end
+  end
+
   # A1, the refusal's durable completion: `/resume ID` into an idle holder is
   # a command, so its refusal is ledgered. The answer, and its replay from
   # memory, come from the backend at once; the ledger row is written by
