@@ -1468,7 +1468,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     })
   end
 
-  @doc "pass74 S1-13: what the settings layer shows about this launch (§3.8.3)."
+  @doc """
+  pass74 S1-13: what the settings layer shows about this launch (§3.8.3).
+
+  pass 89a (F42): `cwd` and `home` are the terminal's own folder and home,
+  read here by the owner, so Settings → Import/Export resolve a relative or
+  `~` path against them (`ImportExport.local_path/2`) while the reducer reads
+  no environment; the launcher never changes folder before the VM starts.
+  """
   @spec launch_facts(map(), Path.t(), Path.t() | nil) :: map()
   def launch_facts(launch, root, cli_path) do
     %{
@@ -1479,7 +1486,12 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       log_path: log_path(nil),
       cli_path: cli_path,
       cli_version: Application.spec(:swarm_code_cli, :vsn) |> to_string(),
-      home: System.user_home()
+      home: System.user_home(),
+      cwd:
+        case File.cwd() do
+          {:ok, dir} -> dir
+          {:error, _} -> nil
+        end
     }
   end
 

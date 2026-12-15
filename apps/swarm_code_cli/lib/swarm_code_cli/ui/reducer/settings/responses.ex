@@ -110,7 +110,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
   defp handle(state, %{kind: :task} = meta, %SettingsResult{} = result) do
     case result do
       %{task: %{task_id: task_id} = task} when is_binary(task_id) ->
-        {track(state, task_id, meta, task), []}
+        {state |> track(task_id, meta, task) |> bind_page(meta, task_id), []}
 
       %{status: status} when status in [:accepted, :unchanged] ->
         {state, []}
@@ -559,6 +559,25 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
     entry = Map.merge(entry, early)
 
     %{state | settings: %{layer | tasks: Map.put(layer.tasks, task_id, entry)}}
+  end
+
+  # pass 89a (B13): a page whose sub state is `awaiting` this task's
+  # `{action, target}` (the import page after a file is typed) takes the task
+  # id its answer names, the newest page first, so it reads that task and no
+  # other. A page that asked again since waits for its own answer.
+  defp bind_page(%{settings: %Layer{stack: stack} = layer} = state, meta, task_id) do
+    wanted = {Map.get(meta, :action), Map.get(meta, :target)}
+
+    {stack, _bound?} =
+      Enum.map_reduce(stack, false, fn
+        %Page{sub: {kind, %{awaiting: ^wanted} = sub}} = page, false ->
+          {%{page | sub: {kind, Map.merge(sub, %{awaiting: nil, task_id: task_id})}}, true}
+
+        page, bound? ->
+          {page, bound?}
+      end)
+
+    %{state | settings: %{layer | stack: stack}}
   end
 
   # ---------------------------------------------------------------- deltas

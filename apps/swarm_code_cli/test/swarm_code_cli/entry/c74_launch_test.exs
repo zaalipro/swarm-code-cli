@@ -79,9 +79,12 @@ defmodule SwarmCodeCLI.Release.C74LaunchTest do
     facts = PersistedSession.launch_facts(launch, dir, path)
 
     assert Map.keys(facts) |> Enum.sort() ==
-             ~w(cli_path cli_version env_overrides flag_overrides flags home log_path project_root)a
+             ~w(cli_path cli_version cwd env_overrides flag_overrides flags home log_path project_root)a
 
     assert facts.project_root == dir
+    # pass 89a (F42): the terminal's folder and home are the owner's facts.
+    assert facts.cwd == File.cwd!()
+    assert facts.home == System.user_home()
     assert facts.cli_path == path
     assert is_binary(facts.cli_version) and facts.cli_version != ""
     refute inspect(facts) =~ "tvly-canary"

@@ -4,14 +4,20 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
 
   import SwarmCodeCLI.UI.C74U3Helpers
 
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO}
   alias SwarmCodeCLI.UI.DataSource.Fake.Settings, as: FakeSettings
-  alias SwarmCodeCLI.UI.Settings.{Confirm, Nav, Page, Sections}
+  alias SwarmCodeCLI.UI.Settings.{Confirm, Layer, Nav, Page, Sections}
   alias SwarmCodeCLI.UI.Settings.Sections.ImportExport
 
   @path "~/ncode-settings-2026-09-20.json"
 
-  defp base do
-    {state, _fake} = opened(:import_export)
+  # pass 89a (F42): the terminal's folder and home, as the owner hands them to
+  # the reducer (`PersistedSession.launch_facts/3`). Neither exists on this
+  # machine, so a path read from the VM's own folder or HOME cannot match.
+  @facts %{cwd: "/nc-term/work", home: "/nc-home/u"}
+
+  defp base(facts \\ @facts) do
+    {state, _fake} = opened(:import_export, put: [launch_facts: facts])
     Nav.ctx(state)
   end
 
@@ -101,9 +107,8 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     assert [{:task, "export", %{"path" => path}, attrs}] =
              Sections.act(:import_export, ctx, go, :open_row)
 
-    # pass 89a C00: `~` is expanded in the terminal's own process.
-    assert path == Path.expand(state.path)
-    assert Path.type(path) == :absolute
+    # pass 89a C00/F42: `~` is the terminal's home, a fact the owner gave the reducer.
+    assert path == String.replace_prefix(state.path, "~", @facts.home)
     assert attrs["terminal"] == %{"panel" => "compact"}
     assert attrs["mcp_plain_values"] == false
   end
@@ -121,7 +126,7 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
       ctx |> then(&Sections.sub_rows(:import_export, &1, {:import, state})) |> find("imp:path")
 
     # cli74 G1 (QA F-20): the preview compares terminal keys with this cli.json.
-    expanded = Path.expand(@path)
+    expanded = "/nc-home/u/ncode-settings-2026-09-20.json"
 
     assert [{:task, "import.preview", %{"path" => ^expanded}, %{"terminal" => terminal}} | _] =
              Sections.commit(:import_export, ctx, path_row, "  " <> @path <> " ")
@@ -131,58 +136,292 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     assert [{:toast, _, :warning}] = Sections.commit(:import_export, ctx, path_row, " ")
   end
 
-  # pass 89a (Gate B C00): attached, the settings command runs in ncode
-  # serve's VM, so a relative name is made absolute here, against the
-  # terminal's folder (and `~` against its home), before the command is built.
-  test "a relative or ~ path is sent absolute, resolved in the terminal's process" do
-    ctx = base()
-    rows = Sections.rows(:import_export, ctx)
-    export = Enum.find(rows, &(&1.key == "transfer.export"))
+  # The export page of `ctx` with `typed` committed as its file: the ops of
+  # the commit and the ops of `Export` on the page that commit reopened.
+  defp export_as(ctx, typed) do
+    export = Enum.find(Sections.rows(:import_export, ctx), &(&1.key == "transfer.export"))
     [{:open, %Page{sub: {:export, state}}}] = Sections.act(:import_export, ctx, export, :open_row)
     ectx = %{ctx | page: %Page{section: :import_export, sub: {:export, state}}}
+    path_row = ectx |> page_rows({:export, state}) |> find("exp:path")
 
-    path_row =
-      ectx |> then(&Sections.sub_rows(:import_export, &1, {:export, state})) |> find("exp:path")
+    case Sections.commit(:import_export, ectx, path_row, typed) do
+      [:back, {:open, %Page{sub: {:export, typed_state} = sub} = page}] ->
+        # The row keeps the name as typed.
+        assert typed_state.path == String.trim(typed)
+        tctx = %{ectx | page: page}
 
-    for {typed, expected} <- [
-          {"out/s.json", Path.join(File.cwd!(), "out/s.json")},
-          {"~/s.json", Path.join(System.user_home!(), "s.json")}
-        ] do
-      assert [:back, {:open, %Page{sub: {:export, typed_state}} = typed_page}] =
-               Sections.commit(:import_export, ectx, path_row, typed)
+        {:ok,
+         Sections.act(:import_export, tctx, tctx |> page_rows(sub) |> find("exp:go"), :open_row)}
 
-      # The row keeps the name as typed.
-      assert typed_state.path == typed
-      tctx = %{ectx | page: typed_page}
-
-      go =
-        tctx
-        |> then(&Sections.sub_rows(:import_export, &1, {:export, typed_state}))
-        |> find("exp:go")
-
-      assert [{:task, "export", %{"path" => ^expected}, _}] =
-               Sections.act(:import_export, tctx, go, :open_row)
+      refused ->
+        {:refused, refused}
     end
+  end
 
-    import = Enum.find(rows, &(&1.key == "transfer.import"))
+  defp page_rows(ctx, sub), do: Sections.sub_rows(:import_export, ctx, sub)
 
-    [{:open, %Page{sub: {:import, istate}} = ipage}] =
-      Sections.act(:import_export, ctx, import, :open_row)
+  # The ops of committing `typed` as the import page's file.
+  defp import_as(ctx, typed) do
+    import = Enum.find(Sections.rows(:import_export, ctx), &(&1.key == "transfer.import"))
+    [{:open, %Page{sub: sub} = page}] = Sections.act(:import_export, ctx, import, :open_row)
+    ictx = %{ctx | page: page}
+    path_row = ictx |> page_rows(sub) |> find("imp:path")
+    Sections.commit(:import_export, ictx, path_row, typed)
+  end
 
-    ictx = %{ctx | page: ipage}
-
-    ipath =
-      ictx |> then(&Sections.sub_rows(:import_export, &1, {:import, istate})) |> find("imp:path")
+  # pass 89a (Gate B C00, F42): attached, the settings command runs in ncode
+  # serve's VM, so a relative name or `~` is made absolute before the command
+  # is built, against the terminal's folder and home: owner facts the reducer
+  # is handed (`launch_facts`), never its own VM's working folder or HOME.
+  test "a relative or ~ path is sent absolute against the terminal's folder and home" do
+    ctx = base()
 
     for {typed, expected} <- [
-          {"in/s.json", Path.join(File.cwd!(), "in/s.json")},
-          {"~/s.json", Path.join(System.user_home!(), "s.json")}
+          {"out/s.json", "/nc-term/work/out/s.json"},
+          {"./out/../s.json", "/nc-term/work/s.json"},
+          {"~/s.json", "/nc-home/u/s.json"},
+          {"~", "/nc-home/u"},
+          {"~name/s.json", "/nc-term/work/~name/s.json"},
+          {"/abs/x/../s.json", "/abs/s.json"}
         ] do
+      assert {:ok, [{:task, "export", %{"path" => ^expected}, _}]} = export_as(ctx, typed)
+
       assert [{:task, "import.preview", %{"path" => ^expected}, _} | reopened] =
-               Sections.commit(:import_export, ictx, ipath, typed)
+               import_as(ctx, typed)
 
       assert [:back, {:open, %Page{sub: {:import, %{path: ^typed}}}}] = reopened
     end
+  end
+
+  test "the same action and facts give the same command; other facts give theirs" do
+    other = base(%{cwd: "/elsewhere/dir", home: "/other/home"})
+
+    assert import_as(base(), "in/s.json") == import_as(base(), "in/s.json")
+
+    for {ctx, folder, home} <- [
+          {base(), "/nc-term/work", "/nc-home/u"},
+          {other, "/elsewhere/dir", "/other/home"}
+        ] do
+      assert {:ok, [{:task, "export", %{"path" => path}, _}]} = export_as(ctx, "a.json")
+      assert path == folder <> "/a.json"
+      assert {:ok, [{:task, "export", %{"path" => path}, _}]} = export_as(ctx, "~/a.json")
+      assert path == home <> "/a.json"
+    end
+
+    assert ImportExport.local_path("a/b.json", %{cwd: "/x", home: "/y"}) == {:ok, "/x/a/b.json"}
+    assert ImportExport.local_path("~/b.json", %{cwd: "/x", home: "/y"}) == {:ok, "/y/b.json"}
+    assert ImportExport.local_path("/abs/./a.json", nil) == {:ok, "/abs/a.json"}
+    assert ImportExport.local_path("", @facts) == {:ok, ""}
+  end
+
+  # No fact, no guess: the reducer never falls back to its VM's own folder.
+  test "without the terminal's folder or home a relative name is refused with words" do
+    ctx = base(%{})
+    folder = "Type the whole path: this terminal's folder is not known"
+    home = "Type the whole path: this terminal's home is not known"
+
+    assert [{:toast, ^folder, :warning}] = import_as(ctx, "in/s.json")
+    assert [{:toast, ^home, :warning}] = import_as(ctx, "~/s.json")
+    assert {:ok, [{:toast, ^folder, :warning}]} = export_as(ctx, "out/s.json")
+    assert {:ok, [{:toast, ^home, :warning}]} = export_as(ctx, "~/s.json")
+
+    # A fact that is not an absolute folder is no fact.
+    assert {:error, ^folder} = ImportExport.local_path("a.json", %{cwd: "rel/dir"})
+
+    # An absolute name needs neither.
+    assert [{:task, "import.preview", %{"path" => "/abs/s.json"}, _} | _] =
+             import_as(ctx, "/abs/s.json")
+  end
+
+  # pass 89a (GB3-F102): an emptied file name was expanded into the folder
+  # itself and sent as the export's file.
+  test "an empty export name is refused, never sent as the folder" do
+    ctx = base()
+    words = "Type the file to export"
+
+    assert {:refused, [{:toast, ^words, :warning}]} = export_as(ctx, "   ")
+
+    # A page whose name is empty, however it got there, does not export.
+    export = Enum.find(Sections.rows(:import_export, ctx), &(&1.key == "transfer.export"))
+    [{:open, %Page{sub: {:export, state}}}] = Sections.act(:import_export, ctx, export, :open_row)
+    sub = {:export, %{state | path: ""}}
+    ectx = %{ctx | page: %Page{section: :import_export, sub: sub}}
+    go = ectx |> page_rows(sub) |> find("exp:go")
+    assert [{:toast, ^words, :warning}] = Sections.act(:import_export, ectx, go, :open_row)
+  end
+
+  # ------------------------------------------------- through the reducer
+
+  defp page_sub(state), do: Layer.page(state.settings).sub
+
+  defp preview_request(effects) do
+    assert [request] = for(r <- sent(effects), params(r)["action"] == "import.preview", do: r)
+    request
+  end
+
+  # Enter on the file row, the name typed key by key (after Ctrl-U), Enter.
+  defp type_path(state, text) do
+    {state, _} = press(state, "imp:path", :enter)
+    state = act!(state, {:settings, {:key, {:ctrl, "u"}}})
+    state = Enum.reduce(String.graphemes(text), state, &act!(&2, {:settings, {:text, &1}}))
+    verb(state, :enter)
+  end
+
+  # The service's answer to the import.preview command: it started `task_id`.
+  defp answer(state, request, task_id) do
+    deliver(state, request, %DTO.SettingsResult{
+      request_id: request.request_id,
+      status: :accepted,
+      task: %{task_id: task_id, action: "import.preview"}
+    })
+  end
+
+  # The task's `settings_task` delta on the shell watch.
+  defp task_delta(state, task_id, task_state, message \\ nil) do
+    watch = state.watches.shell
+    sequence = watch.sequence + 1
+
+    task = %DTO.SettingsTask{
+      task_id: task_id,
+      action: "import.preview",
+      state: task_state,
+      elapsed_ms: 3,
+      message: message
+    }
+
+    act(
+      state,
+      {:data,
+       %Delivery{
+         kind: :delta,
+         watch_ref: watch.watch_ref,
+         request_id: nil,
+         scope: watch.scope,
+         generation: watch.generation,
+         revision: 50,
+         sequence: sequence,
+         # A settings task's delta is named by its task id (`Delta` checks it).
+         body: %Delta{
+           kind: :settings_task,
+           entity_id: task_id,
+           body: task,
+           sequence: sequence,
+           revision: 50
+         }
+       }}
+    )
+  end
+
+  # The task view the delta's end asked for, answered with `rows`.
+  defp load_view({state, effects}, task_id, rows) do
+    assert [request] = for(r <- sent(effects), params(r)["view"] == "task", do: r)
+    assert params(request)["id"] == task_id
+
+    view = %DTO.SettingsTaskView{
+      task_id: task_id,
+      action: "import.preview",
+      state: :done,
+      summary: %{"values" => 3},
+      rows: rows,
+      total: length(rows)
+    }
+
+    deliver(state, request, %DTO.SettingsSnapshot{
+      request_id: request.request_id,
+      view: :task,
+      body: view
+    })
+  end
+
+  # pass 89a (B13, GB3-F101, GB3-F103): the page started with no task id and
+  # looked one up by atom keys in string-keyed task entries, comparing the
+  # absolute target with the typed name, so it never showed the preview.
+  test "an import preview reaches its Apply row through the reducer's own answers" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "in/s.json")
+
+    request = preview_request(effects)
+    target = %{"path" => "/nc-term/work/in/s.json"}
+    assert params(request)["target"] == target
+
+    assert {:import, %{path: "in/s.json", task_id: nil, awaiting: {"import.preview", ^target}}} =
+             page_sub(state)
+
+    {state, _} = answer(state, request, "pv1")
+    assert {:import, %{path: "in/s.json", task_id: "pv1", awaiting: nil}} = page_sub(state)
+
+    assert %{"action" => "import.preview", "target" => ^target, "mine" => true} =
+             state.settings.tasks["pv1"]
+
+    assert page_text(state) =~ "◷ reading in/s.json"
+    refute row(state, "imp:apply")
+
+    {state, _} = state |> task_delta("pv1", :done) |> load_view("pv1", preview_rows())
+
+    assert page_text(state) =~ "Import · in/s.json · 3 values"
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pv1"}}} =
+             row(state, "imp:apply")
+
+    {state, effects} = press(state, "imp:apply", :enter)
+
+    assert [%{"attributes" => %{"preview_id" => "pv1", "rows" => ["1", "2"]}}] =
+             commands(effects, "import.apply")
+
+    # Opened again from the section, the page shows this terminal's newest
+    # preview and names its file.
+    {state, _} = verb(state, :back)
+    {state, _} = press(state, "key:transfer.import", :enter)
+    assert {:import, %{path: "", task_id: nil, awaiting: nil}} = page_sub(state)
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pv1"}}} =
+             row(state, "imp:apply")
+
+    assert page_text(state) =~ "Import · /nc-term/work/in/s.json"
+  end
+
+  test "a file typed again waits for its own preview, never the one before" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "a.json")
+    first = preview_request(effects)
+    {state, effects} = type_path(state, "~/b.json")
+    second = preview_request(effects)
+    assert params(second)["target"] == %{"path" => "/nc-home/u/b.json"}
+
+    # The first file's answer and its rows arrive late: the page waits on.
+    {state, _} = answer(state, first, "pa")
+    {state, _} = state |> task_delta("pa", :done) |> load_view("pa", preview_rows())
+    assert {:import, %{path: "~/b.json", task_id: nil}} = page_sub(state)
+    refute row(state, "imp:apply")
+
+    {state, _} = answer(state, second, "pb")
+    {state, _} = state |> task_delta("pb", :done) |> load_view("pb", tl(preview_rows()))
+    assert {:import, %{task_id: "pb"}} = page_sub(state)
+    assert %{label: "Apply 1 change", target: {:import, {:apply, "pb"}}} = row(state, "imp:apply")
+
+    # The ticks are the shown preview's: a new file starts from its own.
+    {state, _} = press(state, "imp:2", :toggle)
+    assert %{label: "Apply 0 changes"} = row(state, "imp:apply")
+    {state, effects} = type_path(state, "c.json")
+    refute row(state, "imp:apply")
+    {state, _} = answer(state, preview_request(effects), "pc")
+    {state, _} = state |> task_delta("pc", :done) |> load_view("pc", preview_rows())
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pc"}}} =
+             row(state, "imp:apply")
+  end
+
+  test "a preview that fails says why on the page" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "bad.json")
+    {state, _} = answer(state, preview_request(effects), "pf")
+    {state, _} = task_delta(state, "pf", :failed, "that is not an ncode settings file")
+
+    assert page_text(state) =~ "✗ that is not an ncode settings file"
+    refute row(state, "imp:apply")
   end
 
   test "the preview (sketch): key · now · after with ticks, same and invalid rows" do

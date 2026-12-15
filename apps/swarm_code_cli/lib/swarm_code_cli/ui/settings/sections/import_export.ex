@@ -22,6 +22,12 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   use SwarmCodeCLI.UI.Settings.Section, id: :import_export
 
   alias SwarmCodeCLI.UI.Settings.{Confirm, Page, Row, Rows}
+  alias SwarmCodeCLI.UI.Settings.IntegrationRows, as: R
+
+  # pass 89a (B13): `awaiting` is the `{action, target}` of the preview this
+  # page asked for until its answer binds `task_id` (`Responses.bind_page/3`).
+  @fresh_import %{path: "", awaiting: nil, task_id: nil, ticks: nil, cursor: nil}
+  @name_export "Type the file to export"
 
   @scopes [
     {"global", "Global values", true},
@@ -140,13 +146,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
     do: [{:open, %Page{section: :import_export, sub: {:export, export_state(ctx.now)}}}]
 
   def act(_ctx, %Row{key: "transfer.import"}, verb) when verb in [:open, :enter, :open_row],
-    do: [
-      {:open,
-       %Page{
-         section: :import_export,
-         sub: {:import, %{path: "", task_id: nil, ticks: nil, cursor: nil}}
-       }}
-    ]
+    do: [{:open, %Page{section: :import_export, sub: {:import, @fresh_import}}}]
 
   def act(ctx, %Row{key: "transfer.reset_everything"}, verb)
       when verb in [:open, :enter, :open_row] do
@@ -189,18 +189,27 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
         reopen(:export, %{state | overwrite: not state.overwrite}, row.id)
 
       {:go, v} when v in [:open, :enter, :open_row] ->
-        if state.scopes == [] do
-          [{:toast, "Pick at least one part to export", :warning}]
-        else
-          [
-            {:task, "export", %{"path" => local_path(state.path)},
-             %{
-               "scopes" => state.scopes,
-               "terminal" => if("terminal" in state.scopes, do: ctx.prefs || %{}, else: %{}),
-               "mcp_plain_values" => state.plain,
-               "overwrite" => state.overwrite
-             }}
-          ]
+        case {state.scopes, local_path(state.path, ctx.launch_facts)} do
+          {[], _} ->
+            [{:toast, "Pick at least one part to export", :warning}]
+
+          # pass 89a (GB3-F102): an empty name is never the current folder.
+          {_, {:ok, ""}} ->
+            [{:toast, @name_export, :warning}]
+
+          {_, {:error, words}} ->
+            [{:toast, words, :warning}]
+
+          {_, {:ok, path}} ->
+            [
+              {:task, "export", %{"path" => path},
+               %{
+                 "scopes" => state.scopes,
+                 "terminal" => if("terminal" in state.scopes, do: ctx.prefs || %{}, else: %{}),
+                 "mcp_plain_values" => state.plain,
+                 "overwrite" => state.overwrite
+               }}
+            ]
         end
 
       _ ->
@@ -214,35 +223,96 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
 
   @impl true
   def commit(ctx, %Row{target: {:export, :path}} = row, value) when is_binary(value) do
-    state = sub_state(ctx, :export)
-    reopen(:export, %{state | path: String.trim(value)}, row.id)
+    case String.trim(value) do
+      # pass 89a (GB3-F102): clearing the name keeps the file it had.
+      "" ->
+        [{:toast, @name_export, :warning}]
+
+      path ->
+        state = sub_state(ctx, :export)
+        reopen(:export, %{state | path: path}, row.id)
+    end
   end
 
   def commit(ctx, %Row{target: {:import, :path}}, value) when is_binary(value) do
     path = String.trim(value)
 
-    if path == "" do
-      [{:toast, "Type the file to import", :warning}]
-    else
-      state = sub_state(ctx, :import)
+    case local_path(path, ctx.launch_facts) do
+      {:ok, ""} ->
+        [{:toast, "Type the file to import", :warning}]
 
-      # The terminal rows compare with this terminal's cli.json (QA F-20).
-      [
-        {:task, "import.preview", %{"path" => local_path(path)},
-         %{"terminal" => ctx.prefs || %{}}}
-      ] ++
-        reopen(:import, %{state | path: path}, "imp:path")
+      {:error, words} ->
+        [{:toast, words, :warning}]
+
+      {:ok, absolute} ->
+        state = sub_state(ctx, :import)
+        target = %{"path" => absolute}
+
+        # pass 89a (B13, GB3-F101): the page waits for this very preview; the
+        # answer binds its task id here (`Responses`), so an older preview, of
+        # this file or the one typed before, is never shown or applied.
+        state =
+          Map.merge(state, %{
+            path: path,
+            awaiting: {"import.preview", target},
+            task_id: nil,
+            ticks: nil
+          })
+
+        # The terminal rows compare with this terminal's cli.json (QA F-20).
+        [{:task, "import.preview", target, %{"terminal" => ctx.prefs || %{}}}] ++
+          reopen(:import, state, "imp:path")
     end
   end
 
   def commit(_ctx, _row, _value), do: :default
 
-  # pass 89a (Gate B C00): the settings command runs where the session's
-  # backend runs, which is ncode serve's VM when attached. A relative name or
-  # `~` is resolved here, in the terminal's own process, against the folder
-  # the user typed it in, so both transports read and write the same file.
-  # The row keeps the name as typed.
-  defp local_path(path), do: Path.expand(path)
+  @doc """
+  pass 89a (Gate B C00, F42): the path a settings command reads or writes.
+
+  The command runs where the session's backend runs, which is ncode serve's VM
+  when attached, so a relative name or `~` is made absolute here, against the
+  terminal's own folder and home. Both are owner facts (`launch_facts` `cwd`
+  and `home`, from `PersistedSession.launch_facts/3`): this reads no
+  environment and no working folder, so the same state and action give the
+  same command. `~` and `~/…` are the home; any other relative name (`~name`
+  included, as `Path.expand/1` reads it) is under the folder. An empty name
+  stays empty. A fact that is missing, or not absolute, refuses the name with
+  words (an absolute name still works). The row keeps the name as typed.
+  """
+  @spec local_path(String.t(), map() | nil) :: {:ok, String.t()} | {:error, String.t()}
+  def local_path(path, facts) when is_binary(path) do
+    facts = facts || %{}
+
+    cond do
+      path == "" ->
+        {:ok, ""}
+
+      path == "~" or String.starts_with?(path, "~/") ->
+        under(facts, :home, String.replace_prefix(path, "~", "."))
+
+      Path.type(path) == :absolute ->
+        {:ok, Path.expand(path, "/")}
+
+      true ->
+        under(facts, :cwd, path)
+    end
+  end
+
+  defp under(facts, fact, relative) do
+    case Map.get(facts, fact) do
+      base when is_binary(base) and base != "" ->
+        if Path.type(base) == :absolute,
+          do: {:ok, Path.expand(relative, base)},
+          else: unknown(fact)
+
+      _ ->
+        unknown(fact)
+    end
+  end
+
+  defp unknown(:home), do: {:error, "Type the whole path: this terminal's home is not known"}
+  defp unknown(:cwd), do: {:error, "Type the whole path: this terminal's folder is not known"}
 
   # --------------------------------------------------------------- import
 
@@ -291,9 +361,18 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
           keys: [{"Enter", :enter, "apply the ticked rows"}]
         }
 
-        [Row.info("imp-summary", summary_words(summary, state.path)), path_row, head] ++
+        # A page opened afresh shows this terminal's newest preview: it names
+        # that preview's file, the page has none typed.
+        shown = if state.path == "", do: task_path(ctx, task_id), else: state.path
+
+        [Row.info("imp-summary", summary_words(summary, shown)), path_row, head] ++
           body ++ [apply_row]
     end
+  end
+
+  defp task_path(ctx, task_id) do
+    target = R.field(Map.get(R.tasks(ctx), task_id), "target")
+    to_string(R.field(target, "path") || "")
   end
 
   defp task_line(ctx, state) do
@@ -415,8 +494,17 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   end
 
   @doc false
+  # pass 89a (B13): the preview is the task the page's own answer bound
+  # (`task_id`); while that answer is awaited, none (never an older one of
+  # this file or of the file typed before); on a page opened afresh, this
+  # terminal's newest preview.
   def preview(ctx, state) do
-    task_id = state.task_id || latest_preview(ctx, state.path)
+    task_id =
+      cond do
+        is_binary(Map.get(state, :task_id)) -> state.task_id
+        Map.get(state, :awaiting) != nil -> nil
+        true -> latest_preview(ctx)
+      end
 
     with id when is_binary(id) <- task_id,
          %{} = view <- ctx.data |> Map.get(:task_views, %{}) |> Map.get(id) do
@@ -433,15 +521,15 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
     end
   end
 
-  defp latest_preview(ctx, path) do
-    tasks = ctx.layer && Map.get(ctx.layer, :tasks, %{})
-
-    (tasks || %{})
+  # The layer's task entries are string-keyed (`Responses.track/4`); only a
+  # preview this terminal asked for (`mine`) is one it may apply.
+  defp latest_preview(ctx) do
+    ctx
+    |> R.tasks()
     |> Enum.filter(fn {_id, t} ->
-      Map.get(t, :action) == "import.preview" and
-        (path == "" or get(Map.get(t, :target), :path) == path)
+      R.field(t, "action") == "import.preview" and R.field(t, "mine") == true
     end)
-    |> Enum.max_by(fn {_id, t} -> Map.get(t, :received_at_ms, 0) end, fn -> nil end)
+    |> Enum.max_by(fn {_id, t} -> R.field(t, "received_at_ms") || 0 end, fn -> nil end)
     |> case do
       nil -> nil
       {id, _} -> id
@@ -568,14 +656,15 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   defp sub_state(%{page: %Page{sub: {kind, state}}}, kind), do: state
 
   defp sub_state(ctx, :export), do: export_state(ctx.now)
-  defp sub_state(_ctx, :import), do: %{path: "", task_id: nil, ticks: nil, cursor: nil}
+  defp sub_state(_ctx, :import), do: @fresh_import
 
   defp order(scopes), do: for({id, _, _} <- @scopes, id in scopes, do: id)
 
+  # The layer keeps a task as a string-keyed map (`Responses.track/4`).
   defp task(ctx, id) do
-    case ctx.layer && Map.get(ctx.layer, :tasks, %{}) |> Map.get(id) do
+    case Map.get(R.tasks(ctx), id) do
       nil -> nil
-      t -> %{state: to_string(Map.get(t, :state)), message: Map.get(t, :message)}
+      t -> %{state: to_string(R.field(t, "state")), message: R.field(t, "message")}
     end
   end
 
