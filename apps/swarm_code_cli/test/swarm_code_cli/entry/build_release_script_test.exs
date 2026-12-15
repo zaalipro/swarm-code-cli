@@ -550,6 +550,111 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
     end
   end
 
+  # pass 89a (T16-F2, packaging r3): build_release.sh rebuilds the native
+  # helpers in its own checkout's daemon folder, never in the one an exported
+  # CDPATH names. A copy runs in a scratch checkout (a port check stub that
+  # passes, the port and provider loader it copies) with CDPATH naming a
+  # sibling root that has an apps/swarm_code_daemon of its own. A `mise` first
+  # on PATH records where it ran, leaves a file there and stops the build
+  # before `mix release`; the overlay copies are removed on the way out.
+  test "build_release.sh rebuilds the native helpers of its own checkout" do
+    base = tmp_base()
+    sibling = Path.join(base, "other")
+    File.mkdir_p!(Path.join(sibling, "apps/swarm_code_daemon"))
+    {physical, 0} = System.cmd("/bin/pwd", ["-P"], cd: base)
+    physical = String.trim_trailing(physical, "\n")
+    mark = Path.join(base, "mark")
+    mise = {"mise", "#!/bin/sh\npwd -P >\"$P89A_MARK\"\n: >p89a-ran\nexit 1\n"}
+    path = stub_env(base, {"Darwin", "arm64"}, [mise])
+
+    for repo <- ["repo", "nl/repo\n"] do
+      root = Path.join(base, repo)
+      dev = Path.join(root, "scripts/dev")
+      port = Path.join(root, "_build/terminal-port/release")
+      File.mkdir_p!(dev)
+      File.mkdir_p!(port)
+      File.mkdir_p!(Path.join(root, "apps/swarm_code_daemon"))
+      File.cp!(@script, Path.join(dev, "build_release.sh"))
+      File.chmod!(Path.join(dev, "build_release.sh"), 0o755)
+      executable(Path.join(dev, "check_terminal_port.sh"), "#!/bin/sh\nexit 0\n")
+      File.write!(Path.join(dev, "load_provider_env.sh"), "# provider env\n")
+      executable(Path.join(port, "swarm-terminal-port"), "port")
+      File.rm_rf!(mark)
+
+      {output, code} =
+        System.cmd("/bin/bash", ["-c", "scripts/dev/build_release.sh"],
+          cd: root,
+          env: path ++ [{"CDPATH", sibling}, {"NCODE_ALLOW_DRIFT", "1"}, {"P89A_MARK", mark}],
+          stderr_to_stdout: true
+        )
+
+      assert code == 1, "#{inspect(repo)}: #{output}"
+      daemon = physical <> "/" <> repo <> "/apps/swarm_code_daemon"
+      assert File.read(mark) == {:ok, daemon <> "\n"}, "#{inspect(repo)}: #{output}"
+      assert File.ls!(Path.join(root, "apps/swarm_code_daemon")) == ["p89a-ran"]
+      assert File.ls!(Path.join(sibling, "apps/swarm_code_daemon")) == []
+      assert File.ls!(Path.join(root, "rel/overlays/bin")) == []
+    end
+  end
+
+  # pass 89a (packaging r3): install.sh installs `_build/prod`, so it builds
+  # that release whatever MIX_ENV the shell exports (build_release.sh honours
+  # an exported MIX_ENV and writes `_build/$MIX_ENV/rel`). Beside a stale prod
+  # release, the build stub writes the release of the env it was given (prod
+  # when none, as build_release.sh does) and records that env.
+  test "install.sh builds the prod release it installs under any exported MIX_ENV" do
+    base = tmp_base()
+    root = Path.join(base, "repo")
+    scripts = Path.join(root, "scripts")
+    File.mkdir_p!(Path.join(scripts, "dev"))
+    File.cp!(@install, Path.join(scripts, "install.sh"))
+    File.chmod!(Path.join(scripts, "install.sh"), 0o755)
+    mark = Path.join(base, "mark")
+
+    executable(Path.join(scripts, "dev/build_release.sh"), """
+    #!/bin/sh
+    env="${MIX_ENV:-prod}"
+    printf '%s' "$env" >"$P89A_MARK"
+    rel="$P89A_ROOT/_build/$env/rel/swarm_code_cli"
+    mkdir -p "$rel/bin" "$rel/releases"
+    printf '#!/bin/sh\\n# built %s\\n' "$env" >"$rel/bin/ncode"
+    chmod 0755 "$rel/bin/ncode"
+    printf cookie >"$rel/releases/COOKIE"
+    """)
+
+    for env <- ["dev", "test", nil] do
+      stale = Path.join(root, "_build/prod/rel/swarm_code_cli")
+      File.rm_rf!(Path.join(root, "_build"))
+      File.mkdir_p!(Path.join(stale, "bin"))
+      File.mkdir_p!(Path.join(stale, "releases"))
+      executable(Path.join(stale, "bin/ncode"), "#!/bin/sh\n# stale\n")
+      File.write!(Path.join(stale, "releases/COOKIE"), "cookie")
+      prefix = Path.join(base, "prefix-#{env || "unset"}")
+      File.rm_rf!(mark)
+
+      {output, code} =
+        System.cmd("/bin/bash", ["-c", "scripts/install.sh"],
+          cd: root,
+          env: [
+            {"MIX_ENV", env},
+            {"CDPATH", nil},
+            {"NCODE_PREFIX", prefix},
+            {"SWARMCODE_PREFIX", nil},
+            {"HOME", Path.join(base, "home")},
+            {"P89A_MARK", mark},
+            {"P89A_ROOT", root}
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert code == 0, "MIX_ENV=#{inspect(env)}: #{output}"
+      assert File.read(mark) == {:ok, "prod"}, "MIX_ENV=#{inspect(env)}: #{output}"
+      assert File.ls!(Path.join(root, "_build")) == ["prod"]
+      installed = Path.join(prefix, "share/ncode/bin/ncode")
+      assert File.read!(installed) == "#!/bin/sh\n# built prod\n", "MIX_ENV=#{inspect(env)}"
+    end
+  end
+
   defp tmp_base do
     base = Path.join(System.tmp_dir!(), "p89pkg-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(base) end)

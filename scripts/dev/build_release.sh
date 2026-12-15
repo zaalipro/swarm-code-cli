@@ -42,7 +42,8 @@ trap cleanup_overlay EXIT INT TERM
 # MIX_ENV and rebuilt only when their source changes, so a dev or test build
 # leaves helpers compiled for the host's macOS. Rebuild them under
 # MACOSX_DEPLOYMENT_TARGET before the release copies them (cli020 fix round).
-(cd apps/swarm_code_daemon && mise exec -- mix compile.schema_snapshot --force)
+# The folder is absolute: bash looks a relative one up through CDPATH first.
+(cd -- "$root/apps/swarm_code_daemon" && mise exec -- mix compile.schema_snapshot --force)
 mise exec -- mix release swarm_code_cli --overwrite
 # The cookie is unused (RELEASE_DISTRIBUTION=none) but never world-readable.
 chmod 0600 "_build/${MIX_ENV}/rel/swarm_code_cli/releases/COOKIE"

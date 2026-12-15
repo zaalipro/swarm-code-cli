@@ -75,7 +75,8 @@ check_tree "$rel"
 # which drops NUL bytes and final newlines: at most 128 bytes, each one a byte
 # the value may hold (digits, letters, '.', '+', '-', the space, a final LF).
 # Then the whole content is matched after at most one final LF is dropped (the
-# x keeps the newlines $(...) would drop). LC_ALL=C makes ${#data} count bytes.
+# x keeps the newlines $(...) would drop). LC_ALL=C keeps tr's and the
+# regex's ranges to single bytes.
 LC_ALL=C
 data_file="$rel/releases/start_erl.data"
 data_bytes="$(head -c 129 -- "$data_file" | wc -c)"

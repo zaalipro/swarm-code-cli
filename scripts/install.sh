@@ -24,7 +24,9 @@ prefix="${NCODE_PREFIX:-${SWARMCODE_PREFIX:-$HOME/.local}}"
 share="$prefix/share/ncode"
 bin="$prefix/bin"
 
-"$root/scripts/dev/build_release.sh"
+# build_release.sh honours an exported MIX_ENV and writes _build/$MIX_ENV/rel;
+# this installs the prod release, so it builds that one.
+MIX_ENV=prod "$root/scripts/dev/build_release.sh"
 
 release="$root/_build/prod/rel/swarm_code_cli"
 [[ -x "$release/bin/ncode" ]] || { echo "install: the release has no bin/ncode" >&2; exit 1; }
