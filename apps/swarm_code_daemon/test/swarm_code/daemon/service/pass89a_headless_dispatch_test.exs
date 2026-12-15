@@ -630,6 +630,74 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       assert message.attachments in [nil, []]
       settle(c)
     end
+
+    # GCS2 (round 2): a -p whose prompt never reaches the backend (the client
+    # refused it, say for a chat provider that cannot answer, or the -p was
+    # killed after its `/attach`) sends nothing more. Its own images go when
+    # its client leaves (the connection that watched ends, after unwatching
+    # like `Connection.terminate/2` does), never on the unwatch alone, and
+    # when the backend stops; the screen's draft image stays every time.
+    test "its own images go when its client leaves, or when the backend stops", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+      test = self()
+
+      client =
+        start_supervised!(
+          {Task,
+           fn ->
+             request = %SwarmCode.Protocol.ServiceRequest{
+               operation: :watch,
+               timeout_ms: 5_000,
+               params: %{
+                 "watch_ref" => "ws",
+                 "slot" => "workspace",
+                 "page_size" => 50,
+                 "byte_limit" => 262_144
+               }
+             }
+
+             {:watch, 0, _, _, _} =
+               GenServer.call(backend, {:service_watch, self(), "watch-ws", c.scope, request})
+
+             send(test, :watching)
+             receive(do: (:unwatch -> :ok))
+             # As a closing connection does: its watches first, then it ends.
+             send(backend, {:service_unwatch, self(), "ws"})
+             # The unwatch is handled before this call (one sender, in order).
+             send(test, {:unwatched, :sys.get_state(backend).watches})
+             receive(do: (:leave -> :ok))
+           end},
+          id: :one_shot_client,
+          restart: :temporary
+        )
+
+      assert_receive :watching, 5_000
+      own = attach!(backend, c.scope, png!(c, "own.png"), %{"queue" => false})
+      assert staged(c, backend) == {Enum.sort([draft, own]), Enum.sort([draft, own])}
+
+      # An unwatch alone (an overflow, a resync) is not a leave.
+      send(client, :unwatch)
+      assert_receive {:unwatched, watches}, 5_000
+      assert watches == %{}
+      assert staged(c, backend) == {Enum.sort([draft, own]), Enum.sort([draft, own])}
+
+      ref = Process.monitor(client)
+      send(client, :leave)
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5_000
+      assert Fixture.eventually(fn -> staged(c, backend) == {[draft], [draft]} end)
+
+      # Nobody watches now; a -p's `/attach` whose client never got a watch
+      # goes when the backend stops, and a new backend reads back the draft.
+      second = attach!(backend, c.scope, png!(c, "second.png"), %{"queue" => false})
+      assert staged(c, backend) == {Enum.sort([draft, second]), Enum.sort([draft, second])}
+      :ok = GenServer.stop(backend)
+
+      assert CommandLedger.staged_attachments(c.world.project.id, c.conversation.id) == [draft]
+      fresh = Fixture.start_backend(c.world, c.conversation)
+      assert :sys.get_state(fresh).attachment_ids == [draft]
+    end
   end
 
   describe "gate C: GCS7, a chat turn that ends before the steer" do
@@ -724,14 +792,23 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       settle(c)
     end
 
-    test "/workflow resume goes on only for a workflow launched with this --approval", c do
+    # A workflow resumes under the mode it was launched with, and one launched
+    # without --approval under the project's mode now: it goes on only when
+    # that is this session's mode (round 2: the second case used to be
+    # refused, against README's "--approval names the mode the workflow
+    # resumes under").
+    test "/workflow resume goes on only for a workflow that resumes under this --approval", c do
       backend = Fixture.start_backend(c.world, c.conversation, approval_mode: "read_only")
 
-      for {stored, code} <- [
-            {nil, "approval_mismatch"},
-            {"auto", "approval_mismatch"},
-            {"read_only", nil}
+      for {project_mode, stored, code} <- [
+            {"auto", nil, "approval_mismatch"},
+            {"read_only", nil, nil},
+            {"read_only", "auto", "approval_mismatch"},
+            {"auto", "read_only", nil}
           ] do
+        {:ok, _} =
+          Projects.update(Projects.get(c.world.project.id), %{approval_mode: project_mode})
+
         {:ok, run} =
           Conversations.insert_run_row(%{
             conversation_id: c.conversation.id,

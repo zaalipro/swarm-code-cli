@@ -155,7 +155,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :slash_extras,
     :started_runs,
     :chain_links,
-    :one_shot_staged
+    :one_shot_staged,
+    :clients
   ]
 
   @errors %{
@@ -216,7 +217,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @resume_run_mismatch "/resume-run resumes the run under the project's approval mode, and " <>
                          "--approval does not apply to it. Leave --approval out to resume it."
   @workflow_resume_mismatch "That workflow resumes under the approval mode it was launched with " <>
-                              "(the project's when it was launched without --approval), and " <>
+                              "(the project's current mode when it was launched without " <>
+                              "--approval), and " <>
                               "this --approval is not that mode. Leave --approval out to resume it."
 
   def start_link(opts) do
@@ -1137,7 +1139,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # staged with its `--image` `/attach`es for its own prompt, and only
         # those (an id staged before is the screen's draft): what is left of
         # them once that prompt is answered or refused is unstaged.
-        one_shot_staged: []
+        one_shot_staged: [],
+        # pass 89a gate C (GCS2, round 2): the connections that ever watched
+        # here, each with one monitor of its own (a watch's monitor goes with
+        # its unwatch, which a closing connection sends first), until they end.
+        clients: %{}
       }
 
       # cli020 C1 (bugs-7): a prompt queued before a restart drains now (after
@@ -1242,7 +1248,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end
 
       state = %{state | revision: max(state.revision, revision)}
-      state = state |> put_in([Access.key(:watches), key], entry) |> sync_vitals()
+
+      state =
+        state
+        |> put_in([Access.key(:watches), key], entry)
+        |> sync_vitals()
+        |> track_client(connection)
+
       {:reply, {:watch, 0, revision, kind, body}, state}
     else
       _ -> {:reply, wire_error(:invalid_request), state}
@@ -1562,6 +1574,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def handle_info({:DOWN, ref, :process, _, _}, %{facts_job: %{ref: ref, ids: ids}} = state),
     do: {:noreply, facts_done(state, Map.new(ids, &{&1, nil}))}
 
+  # pass 89a gate C (GCS2, round 2): a connection that watched here ended.
+  def handle_info({:DOWN, ref, :process, pid, _}, %{clients: clients} = state)
+      when is_map_key(clients, pid) and :erlang.map_get(pid, clients) == ref,
+      do: {:noreply, client_left(%{state | clients: Map.delete(clients, pid)})}
+
   def handle_info({:DOWN, monitor, :process, _, _}, state) do
     case QueueState.pop_monitor(state.queues, monitor) do
       {queues, {conversation_id, generation}} ->
@@ -1834,6 +1851,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @impl true
   def terminate(_, state) do
     Enum.each(state.queues.entries, fn {_id, entry} -> cancel_queue_effects(entry) end)
+    # pass 89a gate C (GCS2, round 2): a -p's own images no prompt took go
+    # with the backend, so the next backend of the conversation never reads
+    # them back as staged.
+    unstage_on_stop(state)
     # Gate C (F38): a journal hand-over in flight holds its conversation's
     # journal lock; it ends (or is stopped) before the held prompts' own.
     join_queue_journals(state)
@@ -2796,6 +2817,38 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     %{state | attachment_ids: state.attachment_ids -- left, one_shot_staged: []}
   end
 
+  # pass 89a gate C (GCS2, round 2): each connection that watches here is
+  # monitored once, apart from its watches: a closing connection unwatches
+  # first (which drops a watch's monitor), so only this monitor sees it end.
+  defp track_client(%{clients: clients} = state, connection)
+       when is_map_key(clients, connection),
+       do: state
+
+  defp track_client(state, connection),
+    do: %{state | clients: Map.put(state.clients, connection, Process.monitor(connection))}
+
+  # The last connection that watched here ended. An `ncode -p` sends nothing
+  # after it leaves (its source never connects again), so the images its
+  # `/attach` staged and no prompt of it took are unstaged now: a -p whose
+  # prompt the client refused (a chat provider that cannot answer) or that
+  # was killed before its prompt leaves nothing for the next, unrelated
+  # send. An unwatch or an overflow is not a leave (the client watches again).
+  defp client_left(%{clients: clients} = state) when map_size(clients) == 0,
+    do: unstage_one_shot(state)
+
+  defp client_left(state), do: state
+
+  # At `terminate/2` the database may already be gone; nothing else there
+  # may be skipped for it.
+  defp unstage_on_stop(state) do
+    unstage_one_shot(state)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   defp command_name(text) do
     case String.trim_leading(text) do
       "/" <> rest ->
@@ -3169,7 +3222,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # cannot set. `/resume-run` resumes a chat or swarm turn under the
   # project's mode (`Engine.resume_run/1` takes none): refused.
   # `/workflow resume` resumes a workflow under the mode it was launched
-  # with, checked again against the project (`Workflows.resume_override/2`):
+  # with, checked again against the project (`Workflows.resume_override/2`),
+  # and one launched without --approval (nil) under the project's mode now
+  # (`Operation.current_mode/1` reads the project when the override is nil):
   # refused unless that is this session's mode (a workflow ncode cannot find
   # is left to the command's own answer). Refused before anything is written
   # or launched; nil when the command may go on.
@@ -3210,7 +3265,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {:ok, %{conversation_id: ^conversation_id, approval_override: stored}} ->
         project = SwarmCode.Domain.Projects.get(state.opts[:project_id])
 
-        if Workflows.resume_override(stored, project) == mode,
+        if resumed_mode(Workflows.resume_override(stored, project), project) == mode,
           do: nil,
           else: @workflow_resume_mismatch
 
@@ -3220,6 +3275,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   rescue
     _ -> @workflow_resume_mismatch
   end
+
+  # The mode a resumed workflow's operations are decided in: its override,
+  # else the project's (nil when there is no project: refused).
+  defp resumed_mode(mode, _project) when is_binary(mode), do: mode
+  defp resumed_mode(nil, %{approval_mode: mode}) when is_binary(mode), do: mode
+  defp resumed_mode(_mode, _project), do: nil
 
   defp dispatch_command(state, id, params) do
     text = params["text"]

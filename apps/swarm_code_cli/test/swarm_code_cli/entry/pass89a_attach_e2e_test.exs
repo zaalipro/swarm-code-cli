@@ -976,6 +976,59 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
     assert no_attachments?(c.conversation.id, "LATER-MARK")
   end
 
+  # pass 89a gate C (GCS2, round 2): the client itself refuses the prompt
+  # after its `--image` was staged (the conversation's chat provider cannot
+  # answer: no key, not a local address), so no send of that -p reaches the
+  # serve again. Its image goes when it leaves: once the provider is fixed,
+  # the next -p of the conversation carries none.
+  test "gate C: a -p the client refuses after its --image leaves no image for a later prompt",
+       c do
+    c = start_stack(c, grace_ms: 10_000)
+    png!(c, "shot.png")
+    usable = Conversations.get(c.conversation.id)
+
+    {:ok, keyless} =
+      Providers.create(%{
+        name: "keyless-#{System.unique_integer([:positive])}",
+        kind: "openai_compatible",
+        base_url: "https://provider.invalid/v1",
+        models: ["fixture"],
+        default_model: "fixture"
+      })
+
+    {:ok, _} =
+      Conversations.update(usable, %{chat_provider_id: keyless.id, chat_model: "fixture"})
+
+    {code, stdout, stderr} =
+      headless_with_stderr(
+        {:prompt, "NEVER-MARK", :json},
+        opts(c, conversation: c.conversation.id, images: ["shot.png"])
+      )
+
+    assert code == 1
+    assert %{"reason" => "prompt_not_sent"} = Jason.decode!(stdout)
+    # The image was attached; the prompt is what the client refused.
+    refute stderr =~ "could not be attached"
+    assert stderr =~ "cannot take a prompt right now"
+
+    refute Enum.any?(
+             Conversations.list_messages(c.conversation.id),
+             &(&1.content == "NEVER-MARK")
+           )
+
+    {:ok, _} =
+      Conversations.update(Conversations.get(c.conversation.id), %{
+        chat_provider_id: usable.chat_provider_id,
+        chat_model: usable.chat_model
+      })
+
+    {code, out} =
+      headless({:prompt, "LATER-MARK", :json}, opts(c, conversation: c.conversation.id))
+
+    assert {code, Jason.decode!(out)["reason"]} == {0, nil}
+    assert no_attachments?(c.conversation.id, "LATER-MARK")
+  end
+
   # A loopback model that answers by what it is asked: a compaction ("Compact
   # this conversation", held when :compaction is in `hold`), a message with
   # HOLD (held when :turn is), anything else at once. A held call tells the
