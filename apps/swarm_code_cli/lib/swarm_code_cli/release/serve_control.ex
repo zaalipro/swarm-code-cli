@@ -28,7 +28,9 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   T15-F1/F5, C17, D22/F39, D24, the linger sweep): before it changes
   anything, install reads what is there (the unit's bytes, its enablement,
   linger from `loginctl show-user <uid> -p Linger`, the install record's
-  bytes). Each change is checked against that just before it is made: a
+  bytes; a record it cannot read as a file, a link, not a regular file,
+  past 4 KiB or unreadable, refuses the install before any change, saying
+  which). Each change is checked against that just before it is made: a
   unit that was absent is published without replacing anything, a unit
   that was ours is replaced only while it still has the bytes read, the
   rollback puts the previous unit back only over the bytes this attempt
@@ -38,21 +40,31 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   was absent, else written only while it still has the bytes read (another
   record there now is left as it is and said; under systemd the attempt
   is then taken back out).
-  The rollback enables the previous unit again only once its file is back
-  and `daemon-reload` worked, and turns linger off only when this attempt
-  turned it on. Under systemd the record is committed before the earlier
+  A rollback after `enable --now` (which it undoes with `disable --now`)
+  enables the previous unit again only once its file is back and
+  `daemon-reload` worked, else leaves it disabled; before it, an earlier
+  enabled unit whose file is back stays enabled as it was, and one whose
+  file is not back is disabled (`systemctl --user disable`). The words say
+  which, and a disable that failed. Linger is turned off only when this
+  attempt turned it on. Under systemd the record is committed before the earlier
   @reboot line is removed, so a record that cannot be written leaves the
   previous boot method and record as they were; a record whose publication
   happened (only its fsync failed) counts as written. Switching from
   systemd to nohup, the record that said systemd goes with ncode's unit
-  (only while it still has the bytes read), so a cancellation or a failed
+  (only while it still has the bytes read) once that unit is removed, or
+  disabled where it could not be removed, so a cancellation or a failed
   record after the unit is gone never leaves `status` naming a service that
-  is not there. A signal (SIGTERM,
+  is not there; a unit left there is said with what the disable did and what
+  `status` shows. A signal (SIGTERM,
   SIGHUP) is taken only between forward steps: before the record it takes
   the attempt back out, the commit (record, then the earlier line) and
-  every rollback run to their end with the watchdog's deadline held
-  (`Signals.hold_deadline/1`, each step bounded by its own command
-  timeout), and the exit code is the signal's. A background start is ready
+  every rollback run to their end, and the exit code is the signal's. The
+  control traps (`Serve.trap_control/1`) carry a section hold that the
+  commit and each rollback hold while they run (`Signals.begin_hold/1`), so
+  a first signal during one of their steps (a `disable --now` alone can
+  outlast `Signals.deadline_ms/0`) starts no deadline, one met at a step's
+  start holds an earlier one (`Signals.hold_deadline/1`), and the deadline
+  starts afresh when they end (`Signals.end_hold/2`). A background start is ready
   only when the pid that answers is the one it launched. None of this is
   run on Linux here: systemd, logind and cron behaviour are injected fakes
   (CQ-14.3), not verified until a Linux run the owner authorises.
@@ -207,7 +219,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         # stdout: status, logs and what succeeded; stderr: every failure
         # sentence and its action (T14-F10/A5), as serve.ex's usage does.
         say: &IO.puts/1,
-        warn: &IO.puts(:stderr, &1)
+        warn: &IO.puts(:stderr, &1),
+        # Installer lane round 3 (B3): the control traps' section hold
+        # (`Serve.trap_control/1`), held while install's commit or a
+        # rollback runs, and the watchdog's name (nil: `Signals`' own).
+        signal_hold: nil,
+        watchdog: nil
       }
       |> Map.merge(given)
       |> Map.put_new_lazy(:state_dir, fn ->
@@ -1458,39 +1475,54 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
-  # The callbacks a commit or a rollback runs with: they never throw. A
-  # signal that comes meanwhile stays in the mailbox (the control's exit code
-  # once they are done) and holds the watchdog's deadline
-  # (`Signals.hold_deadline/1`), since each step is bounded by its own
-  # command's timeout (`Command.run/3`) and together they can outlast
-  # `Signals.deadline_ms/0`; `settled/0` starts the deadline again.
+  # A commit or a rollback: `fun` gets `settling/1`'s callbacks, and
+  # `settled/1` ends the section however `fun` ends, so its hold never
+  # outlives it and a signal that came meanwhile stays the exit code.
+  defp section(d, fun) do
+    r = settling(d)
+
+    try do
+      fun.(r)
+    after
+      settled(d)
+    end
+  end
+
+  # The callbacks a section runs with: they never throw. A signal that comes
+  # meanwhile stays in the mailbox and holds the watchdog's deadline, since
+  # one step (`disable --now`) alone can outlast `Signals.deadline_ms/0`. The
+  # control traps' hold (`d.signal_hold`, round 3, B3) is held from here to
+  # `settled/1`, so a first signal during a step arms the watchdog with no
+  # deadline; one met at a step's start holds an earlier watchdog.
   defp settling(%{raw: raw}) do
+    if is_reference(raw.signal_hold), do: Signals.begin_hold(raw.signal_hold)
+
     %{
       raw
       | run: fn path, args, opts ->
-          hold_signal()
+          hold_signal(raw)
           raw.run.(path, args, opts)
         end,
         write: fn path, text, mode ->
-          hold_signal()
+          hold_signal(raw)
           raw.write.(path, text, mode)
         end,
         create: fn path, text, mode ->
-          hold_signal()
+          hold_signal(raw)
           raw.create.(path, text, mode)
         end,
         stage: fn path, text ->
-          hold_signal()
+          hold_signal(raw)
           raw.stage.(path, text)
         end
     }
     |> Map.put(:raw, raw)
   end
 
-  defp hold_signal do
+  defp hold_signal(d) do
     receive do
       {:shutdown_signal, _signal} = message ->
-        Signals.hold_deadline()
+        hold_deadline(d)
         send(self(), message)
         :ok
     after
@@ -1498,16 +1530,27 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     end
   end
 
-  defp settled do
+  defp settled(d) do
     receive do
       {:shutdown_signal, _signal} = message ->
-        Signals.release_deadline()
+        release_deadline(d)
         send(self(), message)
         :ok
     after
       0 -> :ok
     end
+
+    if is_reference(d.signal_hold), do: end_hold(d)
+    :ok
   end
+
+  # `Signals`' watchdog by the name the deps give (nil: its own).
+  defp hold_deadline(%{watchdog: nil}), do: Signals.hold_deadline()
+  defp hold_deadline(%{watchdog: name}), do: Signals.hold_deadline(name)
+  defp release_deadline(%{watchdog: nil}), do: Signals.release_deadline()
+  defp release_deadline(%{watchdog: name}), do: Signals.release_deadline(name)
+  defp end_hold(%{signal_hold: hold, watchdog: nil}), do: Signals.end_hold(hold)
+  defp end_hold(%{signal_hold: hold, watchdog: name}), do: Signals.end_hold(hold, name)
 
   # -- install -------------------------------------------------------------------
 
@@ -1520,19 +1563,33 @@ defmodule SwarmCodeCLI.Release.ServeControl do
            {:dir, :ok} <- {:dir, d.mkdir.(d.state_dir)} do
         # The record as it was: what a record this attempt cannot write
         # leaves, or is put back to (T14-F4/F12).
-        prior = read_bounded(record_path(d), @record_bytes)
+        case read_bounded(record_path(d), @record_bytes) do
+          # Round 3 (B2): a record install cannot read as a file (a link,
+          # not a regular file, past 4 KiB, unreadable) is one it could
+          # neither check nor put back, so nothing is changed and the words
+          # say what is wrong with it.
+          :unsafe ->
+            fail(
+              d,
+              "ncode serve install changed nothing: its install record #{record_path(d)} " <>
+                unsafe_why(record_path(d), @record_bytes) <>
+                ", so ncode can neither check it nor put it back.",
+              "Move that file away (install writes a new one), then run ncode serve install again."
+            )
 
-        # A signal met at a check of `systemd/1` before linger or the unit
-        # (`show-environment`, `is-enabled`, `show-user`, `enable-linger`)
-        # comes before any change; from linger on `write_unit/2` takes its
-        # own steps.
-        case step(fn -> systemd(d) end) do
-          {:installed, tx} -> finish_systemd(d, tx, prior)
-          {:fallback, why} -> fallback(d, why, prior)
-          {:refused, sentence} -> fail(d, sentence)
-          {:failed, message, action} -> fail(d, message, action)
-          {:cancelled, signal, message, action} -> cancelled(d, signal, message, action)
-          {:signal, signal} -> nohup_stopped(d, signal, :unchanged, :none)
+          prior ->
+            # A signal met at a check of `systemd/1` before linger or the
+            # unit (`show-environment`, `is-enabled`, `show-user`,
+            # `enable-linger`) comes before any change; from linger on
+            # `write_unit/2` takes its own steps.
+            case step(fn -> systemd(d) end) do
+              {:installed, tx} -> finish_systemd(d, tx, prior)
+              {:fallback, why} -> fallback(d, why, prior)
+              {:refused, sentence} -> fail(d, sentence)
+              {:failed, message, action} -> fail(d, message, action)
+              {:cancelled, signal, message, action} -> cancelled(d, signal, message, action)
+              {:signal, signal} -> nohup_stopped(d, signal, :unchanged, :none)
+            end
         end
       else
         {:refused, sentence} -> fail(d, sentence)
@@ -1750,8 +1807,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # The unit changed between install's read and its write: nothing was
   # written, and linger is put back as it was.
   defp unit_changed(d, tx) do
-    problems = undo_linger(settling(d), tx)
-    settled()
+    problems = section(d, &undo_linger(&1, tx))
 
     {:failed,
      "~/.config/systemd/user/#{@unit} changed while ncode serve install ran, so it was left as it is and ncode serve is not installed" <>
@@ -1760,8 +1816,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   end
 
   defp not_installed(d, tx, stage, what, printed?) do
-    problems = undo_systemd(settling(d), tx, stage)
-    settled()
+    problems = section(d, &undo_systemd(&1, tx, stage))
     {back, action} = rollback_words(d, tx, problems, printed?)
     {:failed, what <> ", so ncode serve is not installed" <> back <> ".", action}
   end
@@ -1769,10 +1824,15 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # A signal before the commit (T15-F1/F5, C17, D24): the attempt is taken
   # back out with the deadline held, and the exit code is the signal's.
   defp cancel(d, tx, stage, signal) do
-    Signals.hold_deadline()
-    problems = undo_systemd(settling(d), tx, stage)
-    Signals.release_deadline()
-    settled()
+    hold_deadline(d)
+
+    problems =
+      try do
+        section(d, &undo_systemd(&1, tx, stage))
+      after
+        release_deadline(d)
+      end
+
     {back, action} = rollback_words(d, tx, problems, :cancelled)
 
     {:cancelled, signal,
@@ -1791,48 +1851,69 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # Puts back what this attempt changed, in reverse (T14-F1/F2): its
   # enablement (only once `enable --now` ran), the file (over this attempt's
-  # bytes only), the manager's view, the previous enablement (only once the
-  # file is back and the reload worked) and linger (only when this attempt
-  # turned it on). The list of what could not be put back; empty when all of
-  # it is.
+  # bytes only), the manager's view, the previous enablement
+  # (`enablement_back/5`) and linger (only when this attempt turned it on).
+  # The list of what could not be put back; empty when all of it is.
   defp undo_systemd(r, tx, :linger), do: undo_linger(r, tx)
 
   defp undo_systemd(r, %{systemctl: systemctl} = tx, stage) do
-    disabled? =
-      stage != :enabled or
+    # Only `enable --now` changed the unit's enablement: before it
+    # (`:written`) the earlier unit is enabled or disabled as it was.
+    stopped =
+      cond do
+        stage != :enabled ->
+          :untouched
+
         match?(
           {_, 0},
           r.run.(systemctl, ["--user", "disable", "--now", @unit],
             timeout_ms: stop_timeout_ms() + 5_000
           )
-        )
+        ) ->
+          :disabled
+
+        true ->
+          :not_disabled
+      end
 
     file = restore_unit(r, tx)
     reloaded? = match?({_, 0}, r.run.(systemctl, ["--user", "daemon-reload"], []))
-
-    enabled =
-      cond do
-        not tx.was_enabled? ->
-          :ok
-
-        file == :ok and reloaded? ->
-          if match?({_, 0}, r.run.(systemctl, ["--user", "enable", @unit], [])),
-            do: :ok,
-            else: :enable_failed
-
-        true ->
-          :left_disabled
-      end
+    enabled = enablement_back(r, tx, stopped, file, reloaded?)
 
     Enum.reject(
       [
-        if(not disabled?, do: :not_disabled),
+        if(stopped == :not_disabled, do: :not_disabled),
         if(file != :ok, do: {:unit_file, file}),
         if(not reloaded?, do: :not_reloaded),
         if(enabled != :ok, do: enabled)
       ],
       &is_nil/1
     ) ++ undo_linger(r, tx)
+  end
+
+  # The earlier unit's enablement after the rollback (T14-F2; round 3, B1:
+  # the words say what was done). Disabled by this attempt, it is enabled
+  # again only once its file is back and the reload worked, else left
+  # disabled. Never disabled (`:written`), it stays enabled with its file
+  # back; with another file there it is disabled now, so that file never
+  # starts at boot.
+  defp enablement_back(_r, %{was_enabled?: false}, _stopped, _file, _reloaded?), do: :ok
+
+  defp enablement_back(r, tx, stopped, :ok, true) when stopped in [:disabled, :not_disabled] do
+    if match?({_, 0}, r.run.(tx.systemctl, ["--user", "enable", @unit], [])),
+      do: :ok,
+      else: :enable_failed
+  end
+
+  defp enablement_back(_r, _tx, :disabled, _file, _reloaded?), do: :left_disabled
+  defp enablement_back(_r, _tx, :not_disabled, _file, _reloaded?), do: :ok
+  defp enablement_back(_r, _tx, :untouched, :ok, true), do: :ok
+  defp enablement_back(_r, _tx, :untouched, :ok, false), do: :enabled_unreloaded
+
+  defp enablement_back(r, tx, :untouched, _file, _reloaded?) do
+    if match?({_, 0}, r.run.(tx.systemctl, ["--user", "disable", @unit], [])),
+      do: :left_disabled,
+      else: :still_enabled
   end
 
   # The unit file as it was, put back only over the bytes this attempt
@@ -1915,6 +1996,14 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp problem_words(:enable_failed, _previous), do: "systemctl --user enable #{@unit} failed"
 
+  defp problem_words(:enabled_unreloaded, _previous),
+    do:
+      "the previous unit file is back and still enabled, and systemd reads that file again at its next daemon-reload or at boot"
+
+  defp problem_words(:still_enabled, _previous),
+    do:
+      "systemctl --user disable #{@unit} failed, so it is still enabled and what that file holds starts at boot"
+
   defp linger_words([], _uid), do: ""
 
   defp linger_words([{:linger, :failed}], uid),
@@ -1935,10 +2024,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         cancelled(d, signal, message, action)
 
       :none ->
-        r = settling(d)
-        code = commit_systemd(d, r, tx, prior)
-        settled()
-        code
+        section(d, &commit_systemd(d, &1, tx, prior))
     end
   end
 
@@ -2098,16 +2184,24 @@ defmodule SwarmCodeCLI.Release.ServeControl do
         nohup_stopped(d, signal, :unchanged, :none)
 
       :none ->
-        r = settling(d)
-        removed = remove_own_unit(r)
-        retired = if removed == :changed, do: retire_record(r, prior), else: :none
-        settled()
+        # Round 3 (B4): the record goes once ncode's unit no longer starts
+        # at boot: removed, or disabled where its file could not be removed
+        # (or changed meanwhile).
+        {removed, retired} =
+          section(d, fn r ->
+            case remove_own_unit(r) do
+              :changed -> {:changed, retire_record(r, prior)}
+              {:error, _what, :disabled} = left -> {left, retire_record(r, prior)}
+              unchanged_or_maybe_enabled -> {unchanged_or_maybe_enabled, :none}
+            end
+          end)
+
         prior = if retired == :retired, do: :absent, else: prior
         nohup(d, why, prior, removed, retired)
     end
   end
 
-  # Once ncode's unit is removed, a record that says systemd is removed too,
+  # Once ncode's unit is removed (or, left there, disabled), a record that says systemd is removed too,
   # only while it still has the bytes install read: `:retired`; `:none` when
   # the record says no such thing (or there is none); `:changed` when it is
   # no longer what install read (left as it is); `:failed` when it could not
@@ -2129,17 +2223,31 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   defp retire_record(_r, _absent_or_unsafe), do: :none
 
-  defp nohup(d, _why, _prior, {:error, :remove}, _retired) do
-    fail(
-      d,
-      "~/.config/systemd/user/#{@unit} could not be removed; remove it, then run ncode serve install again."
-    )
-  end
+  # Round 3 (B4): ncode's unit is still there (it could not be removed, or
+  # it changed meanwhile and is left as it is). The words say whether it was
+  # disabled first, what became of the record, and what `status` says now.
+  defp nohup(d, _why, _prior, {:error, what, disabled}, retired) do
+    failed? = retired == :failed
 
-  defp nohup(d, _why, _prior, {:error, :changed}, _retired) do
+    {lead, action} =
+      case what do
+        :remove ->
+          {"~/.config/systemd/user/#{@unit} could not be removed",
+           "Remove that file#{if failed?, do: " and #{record_path(d)}"}, then run ncode serve install again."}
+
+        :changed ->
+          {"~/.config/systemd/user/#{@unit} changed while ncode serve install ran, so it was left as it is",
+           "Check that file#{if failed?, do: ", remove #{record_path(d)}"}, then run ncode serve install again."}
+      end
+
     fail(
       d,
-      "~/.config/systemd/user/#{@unit} changed while ncode serve install ran, so it was left as it is; check it, then run ncode serve install again."
+      lead <>
+        unit_disabled_words(disabled) <>
+        retired_words(retired, d) <>
+        ". Install stopped there; ncode serve status says: Installed: " <>
+        installed(read_record(d), d) <> ".",
+      action
     )
   end
 
@@ -2148,8 +2256,7 @@ defmodule SwarmCodeCLI.Release.ServeControl do
          cron? when is_boolean(cron?) <- step(fn -> cron(d, serve_out(d)) end) do
       started = step(fn -> start_background(d) end)
       fields = %{"method" => "nohup", "cron" => cron?, "linger" => false}
-      record = commit_record(settling(d), fields, prior)
-      settled()
+      record = section(d, &commit_record(&1, fields, prior))
       nohup_words(d, why, cron?, started, record, retired)
     else
       {:signal, signal} -> nohup_stopped(d, signal, removed, retired)
@@ -2245,11 +2352,25 @@ defmodule SwarmCodeCLI.Release.ServeControl do
     )
   end
 
+  # Round 3 (B4): with no record, ncode serve is not installed; a record
+  # that did not say systemd (an earlier nohup install and its @reboot
+  # line) stays as it was, and the words say what `status` shows of it.
   defp nohup_stopped(d, signal, :changed, :none) do
+    message =
+      case read_record(d) do
+        :absent ->
+          "nothing else changed, and ncode serve is not installed."
+
+        record ->
+          "nothing else changed, so ncode serve status still says: Installed: " <>
+            installed(record, d) <> "."
+      end
+
     cancelled(
       d,
       signal,
-      "#{signal_name(signal)} stopped ncode serve install after it removed ncode's ~/.config/systemd/user/#{@unit}; nothing else changed, and ncode serve is not installed.",
+      "#{signal_name(signal)} stopped ncode serve install after it removed ncode's ~/.config/systemd/user/#{@unit}; " <>
+        message,
       "Run ncode serve install again to install it."
     )
   end
@@ -2262,6 +2383,27 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       "Run ncode serve install again to install it."
     )
   end
+
+  defp unit_disabled_words(:disabled),
+    do:
+      "; ncode disabled it first (systemctl --user disable --now), so it no longer starts at boot"
+
+  defp unit_disabled_words(:not_disabled),
+    do: "; systemctl --user disable --now #{@unit} failed, so it may still start at boot"
+
+  # No systemctl here: no systemd user manager starts it.
+  defp unit_disabled_words(:not_asked), do: ""
+
+  defp retired_words(:retired, _d), do: ", and the install record that named it was removed"
+
+  defp retired_words(:changed, d),
+    do:
+      "; its install record #{record_path(d)} changed while ncode serve install ran and was left as it is"
+
+  defp retired_words(:failed, d),
+    do: "; its install record #{record_path(d)}, which names that unit, could not be removed"
+
+  defp retired_words(:none, _d), do: ""
 
   defp nohup_sentence(true, why),
     do:
@@ -2323,7 +2465,10 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # Switching to nohup: a unit of ours would start a second serve at boot.
   # Removing the file is what counts; disable and reload may fail (no user
   # manager) without making the removal fail. The file is removed only while
-  # it is still the unit of ours read before the disable (T14-F1).
+  # it is still the unit of ours read before the disable (T14-F1). A unit
+  # left there is `{:error, :remove | :changed, disabled}`, where `disabled`
+  # says what the disable did (round 3, B4): `:disabled`, `:not_disabled`, or
+  # `:not_asked` with no systemctl.
   defp remove_own_unit(d) do
     unit = unit_path(d)
 
@@ -2331,26 +2476,36 @@ defmodule SwarmCodeCLI.Release.ServeControl do
       {:own, text} ->
         systemctl = d.find.("systemctl")
 
-        if is_binary(systemctl) do
-          _ =
-            d.run.(systemctl, ["--user", "disable", "--now", @unit],
-              timeout_ms: stop_timeout_ms() + 5_000
-            )
-        end
+        disabled =
+          cond do
+            not is_binary(systemctl) ->
+              :not_asked
+
+            match?(
+              {_, 0},
+              d.run.(systemctl, ["--user", "disable", "--now", @unit],
+                timeout_ms: stop_timeout_ms() + 5_000
+              )
+            ) ->
+              :disabled
+
+            true ->
+              :not_disabled
+          end
 
         case read_bounded(unit, @unit_bytes) do
           {:ok, ^text} ->
             if File.rm(unit) in [:ok, {:error, :enoent}] do
               reload_after_removal(d, systemctl)
             else
-              {:error, :remove}
+              {:error, :remove, disabled}
             end
 
           :absent ->
             reload_after_removal(d, systemctl)
 
           _changed ->
-            {:error, :changed}
+            {:error, :changed, disabled}
         end
 
       _absent_or_not_ours ->
@@ -3626,6 +3781,34 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
       {:error, _reason} ->
         :unsafe
+    end
+  end
+
+  # What `read_bounded/2` found wrong with a file it answered `:unsafe` for,
+  # looked at again for the words only (round 3, B2).
+  defp unsafe_why(path, limit) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        "is a link"
+
+      {:ok, %File.Stat{type: :regular, size: size}} when size > limit ->
+        "is larger than #{div(limit, 1_024)} KiB"
+
+      {:ok, %File.Stat{type: :regular}} ->
+        case :file.open(path, [:read, :raw]) do
+          {:ok, io} ->
+            :file.close(io)
+            "changed while ncode read it"
+
+          {:error, reason} ->
+            "cannot be read (#{:file.format_error(reason)})"
+        end
+
+      {:ok, %File.Stat{}} ->
+        "is not a regular file"
+
+      {:error, reason} ->
+        "cannot be read (#{:file.format_error(reason)})"
     end
   end
 

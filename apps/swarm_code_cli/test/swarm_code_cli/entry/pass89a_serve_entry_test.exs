@@ -633,6 +633,78 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEntryTest do
       refute File.exists?(path)
       refute File.exists?(Path.join(home, "called"))
     end
+
+    # Installer lane, round 3 (B3): the traps of a control
+    # (`Serve.trap_control/1`, as `Serve.main/2` installs them) hand their
+    # section hold to install, so a first SIGHUP during a rollback's long
+    # step (`disable --now`, held here until the test lets it go) starts no
+    # deadline until the rollback is done. The deadline is 0 and the halt
+    # only says so: an unheld watchdog says it at once, during the step.
+    @tag timeout: 60_000
+    test "a first SIGHUP during install's rollback starts no deadline until the rollback is done" do
+      home = scratch_home!()
+
+      install = ~S"""
+      control =
+        SwarmCodeCLI.Release.Serve.trap_control(
+          deadline_ms: 0,
+          halt: fn code, why -> IO.puts("halted #{code} #{why}") end
+        )
+
+      SwarmCodeCLI.Release.ServeControl.install(control ++ [
+        platform: :linux, bin: "/opt/ncode/bin/ncode", find: & &1,
+        state_dir: Path.join(System.user_home!(), "state"),
+        uid: fn -> {:ok, 1000} end, probe: fn -> :stopped end,
+        create: fn path, text, mode -> File.write!(path, text, [:exclusive]); File.chmod!(path, mode) end,
+        warn: &IO.puts("warn " <> &1),
+        run: fn exe, args, _ ->
+          IO.puts(Enum.join(["run", exe | args], " "))
+
+          case args do
+            ["show-user", _, "-p", "Linger"] -> {"Linger=no\n", 0}
+            ["--user", "enable", "--now", _] -> {"Failed\n", 1}
+            ["--user", "disable", "--now", _] ->
+              IO.puts("ready #{System.pid()}")
+              receive do
+                {:shutdown_signal, _} = message -> IO.puts("delivered"); send(self(), message)
+              after
+                20_000 -> raise "signal not delivered"
+              end
+              IO.gets("")
+              {"", 0}
+            _ -> {"", 0}
+          end
+        end
+      ])
+      """
+
+      {port, []} = signal_control(install, home, "-HUP")
+      assert_receive {^port, {:data, {:eol, "delivered"}}}, 15_000
+      refute_receive {^port, {:data, {:eol, "halted" <> _}}}, 500
+      assert Port.command(port, "\n")
+      {status, lines} = collect(port, [])
+      assert status == 129
+      {halted, said} = Enum.split_with(lines, &String.starts_with?(&1, "halted"))
+
+      assert said == [
+               "run systemctl --user show-environment",
+               "run loginctl show-user 1000 -p Linger",
+               "run loginctl enable-linger 1000",
+               "run systemctl --user daemon-reload",
+               "run systemctl --user enable --now ncode.service",
+               "run systemctl --user disable --now ncode.service",
+               "run systemctl --user daemon-reload",
+               "run loginctl disable-linger 1000",
+               "warn ncode: systemctl --user enable --now ncode.service failed, so ncode serve is not installed; nothing of it is left.",
+               "warn   See journalctl --user -u ncode.service and #{home}/state/serve.log."
+             ]
+
+      # The deadline started only after the rollback's last step.
+      assert halted in [[], ["halted 129 deadline"]]
+      undone = Enum.find_index(lines, &(&1 == "run loginctl disable-linger 1000"))
+      for line <- halted, do: assert(Enum.find_index(lines, &(&1 == line)) > undone)
+      refute File.exists?(Path.join(home, ".config/systemd/user/ncode.service"))
+    end
   end
 
   defp signal_control(call, home, signal) do

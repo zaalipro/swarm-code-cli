@@ -9,7 +9,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
   The suite does not run as root (one test needs a folder root could write).
   """
   use ExUnit.Case, async: true
-  alias SwarmCodeCLI.Release.{Serve, ServeControl, ServeLifecycle}
+  alias SwarmCodeCLI.Release.{Serve, ServeControl, ServeLifecycle, Signals}
   alias SwarmCodeCLI.Release.ServeControl.Plan
   alias SwarmCodeCLI.Test.FakeServe
 
@@ -647,8 +647,14 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     refute_received {:run, "crontab", _}
     refute_received {:run, "sh", _}
 
-    assert Enum.join(said(), "\n") =~
-             "could not be removed; remove it, then run ncode serve install again."
+    # Round 3 (B4): the words say the unit was disabled first and what
+    # status shows (the full sentences are pinned by the round 3 test).
+    assert {[], [message, action]} = streams()
+
+    assert message =~
+             "~/.config/systemd/user/ncode.service could not be removed; ncode disabled it first"
+
+    assert action == "  Remove that file, then run ncode serve install again."
 
     File.chmod!(dir, 0o700)
   end
@@ -1180,12 +1186,13 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     trace = runs()
     refute Enum.any?(trace, &match?({"systemctl", ["--user", "enable", "--now", _]}, &1))
 
-    # the unit back, the manager's view, the earlier enablement, linger
+    # the unit back, the manager's view, linger; the earlier enablement was
+    # never changed before `enable --now`, so it is kept as it was: neither
+    # disabled nor enabled again (round 3, B1)
     assert Enum.drop_while(trace, &(&1 != {"write", ["ncode.service"]})) == [
              {"write", ["ncode.service"]},
              {"write", ["ncode.service"]},
              {"systemctl", ["--user", "daemon-reload"]},
-             {"systemctl", ["--user", "enable", "ncode.service"]},
              {"loginctl", ["disable-linger", "1000"]}
            ]
 
@@ -1721,6 +1728,478 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert ServeControl.install(deps(c, run: run)) == 1
     assert record_bytes(c) == theirs
     assert hd(elem(streams(), 1)) =~ "could not read your crontab"
+  end
+
+  # Installer lane, round 3 (B1): before `enable --now` nothing disabled the
+  # earlier unit, so the rollback never says it was left disabled unless it
+  # disabled it: with its file back it stays enabled as it was; with another
+  # file there it is disabled now (T14-F2), and a disable that fails is said.
+  defp reload_fails,
+    do: {&match?({"systemctl", ["--user", "daemon-reload"]}, &1), {"Failed\n", 1}}
+
+  defp from_unit_write(trace), do: Enum.drop_while(trace, &(&1 != {"write", ["ncode.service"]}))
+
+  defp enablement_changes(trace),
+    do:
+      Enum.filter(
+        trace,
+        &match?({"systemctl", ["--user", verb | _]} when verb in ["enable", "disable"], &1)
+      )
+
+  @check_unit "Check ~/.config/systemd/user/ncode.service and systemctl --user status ncode.service; journalctl --user -u ncode.service shows what the serve printed."
+
+  test "round 3 (B1): before enable --now, an earlier enabled unit is disabled only when its file is not back, and the words say what was done",
+       c do
+    previous = own_unit!(c)
+
+    # The reload fails forward and again in the rollback: the file is back
+    # and the unit still enabled, never called disabled.
+    run = runner(self(), [enabled_answer("enabled", 0), reload_fails()])
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 1
+    assert File.read!(c.unit) == previous
+    trace = runs()
+    assert enablement_changes(trace) == []
+
+    assert from_unit_write(trace) == [
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"loginctl", ["disable-linger", "1000"]}
+           ]
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: systemctl --user daemon-reload failed, so ncode serve is not installed; putting the previous unit back failed too (systemctl --user daemon-reload failed; the previous unit file is back and still enabled, and systemd reads that file again at its next daemon-reload or at boot).",
+                "  " <> @check_unit
+              ]}
+
+    # The forward reload fails, the rollback's works: all of it is back, and
+    # the enablement was never touched.
+    reload = sequence([{"Failed\n", 1}, {"", 0}])
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        {&match?({"systemctl", ["--user", "daemon-reload"]}, &1), reload}
+      ])
+
+    assert ServeControl.install(deps(c, run: run, write: traced_write(self()))) == 1
+    assert File.read!(c.unit) == previous
+    assert enablement_changes(runs()) == []
+    assert {[], [message, _action]} = streams()
+
+    assert message ==
+             "ncode: systemctl --user daemon-reload failed, so ncode serve is not installed; the previous unit is back."
+
+    # A signal after the write, and the previous file cannot be written
+    # back: the new unit stays, so it is disabled, and said.
+    signal_then_failed_restore =
+      scripted(self(), "write", fn
+        "ncode.service", 1 ->
+          send(self(), {:shutdown_signal, :sigterm})
+          :publish
+
+        "ncode.service", 2 ->
+          {:error, {:pre_publication, :eio}}
+
+        _name, _nth ->
+          :publish
+      end)
+
+    run = runner(self(), [enabled_answer("enabled", 0)])
+
+    assert ServeControl.install(deps(c, run: run, write: signal_then_failed_restore)) == 143
+
+    refute File.read!(c.unit) == previous
+    trace = runs()
+
+    assert from_unit_write(trace) == [
+             {"write", ["ncode.service"]},
+             {"write", ["ncode.service"]},
+             {"systemctl", ["--user", "daemon-reload"]},
+             {"systemctl", ["--user", "disable", "ncode.service"]},
+             {"loginctl", ["disable-linger", "1000"]}
+           ]
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install before it finished, so ncode serve is not installed; putting the previous unit back failed too (the previous unit file could not be written back; the previous unit was left disabled, since its file or the reload was not back).",
+                "  " <> @check_unit
+              ]}
+
+    # The same with a disable that fails: still enabled, and said so.
+    File.write!(c.unit, previous)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        {&match?({"systemctl", ["--user", "disable", "ncode.service"]}, &1), {"Failed\n", 1}}
+      ])
+
+    signal_then_failed_restore =
+      scripted(self(), "write", fn
+        "ncode.service", 1 ->
+          send(self(), {:shutdown_signal, :sighup})
+          :publish
+
+        "ncode.service", 2 ->
+          {:error, {:pre_publication, :eio}}
+
+        _name, _nth ->
+          :publish
+      end)
+
+    assert ServeControl.install(deps(c, run: run, write: signal_then_failed_restore)) == 129
+    assert {"systemctl", ["--user", "disable", "ncode.service"]} in runs()
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGHUP stopped ncode serve install before it finished, so ncode serve is not installed; putting the previous unit back failed too (the previous unit file could not be written back; systemctl --user disable ncode.service failed, so it is still enabled and what that file holds starts at boot).",
+                "  " <> @check_unit
+              ]}
+
+    # The forward reload fails after the file was changed meanwhile: that
+    # file is left as it is, and disabled.
+    mine = "[Unit]\nDescription=mine\n"
+    File.write!(c.unit, previous)
+
+    mine_then_fail =
+      {&match?({"systemctl", ["--user", "daemon-reload"]}, &1),
+       fn ->
+         File.write!(c.unit, mine)
+         {"Failed\n", 1}
+       end}
+
+    run = runner(self(), [enabled_answer("enabled", 0), mine_then_fail])
+    assert ServeControl.install(deps(c, run: run)) == 1
+    assert File.read!(c.unit) == mine
+    assert enablement_changes(runs()) == [{"systemctl", ["--user", "disable", "ncode.service"]}]
+    {[], [message, _action]} = streams()
+
+    assert message =~
+             "~/.config/systemd/user/ncode.service changed meanwhile and was left as it is"
+
+    assert message =~ "the previous unit was left disabled"
+
+    # After `enable --now`, a `disable --now` that failed is said, and the
+    # unit is never called disabled.
+    File.write!(c.unit, previous)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        enable_now_fails(),
+        {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1), {"Failed\n", 1}}
+      ])
+
+    failed_restore =
+      scripted(self(), "write", fn
+        "ncode.service", 2 -> {:error, {:pre_publication, :eio}}
+        _name, _nth -> :publish
+      end)
+
+    assert ServeControl.install(deps(c, run: run, write: failed_restore)) == 1
+    refute {"systemctl", ["--user", "enable", "ncode.service"]} in runs()
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: systemctl --user enable --now ncode.service failed, so ncode serve is not installed; putting the previous unit back failed too (systemctl --user disable --now ncode.service failed; the previous unit file could not be written back).",
+                "  " <> @check_unit
+              ]}
+  end
+
+  # Installer lane, round 3 (B2): a record install cannot read as a file is
+  # one it can neither check nor put back, so install refuses before any
+  # change, naming the file and what is wrong with it, under systemd and
+  # without it.
+  test "round 3 (B2): an install record that is a link, too large, unreadable or not a file refuses install before any change",
+       c do
+    path = Path.join(c.state, "serve_install.json")
+    target = Path.join(c.home, "elsewhere.json")
+    File.write!(target, ~s({"method":"nohup","cron":false,"linger":false}))
+    valid = ~s({"method":"systemd","cron":false,"linger":true})
+
+    cases = [
+      {fn -> File.ln_s!(target, path) end, "is a link"},
+      {fn -> File.write!(path, valid <> String.duplicate(" ", 4_097)) end,
+       "is larger than 4 KiB"},
+      {fn ->
+         File.write!(path, valid)
+         File.chmod!(path, 0o000)
+       end, "cannot be read (permission denied)"},
+      {fn -> File.mkdir!(path) end, "is not a regular file"}
+    ]
+
+    no_systemd = fn
+      "systemctl" -> nil
+      name -> "/usr/bin/" <> name
+    end
+
+    for {make, why} <- cases, find <- [&("/usr/bin/" <> &1), no_systemd] do
+      make.()
+      before = File.lstat!(path)
+      assert ServeControl.install(deps(c, find: find)) == 1
+      assert runs() == []
+      refute File.exists?(c.unit)
+      after_ = File.lstat!(path)
+      assert {after_.type, after_.inode, after_.size} == {before.type, before.inode, before.size}
+
+      assert streams() ==
+               {[],
+                [
+                  "ncode: ncode serve install changed nothing: its install record #{path} #{why}, so ncode can neither check it nor put it back.",
+                  "  Move that file away (install writes a new one), then run ncode serve install again."
+                ]}
+
+      if File.dir?(path) and not match?({:ok, %{type: :symlink}}, File.lstat(path)),
+        do: File.rmdir!(path),
+        else: File.rm!(path)
+    end
+
+    assert File.read!(target) == ~s({"method":"nohup","cron":false,"linger":false})
+  end
+
+  # Installer lane, round 3 (B3): the rollback's first step (`disable --now`
+  # can take longer than `Signals.deadline_ms/0`) holds the control traps'
+  # section hold, so a first signal that comes during it arms the watchdog
+  # with no deadline, and the deadline starts once the rollback is done; a
+  # step that raises still ends the hold and keeps the signal. The trap's own
+  # call (`Signals.deliver/3` with the hold), a deadline already due and an
+  # injected halt; the real traps are `pass89a_serve_entry_test.exs`'s.
+  @b3_watchdog :p89a_control_b3_watchdog
+
+  @tag :capture_log
+  test "round 3 (B3): a first signal during a rollback's long step starts no deadline until the rollback is done",
+       c do
+    test = self()
+    on_exit(fn -> if pid = Process.whereis(@b3_watchdog), do: Process.exit(pid, :kill) end)
+
+    for scenario <- [:enable_failed, :record_failed, :raised] do
+      previous = own_unit!(c)
+      hold = Signals.section_hold()
+      refute Process.whereis(@b3_watchdog)
+
+      long_disable =
+        {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1),
+         fn ->
+           :ok =
+             Signals.deliver(test, :sighup,
+               name: @b3_watchdog,
+               held: hold,
+               deadline_ms: 0,
+               halt: fn code, why -> send(test, {:halted, code, why}) end
+             )
+
+           watchdog = Process.whereis(@b3_watchdog)
+           send(test, {:watchdog, watchdog, Process.monitor(watchdog)})
+           # The step outlasts the deadline: an unheld watchdog halts at once.
+           refute_receive {:halted, _, _}, 200
+           if scenario == :raised, do: raise("the step failed")
+           {"", 0}
+         end}
+
+      {answers, extra} =
+        case scenario do
+          enable_failed_or_raised when enable_failed_or_raised in [:enable_failed, :raised] ->
+            {[enabled_answer("enabled", 0), enable_now_fails(), long_disable], []}
+
+          :record_failed ->
+            record_fails = fn path, text, mode ->
+              if Path.basename(path) == "serve_install.json" do
+                {:error, :eacces}
+              else
+                traced_write(test).(path, text, mode)
+              end
+            end
+
+            {[enabled_answer("enabled", 0), main_pid("7"), long_disable],
+             [write: record_fails, create: record_fails]}
+        end
+
+      opts =
+        Keyword.merge(
+          [
+            run: runner(test, answers),
+            write: traced_write(test),
+            signal_hold: hold,
+            watchdog: @b3_watchdog
+          ],
+          extra
+        )
+
+      if scenario == :raised do
+        assert_raise RuntimeError, "the step failed", fn ->
+          ServeControl.install(deps(c, opts))
+        end
+
+        # The first signal is kept for the exit code.
+        assert_received {:shutdown_signal, :sighup}
+      else
+        assert ServeControl.install(deps(c, opts)) == 129
+        refute_received {:shutdown_signal, _}
+        assert File.read!(c.unit) == previous
+
+        assert Enum.drop_while(
+                 runs(),
+                 &(&1 != {"systemctl", ["--user", "disable", "--now", "ncode.service"]})
+               ) == [
+                 {"systemctl", ["--user", "disable", "--now", "ncode.service"]},
+                 {"write", ["ncode.service"]},
+                 {"systemctl", ["--user", "daemon-reload"]},
+                 {"systemctl", ["--user", "enable", "ncode.service"]},
+                 {"loginctl", ["disable-linger", "1000"]}
+               ]
+
+        {[], [message | _]} = streams()
+
+        assert message ==
+                 if(scenario == :enable_failed,
+                   do:
+                     "ncode: systemctl --user enable --now ncode.service failed, so ncode serve is not installed; the previous unit is back.",
+                   else:
+                     "ncode: ncode serve could not write its install record in #{c.state}, so the systemd service was taken back out."
+                 )
+      end
+
+      # The hold is over and the deadline started only once the rollback
+      # ended (or raised); the watchdog is gone before the next scenario.
+      assert :atomics.get(hold, 1) == 0
+      assert_received {:watchdog, watchdog, ref}
+      assert_receive {:halted, 129, :deadline}, 1_000
+      assert_receive {:DOWN, ^ref, :process, ^watchdog, :normal}, 1_000
+      _ = runs()
+      _ = streams()
+    end
+  end
+
+  # Installer lane, round 3 (B4): switching to nohup, ncode's unit that is
+  # left there (it could not be removed, or it changed meanwhile) is said
+  # with what the disable did; a record that said systemd goes once the unit
+  # was disabled, and the words say what `status` shows.
+  test "round 3 (B4): a unit left there on the switch to nohup says what the disable did and what status shows",
+       c do
+    dir = Path.dirname(c.unit)
+    on_exit(fn -> File.chmod(dir, 0o700) end)
+    path = Path.join(c.state, "serve_install.json")
+    not_installed = "Installed: not installed as a service (ncode serve install)"
+    systemd = "Installed: systemd user service ncode.service (linger on)"
+
+    # Disabled, not removed: the record that named it goes.
+    systemd_record!(c)
+    own_unit!(c)
+    File.chmod!(dir, 0o500)
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused()])
+    assert ServeControl.install(deps(c, run: run)) == 1
+    File.chmod!(dir, 0o700)
+    assert File.exists?(c.unit)
+    refute File.exists?(path)
+    trace = runs()
+    assert crontab_calls(trace) == []
+    refute Enum.any?(trace, &match?({"sh", _}, &1))
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ~/.config/systemd/user/ncode.service could not be removed; ncode disabled it first (systemctl --user disable --now), so it no longer starts at boot, and the install record that named it was removed. Install stopped there; ncode serve status says: #{not_installed}.",
+                "  Remove that file, then run ncode serve install again."
+              ]}
+
+    assert installed_line(c) == not_installed
+
+    # Not disabled: the record stays, and the words say so.
+    {_path, earlier} = systemd_record!(c)
+    File.chmod!(dir, 0o500)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        linger_refused(),
+        {&match?({"systemctl", ["--user", "disable", "--now", _]}, &1), {"Failed\n", 1}}
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 1
+    File.chmod!(dir, 0o700)
+    assert record_bytes(c) == earlier
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ~/.config/systemd/user/ncode.service could not be removed; systemctl --user disable --now ncode.service failed, so it may still start at boot. Install stopped there; ncode serve status says: #{systemd}.",
+                "  Remove that file, then run ncode serve install again."
+              ]}
+
+    # Changed while it was disabled: left as it is, and the record goes.
+    mine = "[Unit]\nDescription=mine\n"
+    own_unit!(c)
+
+    run =
+      runner(self(), [
+        enabled_answer("enabled", 0),
+        linger_refused(),
+        disable_then(fn -> File.write!(c.unit, mine) end)
+      ])
+
+    assert ServeControl.install(deps(c, run: run)) == 1
+    assert File.read!(c.unit) == mine
+    refute File.exists?(path)
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ~/.config/systemd/user/ncode.service changed while ncode serve install ran, so it was left as it is; ncode disabled it first (systemctl --user disable --now), so it no longer starts at boot, and the install record that named it was removed. Install stopped there; ncode serve status says: #{not_installed}.",
+                "  Check that file, then run ncode serve install again."
+              ]}
+
+    # Disabled, and neither the unit nor the record could be removed: both
+    # are named.
+    {_path, earlier} = systemd_record!(c)
+    own_unit!(c)
+    File.chmod!(dir, 0o500)
+    File.chmod!(c.state, 0o500)
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused()])
+
+    code =
+      try do
+        ServeControl.install(deps(c, run: run, mkdir: fn _dir -> :ok end))
+      after
+        File.chmod!(c.state, 0o700)
+        File.chmod!(dir, 0o700)
+      end
+
+    assert code == 1
+    assert record_bytes(c) == earlier
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: ~/.config/systemd/user/ncode.service could not be removed; ncode disabled it first (systemctl --user disable --now), so it no longer starts at boot; its install record #{path}, which names that unit, could not be removed. Install stopped there; ncode serve status says: #{systemd}.",
+                "  Remove that file and #{path}, then run ncode serve install again."
+              ]}
+
+    # A signal once ncode's unit is removed, over an earlier nohup record:
+    # that record and its @reboot line stay, and the words say what status
+    # shows instead of "not installed".
+    nohup = ~s({"method":"nohup","cron":true,"linger":false})
+    File.write!(path, nohup)
+    own_unit!(c)
+    signal = fn -> send(self(), {:shutdown_signal, :sigterm}) end
+    run = runner(self(), [enabled_answer("enabled", 0), linger_refused(), disable_then(signal)])
+    assert ServeControl.install(deps(c, run: run)) == 143
+    refute File.exists?(c.unit)
+    assert record_bytes(c) == nohup
+    assert crontab_calls(runs()) == []
+
+    assert streams() ==
+             {[],
+              [
+                "ncode: SIGTERM stopped ncode serve install after it removed ncode's ~/.config/systemd/user/ncode.service; nothing else changed, so ncode serve status still says: Installed: nohup, and @reboot in your crontab.",
+                "  Run ncode serve install again to install it."
+              ]}
   end
 
   test "T14-F5: a background start is ready only when the serve that answers is its own", c do

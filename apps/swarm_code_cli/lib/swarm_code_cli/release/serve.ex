@@ -37,15 +37,17 @@ defmodule SwarmCodeCLI.Release.Serve do
   @doc """
   `ncode serve …` (the launcher checked the words). Halts the VM with the exit
   code. A control (anything but a serve in the foreground) traps SIGTERM and
-  SIGHUP, so OTP's `init:stop/0` (exit 0) never answers them: the control unwinds at a
-  signal check and the signal is its exit code; `Signals`' watchdog bounds the
-  wait. A foreground serve installs its own traps (`foreground/1`).
+  SIGHUP (`trap_control/1`), so OTP's `init:stop/0` (exit 0) never answers
+  them: the control unwinds at a signal check and the signal is its exit
+  code; `Signals`' watchdog bounds the wait, except while install's commit or
+  a rollback runs (they hold it). A foreground serve installs its own traps
+  (`foreground/1`).
   """
   def main(args, opts \\ []) do
     # cli020 B2: UTF-8 on stdout and stderr whatever the locale says.
     SwarmCodeCLI.Release.configure_io()
-    if control?(args), do: Signals.install(self())
-    code = args |> run() |> signalled()
+    control = if control?(args), do: trap_control(), else: []
+    code = args |> run(control) |> signalled()
     flush(opts)
     # pass 89a T15-F3: the flush can wait up to 2 s, and a signal that came
     # meanwhile is the exit code too, never the code from before it.
@@ -56,22 +58,41 @@ defmodule SwarmCodeCLI.Release.Serve do
   # hold the VM inside the flush while a signal is sent.
   defp flush(opts), do: Keyword.get(opts, :flush, &SwarmCodeCLI.Release.flush_logs/0).()
 
-  @doc "Runs `ncode serve …` and returns the exit code."
-  @spec run([String.t()]) :: non_neg_integer()
-  def run([]), do: if(linux?(), do: ServeControl.start(), else: foreground())
-  def run(["--foreground"]), do: foreground()
-  def run(["install"]), do: ServeControl.install()
-  def run(["status"]), do: ServeControl.status()
-  def run(["stop"]), do: ServeControl.stop()
-  def run(["logs"]), do: ServeControl.logs(200)
+  @doc """
+  pass 89a installer lane (round 3, T15-F1/F5): traps SIGTERM and SIGHUP for
+  this process with a section hold (`Signals.section_hold/0`) and returns the
+  options that hand it to `ServeControl.install/1`, whose commit and every
+  rollback hold it while they run: a signal during one of their steps (a
+  `disable --now` can outlast `Signals.deadline_ms/0`) starts no deadline
+  until they are done. `opts` go to `Signals.install/2` (child-VM tests).
+  """
+  @spec trap_control(keyword()) :: keyword()
+  def trap_control(opts \\ []) do
+    hold = Signals.section_hold()
+    Signals.install(self(), Keyword.put(opts, :held, hold))
+    [signal_hold: hold]
+  end
 
-  def run(["logs", "--lines", lines]) do
+  @doc """
+  Runs `ncode serve …` and returns the exit code. `control` is
+  `trap_control/1`'s answer (install takes it).
+  """
+  @spec run([String.t()], keyword()) :: non_neg_integer()
+  def run(args, control \\ [])
+  def run([], _control), do: if(linux?(), do: ServeControl.start(), else: foreground())
+  def run(["--foreground"], _control), do: foreground()
+  def run(["install"], control), do: ServeControl.install(control)
+  def run(["status"], _control), do: ServeControl.status()
+  def run(["stop"], _control), do: ServeControl.stop()
+  def run(["logs"], _control), do: ServeControl.logs(200)
+
+  def run(["logs", "--lines", lines], _control) do
     if lines =~ ~r/\A[0-9]{1,4}\z/ and String.to_integer(lines) in 1..5_000,
       do: ServeControl.logs(String.to_integer(lines)),
       else: usage("--lines needs a number from 1 to 5000.")
   end
 
-  def run(_args),
+  def run(_args, _control),
     do: usage("serve takes --foreground, install, status, stop or logs [--lines N].")
 
   @doc false

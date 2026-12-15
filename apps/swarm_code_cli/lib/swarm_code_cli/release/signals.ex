@@ -101,9 +101,9 @@ defmodule SwarmCodeCLI.Release.Signals do
   the watchdog. Nothing here waits: the signal server runs every trap in turn.
 
   Options (tests): `:deadline_ms`, `:repeat_ms`, `:name` (the watchdog's),
-  `:held` (`true`, or a hold from `startup_hold/0`: while it holds, the
-  watchdog starts with no deadline until `release_deadline/1` or
-  `end_hold/2`) and `:halt`, a function of the exit code and
+  `:held` (`true`, or a hold from `startup_hold/0` or `section_hold/0`: while
+  it holds, the watchdog starts with no deadline until `release_deadline/1`
+  or `end_hold/2`) and `:halt`, a function of the exit code and
   `:deadline | :again`.
   """
   @spec deliver(pid(), :sigterm | :sighup, keyword()) :: :ok
@@ -150,9 +150,21 @@ defmodule SwarmCodeCLI.Release.Signals do
   end
 
   @doc """
-  pass 89a: ends a startup hold. A first signal from now on gets its deadline
-  at once. A watchdog that a held signal already started gets a fresh
-  deadline now, once: a second call changes nothing. The hold is published
+  pass 89a installer lane (round 3): a hold for `install/2`'s `held:` option
+  that starts released; `begin_hold/1` holds it while a section that must
+  run to its end runs, `end_hold/2` ends it.
+  """
+  @spec section_hold() :: :atomics.atomics_ref()
+  def section_hold, do: :atomics.new(1, signed: false)
+
+  @doc "pass 89a installer lane (round 3): holds a `section_hold/0` until `end_hold/2`."
+  @spec begin_hold(:atomics.atomics_ref()) :: :ok
+  def begin_hold(hold) when is_reference(hold), do: :atomics.put(hold, 1, 1)
+
+  @doc """
+  pass 89a: ends a startup or section hold. A first signal from now on gets
+  its deadline at once. A watchdog that a held signal already started gets a
+  fresh deadline now, once: a second call changes nothing. The hold is published
   before the watchdog is looked up, and `arm/3` checks it again after it
   registers, so a signal racing this call is never left without a deadline.
   """
