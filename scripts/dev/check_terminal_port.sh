@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-terminal_port_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# pass 89a: the checkout is resolved with CDPATH cleared (cd prints a folder
+# it found through CDPATH, which would join the path) and an x after pwd's
+# newline ($(...) drops every final newline, so a name ending in one would
+# become its sibling), as in build_release.sh, which runs this script.
+here="$(dirname -- "${BASH_SOURCE[0]}" && printf x)"
+here=${here%$'\n'x}
+terminal_port_root="$(CDPATH= cd -P -- "$here/../.." && pwd -P && printf x)"
+terminal_port_root=${terminal_port_root%$'\n'x}
 cd -- "$terminal_port_root"
 export RUSTUP_AUTO_INSTALL=0
 terminal_port_cargo="$(mise which cargo)"

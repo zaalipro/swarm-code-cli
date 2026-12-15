@@ -12,7 +12,14 @@
 # name, stays as a command that runs ncode.
 set -euo pipefail
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# pass 89a: the checkout is resolved with CDPATH cleared and an x after pwd's
+# newline, as in scripts/dev/build_release.sh, so a relative call under an
+# exported CDPATH, or a checkout whose name ends in a newline, builds and
+# installs this checkout's release and never its sibling's.
+here="$(dirname -- "${BASH_SOURCE[0]}" && printf x)"
+here=${here%$'\n'x}
+root="$(CDPATH= cd -P -- "$here/.." && pwd -P && printf x)"
+root=${root%$'\n'x}
 prefix="${NCODE_PREFIX:-${SWARMCODE_PREFIX:-$HOME/.local}}"
 share="$prefix/share/ncode"
 bin="$prefix/bin"

@@ -33,6 +33,7 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
   @package Path.expand("../../../../../scripts/dev/package_release.sh", __DIR__)
   @check Path.expand("../../../../../scripts/dev/check_terminal_port.sh", __DIR__)
   @pty Path.expand("../../../../../scripts/dev/test_terminal_port_pty.py", __DIR__)
+  @install Path.expand("../../../../../scripts/install.sh", __DIR__)
   # pass 89a: what the archive must hold for install.sh and the launcher, and
   # what the fixture's start_erl.data ("16.0.1 1.0.0") names for the runtime.
   @members ~w(bin/ncode bin/swarm_code_cli bin/swarm-terminal-port bin/load_provider_env.sh
@@ -446,6 +447,106 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
 
       assert code == 1, output
       assert File.read(mark) == {:ok, physical <> "/" <> repo <> "\n"}, output
+    end
+  end
+
+  # pass 89a (T16-F2, packaging r2): the port check finds its checkout the same
+  # way, so the release chain builds and checks the port of the checkout it
+  # copies from. Copies of the real check and build scripts run in a scratch
+  # checkout, the check alone and called by build_release.sh, under CDPATH=.
+  # and in a checkout whose name ends in a newline beside a sibling. A `mise`
+  # first on PATH records where it ran and stops the check before any cargo.
+  test "check_terminal_port.sh resolves its checkout exactly, alone and in the release build" do
+    base = tmp_base()
+    File.mkdir_p!(Path.join(base, "nl/repo"))
+    {physical, 0} = System.cmd("/bin/pwd", ["-P"], cd: base)
+    physical = String.trim_trailing(physical, "\n")
+    mark = Path.join(base, "mark")
+    mise = {"mise", "#!/bin/sh\npwd -P >\"$P89A_MARK\"\nexit 1\n"}
+    path = stub_env(base, {"Darwin", "arm64"}, [mise])
+
+    for {repo, cdpath} <- [{"repo", "."}, {"nl/repo\n", nil}],
+        command <- ["scripts/dev/check_terminal_port.sh", "scripts/dev/build_release.sh"] do
+      dev = Path.join([base, repo, "scripts/dev"])
+      File.mkdir_p!(dev)
+
+      for {name, source} <- [{"check_terminal_port.sh", @check}, {"build_release.sh", @script}] do
+        File.cp!(source, Path.join(dev, name))
+        File.chmod!(Path.join(dev, name), 0o755)
+      end
+
+      File.rm_rf!(mark)
+
+      {output, code} =
+        System.cmd("/bin/bash", ["-c", command],
+          cd: Path.join(base, repo),
+          env: path ++ [{"CDPATH", cdpath}, {"NCODE_ALLOW_DRIFT", "1"}, {"P89A_MARK", mark}],
+          stderr_to_stdout: true
+        )
+
+      assert code == 1, "#{command} in #{inspect(repo)}: #{output}"
+
+      assert File.read(mark) == {:ok, physical <> "/" <> repo <> "\n"},
+             "#{command} in #{inspect(repo)}: #{output}"
+
+      assert File.ls!(Path.join(base, "nl/repo")) == []
+    end
+  end
+
+  # pass 89a (T16-F2, packaging r2): install.sh builds and installs the release
+  # of its own checkout. A relative call under CDPATH=. and a checkout whose
+  # name ends in a newline, beside a sibling with a release of its own, both
+  # run the checkout's build_release.sh (a stub that records the path it was
+  # called by) and install the checkout's release into a scratch prefix.
+  test "install.sh builds and installs the release of its own checkout" do
+    base = tmp_base()
+    mark = Path.join(base, "mark")
+
+    for repo <- ["nl/repo", "repo", "nl/repo\n"] do
+      scripts = Path.join([base, repo, "scripts"])
+      File.mkdir_p!(Path.join(scripts, "dev"))
+      File.cp!(@install, Path.join(scripts, "install.sh"))
+      File.chmod!(Path.join(scripts, "install.sh"), 0o755)
+
+      executable(
+        Path.join(scripts, "dev/build_release.sh"),
+        "#!/bin/sh\nprintf '%s' \"$0\" >\"$P89A_MARK\"\n"
+      )
+
+      rel = Path.join([base, repo, "_build/prod/rel/swarm_code_cli"])
+      File.mkdir_p!(Path.join(rel, "bin"))
+      File.mkdir_p!(Path.join(rel, "releases"))
+      executable(Path.join(rel, "bin/ncode"), "#!/bin/sh\n# #{inspect(repo)}\n")
+      File.write!(Path.join(rel, "releases/COOKIE"), "cookie")
+    end
+
+    {physical, 0} = System.cmd("/bin/pwd", ["-P"], cd: base)
+    physical = String.trim_trailing(physical, "\n")
+
+    for {{repo, cdpath}, n} <- Enum.with_index([{"repo", "."}, {"nl/repo\n", nil}]) do
+      prefix = Path.join(base, "prefix-#{n}")
+      File.rm_rf!(mark)
+
+      {output, code} =
+        System.cmd("/bin/bash", ["-c", "scripts/install.sh"],
+          cd: Path.join(base, repo),
+          env: [
+            {"CDPATH", cdpath},
+            {"NCODE_PREFIX", prefix},
+            {"SWARMCODE_PREFIX", nil},
+            {"HOME", Path.join(base, "home")},
+            {"P89A_MARK", mark}
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert code == 0, "#{inspect(repo)}: #{output}"
+      build = physical <> "/" <> repo <> "/scripts/dev/build_release.sh"
+      assert File.read(mark) == {:ok, build}, "#{inspect(repo)}: #{output}"
+      share = Path.join(prefix, "share/ncode")
+      assert File.read!(Path.join(share, "bin/ncode")) == "#!/bin/sh\n# #{inspect(repo)}\n"
+      assert Bitwise.band(File.stat!(Path.join(share, "releases/COOKIE")).mode, 0o777) == 0o600
+      assert File.read!(Path.join(prefix, "bin/ncode")) =~ ~s(exec "#{share}/bin/ncode" "$@")
     end
   end
 
