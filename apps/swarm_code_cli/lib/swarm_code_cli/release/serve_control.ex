@@ -431,7 +431,8 @@ defmodule SwarmCodeCLI.Release.ServeControl do
   # a manifest it cannot reconcile outweighs a unit systemd is starting.
   #
   # Never takes the lease: a probe holding it would make a starting serve
-  # exit 3 (`data_lease_held`), which systemd does not restart.
+  # fail with exit 3 (`data_lease_held`), a failed start that systemd only
+  # retries until the unit's start limit (`Plan.unit_text/2`).
   defp settle(d) do
     case d.paths.() do
       {:ok, %{socket: socket, manifest: manifest}} ->

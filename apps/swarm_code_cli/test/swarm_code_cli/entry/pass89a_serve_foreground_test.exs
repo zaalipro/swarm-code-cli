@@ -120,7 +120,8 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
   # pass 89a updates lane round 11 (C14/D26): another protocol's manifest is
   # never removed by a start, whether its socket answers or there is none,
   # and a socket something answers on is never taken over: the start is
-  # refused with exit 3 (systemd does not start it again) and words with a
+  # refused with exit 3 (the unit's `RestartPreventExitStatus=2` lets
+  # systemd start it again, within its start limit) and words with a
   # guarded way out, and everything is left as it was. A start's own stale
   # leftovers (this protocol's manifest, a socket nobody answers on) are
   # still removed (the first test above, and pass89a_serve_close_test B5).
