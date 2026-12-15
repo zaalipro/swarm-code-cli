@@ -69,7 +69,13 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
 
     data = %{ctx.data | task_views: %{"t1" => view}}
     sub = {:import, %{path: @path, task_id: "t1", ticks: ticks, cursor: nil}}
-    %{ctx | data: data, page: %Page{section: :import_export, sub: sub}}
+
+    # The view of a task is loaded when the task ends (`Responses.delta/2`):
+    # this preview's task read the file, as the layer's entry for it says.
+    task = %{"task_id" => "t1", "action" => "import.preview", "state" => "done", "mine" => true}
+    layer = %{ctx.layer | tasks: Map.put(ctx.layer.tasks, "t1", task)}
+
+    %{ctx | data: data, layer: layer, page: %Page{section: :import_export, sub: sub}}
   end
 
   defp import_rows(ctx), do: Sections.sub_rows(:import_export, ctx, ctx.page.sub)
@@ -339,6 +345,36 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     })
   end
 
+  # The task view a stopped preview's end asked for, in the shape the service
+  # answers it (`Tasks.view_body/2` of a task that failed, timed out or was
+  # cancelled: its state and message, no summary, no rows, a total of 0).
+  defp load_stopped_view({state, effects}, task_id, task_state, message \\ nil) do
+    assert [request] = for(r <- sent(effects), params(r)["view"] == "task", do: r)
+    assert params(request)["id"] == task_id
+
+    view = %DTO.SettingsTaskView{
+      task_id: task_id,
+      action: "import.preview",
+      state: task_state,
+      message: message,
+      summary: nil,
+      rows: [],
+      total: 0
+    }
+
+    deliver(state, request, %DTO.SettingsSnapshot{
+      request_id: request.request_id,
+      view: :task,
+      body: view
+    })
+  end
+
+  defp no_table!(state) do
+    refute row(state, "imp:apply")
+    refute row(state, "imp-head")
+    refute row(state, "imp-summary")
+  end
+
   # pass 89a (B13, GB3-F101, GB3-F103): the page started with no task id and
   # looked one up by atom keys in string-keyed task entries, comparing the
   # absolute target with the typed name, so it never showed the preview.
@@ -427,10 +463,20 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     {state, _} = press(state, "key:transfer.import", :enter)
     {state, effects} = type_path(state, "bad.json")
     {state, _} = answer(state, preview_request(effects), "pf")
-    {state, _} = task_delta(state, "pf", :failed, "that is not an ncode settings file")
+    words = "that is not an ncode settings file"
+    {state, effects} = task_delta(state, "pf", :failed, words)
 
     assert page_text(state) =~ "✗ that is not an ncode settings file"
     refute row(state, "imp:apply")
+
+    # pass 89a (B13 round 3): the end asks for the task's view, which the
+    # service answers with no rows; stored as the page's preview, it drew an
+    # empty table with "Apply 0 changes" over the ✗ line.
+    {state, _} = load_stopped_view({state, effects}, "pf", :failed, words)
+    assert {:import, %{task_id: "pf"}} = page_sub(state)
+    assert Map.has_key?(state.settings.data.task_views, "pf")
+    assert page_text(state) =~ "✗ that is not an ncode settings file"
+    no_table!(state)
   end
 
   # pass 89a (B13 round 2): the page matched an answer by `{action, target}`
@@ -498,15 +544,75 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     {state, _} = press(state, "key:transfer.import", :enter)
     {state, effects} = type_path(state, "slow.json")
     {state, _} = answer(state, preview_request(effects), "ts")
-    {timed_out, _} = task_delta(state, "ts", :timeout, "no answer in 10 s")
+    {timed_out, effects} = task_delta(state, "ts", :timeout, "no answer in 10 s")
 
     assert page_text(timed_out) =~ "✗ no answer in 10 s"
     refute page_text(timed_out) =~ "◷ reading"
     refute row(timed_out, "imp:apply")
 
-    {stopped, _} = task_delta(state, "ts", :cancelled)
+    # pass 89a (B13 round 3): and still once the view the end asked for is in.
+    {timed_out, _} =
+      load_stopped_view({timed_out, effects}, "ts", :timeout, "no answer in 10 s")
+
+    assert Map.has_key?(timed_out.settings.data.task_views, "ts")
+    assert page_text(timed_out) =~ "✗ no answer in 10 s"
+    no_table!(timed_out)
+
+    {stopped, effects} = task_delta(state, "ts", :cancelled)
     assert page_text(stopped) =~ "✗ stopped before it finished reading slow.json"
     refute page_text(stopped) =~ "◷ reading"
+
+    {stopped, _} = load_stopped_view({stopped, effects}, "ts", :cancelled)
+    assert Map.has_key?(stopped.settings.data.task_views, "ts")
+    assert page_text(stopped) =~ "✗ stopped before it finished reading slow.json"
+    no_table!(stopped)
+  end
+
+  # pass 89a (B13 round 3): a page opened afresh took this terminal's newest
+  # preview whatever its state, so after a failed one it drew an empty table.
+  test "a page opened again after a failed newest preview shows the last good one, or none" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "good.json")
+    {state, _} = answer(state, preview_request(effects), "pg")
+    {state, _} = state |> task_delta("pg", :done) |> load_view("pg", preview_rows())
+    assert %{label: "Apply 2 changes"} = row(state, "imp:apply")
+
+    # The owner's clock moves on: the failed preview's delta comes later.
+    state = %{state | now: state.now + 1_000}
+    {state, effects} = type_path(state, "bad.json")
+    {state, _} = answer(state, preview_request(effects), "pf")
+    words = "that is not an ncode settings file"
+    {state, effects} = task_delta(state, "pf", :failed, words)
+    {state, _} = load_stopped_view({state, effects}, "pf", :failed, words)
+    no_table!(state)
+
+    # The failed preview is the newest; the page opened again shows the one
+    # that worked, with its own file.
+    {state, _} = verb(state, :back)
+    {state, _} = press(state, "key:transfer.import", :enter)
+    assert {:import, %{path: "", task_id: nil, awaiting: nil}} = page_sub(state)
+
+    assert state.settings.tasks["pf"]["received_at_ms"] >
+             state.settings.tasks["pg"]["received_at_ms"]
+
+    assert %{label: "Apply 2 changes", target: {:import, {:apply, "pg"}}} =
+             row(state, "imp:apply")
+
+    assert page_text(state) =~ "Import · /nc-term/work/good.json"
+    refute page_text(state) =~ "bad.json"
+
+    # With no preview that worked, the page opened again draws no table.
+    {only_failed, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {only_failed, _} = press(only_failed, "key:transfer.import", :enter)
+    {only_failed, effects} = type_path(only_failed, "bad.json")
+    {only_failed, _} = answer(only_failed, preview_request(effects), "pf")
+    {only_failed, effects} = task_delta(only_failed, "pf", :failed, words)
+    {only_failed, _} = load_stopped_view({only_failed, effects}, "pf", :failed, words)
+    {only_failed, _} = verb(only_failed, :back)
+    {only_failed, _} = press(only_failed, "key:transfer.import", :enter)
+    assert {:import, %{path: "", task_id: nil}} = page_sub(only_failed)
+    no_table!(only_failed)
   end
 
   test "the preview (sketch): key · now · after with ticks, same and invalid rows" do

@@ -510,7 +510,12 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   # pass 89a (B13): the preview is the task the page's own answer bound
   # (`task_id`); while that answer is awaited, none (never an older one of
   # this file or of the file typed before); on a page opened afresh, this
-  # terminal's newest preview.
+  # terminal's newest preview that read its file.
+  #
+  # A table is drawn only for a preview whose task is done (B13 round 3): the
+  # end of a task that failed, timed out or was stopped also asks for its
+  # view, which the service answers with no rows, so the page drew an empty
+  # table and "Apply 0 changes" over the task's ✗ line (`task_line/2`).
   def preview(ctx, state) do
     task_id =
       cond do
@@ -520,6 +525,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
       end
 
     with id when is_binary(id) <- task_id,
+         %{state: "done"} <- task(ctx, id),
          %{} = view <- ctx.data |> Map.get(:task_views, %{}) |> Map.get(id) do
       rows =
         view
@@ -535,12 +541,15 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
   end
 
   # The layer's task entries are string-keyed (`Responses.track/4`); only a
-  # preview this terminal asked for (`mine`) is one it may apply.
+  # preview this terminal asked for (`mine`) is one it may apply, and only one
+  # that read its file (`done`) has rows: a newer one that failed, timed out
+  # or was stopped is passed over, never drawn as an empty table.
   defp latest_preview(ctx) do
     ctx
     |> R.tasks()
     |> Enum.filter(fn {_id, t} ->
-      R.field(t, "action") == "import.preview" and R.field(t, "mine") == true
+      R.field(t, "action") == "import.preview" and R.field(t, "mine") == true and
+        to_string(R.field(t, "state")) == "done"
     end)
     |> Enum.max_by(fn {_id, t} -> R.field(t, "received_at_ms") || 0 end, fn -> nil end)
     |> case do
