@@ -5,6 +5,7 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.RequestRouter
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
+  alias SwarmCode.Test.SocketKeeper
 
   # A backend whose stop waits for the test's `:go` (fix round 1, F8).
   defmodule SlowBackend do
@@ -1144,6 +1145,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
     path = Path.join(dir, "s")
+    # T5-F16: before the Service, so the test's client sockets close after it.
+    SocketKeeper.start!()
 
     start_supervised!(
       {Service,
@@ -1161,6 +1164,8 @@ defmodule SwarmCode.Daemon.Serve.SessionsTest do
   defp connect(path, nonce) do
     {:ok, socket} =
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
+
+    socket = SocketKeeper.keep(socket)
 
     hello = %Message{
       version: 1,

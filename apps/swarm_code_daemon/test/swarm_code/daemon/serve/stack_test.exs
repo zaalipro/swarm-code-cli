@@ -20,7 +20,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend}
   alias SwarmCode.Domain.{Conversations, Engine, Projects}
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
-  alias SwarmCode.Test.ServeStackOwner
+  alias SwarmCode.Test.{ServeStackOwner, SocketKeeper}
 
   @global %Scope{kind: :global, id: nil, generation: 0}
   # A frame's body is 1..1_048_576 bytes (`SwarmCode.Protocol.Frame`).
@@ -39,6 +39,8 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     # GA5-T1: stopped before the fixture Repo (reverse start order), so the
     # test's runs end while their Repo is up; an on_exit would run after it.
     start_supervised!(SwarmCode.Test.RunReaper)
+    # T5-F16: before any stack, so the test's client sockets close after it.
+    SocketKeeper.start!()
     # `SessionSelection.open/2` matches the project by its real path, and
     # `System.tmp_dir!()` is a symlink on macOS (`/var` → `/private/var`).
     {:ok, real} = SwarmCode.Domain.Tools.Path.real_path(world.root)
@@ -147,8 +149,12 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
   defp frame_length(length) when length in 1..@max_frame, do: :ok
   defp frame_length(length), do: {:error, {:frame_length, length}}
 
-  defp connect(path),
-    do: :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
+  # T5-F16: the socket is the keeper's, so it closes after the stack.
+  defp connect(path) do
+    with {:ok, socket} <-
+           :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000),
+         do: {:ok, SocketKeeper.keep(socket)}
+  end
 
   defp hello_frame(nonce) do
     Frame.encode!(%Message{

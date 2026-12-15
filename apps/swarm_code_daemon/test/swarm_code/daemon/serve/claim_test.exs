@@ -1192,9 +1192,14 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     holder = Claim.holder(c.x.id)
     ^holder = visit(sessions, first)
 
-    # Its client left a stored prompt behind a paused queue.
-    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
+    # Its client left a stored prompt behind a paused queue. Paused first
+    # (gate C, T8-F105): `visit/2` only asks the table, and the open answers
+    # once the backend's init returned, possibly before it handled its own
+    # `{:drain_queue, id}`; `hold_paused!/3`'s `:sys` call is answered after
+    # that drain, so it cannot pop the prompt stored below (runtime r3: in
+    # the other order it popped "tail" and put it back with a retry timer).
     hold_paused!(holder, c.x.id, [])
+    {:ok, _} = Conversations.append_queued(c.x.id, "tail")
 
     params = %{
       "approval_mode" => "read_only",
@@ -1222,6 +1227,9 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     assert Claim.holder(c.x.id) == holder
     assert ^holder = admitted_backend(sessions, first["nonce"])
     assert Conversations.get(c.x.id).queued == ["tail"]
+    # No drain popped it: a pop and put-back would have armed a retry.
+    untouched? = match?(%{retries: 0, timer: nil, held: []}, entry(holder, c.x.id))
+    assert untouched?, "a drain took the stored prompt"
   end
 
   test "F120: a held conversation with a connected client is busy before its configuration is checked",

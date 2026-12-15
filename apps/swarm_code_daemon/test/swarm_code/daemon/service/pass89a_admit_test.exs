@@ -9,6 +9,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.RequestRouter
   import SwarmCode.Test.ConnectionDrain
+  alias SwarmCode.Test.SocketKeeper
   alias SwarmCode.Protocol.{Envelope, Frame, Message, Scope, ServiceHandshake, ServiceRequest}
 
   @lobby String.duplicate("L", 43)
@@ -163,6 +164,8 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     File.mkdir!(dir)
     File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
+    # T5-F16: before every Service, so the test's client sockets close after it.
+    SocketKeeper.start!()
     lobby = backend("lobby")
     session = backend("session")
     lobby_epoch = Ecto.UUID.generate()
@@ -209,11 +212,17 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
   end
 
   defp connect(path, nonce) do
+    socket = connect!(path)
+    :ok = :gen_tcp.send(socket, Frame.encode!(hello(nonce)))
+    {socket, next(socket)}
+  end
+
+  # T5-F16: a client socket the keeper owns, so it closes after the Service.
+  defp connect!(path) do
     {:ok, socket} =
       :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
 
-    :ok = :gen_tcp.send(socket, Frame.encode!(hello(nonce)))
-    {socket, next(socket)}
+    SocketKeeper.keep(socket)
   end
 
   defp hello(nonce),
@@ -425,10 +434,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
     end
 
     {_service, path} = start_service(c, "d", admit: admit)
-
-    {:ok, socket} =
-      :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
-
+    socket = connect!(path)
     :ok = :gen_tcp.send(socket, Frame.encode!(hello(slow)))
     assert_receive {:admitting, connection}, 2_000
     # The handshake timer has fired while the admit was held.
@@ -820,9 +826,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
 
     # The second is accepted by the kernel and closed by the Service before
     # its hello is read: no hello_ok, and a close rather than a wait.
-    {:ok, second} =
-      :gen_tcp.connect({:local, path}, 0, [:binary, active: false, packet: :raw], 1000)
-
+    second = connect!(path)
     _ = :gen_tcp.send(second, Frame.encode!(hello(@lobby)))
     expected? = match?({:error, :closed}, next(second))
     assert expected?, "unexpected service reply"
