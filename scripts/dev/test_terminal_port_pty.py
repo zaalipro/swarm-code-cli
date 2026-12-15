@@ -15,6 +15,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / '_build/terminal-port/debug/swarm-terminal-port'
+# pass 89a: releases ship the release build (build_release.sh copies it), so
+# every test also runs against it (TerminalPortReleasePTY);
+# check_terminal_port.sh builds both.
+RELEASE_EXE = ROOT / '_build/terminal-port/release/swarm-terminal-port'
 GEN = 7
 
 
@@ -37,7 +41,7 @@ def draw(sequence=1, text=b'X', columns=80, rows=24):
 
 
 class Port:
-    def __init__(self, flags=7, initialize=True, mode="default"):
+    def __init__(self, flags=7, initialize=True, mode="default", exe=EXE):
         self.master, self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
         self.mode = mode
@@ -50,7 +54,8 @@ class Port:
         # macOS revokes the slave when its session leader exits, so keep
         # that leader alive and snapshot inside the established session.
         self.process = subprocess.Popen(
-            [sys.executable, __file__, '--holder', str(self.slave), str(meta_write), str(release_read), mode],
+            [sys.executable, __file__, '--holder', str(self.slave), str(meta_write), str(release_read), mode,
+             str(exe)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             pass_fds=(self.slave, meta_write, release_read))
         os.close(meta_write)
@@ -158,8 +163,10 @@ class Port:
 
 
 class TerminalPortPTY(unittest.TestCase):
+    exe = EXE
+
     def port(self, *args, **kwargs):
-        port = Port(*args, **kwargs)
+        port = Port(*args, exe=self.exe, **kwargs)
         self.addCleanup(port.close)
         return port
 
@@ -628,15 +635,21 @@ class TerminalPortPTY(unittest.TestCase):
             os.kill(children[0], 0)
 
 
+class TerminalPortReleasePTY(TerminalPortPTY):
+    """pass 89a: the same tests against the release build that releases ship."""
+    exe = RELEASE_EXE
+
+
 def holder():
     slave, meta, release = map(int, sys.argv[2:5])
     mode = sys.argv[5]
+    exe = sys.argv[6]
     os.setsid()
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     original = termios.tcgetattr(slave)
     original[6] = [b[0] if isinstance(b, bytes) else b for b in original[6]]
     if mode == 'default':
-        child = subprocess.Popen([str(EXE)])
+        child = subprocess.Popen([exe])
     else:
         terminal = fcntl.fcntl(slave, fcntl.F_DUPFD_CLOEXEC, 10)
         source = fcntl.fcntl(0, fcntl.F_DUPFD_CLOEXEC, 10)
@@ -650,7 +663,7 @@ def holder():
                 os.dup2(terminal, 0)
             os.dup2(wrong[1] if wrong else terminal, 1)
         inherited = (3, 4, terminal) + ((wrong[1],) if wrong else ())
-        child = subprocess.Popen([str(EXE), '--beam-port'], pass_fds=inherited, preexec_fn=handoff)
+        child = subprocess.Popen([exe, '--beam-port'], pass_fds=inherited, preexec_fn=handoff)
         for descriptor in [source, sink, 3, 4, terminal] + (list(wrong) if wrong else []):
             os.close(descriptor)
     # cli020 R2: a test may hang up the terminal (close its master); the

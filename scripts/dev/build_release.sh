@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$root"
+# pass 89a: the checkout is resolved with CDPATH cleared (cd prints a folder
+# it found through CDPATH, which would join the path) and an x after pwd's
+# newline ($(...) drops every final newline, so a name ending in one would
+# become its sibling), as in package_release.sh.
+here="$(dirname -- "${BASH_SOURCE[0]}" && printf x)"
+here=${here%$'\n'x}
+root="$(CDPATH= cd -P -- "$here/../.." && pwd -P && printf x)"
+root=${root%$'\n'x}
+cd -- "$root"
 
 # cli020 A7: a release is never cut while the desktop has moved past the pin
 # (new migrations would make this CLI refuse the shared database; code drift
