@@ -1818,7 +1818,7 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
       assert eventually(fn -> map_size(monitors.()) > 0 end)
 
       assert :ok = Stack.stop_accepting(stack)
-      assert :ok = Stack.quiesce(stack)
+      assert :ok = Stack.quiesce(info)
       Engine.stop_all(conversation.id)
 
       assert eventually(fn ->
@@ -1842,47 +1842,158 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     end
   end
 
-  test "quiesce of a stack that has ended is :ok" do
-    stack = start_supervised!({Agent, fn -> nil end}, id: :ended_stack)
-    ref = Process.monitor(stack)
-    :ok = stop_supervised(:ended_stack)
-    assert_receive {:DOWN, ^ref, :process, ^stack, _}
-    assert Stack.quiesce(stack) == :ok
+  # Gate C (GCS4, T8-F1): an owner that answers nothing through both of the
+  # close's bounds (stuck in its manifest's I/O, say) kept the sessions'
+  # closing flag unset, since only the owner named the sessions: the turn
+  # the runs' stop ended then started its queued successor, and a send
+  # through a session that was still open started a turn. The close's
+  # quiesce now needs nothing of the owner.
+  test "GCS4: an owner that does not answer through both bounds: the queue stays and a send is refused",
+       c do
+    test = self()
+
+    reply = fn
+      1 ->
+        send(test, {:held, self()})
+        receive(do: (:ncode_test_never -> {:text, "never"}))
+
+      _turn ->
+        {:text, "ok"}
+    end
+
+    {conversation, _provider, _server} = provider!(c.world, c.conversation, reply)
+    {stack, info} = start_stack(c, grace_ms: @grace_ms)
+    {_lobby, value} = open!(c, info, conversation.id)
+    session = hello!(c.socket, value["nonce"], value["source_epoch"])
+    backend = holder!(conversation.id)
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+
+    params = fn action, text ->
+      %{
+        "action" => action,
+        "text" => text,
+        "target" => %{"kind" => "main", "id" => nil},
+        "attachment_refs" => []
+      }
+    end
+
+    try do
+      assert {:ok,
+              %Message{
+                body: %{"value" => %{"disposition" => "started", "identifiers" => [run_id]}}
+              }} =
+               call(session, value["nonce"], :dispatch_send, params.("send", "hold on"), scope)
+
+      assert_receive {:held, _handler}, 30_000
+
+      assert {:ok, %Message{body: %{"value" => %{"disposition" => "queued"}}}} =
+               call(session, value["nonce"], :dispatch_send, params.("queue", "successor"), scope)
+
+      runs = length(Conversations.list_runs(conversation.id))
+
+      monitors = fn ->
+        get_in(:sys.get_state(backend, 5_000).queues.entries, [conversation.id, :monitors]) ||
+          %{}
+      end
+
+      assert eventually(fn -> map_size(monitors.()) > 0 end)
+
+      # The owner answers nothing through stop_accepting's bound and
+      # quiesce's: what it was asked waits in its mailbox.
+      :ok = :sys.suspend(stack)
+
+      quiesced =
+        try do
+          assert {:error, :timeout} = Stack.stop_accepting(stack)
+          # What the close passes: the start's info, never the owner.
+          quiesced = Stack.quiesce(info)
+          # The runs' stop: the held turn ends.
+          Engine.stop_all(conversation.id)
+
+          assert eventually(fn ->
+                   Enum.any?(
+                     Conversations.list_runs(conversation.id),
+                     &(&1.id == run_id and &1.status != "running")
+                   )
+                 end)
+
+          assert eventually(fn -> run_id not in Engine.running_run_ids() end)
+          # The backend has consumed the turn's end (its queue monitor); a
+          # monitor left means it started what it popped.
+          assert eventually(fn -> monitors.() == %{} end),
+                 "queued #{inspect(Conversations.get(conversation.id).queued)}, " <>
+                   "runs #{length(Conversations.list_runs(conversation.id))} (were #{runs}), " <>
+                   "live #{length(Engine.running_run_ids())}"
+
+          assert Conversations.get(conversation.id).queued == ["successor"]
+          assert length(Conversations.list_runs(conversation.id)) == runs
+          assert Engine.running_run_ids() == []
+
+          # The listener's stop waits in the owner's mailbox, so the session's
+          # own connection is still open; a send through it starts nothing.
+          assert {:ok, %Message{body: %{"value" => %{"status" => "rejected"} = refused}}} =
+                   call(session, value["nonce"], :dispatch_send, params.("send", "late"), scope)
+
+          assert refused["reason"]["code"] == "busy"
+          assert refused["reason"]["text"] =~ "ncode serve is closing"
+          assert refused["identifiers"] == []
+          assert length(Conversations.list_runs(conversation.id)) == runs
+          assert Conversations.get(conversation.id).queued == ["successor"]
+          quiesced
+        after
+          :sys.resume(stack)
+        end
+
+      assert quiesced == :ok
+      # What it took late is carried out: the listener and the manifest go.
+      assert eventually(fn -> not File.exists?(info.manifest) end)
+      assert :ok = Stack.stop(stack)
+    after
+      Engine.stop_all(conversation.id)
+    end
   end
 
-  # GB1a-T8-F101: one bound for the owner's answer and the sessions' quiesce.
-  # The owner answers late (3 s, of the 5 s bound) and the sessions never do:
-  # the call ends at the one bound, not 3 s plus a fresh 5 s.
-  test "quiesce shares one bound between the owner's answer and the sessions" do
-    sessions =
-      start_supervised!(
-        Supervisor.child_spec({Task, fn -> receive(do: (:ncode_test_never -> :ok)) end},
-          id: :silent_sessions
-        )
-      )
+  # A stack whose tree has ended: its sessions table is gone, and the
+  # `:one_for_all` tree took the backends with it. `:ok`, and (GCS4) the
+  # closing flag is set all the same.
+  test "quiesce of a stack whose sessions table has ended is :ok, and sets the flag" do
+    sessions = start_supervised!({Agent, fn -> nil end}, id: :ended_sessions)
+    ref = Process.monitor(sessions)
+    :ok = stop_supervised(:ended_sessions)
+    assert_receive {:DOWN, ^ref, :process, ^sessions, _}
+    closing = :atomics.new(1, [])
+    assert Stack.quiesce(%{sessions: sessions, closing: closing}) == :ok
+    assert :atomics.get(closing, 1) == 1
+  end
 
-    owner =
+  # GB1a-T8-F101 kept: one bound (5 s). GCS4: quiesce asks no owner (it
+  # takes no owner at all), so the bound the owner's answer shared is now
+  # the table's and its sessions' alone. The flag is set before the table
+  # is asked, and a table that never answers is a timeout within the bound.
+  test "quiesce asks no owner: the flag is set first, and a silent table is a timeout within one bound" do
+    test = self()
+    closing = :atomics.new(1, [])
+
+    sessions =
       start_supervised!(
         Supervisor.child_spec(
           {Task,
            fn ->
              receive do
-               {:"$gen_call", from, :sessions} ->
-                 receive do
-                 after
-                   3_000 -> GenServer.reply(from, sessions)
-                 end
+               {:"$gen_call", _from, :quiesce} -> send(test, {:asked, :atomics.get(closing, 1)})
              end
 
              receive(do: (:ncode_test_never -> :ok))
            end},
-          id: :late_owner
+          id: :silent_sessions
         )
       )
 
     started = System.monotonic_time(:millisecond)
-    assert Stack.quiesce(owner) == {:error, :timeout}
+    assert Stack.quiesce(%{sessions: sessions, closing: closing}) == {:error, :timeout}
     assert System.monotonic_time(:millisecond) - started < 5_000 + 750
+    assert_received {:asked, 1}
+    assert :atomics.get(closing, 1) == 1
   end
 
   # -- pass 89a admission lane ------------------------------------------------

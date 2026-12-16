@@ -48,10 +48,13 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   safely (its mode changed, say) may still be its own: its removal stays
   pending and the close answers `{:error, :timeout}`.
 
-  Closing is two calls: `stop_accepting/1` (manifest gone, the Service and
-  its connections stopped: nobody new attaches) and, after the owner has
-  stopped the runs, `stop/1` (the rest of the tree, in reverse order, within
-  `stop_budget_ms/0`). Nothing here stops a run. The listener counts as
+  Closing is three calls: `stop_accepting/1` (manifest gone, the Service and
+  its connections stopped: nobody new attaches), `quiesce/1` (every
+  session's backend stops draining its queue; it takes the sessions table
+  and its closing flag from `start/1`'s info and asks this owner nothing,
+  gate C GCS4) and, after the caller has stopped the runs, `stop/1` (the
+  rest of the tree, in reverse order, within `stop_budget_ms/0`). Nothing
+  here stops a run. The listener counts as
   stopped only once the Service process is seen ending. The owner never waits
   on its supervisor without a bound: a supervisor that does not answer in
   time leaves the owner free to answer and to stop, and one that does not
@@ -112,7 +115,15 @@ defmodule SwarmCode.Daemon.Serve.Stack do
           manifest: Path.t(),
           nonce: String.t(),
           source_epoch: String.t(),
-          sessions: pid()
+          sessions: pid(),
+          closing: :atomics.atomics_ref()
+        }
+
+  @typedoc "What `quiesce/1` takes of `info()`: the sessions table and its closing flag."
+  @type closer :: %{
+          required(:sessions) => pid(),
+          required(:closing) => :atomics.atomics_ref(),
+          optional(atom()) => term()
         }
 
   @doc """
@@ -197,33 +208,51 @@ defmodule SwarmCode.Daemon.Serve.Stack do
 
   @doc """
   pass 89a (T8-F1): after `stop_accepting/1` and before the runs stop, every
-  session's backend stops draining its queue (`Sessions.quiesce/2`, one
-  overall bound of #{@quiesce_ms} ms), so a stopped turn's end starts no
-  queued prompt. `:ok` also for a stack that has already ended (its tree,
-  backends included, is gone); `{:error, :timeout}` when the owner or a
-  session did not answer within the bound. The owner's answer and the
-  sessions' share that one bound (GB1a-T8-F101).
+  session's backend stops draining its queue, so a stopped turn's end starts
+  no queued prompt, and from then on refuses a request that would launch a
+  run.
+
+  Gate C (GCS4): it takes what `start/1` answered (`info.sessions` and
+  `info.closing`, see `closer()`) and asks the owner nothing, since the owner
+  may be the very process that did not answer `stop_accepting/1`. It first
+  sets the sessions' shared closing flag itself (an `:atomics` write, which
+  nothing can hold up): every session's backend reads it at each drain step
+  and before it admits a launch, and one started later reads it at its
+  `init/1`. Then it asks every session's backend (`Sessions.quiesce/2`, one
+  overall bound of #{@quiesce_ms} ms), so one that was inside a callback has
+  left it. `:ok` also when the sessions table has ended (the tree, backends
+  included, goes with it: `:one_for_all`); `{:error, :timeout}` when the
+  table or a session did not answer within the bound (the flag is set even
+  then).
   """
-  @spec quiesce(pid()) :: :ok | {:error, atom()}
-  def quiesce(stack) do
-    deadline = System.monotonic_time(:millisecond) + @quiesce_ms
+  @spec quiesce(closer()) :: :ok | {:error, :timeout}
+  def quiesce(%{sessions: sessions, closing: closing}) do
+    :ok = :atomics.put(closing, 1, 1)
+    ref = Process.monitor(sessions)
 
-    case GenServer.call(stack, :sessions, quiesce_left(deadline)) do
-      sessions when is_pid(sessions) ->
-        case quiesce_left(deadline) do
-          0 -> {:error, :timeout}
-          left -> Sessions.quiesce(sessions, left)
-        end
-
-      nil ->
+    # A table seen gone is not asked (its warning would say nothing new);
+    # one that ends meanwhile, or whose end is seen only after the ask (a
+    # monitor is a signal), answers its own end too.
+    try do
+      if table_gone?(ref) do
         :ok
+      else
+        result = Sessions.quiesce(sessions, @quiesce_ms)
+        if table_gone?(ref), do: :ok, else: result
+      end
+    after
+      Process.demonitor(ref, [:flush])
     end
-  catch
-    :exit, {:timeout, _} -> {:error, :timeout}
-    :exit, _ended -> :ok
   end
 
-  defp quiesce_left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+  # Whether the table's end is already here (no wait).
+  defp table_gone?(ref) do
+    receive do
+      {:DOWN, ^ref, :process, _pid, _reason} -> true
+    after
+      0 -> false
+    end
+  end
 
   @doc """
   Stops the tree and the owner. Idempotent. `{:error, :timeout}` past
@@ -319,6 +348,10 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       nonce: nonce,
       source_epoch: epoch,
       sessions: nil,
+      # Gate C (GCS4): the sessions' closing flag, made here and given to
+      # the table, so `start/1`'s info carries it and the close's
+      # `quiesce/1` sets it without asking this owner.
+      closing: :atomics.new(1, []),
       # The listener until it is seen ending (`stop_service/1`).
       service: nil
     }
@@ -344,7 +377,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                    backends: backends,
                    nonce: nonce,
                    source_epoch: epoch,
-                   max_sessions: max
+                   max_sessions: max,
+                   closing: state.closing
                  ] ++ session_opts},
                 :sessions,
                 @sessions_ms
@@ -412,8 +446,6 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     {:reply, reply, state}
   end
 
-  def handle_call(:sessions, _from, state), do: {:reply, state.sessions, state}
-
   # A removal still pending (`stop_accepting/1` could not do it) is tried
   # again; one that fails again is answered, never reported as done.
   def handle_call(:stop, _from, state) do
@@ -461,7 +493,8 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       manifest: state.manifest,
       nonce: state.nonce,
       source_epoch: state.source_epoch,
-      sessions: state.sessions
+      sessions: state.sessions,
+      closing: state.closing
     }
   end
 

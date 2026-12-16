@@ -26,7 +26,8 @@ defmodule SwarmCodeCLI.Release.Serve do
   (pass 89a B12: kept as it is, an owner decision).
 
   Before the runs stop, every session stops draining its queue
-  (`Stack.quiesce/1`), so a stopped turn starts no queued prompt. The socket
+  (`Stack.quiesce/1`, through what the stack's start answered, never its
+  owner), so a stopped turn starts no queued prompt. The socket
   path is asked of the launcher right before the stack starts, and only a
   live launcher answers it; storage lost after that answer, while the stack's
   start clears a stale manifest and socket at that path, is a race 89a does
@@ -462,9 +463,9 @@ defmodule SwarmCodeCLI.Release.Serve do
     # that is no longer live (its storage closed, its lease released) answers
     # `:not_ready`, and the stack never starts.
     with {:ok, socket} <- socket_path(launcher, opts),
-         {:ok, stack, _info} <- start_stack(api, socket, version, opts) do
+         {:ok, stack, info} <- start_stack(api, socket, version, opts) do
       Process.put(@started, true)
-      serve(stack, socket, watched, opts)
+      serve({stack, closer(info)}, socket, watched, opts)
     else
       {:error, :not_ready} ->
         Logger.error(
@@ -579,7 +580,7 @@ defmodule SwarmCodeCLI.Release.Serve do
   # callback that fails still gets the ordered close, and then fails as it
   # did (`guarded/1` reports it). An exception in `else` is not caught by
   # this `catch`, so the close runs once.
-  defp serve(stack, socket, watched, opts) do
+  defp serve({stack, _closer} = started, socket, watched, opts) do
     stack_ref = Process.monitor(stack)
 
     try do
@@ -592,14 +593,19 @@ defmodule SwarmCodeCLI.Release.Serve do
     catch
       kind, reason ->
         stacktrace = __STACKTRACE__
-        _ = close_after_failure(stack, opts)
+        _ = close_after_failure(started, opts)
         :erlang.raise(kind, reason, stacktrace)
     else
-      code -> close(stack, code, opts)
+      code -> close(started, code, opts)
     after
       Process.demonitor(stack_ref, [:flush])
     end
   end
+
+  # Gate C (GCS4): what the close's quiesce takes of the stack's start (the
+  # sessions table and its closing flag), so it never waits on the owner;
+  # never the nonce.
+  defp closer(info) when is_map(info), do: Map.take(info, [:sessions, :closing])
 
   defp await_close(stack, stack_ref, watched) do
     receive do
@@ -625,11 +631,14 @@ defmodule SwarmCodeCLI.Release.Serve do
   # `stop_live_runs/0`, and the storage's close then skips its fallback.
   # T8-F1: between the two, every session stops draining its queue, so a
   # turn the runs' stop ends starts no queued prompt after the shutdown took
-  # its snapshot of the live runs.
-  defp close(stack, code, opts) do
+  # its snapshot of the live runs. Gate C (GCS4): the quiesce takes the
+  # start's `closer/1`, never the owner, so an owner that answered neither
+  # in time (both bounds spent) still leaves every session closing, and
+  # refusing launches, before the runs stop.
+  defp close({stack, closer}, code, opts) do
     api = stack_api(opts)
     accepting = api.stop_accepting.(stack)
-    quiesced = api.quiesce.(stack)
+    quiesced = api.quiesce.(closer)
     runs = stop_the_runs(opts)
     stopped = api.stop.(stack)
 
@@ -676,8 +685,8 @@ defmodule SwarmCodeCLI.Release.Serve do
     kind, reason -> {:raised, kind, reason, __STACKTRACE__}
   end
 
-  defp close_after_failure(stack, opts) do
-    close(stack, 1, opts)
+  defp close_after_failure(started, opts) do
+    close(started, 1, opts)
   catch
     kind, reason ->
       Logger.error(

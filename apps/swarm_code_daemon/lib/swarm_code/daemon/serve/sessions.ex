@@ -247,7 +247,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   did not answer (or the table or the supervisor did not), else `:ok`. The
   table's callback only names the supervisor: the calls run in the caller.
 
-  The table first sets its closing flag (T8-F1 round 2), which every
+  The table first sets its closing flag (T8-F1 round 2; under `ncode serve`
+  the close has already set it, gate C GCS4), which every
   backend it starts afterwards reads in its `init/1` (`serve_closing:`), so
   an open already in the lane (a handoff whose caller left, among them)
   starts a backend that never drains either. The flag is set before the
@@ -367,8 +368,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        idle_check_ms: Keyword.get(opts, :idle_check_ms, @idle_check_ms),
        max: Keyword.get(opts, :max_sessions, @max_sessions),
        # pass 89a (T8-F1 round 2): set once by `quiesce/2`; a backend started
-       # after that reads it in its init and never drains its queue.
-       closing: :atomics.new(1, []),
+       # after that reads it in its init and never drains its queue. Gate C
+       # (GCS4): the stack makes it (`closing:`) and the serve's close sets
+       # it first (`Stack.quiesce/1`), without this table's answer.
+       closing: Keyword.get_lazy(opts, :closing, fn -> :atomics.new(1, []) end),
        # pass 89a (A1): backend pid => whether it is idle (no client, no
        # open's reservation), for `idle_holder?/2`; written only here.
        idle_table: :ets.new(__MODULE__, [:set, :protected, read_concurrency: true]),

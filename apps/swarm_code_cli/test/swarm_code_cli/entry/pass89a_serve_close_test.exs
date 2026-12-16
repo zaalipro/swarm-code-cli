@@ -114,10 +114,15 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   end
 
   # T8-F1 (b): the close's order, through recorders of the stack's calls.
+  # Gate C (GCS4): the quiesce gets what the start answered (the sessions
+  # table and its closing flag), never the stack's owner and never the nonce.
   test "the close stops accepting, quiesces the sessions, stops the runs, then the stack" do
     test = self()
     fake_stack = start_supervised!({Agent, fn -> :stack end})
-    record = fn step -> fn _stack -> send(test, {:step, step}) && :ok end end
+    fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
+    closing = :atomics.new(1, [])
+    info = %{sessions: fake_sessions, closing: closing, nonce: "p89a-public-test-value"}
+    record = fn step -> fn arg -> send(test, {:step, step, arg}) && :ok end end
 
     serve =
       start_supervised!({Task,
@@ -130,10 +135,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
                storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
                socket_path: "/unused/daemon.sock",
                storage_pids: [],
-               stop_runs: fn -> send(test, {:step, :stop_runs}) end,
+               stop_runs: fn -> send(test, {:step, :stop_runs, nil}) end,
                on_stack: fn stack -> send(test, {:stack, stack}) end,
                stack_api: [
-                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 start: fn _opts -> {:ok, fake_stack, info} end,
                  stop_accepting: record.(:stop_accepting),
                  quiesce: record.(:quiesce),
                  stop: record.(:stop)
@@ -148,10 +153,20 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     send(serve, {:shutdown_signal, :sigterm})
     assert_receive {:code, 143}, 5_000
 
-    steps = for _ <- 1..4, do: receive(do: ({:step, step} -> step), after: (0 -> nil))
-    assert steps == [:stop_accepting, :quiesce, :stop_runs, :stop]
+    steps =
+      for _ <- 1..4,
+          do: receive(do: ({:step, step, arg} -> {step, arg}), after: (0 -> nil))
+
+    assert [
+             {:stop_accepting, ^fake_stack},
+             {:quiesce, quiesced},
+             {:stop_runs, nil},
+             {:stop, ^fake_stack}
+           ] = steps
+
+    assert quiesced == %{sessions: fake_sessions, closing: closing}
     # GB1b-B15: no call is made twice (B48: `stop/1` runs once, never retried).
-    refute_received {:step, _}
+    refute_received {:step, _, _}
   end
 
   test "a quiesce that fails makes the close's code 1 and the close goes on" do

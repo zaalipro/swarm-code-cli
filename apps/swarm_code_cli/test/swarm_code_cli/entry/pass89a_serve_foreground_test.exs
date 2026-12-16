@@ -747,6 +747,40 @@ defmodule SwarmCodeCLI.Release.Pass89aServeForegroundTest do
     refute File.exists?(c.manifest)
   end
 
+  # Gate C (GCS4, T8-F1): the stack's owner answers nothing through both of
+  # the close's bounds (stop_accepting's, then quiesce's). The sessions'
+  # closing flag, which every session's backend reads before it starts a
+  # queued prompt or admits a launch, is still set before the runs stop:
+  # the close sets it through what the stack's start answered, never through
+  # the owner. The state is read with `Map.get/2`, so no failure prints it.
+  test "an owner that answers nothing through both bounds: the sessions close before the runs stop",
+       c do
+    test = self()
+    serve = start_serve(c, test, stop_runs: gated_runs(test))
+    assert_receive {:stack, stack}, 30_000
+    sessions = Map.get(:sys.get_state(stack), :sessions)
+    assert is_pid(sessions)
+    closing = Map.get(:sys.get_state(sessions), :closing)
+    assert is_reference(closing)
+    assert :atomics.get(closing, 1) == 0
+    ref = Process.monitor(stack)
+    :ok = :sys.suspend(stack)
+
+    try do
+      send(serve, {:shutdown_signal, :sigterm})
+      assert_receive {:stopping_runs, ^serve}, 30_000
+      assert :atomics.get(closing, 1) == 1
+    after
+      :sys.resume(stack)
+    end
+
+    send(serve, :go_on)
+    # stop_accepting timed out, so the code is 1; the rest of the close ran.
+    assert_receive {:code, 1}, 60_000
+    assert_receive {:DOWN, ^ref, :process, ^stack, _}, 60_000
+    refute File.exists?(c.manifest)
+  end
+
   test "a callback that raises after the start still closes the stack, and the raise goes on",
        c do
     test = self()

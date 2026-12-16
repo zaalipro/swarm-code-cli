@@ -268,7 +268,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def quiesce(backend, timeout), do: GenServer.call(backend, :quiesce, timeout)
 
   # pass 89a (T8-F1 round 2): the sessions table's closing flag (an
-  # `:atomics` cell `Sessions.quiesce/2` sets to 1), read once at init.
+  # `:atomics` cell the serve's close sets to 1, `Stack.quiesce/1` (gate C
+  # GCS4), and `Sessions.quiesce/2` again), read at init and again at every
+  # drain step and launch (`closing?/1`, `serve_closed?/1`).
   defp serve_closing?(nil), do: false
   defp serve_closing?(flag) when is_reference(flag), do: :atomics.get(flag, 1) == 1
 
