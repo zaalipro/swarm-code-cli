@@ -2902,12 +2902,32 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp command_name(text) do
-    case String.trim_leading(text) do
-      "/" <> rest ->
-        rest |> String.split(~r/\s/u, parts: 2) |> hd() |> String.downcase()
+    case command_parts(text) do
+      {name, _args} -> name
+      nil -> nil
+    end
+  end
 
-      _ ->
-        nil
+  # A command's name (downcased) and its argument text, read the way the
+  # parser reads them (`SwarmCode.Commands.parse/2`: the text trimmed, then
+  # what follows the `/` trimmed and split at its first blanks); nil for a
+  # text that is not a command. Pass 89a gate C-3: `/ compact` and
+  # `/ attach` (blanks after the `/`) are `/compact` and `/attach` here as
+  # they are to the dispatcher; their name used to read as "", so a
+  # `/ compact` started beside a running turn and the images of a -p's
+  # `/ attach` were never its own.
+  defp command_parts(text) do
+    case String.trim(text) do
+      "/" <> rest -> command_split(String.trim(rest))
+      _not_a_command -> nil
+    end
+  end
+
+  defp command_split(rest) do
+    case String.split(rest, ~r/\s+/, parts: 2, trim: true) do
+      [] -> {"", ""}
+      [name] -> {String.downcase(name), ""}
+      [name, args] -> {String.downcase(name), String.trim(args)}
     end
   end
 
@@ -3506,12 +3526,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # session (in memory; the next chat turn can read it with the file tools).
   defp add_read_root(state, id, text) do
     root = state.opts[:project_root]
-
-    arg =
-      case String.split(String.trim(text), ~r/\s+/u, parts: 2) do
-        [_command, arg] -> String.trim(arg)
-        _ -> ""
-      end
+    # Gate C-3: the folder follows the command's name as the parser reads it
+    # (`/ add-dir <folder>` too, not its "add-dir <folder>").
+    {_add_dir, arg} = command_parts(text)
 
     with {:arg, true} <- {:arg, arg != ""},
          {:ok, dir} <- extra_root(Path.expand(arg, root), root),

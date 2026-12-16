@@ -787,14 +787,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   # The command's name as the parser reads it (`SwarmCode.Commands.parse/2`:
-  # trimmed, the first word after `/`, any case).
+  # the text trimmed, then the first word of what follows the `/`, itself
+  # trimmed, any case). Gate C-3: so `/ attach` is `/attach` here as it is to
+  # the parser; it used to read an empty name and send the prompt.
   defp attach_prompt?(prompt) do
-    case String.trim(prompt) do
-      "/" <> rest ->
-        rest |> String.split(~r/\s/u, parts: 2) |> hd() |> String.downcase() == "attach"
-
-      _other ->
-        false
+    with "/" <> rest <- String.trim(prompt),
+         [name | _] <- String.split(String.trim(rest), ~r/\s+/, parts: 2, trim: true) do
+      String.downcase(name) == "attach"
+    else
+      _other -> false
     end
   end
 

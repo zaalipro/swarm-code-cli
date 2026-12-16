@@ -101,8 +101,32 @@ defmodule SwarmCodeCLI.Plain.OneShotImageOutputTest do
       assert object["error"] =~ "give the image to the prompt with --image"
     end
 
+    # pass 89a gate C-3: the parser reads `/ attach` (blanks after the slash)
+    # as `/attach` too (`SwarmCode.Commands.parse/2` trims after the `/`), so
+    # it is refused the same way, with or without `--image`; it used to be
+    # sent, stage its image for a later message and exit 0.
+    test "a prompt that is / attach, blanks after the slash, is refused the same way", context do
+      for {prompt, images} <- [
+            {"/ attach later.png", []},
+            {"/ attach later.png", ["a.png"]},
+            {"/\t ATTACH later.png", ["a.png"]}
+          ] do
+        {:ok, output} = StringIO.open("")
+        context = %{context | output: output}
+        session = open(context, prompt: prompt, images: images, format: :json)
+
+        assert code(session) == 1
+        refute_received {:source, {:request, :command, _}}
+
+        summary = context.output |> text() |> String.split("\n", trim: true) |> List.last()
+        object = Jason.decode!(summary)
+        assert object["reason"] == "prompt_not_sent"
+        assert object["error"] =~ "give the image to the prompt with --image"
+      end
+    end
+
     test "a prompt that only mentions /attach, or another command, is sent", context do
-      for prompt <- ["what does /attach do?", "/attachments"] do
+      for prompt <- ["what does /attach do?", "/attachments", "/ attachments"] do
         session = start(context, prompt: prompt)
         assert {:dispatch, :send, ^prompt, :main, []} = session.dispatch.kind
 

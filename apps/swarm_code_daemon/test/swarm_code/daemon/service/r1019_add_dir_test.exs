@@ -97,6 +97,29 @@ defmodule SwarmCode.Daemon.Service.R1019AddDirTest do
     assert Conversations.get(c.conversation.id).queued == []
   end
 
+  # pass 89a gate C-3: the backend names a command the parser's way (blanks
+  # after the `/` are trimmed), so `/ add-dir <folder>` is `/add-dir`, and
+  # its folder is what follows the command's name. It used to reach the
+  # dispatcher, which refuses it as a client command.
+  test "/ add-dir with blanks after the slash adds the folder like /add-dir", c do
+    {_dir, real} = folder!(c, "spaced-outside")
+    backend = start_backend(c, c.conversation)
+
+    assert {:ok, %{"value" => %{"status" => "accepted", "feedback" => feedback}}} =
+             send_text(backend, scope(c.conversation), "/ add-dir " <> real)
+
+    assert feedback["text"] == "Read-only folder added for this session: " <> real
+    assert roots(backend) == [real]
+
+    assert {:ok,
+            %{"value" => %{"status" => "rejected", "reason" => %{"code" => "missing_argument"}}}} =
+             send_text(backend, scope(c.conversation), " /\tADD-DIR ")
+
+    assert roots(backend) == [real]
+    assert Conversations.list_runs(c.conversation.id) == []
+    assert Conversations.get(c.conversation.id).queued == []
+  end
+
   test "/add-dir refuses /, the project, a missing folder, a file and no argument", c do
     backend = start_backend(c, c.conversation)
     File.write!(Path.join(c.path, "a-file"), "x")

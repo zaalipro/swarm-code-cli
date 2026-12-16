@@ -220,6 +220,49 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
           Enum.any?(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
       end)
     end
+
+    # Gate C-3: the parser reads `/ compact` (a blank after the slash) as
+    # `/compact`, and the backend now names it the same way. It used to
+    # count as no known command and start a compaction beside the running
+    # turn; for a -p it is refused, and the screen's send queues it.
+    test "a / compact behind a running turn is refused like /compact, and nothing starts", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      first_turn(c, backend)
+
+      assert %{"disposition" => "started", "identifiers" => [run_id]} =
+               send_text(backend, c.scope, "HOLD on")
+
+      assert_receive {:held, :turn, handler}, 30_000
+
+      try do
+        runs = Enum.map(Conversations.list_runs(c.conversation.id), & &1.id)
+
+        assert %{
+                 "status" => "rejected",
+                 "identifiers" => [],
+                 "reason" => %{"code" => "would_queue"}
+               } = send_text(backend, c.scope, "/ compact", %{"queue" => false})
+
+        assert Enum.map(Conversations.list_runs(c.conversation.id), & &1.id) == runs
+        refute Enum.any?(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
+        assert queued(c) == []
+        assert RunProcesses.alive?(run_id)
+
+        assert %{"status" => "accepted", "disposition" => "queued"} =
+                 send_text(backend, c.scope, "/ compact")
+
+        assert queued(c) == ["/ compact"]
+        assert Enum.map(Conversations.list_runs(c.conversation.id), & &1.id) == runs
+      after
+        send(handler, :release)
+      end
+
+      settle(c, fn ->
+        queued(c) == [] and
+          Enum.any?(Conversations.list_runs(c.conversation.id), &(&1.kind == "compact"))
+      end)
+    end
   end
 
   describe "E31: a backend with its own --approval" do
@@ -697,6 +740,46 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       # Nobody watches now; a -p's `/attach` whose client never got a watch
       # goes when the backend stops, and a new backend reads back the draft.
       second = attach!(backend, c.scope, png!(c, "second.png"), %{"queue" => false})
+      assert staged(c, backend) == {Enum.sort([draft, second]), Enum.sort([draft, second])}
+      :ok = GenServer.stop(backend)
+
+      assert CommandLedger.staged_attachments(c.world.project.id, c.conversation.id) == [draft]
+      fresh = Fixture.start_backend(c.world, c.conversation)
+      assert :sys.get_state(fresh).attachment_ids == [draft]
+    end
+
+    # Gate C-3: a -p's `/ attach` (a blank after the slash, `/attach` to the
+    # parser) is its own image too: it used to stay staged when the -p's
+    # next send was refused, and through the backend's stop, so the next
+    # backend read it back for an unrelated message.
+    test "an image its / attach staged goes like one of /attach", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+
+      assert %{
+               "status" => "accepted",
+               "result" => %{"kind" => "attachment"},
+               "identifiers" => [own]
+             } =
+               send_text(backend, c.scope, "/ attach " <> png!(c, "own.png"), %{"queue" => false})
+
+      assert staged(c, backend) == {Enum.sort([draft, own]), Enum.sort([draft, own])}
+
+      assert %{"status" => "rejected"} =
+               send_text(backend, c.scope, "/attach missing.png", %{"queue" => false})
+
+      assert staged(c, backend) == {[draft], [draft]}
+
+      text = "  /\tATTACH " <> png!(c, "second.png") <> " "
+
+      assert %{
+               "status" => "accepted",
+               "result" => %{"kind" => "attachment"},
+               "identifiers" => [second]
+             } =
+               send_text(backend, c.scope, text, %{"queue" => false})
+
       assert staged(c, backend) == {Enum.sort([draft, second]), Enum.sort([draft, second])}
       :ok = GenServer.stop(backend)
 
