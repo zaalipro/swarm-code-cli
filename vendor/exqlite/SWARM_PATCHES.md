@@ -20,7 +20,7 @@ native feasibility exports and the public facade returns
 | `Makefile.win` | Compile wrapper, reject system SQLite and unsupported Windows fixture mode. Windows functionality/compilation is not tested or part of the supported target matrix. |
 | `README.md` | Fork scope and provenance/build notice. |
 | `c_src/sqlite3_nif.c` | Conditional feasibility resource/API inclusion and registration; conditional connection retention; guarded close refuses outstanding statements; guarded deserialize refuses; close-error caller cleanup under mutex; unused arguments explicitly cast to void, unused local removed, and zero NIF flags initialized for warning-clean compilation. Ordinary open/close API remains available. |
-| `c_src/sqlite3_swarm.c` | Include pristine SQLite then guard in the same image. Suppress only pristine SQLite's unused callback parameters around that include; guard and NIF warnings remain errors. |
+| `c_src/sqlite3_swarm.c` | Include pristine SQLite then guard in the same image. Suppress unused callback parameters and implicit switch fallthroughs (notably the R-tree code) only around the SQLite include; guard, lease, binding and NIF warnings remain errors. |
 | `c_src/swarm_guard.h` | Narrow private interface between NIF and SQLite translation units, no BEAM raw-fd API. |
 | `c_src/swarm_guard_vfs.c` | Read-only regular-fixture admission, exact descriptor duplicate, complete Unix bookkeeping, close callback, temporary VFS registration, identity and disposal. |
 | `c_src/swarm_guard_nif.c` | Opaque retained resource, one-use open, explicit close, typed identity, proof counters/close callback attestation; all native API entries dirty IO. |

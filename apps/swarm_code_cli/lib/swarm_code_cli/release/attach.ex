@@ -223,7 +223,13 @@ defmodule SwarmCodeCLI.Release.Attach do
 
     with true <- enabled?,
          {:ok, paths} <- Keyword.get_lazy(opts, :paths, &paths/0) |> ok() do
-      case live(paths, Keyword.take(opts, [:timeout, :dial])) do
+      # Client connections may each start a fresh bridge. Control probes use live/2's shorter limit.
+      probe_opts =
+        opts
+        |> Keyword.take([:timeout, :dial])
+        |> Keyword.put_new(:timeout, ServeClient.connect_timeout_ms())
+
+      case live(paths, probe_opts) do
         {:ok, probe} -> {:attach, probe}
         {:busy, _probe} -> {:error, unavailable()}
         {:mismatch, probe} -> {:error, version_failure(probe.version)}
@@ -281,7 +287,7 @@ defmodule SwarmCodeCLI.Release.Attach do
 
   defp check_pending(probe, run_id, tries) do
     answer =
-      case ServeClient.connect(probe.socket, probe.nonce, timeout: 2_000) do
+      case ServeClient.connect(probe.socket, probe.nonce) do
         {:ok, client, %{source_epoch: epoch}} when epoch == probe.source_epoch ->
           try do
             ServeClient.run_pending?(client, run_id)

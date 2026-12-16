@@ -761,6 +761,38 @@ defmodule SwarmCodeCLI.Release.Pass89aTuiAttachTest do
     refute setup.init_epoch == probe.source_epoch
   end
 
+  test "an attached screen starts its watches when the session bridge takes over two seconds" do
+    alias SwarmCodeCLI.UI.{Capabilities, DataSource, Init, Size}
+
+    serve =
+      FakeServe.start(fn _ -> :silent end,
+        capabilities: [:watch],
+        hello: {:delay, 2_661},
+        events: self()
+      )
+
+    setup = PersistedSession.transport_setup({:attached, serve.socket, serve}, fn -> flunk() end)
+    client = start_supervised!({DataSource.Daemon, setup.options})
+    size = %Size{columns: 120, rows: 40}
+    caps = %Capabilities{size: size}
+
+    init = %Init{
+      size: size,
+      capabilities: caps,
+      source_epoch: setup.init_epoch,
+      destination: {:conversation, @id},
+      attached?: setup.attached?
+    }
+
+    runtime =
+      start_supervised!({SessionRuntime, init: init, data_source: client, frame_ms: 60_000})
+
+    assert {:ok, _} = SessionRuntime.register_terminal(runtime, self(), 0, caps)
+    assert_receive {:fake_serve, :hello}, 2_000
+    assert_receive {:fake_serve, {:request, :watch}}, 6_000
+    assert SessionRuntime.status(runtime).phase == :running
+  end
+
   ## The conversation the closing words name
 
   test "a gone runtime with no message gives the opening id" do

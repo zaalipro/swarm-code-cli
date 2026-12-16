@@ -29,7 +29,6 @@ defmodule SwarmCodeCLI.Release.ServeClient do
   use GenServer
   alias SwarmCode.Protocol.{Frame, FrameDecoder, Message, Scope, ServiceHandshake, ServiceRequest}
 
-  @connect_ms 5_000
   @open_ms 60_000
   @pending_ms 5_000
   @max_in_flight 8
@@ -73,6 +72,10 @@ defmodule SwarmCodeCLI.Release.ServeClient do
           settings_mode: String.t() | nil
         }
 
+  @doc "Client greeting budget, including startup of a bridge on a new connection."
+  @spec connect_timeout_ms() :: pos_integer()
+  def connect_timeout_ms, do: 5_000
+
   @doc """
   Connects and greets under one absolute deadline (`timeout:`, ms, default
   5_000). `on_start:` (tests: called with the client's pid in `init/1`,
@@ -83,7 +86,7 @@ defmodule SwarmCodeCLI.Release.ServeClient do
           {:ok, pid(), %{source_epoch: String.t(), capabilities: [atom()]}}
           | {:error, :unavailable | :refused}
   def connect(socket_path, nonce, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, @connect_ms)
+    timeout = Keyword.get(opts, :timeout, connect_timeout_ms())
     on_start = Keyword.get(opts, :on_start, fn _pid -> :ok end)
     deadline = System.monotonic_time(:millisecond) + timeout
 

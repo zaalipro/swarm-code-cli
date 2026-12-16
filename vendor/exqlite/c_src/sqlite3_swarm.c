@@ -1,8 +1,11 @@
 #if defined(__clang__) || defined(__GNUC__)
-/* Pristine enabled SQLite math/rtree callbacks contain unused formal arguments.
- * Keep this suppression around upstream bytes only; guard/NIF warnings are errors. */
+/* SQLite has unused callback parameters and intentional R-tree switch
+ * fallthroughs. Keep the exceptions inside the pristine amalgamation. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#if defined(__clang__) || __GNUC__ >= 7
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
 #endif
 #include "sqlite3.c"
 #if defined(__clang__) || defined(__GNUC__)

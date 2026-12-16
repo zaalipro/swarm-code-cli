@@ -114,6 +114,26 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
     assert probe.pid == 4242
   end
 
+  test "a cold bridge can greet after two seconds without redialling or opening local storage" do
+    serve = FakeServe.start(fn _ -> :close end, hello: {:delay, 2_661}, events: self())
+    paths = manifest!(serve)
+    assert {:attach, _} = Attach.detect(nil, enabled: true, paths: paths)
+    assert_connection([:hello])
+    refute_received {:fake_serve, _}
+  end
+
+  test "a local control probe still times out before a cold bridge greets" do
+    serve = FakeServe.start(fn _ -> :close end, hello: {:delay, 2_661})
+    assert {:busy, _} = Attach.live(manifest!(serve))
+  end
+
+  test "detection honors an explicit greeting deadline instead of the bridge default" do
+    serve = FakeServe.start(fn _ -> :close end, hello: {:delay, 300})
+
+    assert Attach.detect(nil, enabled: true, paths: manifest!(serve), timeout: 50) ==
+             {:error, Attach.unavailable()}
+  end
+
   test "a manifest whose serve is gone is :own" do
     serve = FakeServe.start(fn _ -> :close end)
     paths = %{manifest!(serve) | socket: Path.join(serve.dir, "gone.sock")}
@@ -482,6 +502,18 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachTest do
 
     gone = Attach.pending_checker(%{probe | socket: Path.join(serve.dir, "gone.sock")})
     assert gone.(@run) == :unavailable
+  end
+
+  test "a cold bridge on run.pending answers on the first connection" do
+    serve =
+      FakeServe.start(fn %{operation: :run_pending} -> pending(true) end,
+        hello: {:delay, 2_661},
+        events: self()
+      )
+
+    assert Attach.pending_checker(serve).(@run) == true
+    assert_connection([:hello, {:request, :run_pending}])
+    refute_received {:fake_serve, _}
   end
 
   test "pending_checker tries a closed check once more (B33)" do

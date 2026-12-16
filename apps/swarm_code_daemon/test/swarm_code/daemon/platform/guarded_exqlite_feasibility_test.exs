@@ -100,6 +100,36 @@ defmodule SwarmCode.Daemon.Platform.GuardedExqliteFeasibilityTest do
     assert :ok = Sqlite3.close(direct)
   end
 
+  @tag :tmp_dir
+  test "R-tree fallthroughs compile in SQLite but remain errors after the include", %{
+    tmp_dir: dir
+  } do
+    src = Path.expand("../../../../../../vendor/exqlite/c_src", __DIR__)
+    flags = ~w(-Werror=implicit-fallthrough -DSQLITE_ENABLE_RTREE=1 -S -o /dev/null)
+    wrapper = Path.join(src, "sqlite3_swarm.c")
+    {output, status} = System.cmd("cc", flags ++ [wrapper], stderr_to_stdout: true)
+    assert status == 0, output
+
+    probe = Path.join(dir, "probe.c")
+
+    :ok =
+      SwarmCode.Daemon.Files.AtomicReplace.write(probe, """
+      int probe(int n) {
+        switch (n) {
+          case 1: n++;
+          default: return n;
+        }
+      }
+      """)
+
+    {output, status} =
+      System.cmd("cc", flags ++ ["-include", wrapper, probe], stderr_to_stdout: true)
+
+    assert status != 0
+    assert output =~ "probe.c:"
+    assert output =~ "implicit-fallthrough"
+  end
+
   test "the bundled SQLite inputs match the audited upstream bytes" do
     root = Path.expand("../../../../../..", __DIR__)
 

@@ -24,7 +24,8 @@ defmodule SwarmCodeCLI.Test.FakeServe do
     envelope overrides on `hello_ok` (default the hello's own / nil);
   - `hello:` `:ok` (default), `:close` (close at the hello), `:stall` (never
     answer it), `:stall_partial` (send 3 bytes of `hello_ok`, then nothing) or
-    `:stall_partial_body` (send all but the last 5 bytes, then nothing).
+    `:stall_partial_body` (send all but the last 5 bytes, then nothing), or
+    `{:delay, ms}` to model a fresh bridge starting before the first reply.
 
   - `events:` a pid (default nil) that receives, from the one acceptor process
     and so in order: `{:fake_serve, :accepted}` after each accept,
@@ -161,6 +162,14 @@ defmodule SwarmCodeCLI.Test.FakeServe do
           })
 
         case config.hello do
+          {:delay, ms} ->
+            # The client must wait for hello_ok before sending a request. Notice a close
+            # during startup so a timed-out attempt doesn't hold up the next connection.
+            if :gen_tcp.recv(socket, 0, ms) == {:error, :timeout} and
+                 :gen_tcp.send(socket, frame) == :ok,
+               do: handle(rest, socket, config),
+               else: :close
+
           :stall_partial ->
             :ok = :gen_tcp.send(socket, binary_part(IO.iodata_to_binary(frame), 0, 3))
             :stall

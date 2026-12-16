@@ -121,6 +121,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
 
     timeout = Keyword.get(opts, :close_ms, 1000)
 
+    bind_ms =
+      if init.attached?, do: SwarmCodeCLI.Release.ServeClient.connect_timeout_ms(), else: 2_000
+
     {:ok,
      %{
        phase: :binding,
@@ -137,7 +140,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
          Process.send_after(
            self(),
            {:binding_timeout, binding},
-           Keyword.get(opts, :bind_ms, 2000)
+           Keyword.get(opts, :bind_ms, bind_ms)
          ),
        slot: SceneSlot.new(),
        table: %{},
