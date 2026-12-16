@@ -53,8 +53,10 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   session's backend stops draining its queue; it takes the sessions table
   and its closing flag from `start/1`'s info and asks this owner nothing,
   gate C GCS4) and, after the caller has stopped the runs, `stop/1` (the
-  rest of the tree, in reverse order, within `stop_budget_ms/0`). Nothing
-  here stops a run. The listener counts as
+  rest of the tree, in reverse order, within `stop_budget_ms/0`). The
+  serve's close sets `info.closing` itself before the first of them (gate
+  C-4), so the sessions refuse from the close's start; `quiesce/1` sets it
+  again. Nothing here stops a run. The listener counts as
   stopped only once the Service process is seen ending. The owner never waits
   on its supervisor without a bound: a supervisor that does not answer in
   time leaves the owner free to answer and to stop, and one that does not
@@ -216,8 +218,10 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   `info.closing`, see `closer()`) and asks the owner nothing, since the owner
   may be the very process that did not answer `stop_accepting/1`. It first
   sets the sessions' shared closing flag itself (an `:atomics` write, which
-  nothing can hold up): every session's backend reads it at each drain step
-  and before it admits a launch, and one started later reads it at its
+  nothing can hold up; under the serve's close already set at the close's
+  start, gate C-4, so this write repeats it): every session's backend reads
+  it at each drain step and before it admits a launch, and one started
+  later reads it at its
   `init/1`. Then it asks every session's backend (`Sessions.quiesce/2`, one
   overall bound of #{@quiesce_ms} ms), so one that was inside a callback has
   left it. `:ok` also when the sessions table has ended (the tree, backends

@@ -25,9 +25,12 @@ defmodule SwarmCodeCLI.Release.Serve do
   opened more projects runs no `session_end` hook for the older ones
   (pass 89a B12: kept as it is, an owner decision).
 
-  Before the runs stop, every session stops draining its queue
-  (`Stack.quiesce/1`, through what the stack's start answered, never its
-  owner), so a stopped turn starts no queued prompt. The socket
+  From the close's start, before it stops accepting, every session stops
+  draining its queue and refuses a launch: the close first sets the
+  sessions' shared closing flag (what the stack's start answered, never its
+  owner; gate C-4), then `Stack.quiesce/1` waits for every session before
+  the runs stop, so neither a turn that ends while the listener stops nor
+  a stopped turn starts a queued prompt. The socket
   path is asked of the launcher right before the stack starts, and only a
   live launcher answers it; storage lost after that answer, while the stack's
   start clears a stale manifest and socket at that path, is a race 89a does
@@ -602,9 +605,9 @@ defmodule SwarmCodeCLI.Release.Serve do
     end
   end
 
-  # Gate C (GCS4): what the close's quiesce takes of the stack's start (the
-  # sessions table and its closing flag), so it never waits on the owner;
-  # never the nonce.
+  # Gate C (GCS4): what the close's fence and quiesce take of the stack's
+  # start (the sessions table and its closing flag), so neither waits on the
+  # owner; never the nonce.
   defp closer(info) when is_map(info), do: Map.take(info, [:sessions, :closing])
 
   defp await_close(stack, stack_ref, watched) do
@@ -634,8 +637,11 @@ defmodule SwarmCodeCLI.Release.Serve do
   # its snapshot of the live runs. Gate C (GCS4): the quiesce takes the
   # start's `closer/1`, never the owner, so an owner that answered neither
   # in time (both bounds spent) still leaves every session closing, and
-  # refusing launches, before the runs stop.
+  # refusing launches, before the runs stop. Gate C-4: the sessions are
+  # closing from the close's start (`fence/1`, before `stop_accepting/1`),
+  # on every way into it.
   defp close({stack, closer}, code, opts) do
+    :ok = fence(closer)
     api = stack_api(opts)
     accepting = api.stop_accepting.(stack)
     quiesced = api.quiesce.(closer)
@@ -660,6 +666,17 @@ defmodule SwarmCodeCLI.Release.Serve do
       :ok -> if accepting == :ok and quiesced == :ok and stopped == :ok, do: code, else: 1
     end
   end
+
+  # Gate C-4 (GCS4, README: from the start of a SIGTERM close no queued
+  # prompt starts and a send that reaches a session is refused): the close's
+  # first step sets the sessions' shared closing flag, the `:atomics` cell of
+  # the stack's start (`Stack.quiesce/1` sets it again). `stop_accepting/1`
+  # can take the Service's whole stop, or its bound when the owner does not
+  # answer; meanwhile every backend reads the flag before it drains its
+  # queue (a turn that ends then leaves its successor queued) and before it
+  # admits a launch (one from a connection not yet closed is refused
+  # `busy`). A write, not a call: nothing can hold it up.
+  defp fence(%{closing: closing}), do: :atomics.put(closing, 1, 1)
 
   # `stack_api:` (tests only) replaces any of the stack's calls, to record
   # their order or stand in for them.

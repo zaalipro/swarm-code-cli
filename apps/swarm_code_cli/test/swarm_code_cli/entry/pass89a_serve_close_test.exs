@@ -11,12 +11,25 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   @moduletag timeout: 120_000
   @moduletag :capture_log
 
-  alias SwarmCode.Daemon.Serve.Stack
+  alias SwarmCode.Daemon.Serve.{Claim, Stack}
   alias SwarmCode.Daemon.Shutdown
-  alias SwarmCode.Domain.{Conversations, Engine}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects}
+  alias SwarmCode.Protocol.Scope
   alias SwarmCode.Test.C020Backend, as: Fixture
-  alias SwarmCodeCLI.Release.{PersistedSession, Serve, ServeControl, ServeLifecycle, Signals}
+
+  alias SwarmCodeCLI.Release.{
+    Attach,
+    PersistedSession,
+    Serve,
+    ServeClient,
+    ServeControl,
+    ServeLifecycle,
+    Signals
+  }
+
   alias SwarmCodeCLI.Test.ChildVM
+  alias SwarmCodeCLI.UI.DataSource
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, DTO, Request}
 
   # Random, not VM-local (the pass's ruling, as in manifest_test).
   defp socket_dir(prefix) do
@@ -113,16 +126,352 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     end
   end
 
+  # Gate C-4 (GCS4, README "SIGTERM … closes the serve in order"): from the
+  # start of the close no queued prompt starts and a send that reaches a
+  # session is refused. Until the close's quiesce, the sessions' closing
+  # flag was unset for all of `stop_accepting/1`, whose owner call can take
+  # the Service's whole stop (its clients get up to 4 s) and, when it times
+  # out, its full bound: a turn that ended meanwhile started its queued
+  # successor (which the runs' stop then ended, out of the queue), and a
+  # send through a connection not yet closed started a turn.
+  #
+  # Through the real release close (`Serve.foreground/1`) on the real stack:
+  # the stack's `start/1` and `stop_accepting/1` are the real calls, wrapped
+  # only to say what they answered, when the close entered the second and
+  # what the start's closing flag held then; the test never sets the flag.
+  # The barriers, in order, each a message:
+  #   1. the stack's owner is suspended before the signal, so the close's
+  #      `stop_accepting/1` call waits in its mailbox;
+  #   2. `{:accepting, flag}`: the close is inside `stop_accepting/1`;
+  #   3. the held turn is released and ends on its own; the backend has
+  #      consumed its end once its queue monitor is gone;
+  #   4. a send through the session's own connection, still open;
+  #   5. no `{:accepted, _}` yet: steps 3 and 4 ran inside the call;
+  #   6. the owner resumes (`:answers`: the call succeeds late) or the call
+  #      reaches its bound first (`:times_out`, exit 1), then
+  #      `{:stopping_runs, _}` holds the runs' stop until the test has
+  #      looked, and the close ends with its code.
+  # On a failure, the `after` resumes the owner and releases the turn.
+  describe "a close held inside stop_accepting" do
+    setup do
+      world = Fixture.setup_world("serve-close-c4")
+      # The lobby's open matches the project by its real path
+      # (`System.tmp_dir!()` is a symlink on macOS).
+      {:ok, real} = SwarmCode.Domain.Tools.Path.real_path(world.root)
+      {:ok, project} = Projects.update(world.project, %{root_path: real})
+      world = %{world | root: real, project: project}
+      {:ok, conversation} = Conversations.create(project.id)
+      on_exit(fn -> Engine.stop_all(conversation.id) end)
+
+      %{
+        world: world,
+        conversation: conversation,
+        socket: Path.join(socket_dir("scl-c4"), "daemon.sock")
+      }
+    end
+
+    test(
+      "a stop_accepting that answers late: a finished turn starts no queued prompt, a send is refused, exit 143",
+      c,
+      do: held_close_case(c, :answers)
+    )
+
+    test("a stop_accepting that times out: the same, and the code is 1", c,
+      do: held_close_case(c, :times_out)
+    )
+  end
+
+  defp held_close_case(c, outcome) do
+    test = self()
+
+    # The turn's one model call waits for the test; any later call says so.
+    reply = fn
+      1 ->
+        send(test, {:held, self()})
+        receive(do: (:release -> {:text, "late-ok"}))
+
+      call ->
+        send(test, {:model_call, call})
+        {:text, "ok"}
+    end
+
+    {conversation, _provider, _server} = Fixture.provider!(c.world, c.conversation, reply)
+    manifest = Path.join(Path.dirname(c.socket), "daemon.json")
+
+    # Both wrappers run in the serve's own process: the start keeps its
+    # closing flag there for the wrapped stop_accepting/1 to read.
+    start = fn opts ->
+      with {:ok, stack, info} <- Stack.start(opts) do
+        Process.put(:c4_closing, info.closing)
+        send(test, {:started, stack, Map.take(info, [:socket, :nonce, :closing])})
+        {:ok, stack, info}
+      end
+    end
+
+    stop_accepting = fn stack ->
+      send(test, {:accepting, :atomics.get(Process.get(:c4_closing), 1)})
+      answer = Stack.stop_accepting(stack)
+      send(test, {:accepted, answer})
+      answer
+    end
+
+    stop_runs = fn ->
+      send(test, {:stopping_runs, self()})
+      receive(do: (:go_on -> :ok))
+      Shutdown.run(teardown: false)
+    end
+
+    serve =
+      start_supervised!({Task,
+       fn ->
+         # The serve's "listening" line goes to stderr; kept out of the run's output.
+         {code, _stderr} =
+           ExUnit.CaptureIO.with_io(:stderr, fn ->
+             Serve.foreground(
+               signals: false,
+               storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
+               socket_path: c.socket,
+               storage_pids: [],
+               stop_runs: stop_runs,
+               stack: [env: %{}],
+               stack_api: [start: start, stop_accepting: stop_accepting]
+             )
+           end)
+
+         send(test, {:code, code})
+       end})
+
+    assert_receive {:started, stack, %{socket: socket, nonce: nonce, closing: closing}}, 30_000
+    source = session!(c, socket, nonce, conversation.id)
+    backend = Claim.holder(conversation.id)
+    assert is_pid(backend)
+
+    resume = fn ->
+      try do
+        :sys.resume(stack)
+      catch
+        :exit, _gone -> :ok
+      end
+    end
+
+    monitors = fn ->
+      get_in(:sys.get_state(backend, 5_000).queues.entries, [conversation.id, :monitors]) || %{}
+    end
+
+    assert %DTO.Outcome{status: :accepted, disposition: :started, identifiers: [run_id]} =
+             command!(
+               source,
+               "c4-hold",
+               conversation.id,
+               {:dispatch, :send, "hold on", :main, []}
+             )
+
+    assert_receive {:held, handler}, 30_000
+
+    try do
+      assert %DTO.Outcome{status: :accepted, disposition: :queued, identifiers: []} =
+               command!(
+                 source,
+                 "c4-queue",
+                 conversation.id,
+                 {:dispatch, :queue, "successor", :main, []}
+               )
+
+      runs = length(Conversations.list_runs(conversation.id))
+      # The backend watches the held turn's end (its queue monitor).
+      assert Fixture.eventually(fn -> map_size(monitors.()) > 0 end)
+      assert :atomics.get(closing, 1) == 0
+
+      # Barriers 1 and 2.
+      :ok = :sys.suspend(stack)
+      send(serve, {:shutdown_signal, :sigterm})
+      assert_receive {:accepting, flag_at_entry}, 30_000
+
+      # Barrier 3: the turn ends on its own, and the backend consumed its end.
+      send(handler, :release)
+
+      assert Fixture.eventually(fn ->
+               Enum.any?(
+                 Conversations.list_runs(conversation.id),
+                 &(&1.id == run_id and &1.status == "done")
+               )
+             end)
+
+      assert Fixture.eventually(fn -> run_id not in Engine.running_run_ids() end)
+      assert Fixture.eventually(fn -> monitors.() == %{} end)
+
+      # Barrier 4: a send through the session's connection, still open.
+      late =
+        command!(source, "c4-late", conversation.id, {:dispatch, :send, "late", :main, []})
+
+      # Barrier 5: all of it ran inside the close's stop_accepting/1 call.
+      in_call =
+        receive do
+          {:accepted, answer} -> {:answered, answer}
+        after
+          0 -> :waiting
+        end
+
+      model_calls = model_calls()
+
+      facts = %{
+        flag_at_entry: flag_at_entry,
+        in_call: in_call,
+        predecessor: run_status(conversation.id, run_id),
+        answered: answered?(conversation.id, "late-ok"),
+        queued: Conversations.get(conversation.id).queued,
+        runs: length(Conversations.list_runs(conversation.id)),
+        live: Engine.running_run_ids(),
+        model_calls: model_calls,
+        late:
+          {late.status, late.reason && late.reason.code, late.reason && late.reason.text,
+           late.identifiers}
+      }
+
+      assert facts == %{
+               flag_at_entry: 1,
+               in_call: :waiting,
+               predecessor: "done",
+               answered: true,
+               queued: ["successor"],
+               runs: runs,
+               live: [],
+               model_calls: [],
+               late:
+                 {:rejected, "busy",
+                  "ncode serve is closing, so this was not sent and nothing started. " <>
+                    "Send it again once ncode serve is back.", []}
+             }
+
+      # Barrier 6.
+      {expected_answer, code} =
+        case outcome do
+          :answers ->
+            resume.()
+            {:ok, 143}
+
+          :times_out ->
+            {{:error, :timeout}, 1}
+        end
+
+      assert_receive {:accepted, ^expected_answer}, 30_000
+      assert_receive {:stopping_runs, ^serve}, 30_000
+      if outcome == :answers, do: refute(File.exists?(manifest))
+      resume.()
+      send(serve, :go_on)
+      assert_receive {:code, ^code}, 60_000
+
+      # Nothing the close did started the queued prompt either.
+      assert Conversations.get(conversation.id).queued == ["successor"]
+      assert length(Conversations.list_runs(conversation.id)) == runs
+      assert Engine.running_run_ids() == []
+      assert model_calls() == []
+      refute File.exists?(manifest)
+    after
+      resume.()
+      send(handler, :release)
+    end
+  end
+
+  # The lobby's open, then the session's own connection: a screen's
+  # (interactive, no --approval), bound to this process. The source is
+  # temporary: the serve's close ends its connection.
+  defp session!(c, socket, nonce, conversation_id) do
+    assert {:ok, lobby, _hello} = ServeClient.connect(socket, nonce, timeout: 5_000)
+
+    answer =
+      try do
+        ServeClient.open_session(
+          lobby,
+          Attach.open_params(c.world.root, conversation_id, interactive: true)
+        )
+      after
+        ServeClient.close(lobby)
+      end
+
+    assert {:ok, opened} = answer
+    assert opened.conversation_id == conversation_id
+
+    # GA5-OOS-a: start_supervised!/1 would print the spec, session nonce
+    # included, if the source did not start.
+    started =
+      start_supervised(
+        Supervisor.child_spec(
+          {DataSource.Daemon,
+           socket_path: socket, nonce: opened.nonce, source_epoch: opened.source_epoch},
+          id: :c4_session,
+          restart: :temporary
+        )
+      )
+
+    source =
+      case started do
+        {:ok, source} -> source
+        _other -> flunk("the session's data source did not start")
+      end
+
+    assert {:ok, "c4"} = DataSource.bind_owner(source, self(), "c4")
+    source
+  end
+
+  defp command!(source, id, conversation_id, kind) do
+    request =
+      Request.validate!(%Request{
+        request_id: id,
+        kind: kind,
+        scope: %Scope{kind: :conversation, id: conversation_id, generation: 0},
+        generation: 0,
+        origin: {:draft, {conversation_id, :main}},
+        deadline: System.system_time(:millisecond) + 15_000,
+        expected_response: :outcome
+      })
+
+    assert :ok = DataSource.command(source, request)
+
+    assert_receive {:swarm_code_ui_data, _epoch, token,
+                    %Delivery{kind: :response, request_id: ^id, body: body}},
+                   15_000
+
+    :ok = DataSource.consume(source, token, :applied)
+    body
+  end
+
+  # The model calls after the held one, in the order they came.
+  defp model_calls do
+    receive do
+      {:model_call, call} -> [call | model_calls()]
+    after
+      0 -> []
+    end
+  end
+
+  defp run_status(conversation_id, run_id) do
+    Enum.find_value(Conversations.list_runs(conversation_id), &(&1.id == run_id && &1.status))
+  end
+
+  defp answered?(conversation_id, text) do
+    Enum.any?(
+      Conversations.list_messages(conversation_id),
+      &(&1.role == "assistant" and &1.content == text)
+    )
+  end
+
   # T8-F1 (b): the close's order, through recorders of the stack's calls.
   # Gate C (GCS4): the quiesce gets what the start answered (the sessions
   # table and its closing flag), never the stack's owner and never the nonce.
+  # Gate C-4: each recorder says what the flag held when it was called. The
+  # stand-in quiesce sets nothing, so the 1 every step sees is the close's
+  # own, set at its start, before stop_accepting/1.
   test "the close stops accepting, quiesces the sessions, stops the runs, then the stack" do
     test = self()
     fake_stack = start_supervised!({Agent, fn -> :stack end})
     fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
     closing = :atomics.new(1, [])
     info = %{sessions: fake_sessions, closing: closing, nonce: "p89a-public-test-value"}
-    record = fn step -> fn arg -> send(test, {:step, step, arg}) && :ok end end
+
+    record = fn step ->
+      fn arg -> send(test, {:step, step, arg, :atomics.get(closing, 1)}) && :ok end
+    end
 
     serve =
       start_supervised!({Task,
@@ -135,7 +484,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
                storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
                socket_path: "/unused/daemon.sock",
                storage_pids: [],
-               stop_runs: fn -> send(test, {:step, :stop_runs, nil}) end,
+               stop_runs: fn -> record.(:stop_runs).(nil) end,
                on_stack: fn stack -> send(test, {:stack, stack}) end,
                stack_api: [
                  start: fn _opts -> {:ok, fake_stack, info} end,
@@ -150,28 +499,73 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
        end})
 
     assert_receive {:stack, ^fake_stack}, 5_000
+    assert :atomics.get(closing, 1) == 0
     send(serve, {:shutdown_signal, :sigterm})
     assert_receive {:code, 143}, 5_000
 
     steps =
       for _ <- 1..4,
-          do: receive(do: ({:step, step, arg} -> {step, arg}), after: (0 -> nil))
+          do: receive(do: ({:step, step, arg, flag} -> {step, arg, flag}), after: (0 -> nil))
 
     assert [
-             {:stop_accepting, ^fake_stack},
-             {:quiesce, quiesced},
-             {:stop_runs, nil},
-             {:stop, ^fake_stack}
+             {:stop_accepting, ^fake_stack, 1},
+             {:quiesce, quiesced, 1},
+             {:stop_runs, nil, 1},
+             {:stop, ^fake_stack, 1}
            ] = steps
 
     assert quiesced == %{sessions: fake_sessions, closing: closing}
     # GB1b-B15: no call is made twice (B48: `stop/1` runs once, never retried).
+    refute_received {:step, _, _, _}
+  end
+
+  # Gate C-4: the close after a failure (a callback that raised once the
+  # stack had started) sets the flag at its start too, before it stops
+  # accepting; the raise goes on after the close.
+  test "the close after a failure sets the closing flag before it stops accepting" do
+    test = self()
+    fake_stack = start_supervised!({Agent, fn -> :stack end})
+    fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
+    closing = :atomics.new(1, [])
+
+    record = fn step ->
+      fn _arg -> send(test, {:step, step, :atomics.get(closing, 1)}) && :ok end
+    end
+
+    assert_raise RuntimeError, "on_stack failed", fn ->
+      ExUnit.CaptureIO.with_io(:stderr, fn ->
+        Serve.foreground(
+          signals: false,
+          storage: fn _boot, _log, fun -> {:ok, fun.(:launcher)} end,
+          socket_path: "/unused/daemon.sock",
+          storage_pids: [],
+          stop_runs: fn -> record.(:stop_runs).(nil) end,
+          on_stack: fn _stack -> raise "on_stack failed" end,
+          stack_api: [
+            start: fn _opts -> {:ok, fake_stack, %{sessions: fake_sessions, closing: closing}} end,
+            stop_accepting: record.(:stop_accepting),
+            quiesce: record.(:quiesce),
+            stop: record.(:stop)
+          ]
+        )
+      end)
+    end
+
+    steps =
+      for _ <- 1..4, do: receive(do: ({:step, step, flag} -> {step, flag}), after: (0 -> nil))
+
+    assert steps == [stop_accepting: 1, quiesce: 1, stop_runs: 1, stop: 1]
     refute_received {:step, _, _}
   end
 
+  # A stand-in start answers what a real one does (`Stack.info()`): the
+  # close needs the sessions' closing flag (gate C-4), and sets it even when
+  # its quiesce fails.
   test "a quiesce that fails makes the close's code 1 and the close goes on" do
     test = self()
     fake_stack = start_supervised!({Agent, fn -> :stack end})
+    fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
+    closing = :atomics.new(1, [])
 
     serve =
       start_supervised!({Task,
@@ -187,7 +581,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
                stop_runs: fn -> send(test, :stop_runs) end,
                on_stack: fn stack -> send(test, {:stack, stack}) end,
                stack_api: [
-                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 start: fn _opts ->
+                   {:ok, fake_stack, %{sessions: fake_sessions, closing: closing}}
+                 end,
                  stop_accepting: fn _ -> :ok end,
                  quiesce: fn _ -> {:error, :timeout} end,
                  stop: fn _ -> send(test, :stop) && :ok end
@@ -204,6 +600,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert_received :stop_runs
     assert_received :stop
     refute_received :stop
+    assert :atomics.get(closing, 1) == 1
   end
 
   # T8-F3: the shutdown's worker never outlives the call.
@@ -285,6 +682,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
   test "a shutdown worker that raises: the serve's close goes on and keeps its code" do
     test = self()
     fake_stack = start_supervised!({Agent, fn -> :stack end})
+    fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
+    # What a real start answers (`Stack.info()`); the close needs its flag.
+    info = %{sessions: fake_sessions, closing: :atomics.new(1, [])}
     record = fn step -> fn _stack -> send(test, {:step, step}) && :ok end end
 
     stop_runs = fn ->
@@ -306,7 +706,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
                stop_runs: stop_runs,
                on_stack: fn stack -> send(test, {:stack, stack}) end,
                stack_api: [
-                 start: fn _opts -> {:ok, fake_stack, %{}} end,
+                 start: fn _opts -> {:ok, fake_stack, info} end,
                  stop_accepting: record.(:stop_accepting),
                  quiesce: record.(:quiesce),
                  stop: record.(:stop)
