@@ -2936,6 +2936,32 @@ defmodule SwarmCodeCLI.Release.ServeControl do
 
   # -- status, stop, logs ----------------------------------------------------------
 
+  def installable?(overrides \\ []) do
+    d = deps(overrides)
+    d.probe.() == :stopped and clear_to(d, :install) == :clear
+  end
+
+  def persistence(pid, overrides \\ []) do
+    d = deps(overrides)
+
+    case read_record(d) do
+      {:ok, %{"method" => "systemd", "linger" => true}} ->
+        if systemd_main_pid(d) == {:ok, pid}, do: "systemd", else: "session"
+
+      {:ok, %{"method" => "nohup", "cron" => true, "bin" => bin}} when bin == d.bin ->
+        with crontab when is_binary(crontab) <- d.find.("crontab"),
+             {:ok, table} <- Plan.crontab_listing(d.run.(crontab, ["-l"], limit: @crontab_bytes)),
+             true <- Plan.cron_line(bin, serve_out(d)) in own_lines(table) do
+          "cron"
+        else
+          _ -> "session"
+        end
+
+      _ ->
+        "session"
+    end
+  end
+
   @spec status(keyword()) :: 0 | 1
   def status(overrides \\ []) do
     with {:ok, d} <- located(overrides) do

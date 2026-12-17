@@ -1053,6 +1053,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp effective_effort(%{run: %{kind: "swarm"}} = args), do: swarm_effort(args)
   defp effective_effort(args), do: main_effort(args)
 
+  defp swarm_effort(%{run_profile: snapshot}) when is_function(snapshot, 0),
+    do: snapshot.().worker.effort
+
   defp swarm_effort(%{conversation: %{swarm_effort: e}}) when is_binary(e),
     do: SwarmCode.Domain.LLM.Request.effort(e)
 
@@ -1060,6 +1063,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     do: SwarmCode.Domain.LLM.Request.effort(e)
 
   defp swarm_effort(_args), do: "medium"
+
+  defp main_effort(%{run_profile: snapshot}) when is_function(snapshot, 0),
+    do: snapshot.().chat.effort
 
   defp main_effort(%{conversation: %{effort: e}}) when is_binary(e),
     do: SwarmCode.Domain.LLM.Request.effort(e)
@@ -1620,14 +1626,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           _none -> nil
         end
 
-      resolved_model = override_model || def_model || default_model
+      managed? = is_function(state[:run_profile], 0)
+
+      resolved_model =
+        if managed?, do: default_model, else: override_model || def_model || default_model
 
       resolved_effort =
-        resolve_agent_effort(
-          Map.get(attrs, :effort_override),
-          agent_def,
-          state
-        )
+        if managed?,
+          do: swarm_effort(state),
+          else:
+            resolve_agent_effort(
+              Map.get(attrs, :effort_override),
+              agent_def,
+              state
+            )
 
       resolved_max_turns =
         if agent_def, do: agent_def.max_turns, else: nil
@@ -1654,7 +1666,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       # cheap model at first edit. Only when the definition declares prewalk: true
       # and there is no explicit model_override (which would mean the caller
       # chose exactly which model they want).
-      prewalk? = agent_def != nil and agent_def.prewalk and Map.get(attrs, :model_override) == nil
+      prewalk? =
+        not managed? and agent_def != nil and agent_def.prewalk and
+          Map.get(attrs, :model_override) == nil
+
       # spec 72 R8: with no model in the definition the hand-off was
       # swarm -> swarm, a no-op; the spec's cheap side is the chat model.
       prewalk_model = if prewalk?, do: def_model || state.chat_model || default_model
@@ -3869,9 +3884,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       ultra: ultra?(state)
     )
     |> Kernel.++(consensus_tools(state, spec))
+    |> profile_tools(state)
     |> Enum.map(& &1.name)
     |> Enum.sort()
   end
+
+  # Separate workflow launches cannot inherit a managed session's profile.
+  defp profile_tools(tools, %{run_profile: snapshot}) when is_function(snapshot, 0),
+    do: Enum.reject(tools, &String.starts_with?(&1.name, ["workflow_", "mission_"]))
+
+  defp profile_tools(tools, _), do: tools
 
   defp command(state), do: Map.get(state, :command)
 
@@ -4040,6 +4062,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
               ultra: ultra?(state)
             ) ++ consensus_tools(state, spec))
            # spec 72 A4: apply the agent definition's tool allow-list
+           |> profile_tools(state)
            |> Tools.filter_tools(Map.get(spec, :tool_allow_list))) ++
           List.wrap(Map.get(spec, :structured_ref)),
       depth: spec.depth,
@@ -4052,6 +4075,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       # pass 77 C-FEAT-12: every agent of the run (workers too) reads the same
       # extra roots; the run args carry them, nothing persists them.
       extra_read_roots: Map.get(state, :extra_read_roots, []),
+      run_profile: state[:run_profile],
       project_id: state.project.id,
       # spec 67 T26 (G29): the `<environment>` block this agent's system prompt
       # carries, so its first think step has nothing to compare and nothing to

@@ -2,7 +2,50 @@
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/tools/run_command.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/tools/run_command.ex
-@@ -399,6 +399,24 @@
+@@ -280,13 +280,14 @@
+     # exit signal; trapping it lets us kill the OS process instead of leaking it.
+     Process.flag(:trap_exit, true)
+ 
+-    with {:ok, cd} <- workdir(args, ctx) do
++    with {:ok, cd} <- workdir(args, ctx),
++         {:ok, additions} <- command_env(ctx[:run_profile]) do
+       # spec 66 T1: the shell writes its exit status here on the way out, so a
+       # command that leaves a background process holding stdout still reports one.
+       rc_file = rc_file()
+ 
+       try do
+-        spawn_and_collect(args, ctx, cd, rc_file, {timeout, configured}, progress)
++        spawn_and_collect(args, ctx, cd, rc_file, {timeout, configured, additions}, progress)
+       after
+         File.rm(rc_file)
+         File.rm(jobs_file(rc_file))
+@@ -312,7 +313,15 @@
+     end
+   end
+ 
+-  defp run_in_shell({shell, shell_args}, args, ctx, cd, rc_file, {timeout, configured}, progress) do
++  defp run_in_shell(
++         {shell, shell_args},
++         args,
++         ctx,
++         cd,
++         rc_file,
++         {timeout, configured, additions},
++         progress
++       ) do
+     settings = Map.get(ctx, :settings) || %{}
+ 
+     port =
+@@ -322,7 +331,7 @@
+         :stderr_to_stdout,
+         args: shell_args,
+         cd: String.to_charlist(cd),
+-        env: clean_env(settings)
++        env: clean_env(settings) ++ additions
+       ])
+ 
+     deadline = System.monotonic_time(:millisecond) + timeout
+@@ -399,6 +408,24 @@
    # `command` is concatenated, not `to_string/1`-ed: a provider that streams a
    # non-string `command` still raises here and the model is told the call
    # crashed, exactly as before this task (`failure_test.exs:72`).
@@ -27,7 +70,7 @@
    defp script(command, rc_file) do
      # Spec 51 §7.3 (R18): the port's stdin is a pipe nobody ever writes to, so
      # `cat`, `git commit` without `-m`, `python`, `npm init`, `ssh` and `sudo`
-@@ -420,7 +438,8 @@
+@@ -420,7 +447,8 @@
        ~s(jobs -p > ") <>
          jobs_file(rc_file) <> ~s(" 2>/dev/null; printf %s "$__sc_rc" > ") <> rc_file <> ~s(")
  
@@ -37,3 +80,65 @@
        ~s(trap '__sc_rc=$?; [ -e ") <>
        rc_file <>
        ~s(" ] || { ) <>
+@@ -603,6 +631,61 @@
+     clean_env_base() ++ scrubbed(settings)
+   end
+ 
++  # Project variables are literal data for run_command only. Keep launchers,
++  # shell startup, loaders, credentials and our scrub list authoritative.
++  @reserved ~r/\A(?:PATH|HOME|USER|LOGNAME|SHELL|ENV|IFS|CDPATH|FPATH|ZDOTDIR|HISTFILE|TERM|TMPDIR|PWD|OLDPWD|SHLVL|PS[0-9]|PROMPT|LANG|LC_.*|TZ|DISPLAY|BINDIR|ROOTDIR|DATABASE_URL|.*_PROXY|.*_PATH|.*PATH|.*_HOME|.*_OPTS|.*_OPTIONS|.*_FLAGS|.*_SOCK|.*_URL|.*_AUTH.*|.*_HEADER.*|(?:BASH|KSH|ZSH|FISH|SH_|LD_|DYLD_|SSH|GPG|GIT|GH_|XDG_|SSL_|CURL_|AWS_|AZURE_|GOOGLE_|DOCKER_|KUBE|PYTHON|PERL|RUBY|GEM_|BUNDLE_|JAVA|JDK|NODE_|NPM_|YARN_|DENO_|BUN_|RUST|CARGO|GO(?:ENV|FLAGS|ROOT|PATH|TOOLCHAIN)|MAKE|ERL|ELIXIR|MIX_|HEX_|PHX_|RELEASE_|SWARM_|NCODE_|ANTHROPIC_|OPENAI_|TAVILY_|MCP_|LLM|SUDO_|DYLD|LD\b|SECURITY|AUTH|OTEL_|SYSTEMD_|BROWSER|EDITOR|PAGER|VIM|TERMINFO|PROMPT_|TMP|SHELLOPTS|ZSH|HIST|PS4|INPUTRC|CDPATH|ENVIRONMENT\b|CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|GCC_EXEC_PREFIX|OPENSSL_CONF).*|.*(?:PRIVATE|BEARER|COOKIE|SESSION|ACCESS_KEY|PASS_PHRASE|PASSPHRASE|CREDENTIAL|SECRET|TOKEN|APIKEY|API_KEY|PASSWORD|PASSWD).*|KEY|PAT|PROXY|MAIL|TMOUT|OPTIND|UID|EUID|GROUPS|_|PS0)\z/i
++
++  def project_env(text) when is_binary(text) and byte_size(text) <= 32_768 do
++    if String.valid?(text) do
++      text
++      |> String.replace("\r\n", "\n")
++      |> String.split("\n")
++      |> Enum.with_index(1)
++      |> Enum.reduce_while({:ok, %{}}, fn
++        {"", _}, acc ->
++          {:cont, acc}
++
++        {line, n}, {:ok, env} ->
++          case :binary.split(line, "=") do
++            [name, value] when map_size(env) < 64 and not is_map_key(env, name) ->
++              if allowed_variable?(name, value),
++                do: {:cont, {:ok, Map.put(env, name, value)}},
++                else: {:halt, {:error, {:variable, n}}}
++
++            _ ->
++              {:halt, {:error, {:variable, n}}}
++          end
++      end)
++    else
++      {:error, :invalid_variables}
++    end
++  end
++
++  def project_env(_), do: {:error, :invalid_variables}
++
++  defp allowed_variable?(key, value)
++       when is_binary(key) and is_binary(value) and byte_size(value) <= 4096 do
++    key =~ ~r/\A[A-Za-z_][A-Za-z0-9_]{0,63}\z/ and not Regex.match?(@secret_name, key) and
++      not Regex.match?(@reserved, key) and key not in @release_env and String.valid?(value) and
++      not String.contains?(value, [<<0>>, "\n", "\r"])
++  end
++
++  defp allowed_variable?(_, _), do: false
++
++  defp command_env(nil), do: {:ok, []}
++
++  defp command_env(profile) do
++    env = profile.().env
++
++    if map_size(env) <= 64 and Enum.all?(env, fn {k, v} -> allowed_variable?(k, v) end) and
++         Enum.reduce(env, -1, fn {k, v}, n -> n + byte_size(k) + byte_size(v) + 2 end) <= 32_768 do
++      {:ok, Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)}
++    else
++      {:error,
++       "The project environment was rejected. Review its variables before running commands."}
++    end
++  end
++
+   defp scrubbed(settings) do
+     if setting(settings, :shell_env_scrub, true) do
+       keep = settings |> setting(:shell_env_keep, ["GITHUB_TOKEN", "GH_TOKEN"]) |> MapSet.new()

@@ -51,6 +51,7 @@ defmodule SwarmCode.Protocol.ServiceRequest do
           | :conversation_search
           # pass 89a: `ncode serve`'s lobby.
           | :session_open
+          | :profile
           | :run_pending
 
   @type t :: %__MODULE__{
@@ -95,6 +96,7 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     conversation_search: :home,
     # pass 89a: `ncode serve`'s lobby (the only capability a lobby has).
     session_open: :session,
+    profile: :session,
     run_pending: :session,
     rewind_apply: :rewind,
     rewind_turns: :rewind,
@@ -238,6 +240,7 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp decode_operation("conversation.search"), do: :conversation_search
   # pass 89a: `ncode serve`'s lobby (capability `session`).
   defp decode_operation("session.open"), do: :session_open
+  defp decode_operation("profile.v1"), do: :profile
   defp decode_operation("run.pending"), do: :run_pending
   defp decode_operation(_operation), do: nil
 
@@ -276,6 +279,7 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp encode_operation(:home_overview), do: "home.overview"
   defp encode_operation(:conversation_search), do: "conversation.search"
   defp encode_operation(:session_open), do: "session.open"
+  defp encode_operation(:profile), do: "profile.v1"
   defp encode_operation(:run_pending), do: "run.pending"
   defp encode_operation(_operation), do: nil
 
@@ -330,11 +334,15 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp param_keys(:session_open),
     do: ~w(project_root conversation approval_mode extra_read_roots interactive effort)
 
+  defp param_keys(:profile), do: ~w(epoch)
   defp param_keys(:run_pending), do: ~w(run_id)
   defp param_keys(_operation), do: []
 
   # GB4 (B07): keys a request may leave out (absent = the default).
-  defp optional_param_keys(:session_open), do: ~w(skip_held)
+  defp optional_param_keys(:profile),
+    do: ~w(id root change revision providers chat worker variables remove secrets resume)
+
+  defp optional_param_keys(:session_open), do: ~w(skip_held profile)
   # pass 89a (E33): `queue` false asks that a send never wait on the
   # conversation's queue (`ncode -p`, which follows only what it starts): one
   # that would is refused instead. Absent, nil or true: the queue may take it.
@@ -532,8 +540,17 @@ defmodule SwarmCode.Protocol.ServiceRequest do
       control_free?(params["conversation"]) and
       params["approval_mode"] in [nil, "read_only", "auto", "full_access"] and
       read_roots?(params["extra_read_roots"]) and is_boolean(params["interactive"]) and
-      effort_key?(params["effort"]) and params["skip_held"] in [nil, true, false]
+      effort_key?(params["effort"]) and params["skip_held"] in [nil, true, false] and
+      valid_binding?(params)
   end
+
+  defp valid_params?(:profile, p, scope),
+    do:
+      scope.kind == :global and uuid?(p["epoch"]) and
+        (map_size(p) == 1 or
+           (exact_keys?(p, ~w(epoch id root)) and uuid?(p["id"]) and absolute_path?(p["root"])) or
+           (exact_keys?(p, ~w(epoch id root revision)) and uuid?(p["id"]) and
+              absolute_path?(p["root"]) and counter?(p["revision"])) or profile?(p))
 
   defp valid_params?(:run_pending, params, scope),
     do: scope.kind == :global and uuid?(params["run_id"])
@@ -547,6 +564,44 @@ defmodule SwarmCode.Protocol.ServiceRequest do
         "drop" -> bounded_integer?(params["position"], 1, 10_000)
         _ -> false
       end
+  end
+
+  defp valid_binding?(%{"profile" => ref} = p) do
+    exact_keys?(ref, ~w(id epoch revision)) and uuid?(ref["id"]) and uuid?(ref["epoch"]) and
+      bounded_integer?(ref["revision"], 1, @max_counter) and p["approval_mode"] == "read_only" and
+      p["extra_read_roots"] == [] and p["interactive"] == false and p["effort"] == nil and
+      p["skip_held"] != true and (p["conversation"] == "new" or uuid?(p["conversation"]))
+  end
+
+  defp valid_binding?(_), do: true
+
+  defp profile?(p) do
+    exact_keys?(
+      p,
+      ~w(epoch id root change revision providers chat worker variables remove secrets),
+      ["resume"]
+    ) and
+      (not Map.has_key?(p, "resume") or (p["revision"] == 0 and uuid?(p["resume"]))) and
+      uuid?(p["id"]) and uuid?(p["change"]) and absolute_path?(p["root"]) and
+      counter?(p["revision"]) and WireBounds.secrets?(p["secrets"]) and
+      is_binary(p["variables"]) and byte_size(p["variables"]) <= 32_768 and
+      String.valid?(p["variables"]) and
+      is_list(p["remove"]) and length(p["remove"]) <= 64 and
+      Enum.all?(p["remove"], &text?(&1, 64)) and
+      is_list(p["providers"]) and length(p["providers"]) in 1..2 and
+      Enum.all?(p["providers"], fn row ->
+        exact_keys?(row, ~w(id source name kind base_url levels)) and uuid?(row["id"]) and
+          row["source"] in ["existing", "share", "local"] and
+          row["kind"] in ["openai_compatible", "anthropic"] and
+          text?(row["name"], 128) and control_free?(row["name"]) and text?(row["base_url"], 2048) and
+          is_map(row["levels"]) and map_size(row["levels"]) <= 2 and
+          :erlang.external_size(row["levels"]) <= 65_536
+      end) and
+      Enum.all?([p["chat"], p["worker"]], fn s ->
+        exact_keys?(s, ~w(provider model effort)) and uuid?(s["provider"]) and
+          text?(s["model"], 512) and
+          control_free?(s["model"]) and is_binary(s["effort"]) and effort_key?(s["effort"])
+      end)
   end
 
   defp search_query?(query),
@@ -684,6 +739,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
 
   defimpl Inspect do
     import Inspect.Algebra
+
+    def inspect(%{operation: :profile}, _opts),
+      do: "#SwarmCode.Protocol.ServiceRequest<profile.v1 redacted>"
 
     # pass74 S1-5 (§3.11): a settings command's pasted secrets never reach a
     # crash report or a log line: only their count is shown.

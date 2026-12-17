@@ -102,6 +102,19 @@ defmodule SwarmCodeCLI.Release.ServeClient do
     end
   end
 
+  def profile(client, params) do
+    case call(client, %ServiceRequest{operation: :profile, params: params, timeout_ms: 75_000}) do
+      {:ok, %{"response_kind" => "profile.v1", "value" => %{"error" => code}}} ->
+        {:error, code}
+
+      {:ok, %{"response_kind" => "profile.v1", "value" => receipt}} when is_map(receipt) ->
+        {:ok, receipt}
+
+      _ ->
+        {:error, "unavailable"}
+    end
+  end
+
   @spec open_session(pid(), map()) ::
           {:ok, opened}
           | {:error, {:refused, atom(), map() | nil}}

@@ -119,6 +119,9 @@ defmodule SwarmCodeCLI.Release do
   def main(["serve" | rest]), do: SwarmCodeCLI.Release.Serve.main(rest)
   def main(["bridge" | rest]), do: SwarmCodeCLI.Release.Bridge.main(rest)
 
+  def main(["managed-v1", action]) when action in ["status", "apply", "turn"],
+    do: SwarmCodeCLI.Release.Managed.main(action)
+
   def main(args) when is_list(args) do
     # cli020 B2: the headless output and the prompt on stdin are UTF-8 whatever
     # the locale says (under LANG=C the devices start as latin1).

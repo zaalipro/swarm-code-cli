@@ -140,6 +140,18 @@ defmodule SwarmCodeCLI.Release.Headless do
         Reasons.for_failure(failure)
       )
 
+  @doc "The management channel opens the exact attached session before requesting any prompt bytes."
+  def managed(probe, root, conversation, ref, read_prompt, options \\ []) do
+    run_attached(
+      probe,
+      {:prompt, "", :json},
+      root,
+      conversation,
+      [profile: ref, approval_mode: "read_only", fail_on_denied: true, read_prompt: read_prompt] ++
+        options
+    )
+  end
+
   # pass 89a: the session runs in the serve. Its own socket carries the
   # turn; the lobby client is closed as soon as the session is open (the
   # `run.pending` checks open their own, `Attach.pending_checker/1`).
@@ -153,8 +165,10 @@ defmodule SwarmCodeCLI.Release.Headless do
         approval_mode: approval,
         extra_read_roots: Keyword.get(options, :extra_read_roots, []),
         interactive: false,
-        effort: Attach.client_effort()
+        effort: if(options[:profile], do: nil, else: Attach.client_effort())
       )
+
+    params = if ref = options[:profile], do: Map.put(params, "profile", ref), else: params
 
     # Tests only (R3-11.3): `lobby_on_start` sees the lobby client of this open,
     # never the pending checks' clients.
@@ -184,7 +198,18 @@ defmodule SwarmCodeCLI.Release.Headless do
 
     case answer do
       {:ok, opened} ->
-        attached_session(probe, opened, mode, approval, options)
+        if options[:profile] do
+          with true <-
+                 opened.project_root == root and conversation in ["new", opened.conversation_id],
+               text when is_binary(text) and byte_size(text) in 1..262_144 <-
+                 options[:read_prompt].(opened.conversation_id) do
+            attached_session(probe, opened, {:prompt, text, :json}, approval, options)
+          else
+            _ -> failed(mode, Attach.unavailable())
+          end
+        else
+          attached_session(probe, opened, mode, approval, options)
+        end
 
       # pass 89a gate C (GCS3): a SIGTERM or SIGHUP that came while the open
       # waited is the exit's cause when the open then failed, as on the own

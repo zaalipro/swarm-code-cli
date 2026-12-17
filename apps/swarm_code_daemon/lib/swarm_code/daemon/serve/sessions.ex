@@ -135,7 +135,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   use GenServer
   require Logger
 
-  alias SwarmCode.Daemon.Serve.Claim
+  alias SwarmCode.Daemon.Serve.{Claim, Profile}
   alias SwarmCode.Daemon.Service
   alias SwarmCode.Daemon.Service.{PersistedBackend, QueueRecovery, RunProcesses}
   alias SwarmCode.Daemon.Service.{SessionConfiguration, SessionSelection}
@@ -344,6 +344,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
     {:ok,
      %{
+       profiles: %{},
        tasks: Keyword.fetch!(opts, :tasks),
        backends: Keyword.fetch!(opts, :backends),
        lobby: %{digest: digest(nonce), source_epoch: Keyword.fetch!(opts, :source_epoch)},
@@ -456,6 +457,29 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
+  def handle_call({:profile_read, epoch, id}, _from, state) do
+    if state.lobby.source_epoch == epoch and :atomics.get(state.closing, 1) == 0,
+      do: {:reply, {:ok, state.profiles[id]}, state},
+      else: {:reply, {:error, "stale"}, state}
+  end
+
+  def handle_call({:profile_publish, next}, _from, state) do
+    if :atomics.get(state.closing, 1) == 0 and state.lobby.source_epoch == next.ref["epoch"] and
+         not opening_profile?(state, next.ref) do
+      protected = fn profile ->
+        opening_profile?(state, profile.ref) or
+          Enum.any?(state.sessions, fn {_, s} -> s.conversation_id == profile.conversation end)
+      end
+
+      case Profile.publish(state.profiles, next, protected) do
+        {:ok, receipt, profiles} -> {:reply, {:ok, receipt}, %{state | profiles: profiles}}
+        error -> {:reply, error, state}
+      end
+    else
+      {:reply, {:error, "busy"}, state}
+    end
+  end
+
   def handle_call(:count, _from, state), do: {:reply, map_size(state.sessions), state}
 
   # pass 89a (T8-F1): `quiesce/2` asks the backends itself, in its caller;
@@ -485,43 +509,49 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     # Phase gate A (G1): the opens waiting or running are bounded on their
     # own; the session limit applies in the open's task, and only where it
     # would start a new backend (`hand_over/4`).
-    if open_jobs(state) >= 2 * state.max do
-      {:reply, {:ok, refused(:capacity_exceeded, nil)}, state}
-    else
-      id = make_ref()
-      monitor = Process.monitor(caller)
-      within = answer_within(timeout_ms)
+    cond do
+      open_jobs(state) >= 2 * state.max ->
+        {:reply, {:ok, refused(:capacity_exceeded, nil)}, state}
 
-      job = %{
-        kind: :open,
-        from: from,
-        caller: monitor,
-        gone: false,
-        # answered `session_unavailable` at the deadline, before the job ended
-        settled: false,
-        # already retired an idle holder once (`reattach/4`)
-        reattached: false,
-        # The idle holder frees its slot only once the handoff is committed (G1, GA3-S1).
-        replaces: nil,
-        # its holder's stop is decided: it runs even when nobody waits (G2)
-        committed: false,
-        # capacity sweep: nil; the session stopped for this open's slot; or
-        # :tried (it ran again once, it does not ask again)
-        reclaim: nil,
-        # E35: whether it names no conversation (`skip_held`, `latest`), kept
-        # while a reattach names the one it picked, and how often it looked
-        # again after its pick was lost in the table (bounded by `@skip_pages`)
-        implicit: params["skip_held"] == true and params["conversation"] == "latest",
-        rescans: 0,
-        deadline: now() + within,
-        timer: Process.send_after(self(), {:open_deadline, id}, within),
-        epoch: Ecto.UUID.generate(),
-        nonce: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
-        params: params
-      }
+      Profile.lookup(state.profiles, params) == :error or
+          opening_profile?(state, params["profile"]) ->
+        {:reply, {:ok, refused(:session_unavailable, nil)}, state}
 
-      state = %{state | callers: Map.put(state.callers, monitor, id)}
-      {:noreply, state |> enqueue(id, job) |> run_lane()}
+      true ->
+        id = make_ref()
+        monitor = Process.monitor(caller)
+        within = answer_within(timeout_ms)
+
+        job = %{
+          kind: :open,
+          from: from,
+          caller: monitor,
+          gone: false,
+          # answered `session_unavailable` at the deadline, before the job ended
+          settled: false,
+          # already retired an idle holder once (`reattach/4`)
+          reattached: false,
+          # The idle holder frees its slot only once the handoff is committed (G1, GA3-S1).
+          replaces: nil,
+          # its holder's stop is decided: it runs even when nobody waits (G2)
+          committed: false,
+          # capacity sweep: nil; the session stopped for this open's slot; or
+          # :tried (it ran again once, it does not ask again)
+          reclaim: nil,
+          # E35: whether it names no conversation (`skip_held`, `latest`), kept
+          # while a reattach names the one it picked, and how often it looked
+          # again after its pick was lost in the table (bounded by `@skip_pages`)
+          implicit: params["skip_held"] == true and params["conversation"] == "latest",
+          rescans: 0,
+          deadline: now() + within,
+          timer: Process.send_after(self(), {:open_deadline, id}, within),
+          epoch: Ecto.UUID.generate(),
+          nonce: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+          params: params
+        }
+
+        state = %{state | callers: Map.put(state.callers, monitor, id)}
+        {:noreply, state |> enqueue(id, job) |> run_lane()}
     end
   end
 
@@ -645,8 +675,11 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   def format_status(status) do
     status
     |> Map.update(:state, nil, fn
-      %{env: _} = state -> %{state | env: :redacted, jobs: :redacted, job_table: :redacted}
-      other -> other
+      %{env: _} = state ->
+        %{state | env: :redacted, jobs: :redacted, job_table: :redacted, profiles: :redacted}
+
+      other ->
+        other
     end)
     |> Map.new(fn
       {key, _value} when key in [:message, :log] -> {key, :redacted}
@@ -658,6 +691,14 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   defp enqueue(state, id, job),
     do: %{state | jobs: :queue.in(id, state.jobs), job_table: Map.put(state.job_table, id, job)}
+
+  defp opening_profile?(_state, nil), do: false
+
+  defp opening_profile?(state, ref),
+    do:
+      Enum.any?(state.job_table, fn {_, j} ->
+        get_in(j, [:params, "profile", "id"]) == ref["id"]
+      end)
 
   defp open_jobs(state), do: Enum.count(state.job_table, fn {_id, job} -> job.kind == :open end)
 
@@ -866,7 +907,22 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       deadline: job.deadline
     }
 
-    fn -> start_session(context, job.params, job.epoch) end
+    case Profile.lookup(state.profiles, job.params) do
+      {:ok, nil} ->
+        fn -> start_session(context, job.params, job.epoch) end
+
+      {:ok, profile} ->
+        fn ->
+          start_session(
+            context,
+            Map.put(job.params, :managed, {profile.valid, profile.snapshot}),
+            job.epoch
+          )
+        end
+
+      :error ->
+        fn -> {:refused, :session_unavailable, nil} end
+    end
   end
 
   # Gate C round 3 (E30, GA3-L1): a stop decided on `handoff?` or
@@ -1152,7 +1208,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       })
 
     answer(job, result("session", value))
-    state
+    %{state | profiles: Profile.bind(state.profiles, job.params, info["conversation_id"])}
   end
 
   defp opened(state, job, _outcome, true) do
@@ -1673,7 +1729,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp configure(opened, params, env, reattachable) do
     with :ok <- approval_allowed(opened, params["approval_mode"]),
          {:ok, holder} <- claim_available(opened, params["approval_mode"], reattachable),
-         {:ok, session} <- prepared(opened, env, params["interactive"] == true),
+         {:ok, session} <- prepare_session(opened, env, params),
          :ok <- same_effort(params["effort"]) do
       session = Map.put(session, :settings_mode, settings_mode())
 
@@ -1894,6 +1950,18 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
+  defp prepare_session(opened, _env, %{:managed => _, "profile" => _, "project_root" => root}) do
+    if opened.project.root_path == root and File.dir?(root) and
+         ProjectPath.real_path(root) == {:ok, root},
+       do: {:ok, opened},
+       else: {:error, :session_unavailable, nil}
+  end
+
+  defp prepare_session(_opened, _env, %{"profile" => _}), do: {:error, :session_unavailable, nil}
+
+  defp prepare_session(opened, env, params),
+    do: prepared(opened, env, params["interactive"] == true)
+
   defp prepared(opened, env, interactive?) do
     case SessionConfiguration.prepare_shared(opened, env) do
       {:ok, session} ->
@@ -1973,6 +2041,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       conversation_id: session.conversation.id,
       source_epoch: epoch,
       approval_mode: params["approval_mode"],
+      profile_ref: params["profile"],
+      managed: params[:managed],
       first_run_notice: notice,
       extra_read_roots: params["extra_read_roots"],
       claim_conversation: true

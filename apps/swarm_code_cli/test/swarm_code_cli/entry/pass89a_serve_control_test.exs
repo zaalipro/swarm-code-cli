@@ -528,6 +528,9 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     assert record(c)["cron"] == true
     assert staging(c) == []
     assert Enum.join(said(), "\n") =~ "linger"
+    listed = runner(self(), [{&match?({"crontab", ["-l"]}, &1), {table, 0}}])
+    assert ServeControl.persistence(7, deps(c, run: listed)) == "cron"
+    assert ServeControl.persistence(7, deps(c, [])) == "session"
   end
 
   test "an unreadable crontab is left alone and said so", c do
@@ -3296,6 +3299,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
              "ncode serve: not running (it left #{manifest} behind; starting ncode serve once removes it)"
 
     assert File.exists?(manifest)
+    assert ServeControl.installable?(d)
 
     assert ServeControl.update_preflight(d) ==
              {:refuse,

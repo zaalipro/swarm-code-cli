@@ -343,6 +343,16 @@ if [[ $# -gt 0 ]]; then
         SWARM_HEADLESS_APPROVAL SWARM_PROJECT_ROOT SWARM_STDIN_PIPED
       export SWARM_NCODE_BIN="$root/bin/ncode"
       exec "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.main(System.argv())' serve "$@" ;;
+    managed-v1)
+      case "$#:${2:-}" in
+        2:status | 2:apply | 2:turn) ;;
+        *) die_usage "managed-v1 takes status, apply or turn." ;;
+      esac
+      unset SWARM_MODEL_OVERRIDE SWARM_CONVERSATION NCODE_CONVERSATION SWARM_RELEASE_TUI \
+        SWARM_SETTINGS_OPEN SWARM_SETTINGS_ONLY SWARM_RESUME_PICKER SWARM_ADD_DIRS \
+        SWARM_HEADLESS_APPROVAL SWARM_PROJECT_ROOT SWARM_STDIN_PIPED
+      export SWARM_NCODE_BIN="$root/bin/ncode"
+      exec "$root/bin/swarm_code_cli" eval 'SwarmCodeCLI.Release.main(System.argv())' "$@" ;;
     # pass 89a: stdin and stdout to the local serve socket (for ssh).
     bridge)
       shift

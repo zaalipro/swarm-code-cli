@@ -150,7 +150,7 @@ defmodule SwarmCode.Domain.Engine do
     # Spec 51 §5.7: a resumed run brings its own config (`opts[:consensus]`)
     # and is judged whatever the pill says now.
     judged? =
-      (opts[:consensus] != nil or conversation.consensus == true) and
+      is_nil(opts[:run_profile]) and (opts[:consensus] != nil or conversation.consensus == true) and
         opts[:command] not in @unjudged
 
     # spec 68 T4: bind once so consensus_config is not computed twice.
@@ -168,7 +168,7 @@ defmodule SwarmCode.Domain.Engine do
     # assistant pairing). They are `with` clauses on a retried write now.
     #
     # spec 55 T7 (55a A5): one transaction per turn start.
-    with {:ok, chat} <- Providers.effective_model(conversation, :chat),
+    with {:ok, chat} <- chat_model(conversation, opts),
          # spec 67 T12 (B14): *before* `create_turn/4`. A project deleted in
          # another window used to raise `Ecto.NoResultsError` out of
          # `Projects.get!/1` — after the three rows were committed and outside
@@ -234,7 +234,8 @@ defmodule SwarmCode.Domain.Engine do
         project: project,
         settings: settings,
         chat_model: chat,
-        swarm_model: swarm_model(conversation),
+        swarm_model: swarm_model(conversation, opts),
+        run_profile: opts[:run_profile],
         history: history,
         prompt: prompt,
         mode: conversation.mode || "build",
@@ -444,7 +445,7 @@ defmodule SwarmCode.Domain.Engine do
     #
     # spec 55 T18 (55a A12): the window is the chat model's own budget.
     chat_model =
-      case Providers.effective_model(conversation, :chat) do
+      case chat_model(conversation, opts) do
         {:ok, c} -> c.model
         _ -> nil
       end
@@ -459,7 +460,7 @@ defmodule SwarmCode.Domain.Engine do
     omitted = Conversations.count_history_since_floor(conversation.id) - length(rows)
 
     # spec 55 T7 (55a A5): one transaction per turn start.
-    with {:ok, chat} <- Providers.effective_model(conversation, :chat),
+    with {:ok, chat} <- chat_model(conversation, opts),
          # spec 67 T12 (B14): before `create_turn/4`, as in `start_chat_turn/4`.
          {:ok, project} <- fetch_project(conversation),
          history when history != [] <- Prompts.history_to_messages(rows),
@@ -497,7 +498,8 @@ defmodule SwarmCode.Domain.Engine do
         project: project,
         settings: settings,
         chat_model: chat,
-        swarm_model: swarm_model(conversation),
+        swarm_model: swarm_model(conversation, opts),
+        run_profile: opts[:run_profile],
         history: history ++ [%{role: "user", content: prompt}],
         prompt: prompt,
         mode: "build",
@@ -550,6 +552,7 @@ defmodule SwarmCode.Domain.Engine do
     # the flag again.
     case start_compact(conversation, "",
            auto: true,
+           run_profile: opts[:run_profile],
            launched_by_run_id: opts[:launched_by_run_id]
          ) do
       {:ok, compact_run_id} ->
@@ -1008,7 +1011,7 @@ defmodule SwarmCode.Domain.Engine do
     # spec 55 T7 (55a A5): one transaction per turn start.
     # spec 68 T1: fetch the project before creating the turn, matching
     # start_chat_turn's fetch_project pattern.
-    with {:ok, chat} <- Providers.effective_model(conversation, :chat),
+    with {:ok, chat} <- chat_model(conversation, opts),
          {:ok, project} <- fetch_project(conversation),
          {:ok, conversation} <- Conversations.set_title_from(conversation, task),
          {:ok, %{run: run}} <-
@@ -1029,7 +1032,8 @@ defmodule SwarmCode.Domain.Engine do
         project: project,
         settings: Settings.get_cached(),
         chat_model: chat,
-        swarm_model: swarm_model(conversation),
+        swarm_model: swarm_model(conversation, opts),
+        run_profile: opts[:run_profile],
         history: [],
         prompt: prompt,
         mode: conversation.mode || "build",
@@ -1473,6 +1477,22 @@ defmodule SwarmCode.Domain.Engine do
       "workflow" -> "Workflow failed to start: " <> reason
       "research" -> "Research failed to start: " <> reason
       _other -> "Run failed to start: " <> reason
+    end
+  end
+
+  # A managed launch holds an opaque snapshot across the compactor, the
+  # chained turn and any swarm, even when its service profile changes.
+  defp chat_model(conversation, opts) do
+    case opts[:run_profile] do
+      nil -> Providers.effective_model(conversation, :chat)
+      snapshot -> {:ok, snapshot.().chat}
+    end
+  end
+
+  defp swarm_model(conversation, opts) do
+    case opts[:run_profile] do
+      nil -> swarm_model(conversation)
+      snapshot -> snapshot.().worker
     end
   end
 

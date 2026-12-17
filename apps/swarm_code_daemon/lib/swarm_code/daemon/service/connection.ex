@@ -561,7 +561,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   # pass74 S1-5 (M15): a settings command's pasted secrets live only in its
   # request task; the connection keeps the message without them.
   defp without_secrets(%Message{body: body} = message) when is_map(body),
-    do: %{message | body: Map.delete(body, "secrets")}
+    do: %{message | body: Map.drop(body, ["secrets", "variables"])}
 
   defp without_secrets(message), do: message
 

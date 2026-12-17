@@ -402,7 +402,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       %{holds?: true, shows?: true, approval_mode: approval_mode, extra_read_roots: roots} = facts ->
         case asked_roots(params["extra_read_roots"], facts.root) do
           asked when is_list(asked) ->
-            approval_mode == params["approval_mode"] and MapSet.new(roots) == MapSet.new(asked)
+            facts[:profile_ref] == params["profile"] and approval_mode == params["approval_mode"] and
+              MapSet.new(roots) == MapSet.new(asked)
 
           :unknown ->
             false
@@ -792,6 +793,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       holds?: holds?,
       shows?: state.opts[:conversation_id] == conversation_id,
       approval_mode: state.opts[:approval_mode],
+      profile_ref: state.opts[:profile_ref],
       extra_read_roots: state.extra_read_roots,
       root: state.opts[:project_root]
     })
@@ -1206,7 +1208,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   def handle_call({:service_request, id, scope, request}, from, state) do
-    with {:ok, _} <- ServiceRequest.encode(request, scope), true <- member?(state, scope) do
+    with {:ok, _} <- ServiceRequest.encode(request, scope),
+         true <- member?(state, scope),
+         true <- allowed_profile_request?(state.opts[:managed], request) do
       admit_request(id, scope, request, from, state)
     else
       _ ->
@@ -1942,6 +1946,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     |> Map.replace(:message, :redacted)
     |> Map.replace(:log, :redacted)
   end
+
+  defp allowed_profile_request?(nil, _), do: true
+
+  defp allowed_profile_request?(_, %{operation: :dispatch_send, params: p}) do
+    p["action"] == "send" and p["queue"] == false and p["attachment_refs"] == [] and
+      p["target"] == %{"kind" => "main", "id" => nil} and
+      not String.starts_with?(String.trim_leading(p["text"]), ["/", "!"])
+  end
+
+  defp allowed_profile_request?(_, %{operation: op}),
+    do: op in @reads or op in [:approval_resolve, :question_answer, :run_control, :mark_seen]
 
   defp admit_request(id, _scope, %{operation: :settings_query} = request, from, state),
     do: settings_query(id, request, from, state)
@@ -2779,6 +2794,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     cond do
       # pass 77 C-FEAT-12: a session setting, never a turn: it works at once.
+      state.opts[:managed] != nil ->
+        {valid, _} = state.opts[:managed]
+
+        if :atomics.get(valid, 1) == 0 and turn_runs(conversation_id) == [] and
+             state.attachment_ids == [] do
+          start_turn(state, id, params)
+        else
+          {refuse(
+             id,
+             {:busy, "The session changed or a turn is still running. Reconnect before sending."}
+           ), state}
+        end
+
       command == "add-dir" ->
         add_read_root(state, id, text)
 
@@ -3211,11 +3239,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     text = params["text"]
 
     answer =
-      with :ok <- usable_chat_provider(state),
+      with :ok <- if(state.opts[:managed], do: :ok, else: usable_chat_provider(state)),
            {:ok, attachments} <-
              attachment_payloads(Enum.uniq(state.attachment_ids ++ params["attachment_refs"])) do
         Engine.start_chat_turn(
-          SessionConfiguration.overlay(Conversations.get!(state.opts[:conversation_id])),
+          turn_overlay(state).(Conversations.get!(state.opts[:conversation_id])),
           text,
           attachments,
           chat_turn_opts(state, research_ids: state.research_ids)
@@ -3243,7 +3271,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do:
       extra ++
         approval_opts(state) ++
-        [conversation_overlay: &SessionConfiguration.overlay/1] ++ extra_roots_opts(state)
+        [conversation_overlay: turn_overlay(state)] ++
+        profile_opts(state.opts[:managed]) ++ extra_roots_opts(state)
+
+  defp turn_overlay(state) do
+    if state.opts[:managed],
+      do: fn c -> %{c | ultra: false, consensus: false} end,
+      else: &SessionConfiguration.overlay/1
+  end
+
+  defp profile_opts(nil), do: []
+  defp profile_opts({_, snapshot}), do: [run_profile: snapshot]
 
   # pass 77 C-FEAT-12: the session's extra read-only folders, when it has any.
   defp extra_roots_opts(%{extra_read_roots: []}), do: []
@@ -7515,6 +7553,26 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # descriptions only) for the `/` popup and /help.
       "slash_extras" => slash_extras_items(state)
     }
+    |> managed_metadata(state.opts[:managed])
+  end
+
+  defp managed_metadata(data, nil), do: data
+
+  defp managed_metadata(data, {_, snapshot}) do
+    %{chat: chat, worker: worker} = snapshot.()
+
+    Map.merge(data, %{
+      "chat_provider" => provider_name({:ok, chat}),
+      "chat_provider_usable" => provider_usable?({:ok, chat}),
+      "context_window" => context_window({:ok, chat}),
+      "chat_model" => chat.model,
+      "swarm_model" => worker.model,
+      "effort_effective" => chat.effort,
+      "swarm_effort_effective" => worker.effort,
+      "effort_not_offered" => nil,
+      "swarm_effort_not_offered" => nil,
+      "approval_mode" => "read_only"
+    })
   end
 
   @slash_extras_empty %{"custom" => [], "workflows" => []}

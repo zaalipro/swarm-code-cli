@@ -1,0 +1,42 @@
+# CLI-local change to lib/swarm_code/engine/agent_server.ex at c057a51, after the rewrite
+# rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
+--- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/agent_server.ex
++++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/agent_server.ex
+@@ -568,6 +568,11 @@
+   # run's; a deleted row keeps the snapshot. Before this, a rotated key failed
+   # every run in flight — the row was resolved once at run start, a 401 is not
+   # retried, and the run finished `failed`.
++  defp current_model(%{run_profile: snapshot, model: model}) when is_function(snapshot, 0),
++    do: model
++
++  defp current_model(state), do: refresh_provider(state.model)
++
+   defp refresh_provider(%{provider: %{id: id}} = model) when is_binary(id) do
+     case SwarmCode.Domain.Providers.get_cached(id) do
+       %SwarmCode.Domain.Providers.Provider{} = fresh -> %{model | provider: fresh}
+@@ -698,7 +703,7 @@
+         steer: [],
+         notice_sent?: state.notice_sent? or is_last_turn_notice,
+         wrap_up_sent?: state.wrap_up_sent? or is_wrap_up_notice,
+-        model: refresh_provider(state.model)
++        model: current_model(state)
+     }
+ 
+     request = %LLM.Request{
+@@ -1062,7 +1067,7 @@
+       |> Context.trim(budget)
+       |> Enum.map_join("\n\n", &transcript_line/1)
+ 
+-    model = refresh_provider(state.model)
++    model = current_model(state)
+ 
+     request = %LLM.Request{
+       provider: model.provider,
+@@ -1234,6 +1239,7 @@
+       approval_override: Map.get(state, :approval_override),
+       # pass 77 C-FEAT-12: read-only roots beyond the project (`Tools.Path.resolve_read/2`).
+       extra_read_roots: Map.get(state, :extra_read_roots, []),
++      run_profile: state[:run_profile],
+       project_id: Map.get(state, :project_id),
+       # Spec 39 §1.1: the run kind, so a research op keeps its in-memory mode.
+       run_kind: Map.get(state, :run_kind),
