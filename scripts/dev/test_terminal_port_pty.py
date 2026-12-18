@@ -111,6 +111,24 @@ class Port:
             self.pump()
         raise AssertionError(('response timeout', bytes(self.wire), self.poll()))
 
+    def saturate_terminal(self):
+        """Fill only this test's slave output queue until it stays non-writable."""
+        flags = fcntl.fcntl(self.slave, fcntl.F_GETFL)
+        written = 0
+        deadline = time.monotonic() + 2
+        block = b'.' * 4096
+        try:
+            fcntl.fcntl(self.slave, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            while written < 4 * 1024 * 1024 and time.monotonic() < deadline:
+                try:
+                    written += os.write(self.slave, block)
+                except BlockingIOError:
+                    if not select.select([], [self.slave], [], .05)[1]:
+                        return written
+            raise AssertionError('the test PTY did not reach sustained backpressure')
+        finally:
+            fcntl.fcntl(self.slave, fcntl.F_SETFL, flags)
+
     def silent(self, duration=.15):
         end = time.monotonic() + duration
         while time.monotonic() < end:
@@ -265,12 +283,20 @@ class TerminalPortPTY(unittest.TestCase):
             if select.select([p.process.stdout], [], [], .02)[0]:
                 p.wire.extend(os.read(p.process.stdout.fileno(), 65536))
 
+    def test_saturates_terminal_output_with_bounded_nonblocking_writes(self):
+        p = self.port()
+        written = p.saturate_terminal()
+        self.assertGreater(written, 0)
+        p.terminate()
+        p.restored()
+
     def test_slow_terminal_delays_the_paint_and_keeps_input(self):
         # cli020 R2: the terminal's reader stops for 1.5 s while a frame is
         # written (a macOS pty holds about 1 KiB). The frame waits instead of
         # failing after 500 ms, Esc typed during the stall is kept, and the
         # session goes on once the terminal reads again.
         p = self.port()
+        self.assertGreater(p.saturate_terminal(), 0)
         p.send(draw(text=b'XYZ' * 600))
         self.read_wire_only(p, .75)
         os.write(p.master, b'\x1b')
@@ -279,6 +305,9 @@ class TerminalPortPTY(unittest.TestCase):
         self.assertEqual(bytes(p.wire), b'', 'the port answered before the terminal read the frame')
         os.kill(p.writer_pid, 0)
         self.assertEqual(p.recv(), struct.pack('>BBQQQ', 1, 18, GEN, 1, 42))
+        deadline = time.monotonic() + 3
+        while b'XYZXYZ' not in p.terminal and time.monotonic() < deadline:
+            p.pump(.01)
         self.assertIn(b'XYZXYZ', p.terminal)
         p.send(command(2, 1))
         self.assertEqual(p.recv(), struct.pack('>BBQQBBBB', 1, 17, GEN, 1, 0, 0, 14, 0))
@@ -290,6 +319,7 @@ class TerminalPortPTY(unittest.TestCase):
 
     def test_undrained_terminal_waits_and_termination_restores_within_bounds(self):
         p = self.port()
+        self.assertGreater(p.saturate_terminal(), 0)
         p.send(draw())
         # Never drain the terminal during this interval: the output stays
         # saturated through the wait, the termination and guard's final retry.
@@ -321,6 +351,7 @@ class TerminalPortPTY(unittest.TestCase):
         # cli020 R2: a terminal that is gone (its master closed) still ends
         # the session at once, with the terminal's modes left to the holder.
         p = self.port()
+        self.assertGreater(p.saturate_terminal(), 0)
         p.send(draw())
         self.read_wire_only(p, .5)
         self.assertIsNone(p.poll())

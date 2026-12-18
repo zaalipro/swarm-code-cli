@@ -84,6 +84,8 @@ defmodule SwarmCode.Domain.OSProcess do
       (default) kills the tree at the bound and returns what was kept;
       `on_cap: :drain` keeps reading (and dropping) until the exit;
     * `:stderr_to_stdout` — default `true`;
+    * `:on_owner_exit` — a zero-argument cleanup run by the guardian after
+      stopping the native tree if the caller dies during the command;
     * `:on_line` — `{fun, acc}`: the output is folded line by line
       (`fun.(line, acc)` returns the new acc, or `{:halt, acc}` to stop and
       kill the tree) and the acc is returned instead of the output; a line
@@ -130,7 +132,7 @@ defmodule SwarmCode.Domain.OSProcess do
         cut?: false
       }
 
-      guardian = guard_port(port)
+      guardian = start_guard(port, false, opts[:on_owner_exit])
 
       try do
         collect_run(state)
@@ -221,7 +223,7 @@ defmodule SwarmCode.Domain.OSProcess do
     :ok
   end
 
-  defp start_guard(port, track?) do
+  defp start_guard(port, track?, on_owner_exit \\ nil) do
     owner = self()
     os_pid = port_pid(port)
     ref = make_ref()
@@ -241,8 +243,12 @@ defmodule SwarmCode.Domain.OSProcess do
         end
 
         receive do
-          :released -> :ok
-          {:DOWN, ^mon, :process, ^owner, _reason} -> kill_tree(os_pid)
+          :released ->
+            :ok
+
+          {:DOWN, ^mon, :process, ^owner, _reason} ->
+            kill_tree(os_pid)
+            if is_function(on_owner_exit, 0), do: on_owner_exit.()
         end
       end)
 

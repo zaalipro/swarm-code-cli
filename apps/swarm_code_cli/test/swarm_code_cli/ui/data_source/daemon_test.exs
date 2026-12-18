@@ -1055,7 +1055,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DaemonTest do
 
         server_loop(socket, test, next_decoder, epoch)
 
-      {:error, :closed} ->
+      {:error, reason} when reason in [:closed, :econnreset] ->
         send(test, {:peer_closed, self()})
 
       {:error, :timeout} ->
@@ -1068,10 +1068,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DaemonTest do
 
     case :socket.send(socket, IO.iodata_to_binary(frame)) do
       :ok -> :ok
-      {:error, :closed} -> :ok
-      {:error, :epipe} -> :ok
       # The client may already have hung up when a queued frame is written.
-      {:error, :enotconn} -> :ok
+      {:error, reason} when reason in [:closed, :epipe, :enotconn, :econnreset] -> :ok
     end
   end
 

@@ -450,6 +450,44 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
     end
   end
 
+  test "the terminal build isolates CI Cargo proxies but keeps its target in the checkout" do
+    base = tmp_base()
+    repo = Path.join(base, "checkout")
+    dev = Path.join(repo, "scripts/dev")
+    File.mkdir_p!(dev)
+    File.cp!(@check, Path.join(dev, "check_terminal_port.sh"))
+    File.write!(Path.join(repo, ".tool-versions"), "rust 1.97.1\n")
+    {physical, 0} = System.cmd("/bin/pwd", ["-P"], cd: repo)
+    root = String.trim_trailing(physical, "\n")
+    runner = Path.join(base, "runner temp")
+
+    stubs = [
+      {"mise", "#!/bin/sh\ncommand -v cargo\n"},
+      {"cargo",
+       ~S"""
+       #!/bin/sh
+       printf '%s\n%s\n' "$CARGO_HOME" "$CARGO_TARGET_DIR"
+       exit 42
+       """}
+    ]
+
+    path = stub_env(base, {"Linux", "x86_64"}, stubs)
+
+    for {ci, home} <- [{"true", runner}, {nil, root <> "/_build"}] do
+      assert {out, 42} =
+               System.cmd("/bin/bash", ["scripts/dev/check_terminal_port.sh"],
+                 cd: repo,
+                 env: path ++ [{"GITHUB_ACTIONS", ci}, {"RUNNER_TEMP", runner}],
+                 stderr_to_stdout: true
+               )
+
+      assert String.split(out, "\n", trim: true) == [
+               Path.join(home, "ratatui-port-cargo"),
+               Path.join(root, "_build/terminal-port")
+             ]
+    end
+  end
+
   # pass 89a (T16-F2, packaging r2): the port check finds its checkout the same
   # way, so the release chain builds and checks the port of the checkout it
   # copies from. Copies of the real check and build scripts run in a scratch

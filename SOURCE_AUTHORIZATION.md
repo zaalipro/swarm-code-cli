@@ -353,3 +353,11 @@ records `4c7c577aa909274b009dc1bf0f216e5179acddc9`. The verifier admits version 
 eighteen adaptation pins: the seventeen named above and this commit. The recorded copyright,
 MIT license and NOTICE terms remain in place. This addendum does not publish or modify the
 desktop repository.
+
+## Addendum: desktop commit 32451687 (Linux isolation, 2026-12-18)
+
+The extracted domain now follows `324516872380a26670acd4ef3caef38e13dc44b3`, from the same
+project and owner. This brings the shared managed-profile changes, isolated clone and process
+cleanup fixes, and the database-free clone regression tests into the pinned source. There is
+no migration; the schema contract remains `desktop-1be615c` (60 migrations). The recorded
+copyright, MIT license and NOTICE terms remain in place.

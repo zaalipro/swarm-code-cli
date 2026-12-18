@@ -84,6 +84,27 @@ defmodule SwarmCode.Domain.Engine.CliDirtyTreeTest do
     %{root: root}
   end
 
+  @tag :portability
+  test "an explicit Linux copy preserves the source when the clone changes", c do
+    src = Path.join(c.root, "source tree")
+    dest = Path.join(c.root, "copy")
+    File.mkdir!(src)
+    File.mkdir!(dest)
+    File.write!(Path.join(src, "tracked"), "original")
+
+    assert {:ok, args} = Engine.Isolation.Clone.copy_arguments(:linux, :tree, [src, dest])
+
+    cp = if :os.type() == {:unix, :linux}, do: "cp", else: System.find_executable("gcp")
+
+    if cp do
+      assert {_, 0} = System.cmd(cp, args, stderr_to_stdout: true)
+      copied = Path.join([dest, "source tree", "tracked"])
+      assert File.read!(copied) == "original"
+      File.write!(copied, "edited")
+      assert File.read!(Path.join(src, "tracked")) == "original"
+    end
+  end
+
   for backend <- ["worktree", "clone"] do
     test "a worker that changes nothing reports no changes (#{backend})", c do
       report = run_noop_worker(c.root, unquote(backend))

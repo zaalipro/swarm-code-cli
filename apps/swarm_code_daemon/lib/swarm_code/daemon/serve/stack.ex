@@ -81,7 +81,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   @backends_ms 11_000
   @tasks_ms 5_000
   @margin_ms 5_000
-  # The cleanup's one dial of a socket left at its path (round 11).
+  # Bound each cleanup dial, including the check before removing a manifest.
   @dial_ms 1_000
   # `quiesce/1`'s one bound over every session's backend.
   @quiesce_ms 5_000
@@ -602,18 +602,24 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # try removes it from that name, only while it is the very file.
   defp remove_own_manifest(%{manifest_gone: true} = state), do: {:ok, state}
 
-  defp remove_own_manifest(%{left: {aside, stat}} = state),
-    do: removed(state, Manifest.remove_same(aside, stat, seam: state.seam), stat)
+  defp remove_own_manifest(%{left: {aside, stat}} = state) do
+    opts = [seam: state.seam, retry_owner: {state.uid, state.nonce}]
+    removed(state, Manifest.remove_same(aside, stat, opts), stat)
+  end
 
   defp remove_own_manifest(%{manifest: manifest, nonce: nonce, uid: uid} = state) do
-    case Manifest.read_file(manifest, uid: uid) do
-      # round 12: only the very file read, so one that replaced it after
-      # the read stays (and then nothing of this serve's is left)
-      {:ok, %{nonce: ^nonce}, stat} ->
-        removed(state, Manifest.remove_same(manifest, stat, seam: state.seam), stat)
+    result =
+      Manifest.with_file(manifest, [uid: uid], fn
+        %{nonce: ^nonce}, stat ->
+          removed(state, Manifest.remove_same(manifest, stat, seam: state.seam), stat)
 
-      {:ok, _another, _stat} ->
-        gone(state)
+        _another, _stat ->
+          gone(state)
+      end)
+
+    case result do
+      {:ok, answer} ->
+        answer
 
       {:error, :absent} ->
         gone(state)
@@ -792,7 +798,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # on (`econnrefused`) is a leftover.
   #
   # Round 12 (C14/D26): only a manifest this serve verified as this
-  # protocol's (`Manifest.read_file/2`: a 0600 regular file of this uid, this
+  # protocol's (`Manifest.with_file/3`: a 0600 regular file of this uid, this
   # body version's exact fields) is a leftover. One it cannot verify (another
   # owner or mode, not a regular file, contents that are no manifest) is
   # `:manifest_unverified` and stays as it was. A manifest it found absent is
@@ -801,13 +807,18 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # the very entry it looked at (`Manifest.remove_same/3`): a replacement
   # stays where it is and refuses the start.
   defp clear_stale(%{socket: socket, manifest: manifest, uid: uid} = options) do
-    case Manifest.read_file(manifest, uid: uid) do
-      {:error, {:other_version, _other}} ->
-        {:error, :foreign_manifest}
-
-      {:ok, _leftover, stat} ->
+    result =
+      Manifest.with_file(manifest, [uid: uid], fn _leftover, stat ->
         _ = options.seam.(:cleanup_read)
         clear_socket(socket, {manifest, stat}, options.seam)
+      end)
+
+    case result do
+      {:ok, answer} ->
+        answer
+
+      {:error, {:other_version, _other}} ->
+        {:error, :foreign_manifest}
 
       {:error, :absent} ->
         _ = options.seam.(:cleanup_read)
@@ -821,14 +832,16 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   defp clear_socket(socket, found, seam) do
     case File.lstat(socket) do
       {:error, :enoent} ->
-        remove_stale(found, nil, seam)
+        remove_found(found, :manifest_unverified, seam)
 
       {:ok, %{mode: mode} = stat} when band(mode, 0o170000) == 0o140000 ->
-        if nobody_accepts?(socket) do
-          _ = seam.(:socket_dialed)
-          remove_stale(found, {socket, stat}, seam)
+        # A live listener is in use even where creating a pin is not permitted.
+        with true <- nobody_accepts?(socket),
+             :ok <- remove_found(found, :manifest_unverified, seam) do
+          remove_found({socket, stat}, :socket_in_use, seam)
         else
-          {:error, :socket_in_use}
+          false -> {:error, :socket_in_use}
+          error -> error
         end
 
       _ ->
@@ -836,7 +849,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     end
   end
 
-  # One bounded dial: only "refused" (or the socket gone meanwhile) is
+  # Each bounded dial: only "refused" (or the socket gone meanwhile) is
   # nobody there; a connection, a timeout or a refusal by the system is not.
   defp nobody_accepts?(socket) do
     case :gen_tcp.connect({:local, socket}, 0, [:binary, active: false], @dial_ms) do
@@ -851,9 +864,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
     ArgumentError -> false
   end
 
-  defp remove_stale(found, socket, seam) do
-    with :ok <- remove_found(found, :manifest_unverified, seam) do
-      remove_found(socket, :socket_in_use, seam)
+  defp probe_socket(path, seam) do
+    if nobody_accepts?(path) do
+      _ = seam.(:socket_dialed)
+      true
+    else
+      false
     end
   end
 
@@ -862,10 +878,12 @@ defmodule SwarmCode.Daemon.Serve.Stack do
   # Round 13: what stays under the hidden name the removal moved it to (a
   # replacement it could not put back, or the leftover it could not remove
   # there) comes with that name, `{reason, aside}`.
-  defp remove_found(nothing, _replaced, _seam) when nothing in [nil, :absent], do: :ok
+  defp remove_found(:absent, _replaced, _seam), do: :ok
 
   defp remove_found({path, stat}, replaced, seam) do
-    case Manifest.remove_same(path, stat, seam: seam) do
+    probe = if replaced == :socket_in_use, do: &probe_socket(&1, seam)
+
+    case Manifest.remove_same(path, stat, seam: seam, socket_probe: probe) do
       :ok -> :ok
       {:error, :replaced} -> {:error, replaced}
       {:error, {:replaced, aside}} -> {:error, {replaced, aside}}

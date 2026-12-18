@@ -98,6 +98,21 @@ defmodule SwarmCode.Daemon.Serve.ManifestTest do
     assert {:error, :unsafe} = Manifest.write(path, @good, uid: uid + 1)
   end
 
+  test "the checked manifest stays pinned across unlink and replacement", c do
+    :ok = Manifest.write(c.path, @good)
+
+    assert {:ok, {:error, :replaced}} =
+             Manifest.with_file(c.path, [], fn @good, looked ->
+               File.rm!(c.path)
+               File.write!(c.path, "replacement")
+               assert File.lstat!(c.path).inode != looked.inode
+               Manifest.remove_same(c.path, looked)
+             end)
+
+    assert File.read!(c.path) == "replacement"
+    assert File.ls!(c.dir) == ["daemon.json"]
+  end
+
   # T1-F7 (OOS13): a `uid:` that is not a non-negative integer is a refusal,
   # never a raise, and nothing is written.
   test "a uid option that is not a non-negative integer is :unsafe", %{path: path} do

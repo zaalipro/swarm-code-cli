@@ -14,7 +14,12 @@ export RUSTUP_AUTO_INSTALL=0
 terminal_port_cargo="$(mise which cargo)"
 export RUSTUP_TOOLCHAIN="$(awk '$1 == "rust" { print $2 }' .tool-versions)"
 export CARGO_TARGET_DIR="$terminal_port_root/_build/terminal-port"
-export CARGO_HOME="$terminal_port_root/_build/ratatui-port-cargo"
+# Rustup's proxy links must stay out of the checkout inspected by the release audit.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  export CARGO_HOME="${RUNNER_TEMP:?missing runner temp directory}/ratatui-port-cargo"
+else
+  export CARGO_HOME="$terminal_port_root/_build/ratatui-port-cargo"
+fi
 
 # Prefer the repository-local compiler when one was installed for this checkout.
 # Otherwise mise/rustup selects the user's pinned compiler. Never install here.

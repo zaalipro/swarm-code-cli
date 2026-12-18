@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "c057a51427667fda9efee92e4ee44fed24000549",
+  "upstream_commit": "324516872380a26670acd4ef3caef38e13dc44b3",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -133,6 +133,7 @@
         "engine/pass60_prompts_test.exs",
         "engine/pass77_flush_batch_test.exs",
         "engine/pass77_live_runs_test.exs",
+        "engine/pass89_clone_test.exs",
         "engine/policy_test.exs",
         "engine/polish74_c_e1_tool_images_test.exs",
         "engine/project_context_test.exs",

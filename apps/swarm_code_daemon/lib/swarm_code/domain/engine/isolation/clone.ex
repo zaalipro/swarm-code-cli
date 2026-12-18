@@ -1,12 +1,9 @@
 defmodule SwarmCode.Domain.Engine.Isolation.Clone do
   # spec 72 D1
   @moduledoc """
-  APFS copy-on-write clone backend.
-
-  Uses `cp -c -R` to create a clone of the project directory. The `-c` flag
-  requests APFS clonefile (copy-on-write); the kernel falls back to a regular
-  copy on non-APFS volumes. This copies deps, _build.noindex, node_modules —
-  the agent can run tests immediately.
+  Copies the project, including ignored dependencies, using APFS clonefile on
+  macOS or GNU cp's reflinks on Linux. Explicit clones allow a regular copy
+  when necessary; automatic selection remains conservative on Linux.
   """
 
   @behaviour SwarmCode.Domain.Engine.Isolation.Backend
@@ -25,6 +22,20 @@ defmodule SwarmCode.Domain.Engine.Isolation.Clone do
   # spec 74 ARCHITECTURE-19: `cp` had no deadline at all; a copy-on-write
   # clone of even a large tree takes seconds, a plain copy minutes.
   @copy_timeout_ms 600_000
+
+  @doc false
+  def copy_arguments(os, operation, paths)
+      when operation in [:tree, :probe] and is_list(paths) do
+    flags =
+      case {os, operation} do
+        {:darwin, :tree} -> ["-c", "-R"]
+        {:darwin, :probe} -> ["-c"]
+        {:linux, :tree} -> ["--reflink=auto", "-R"]
+        _ -> nil
+      end
+
+    if flags, do: {:ok, flags ++ ["--"] ++ paths}, else: {:error, :unsupported_os}
+  end
 
   @impl true
   def create(project_root, target_path, opts) do
@@ -48,39 +59,79 @@ defmodule SwarmCode.Domain.Engine.Isolation.Clone do
   worktree carries a `.git` *file* and settles to the worktree backend.
   """
   @spec main_checkout?(String.t()) :: boolean()
-  def main_checkout?(root), do: File.dir?(Path.join(root, ".git"))
-
-  defp do_create(project_root, target_path, branch) do
-    try do
-      File.mkdir_p!(target_path)
-
-      with :ok <-
-             copy_entries(project_root, target_path, File.ls!(project_root) -- [".swarm_code"]),
-           :ok <- copy_swarm_code(project_root, target_path) do
-        # A lock the parent held at the instant of the copy is not ours to keep.
-        File.rm(Path.join([target_path, ".git", "index.lock"]))
-        finish_clone(target_path, branch)
-      else
-        {:error, reason} ->
-          File.rm_rf(target_path)
-          {:error, reason}
-      end
-    rescue
-      error ->
-        File.rm_rf(target_path)
-        {:error, "clone failed: #{Exception.message(error)}"}
+  def main_checkout?(root) do
+    case File.lstat(Path.join(root, ".git")) do
+      {:ok, %{type: :directory}} -> true
+      _ -> false
     end
   end
 
-  defp copy_entries(_src_dir, _dst_dir, []), do: :ok
+  defp do_create(project_root, target_path, branch) do
+    # RunServer may have created the directory already to mark it as owned.
+    marker = Ownership.marker_file()
 
-  defp copy_entries(src_dir, dst_dir, entries) do
+    with :ok <- File.mkdir_p(target_path),
+         {:ok, %{type: :directory} = stat} <- File.lstat(target_path),
+         {:ok, entries} when entries == [] or entries == [marker] <- File.ls(target_path) do
+      cleanup = fn -> discard_partial(target_path, stat) end
+      materialize(project_root, target_path, branch, cleanup)
+    else
+      _ -> {:error, "clone failed: destination is unavailable or already occupied"}
+    end
+  end
+
+  defp materialize(project_root, target_path, branch, cleanup) do
+    entries = File.ls!(project_root) -- [".swarm_code", Ownership.marker_file()]
+
+    result =
+      with :ok <- copy_entries(project_root, target_path, entries, cleanup),
+           :ok <- copy_swarm_code(project_root, target_path, cleanup),
+           true <- main_checkout?(target_path),
+           :ok <- verify_worktree(target_path) do
+        File.rm(Path.join([target_path, ".git", "index.lock"]))
+        finish_clone(target_path, branch)
+      else
+        false -> {:error, "clone failed: missing private Git directory"}
+        error -> error
+      end
+
+    if match?({:error, _}, result), do: cleanup.()
+    result
+  rescue
+    error ->
+      cleanup.()
+      {:error, "clone failed: #{Exception.message(error)}"}
+  end
+
+  defp discard_partial(path, expected) do
+    with {:ok, %{type: :directory} = actual} <- File.lstat(path),
+         true <-
+           actual.inode == expected.inode and actual.major_device == expected.major_device and
+             actual.minor_device == expected.minor_device do
+      File.rm_rf(path)
+    end
+  end
+
+  defp copy_entries(_src_dir, _dst_dir, [], _cleanup), do: :ok
+
+  defp copy_entries(src_dir, dst_dir, entries, cleanup) do
     sources = Enum.map(entries, &Path.join(src_dir, &1))
 
     # spec 74 ARCHITECTURE-19: the shared bounded runner — a deadline, and
     # at most 64 KB of cp's messages kept (`:drain` reads past the bound
     # rather than killing a copy that only complains a lot).
-    case SwarmCode.Domain.OSProcess.run("cp", ["-c", "-R", "--"] ++ sources ++ [dst_dir <> "/"],
+    case copy_arguments(elem(:os.type(), 1), :tree, sources ++ [dst_dir <> "/"]) do
+      {:ok, args} ->
+        copy_entries_with_args(args, cleanup)
+
+      {:error, reason} ->
+        {:error, "clone failed: #{reason}"}
+    end
+  end
+
+  defp copy_entries_with_args(args, cleanup) do
+    case SwarmCode.Domain.OSProcess.run("cp", args,
+           on_owner_exit: cleanup,
            timeout: @copy_timeout_ms,
            max_bytes: 64 * 1024,
            on_cap: :drain
@@ -92,28 +143,52 @@ defmodule SwarmCode.Domain.Engine.Isolation.Clone do
     end
   end
 
-  defp copy_swarm_code(project_root, target_path) do
+  defp copy_swarm_code(project_root, target_path, cleanup) do
     src = Path.join(project_root, ".swarm_code")
 
     if File.dir?(src) do
       dst = Path.join(target_path, ".swarm_code")
       File.mkdir_p!(dst)
-      copy_entries(src, dst, File.ls!(src) -- @skip_swarm_code)
+      copy_entries(src, dst, File.ls!(src) -- @skip_swarm_code, cleanup)
     else
       :ok
     end
   end
 
   defp finish_clone(target_path, branch) when is_binary(branch) and branch != "" do
-    with {:ok, _} <- Git.run(target_path, ["checkout", "-b", branch]),
+    with {:ok, _} <- Git.run(target_path, ["checkout", "-b", branch], hooks: false),
          :ok <- drop_uncommitted(target_path) do
       base_sha = Git.head(target_path) || ""
       {:ok, %{root: target_path, branch: branch, base_sha: base_sha}}
     else
-      {:error, reason} ->
-        File.rm_rf(target_path)
-        {:error, "could not create branch: #{reason}"}
+      {:error, reason} -> {:error, "could not create branch: #{reason}"}
     end
+  end
+
+  # A copied core.worktree, a redirected index, or a partial .git can point Git back at the parent.
+  @doc false
+  def verify_worktree(path) do
+    with {:ok, %{type: :directory}} <- File.lstat(path),
+         {:ok, root} <- SwarmCode.Domain.Tools.Path.real_path(path),
+         {:ok, %{type: type}} when type in [:directory, :regular] <-
+           File.lstat(Path.join(root, ".git")),
+         {args, expected} = git_paths(root, type),
+         {:ok, ^expected} <- Git.run(path, ["rev-parse" | args], raw: true) do
+      :ok
+    else
+      _ -> {:error, "Git worktree does not belong to the isolation directory"}
+    end
+  end
+
+  defp git_paths(root, :regular), do: {["--show-toplevel"], root <> "\n"}
+
+  defp git_paths(root, :directory) do
+    git = Path.join(root, ".git")
+
+    args =
+      ~w(--path-format=absolute --show-toplevel --absolute-git-dir --git-common-dir --git-path index)
+
+    {args, "#{root}\n#{git}\n#{git}\n#{git}/index\n"}
   end
 
   # spec 74 BUGS-59 (decision D1: reset to HEAD): the copy carries the user's
@@ -168,7 +243,7 @@ defmodule SwarmCode.Domain.Engine.Isolation.Clone do
   def clone_dir?(path), do: File.dir?(Path.join(path, ".git"))
 
   @doc """
-  Returns true if the filesystem at `path` supports APFS clones.
+  Returns true when the volume at `path` passes the platform's clone probe.
 
   spec 73 T70: the probe file is written on the project's own volume — under
   `<root>/.swarm_code/tmp` when the workspace exists, else in the root — and
@@ -198,26 +273,34 @@ defmodule SwarmCode.Domain.Engine.Isolation.Clone do
     do: :persistent_term.erase({__MODULE__, :clone_supported, Path.expand(path)})
 
   defp probe_clone(root) do
-    dir = probe_dir(root)
-    src = Path.join(dir, ".swarm_code_clone_probe_#{System.unique_integer([:positive])}")
-    dst = src <> "_dst"
+    with {:ok, flags} <- copy_arguments(elem(:os.type(), 1), :probe, []) do
+      name =
+        ".swarm_code_clone_probe_" <>
+          Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
-    try do
-      File.write!(src, "probe")
+      dir = Path.join(probe_dir(root), name)
+      File.mkdir!(dir)
 
-      case SwarmCode.Domain.OSProcess.run("cp", ["-c", src, dst],
-             timeout: 10_000,
-             max_bytes: 4_096
-           ) do
-        {:ok, 0, _out, _cut?} -> true
-        _ -> false
+      try do
+        src = Path.join(dir, "source")
+        dst = Path.join(dir, "copy")
+        File.write!(src, "probe", [:exclusive])
+
+        match?(
+          {:ok, 0, _, _},
+          SwarmCode.Domain.OSProcess.run("cp", flags ++ [src, dst],
+            timeout: 10_000,
+            max_bytes: 4_096
+          )
+        )
+      after
+        File.rm_rf(dir)
       end
-    rescue
+    else
       _ -> false
-    after
-      File.rm(src)
-      File.rm(dst)
     end
+  rescue
+    File.Error -> false
   end
 
   defp probe_dir(root) do

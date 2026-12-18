@@ -103,12 +103,18 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
           | {:error,
              :absent | :unsafe | :identity_unavailable | :invalid | {:other_version, other()}}
   def read_file(path, opts \\ []) do
+    with {:ok, {manifest, stat}} <- with_file(path, opts, &{&1, &2}) do
+      {:ok, manifest, stat}
+    end
+  end
+
+  @doc "Runs the callback while the validated descriptor still pins the manifest inode."
+  def with_file(path, opts, fun) do
     with {:ok, uid} <- own_uid(opts),
          :ok <- private_dir(Path.dirname(path), uid),
          {:ok, before} <- lstat(path),
-         :ok <- private_file(before, uid),
-         {:ok, manifest} <- read_checked(path, before, uid) do
-      {:ok, manifest, before}
+         :ok <- private_file(before, uid) do
+      with_checked(path, before, uid, fun)
     end
   end
 
@@ -118,11 +124,16 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
   # Public only so the replacement case can be tested without a race.
   @spec read_checked(Path.t(), File.Stat.t(), non_neg_integer()) ::
           {:ok, t()} | {:error, :absent | :unsafe | :invalid | {:other_version, other()}}
-  def read_checked(path, %File.Stat{} = before, uid) do
+  def read_checked(path, %File.Stat{} = before, uid),
+    do: with_checked(path, before, uid, fn manifest, _stat -> manifest end)
+
+  defp with_checked(path, before, uid, fun) do
     case :file.open(path, [:read, :binary, :raw]) do
       {:ok, io} ->
         try do
-          read_open(io, before, uid)
+          with {:ok, manifest} <- read_open(io, before, uid) do
+            {:ok, fun.(manifest, before)}
+          end
         after
           :file.close(io)
         end
@@ -189,27 +200,94 @@ defmodule SwarmCode.Daemon.Serve.Manifest do
         ".#{Path.basename(path)}.#{Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)}.removing"
       )
 
-    case :file.rename(path, aside) do
-      :ok ->
-        case File.lstat(aside) do
-          {:ok, moved} ->
-            if same_entry?(stat, moved) do
-              _ = seam.(:remove)
-              remove_aside(aside)
-            else
-              _ = seam.(:put_back)
-              put_back(aside, path, moved)
-            end
+    {move, release} = move_entry(path, aside, stat, opts[:socket_probe])
+
+    result =
+      case move do
+        :ok ->
+          finish_move(path, aside, stat, seam, opts[:retry_owner])
+
+        {:error, :enoent} ->
+          if File.lstat(path) == {:error, :enoent}, do: :ok, else: {:error, :replaced}
+
+        error ->
+          error
+      end
+
+    case {result, release} do
+      {_, :ok} ->
+        result
+
+      {{:error, reason}, {:error, {:aside, pin, _}}} when is_tuple(reason) ->
+        require Logger
+        Logger.error("ncode serve: a socket pin was also left at #{pin}")
+        result
+
+      {_, error} ->
+        error
+    end
+  end
+
+  defp finish_move(path, aside, stat, seam, owner) do
+    case File.lstat(aside) do
+      {:ok, moved} ->
+        case same_entry?(stat, moved) and still_owned?(aside, owner) do
+          true ->
+            _ = seam.(:remove)
+            remove_aside(aside)
+
+          false ->
+            _ = seam.(:put_back)
+            put_back(aside, path, moved)
 
           {:error, reason} ->
             {:error, {:aside, aside, reason}}
         end
 
-      {:error, :enoent} ->
-        :ok
-
       {:error, reason} ->
-        {:error, reason}
+        {:error, {:aside, aside, reason}}
+    end
+  end
+
+  # A shutdown retry no longer holds the original descriptor: the inode can have been reused.
+  defp still_owned?(_aside, nil), do: true
+
+  defp still_owned?(aside, {uid, nonce}) do
+    case read(aside, uid: uid) do
+      {:ok, manifest} -> manifest.nonce == nonce
+      {:error, :unsafe} -> {:error, :unsafe}
+      {:error, _} -> false
+    end
+  end
+
+  defp move_entry(path, aside, _stat, nil), do: {:file.rename(path, aside), :ok}
+
+  # Unix can reuse the inode between a refused dial and the rename. Never unlink
+  # on the strength of an unpinned dial, even if the volume refuses hard links.
+  defp move_entry(path, aside, stat, probe) do
+    hold = aside <> ".pin"
+
+    case File.ln(path, hold) do
+      :ok ->
+        move =
+          try do
+            with {:ok, held} <- File.lstat(hold),
+                 true <- same_entry?(stat, held) and band(held.mode, 0o170000) == 0o140000,
+                 true <- probe.(path) do
+              :file.rename(path, aside)
+            else
+              _ -> {:error, :replaced}
+            end
+          catch
+            kind, reason ->
+              remove_aside(hold)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          end
+
+        {move, remove_aside(hold)}
+
+      error ->
+        {error, :ok}
     end
   end
 

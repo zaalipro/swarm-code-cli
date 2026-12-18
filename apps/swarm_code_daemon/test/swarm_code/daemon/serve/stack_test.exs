@@ -294,12 +294,20 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     unchanged? = File.read!(Manifest.path(long)) == "keep"
     assert unchanged?, "unexpected manifest replacement"
 
-    # The longest path the Service takes still starts.
+    # A stale socket at the limit can be cleaned without writing outside its runtime folder.
     File.rm!(Manifest.path(long))
     longest = binary_part(long, 0, Service.socket_path_max_bytes())
-    {:ok, stack, _info} = Stack.start(socket_path: longest, version: "1.0.0", env: %{})
-    assert File.exists?(longest)
-    assert :ok = Stack.stop(stack)
+    _ = stale_socket!(%{socket: longest})
+    File.chmod!(c.dir, 0o500)
+
+    try do
+      assert {:ok, stack, _info} = Stack.start(socket_path: longest, version: "1.0.0", env: %{})
+      assert File.exists?(longest)
+      assert :ok = Stack.stop(stack)
+      assert File.ls!(deep) == []
+    after
+      File.chmod!(c.dir, 0o700)
+    end
   end
 
   test "a socket named like the manifest in another letter case is refused untouched", c do
@@ -501,6 +509,61 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
     unchanged? = File.read!(manifest) == before
     assert unchanged?, "unexpected manifest change"
     assert Enum.sort(File.ls!(c.dir)) == ["daemon.json", "daemon.sock"]
+  end
+
+  @tag :linux_cleanup
+  test "a listener without a manifest is in use even if the directory becomes read-only", c do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, {:ifaddr, {:local, c.socket}}])
+    before = File.lstat!(c.socket)
+
+    try do
+      for mode <- [0o700, 0o500] do
+        seam = fn
+          :cleanup_read -> File.chmod!(c.dir, mode)
+          _ -> :ok
+        end
+
+        assert {:error, :socket_in_use} =
+                 start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
+
+        assert File.ls!(c.dir) == ["daemon.sock"]
+        assert File.lstat!(c.socket).inode == before.inode
+        assert {:ok, probe} = connect(c.socket)
+        :gen_tcp.close(probe)
+      end
+    after
+      File.chmod!(c.dir, 0o700)
+      :gen_tcp.close(listener)
+    end
+  end
+
+  @tag :linux_cleanup
+  test "a socket pin that cannot be removed is returned by name alongside the untouched socket",
+       c do
+    stale = stale_socket!(c)
+
+    seam = fn
+      :socket_dialed -> File.chmod!(c.dir, 0o500)
+      _ -> :ok
+    end
+
+    log =
+      try do
+        capture_log(fn ->
+          result = start_result(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
+          send(self(), {:start, result})
+        end)
+      after
+        File.chmod!(c.dir, 0o700)
+      end
+
+    assert_received {:start, {:error, {:serve_unavailable, pin}}}
+    assert log =~ "it was left at #{pin}"
+    assert Path.dirname(pin) == c.dir
+    assert File.lstat!(pin).inode == stale.inode
+    assert File.lstat!(c.socket).inode == stale.inode
+    File.rm!(pin)
+    assert File.ls!(c.dir) == ["daemon.sock"]
   end
 
   # pass 89a updates lane round 11 (C14/D26): the caller's lease excludes a
@@ -1002,6 +1065,31 @@ defmodule SwarmCode.Daemon.Serve.StackTest do
 
       File.rm!(aside)
       _ = File.rm(c.socket)
+      assert File.ls!(dir) == [], "unreported cleanup entries after #{kind}"
+    end
+  end
+
+  @tag :linux_cleanup
+  test "a retry preserves a different manifest under the same aside inode", c do
+    seam = fn
+      :remove -> File.chmod!(c.dir, 0o500)
+      _ -> :ok
+    end
+
+    {:ok, stack, _} = Stack.start(socket_path: c.socket, version: "1.0.0", env: %{}, seam: seam)
+
+    try do
+      assert {:error, :timeout} = Stack.stop_accepting(stack)
+      File.chmod!(c.dir, 0o700)
+      [name] = asides(c.dir)
+      aside = Path.join(c.dir, name)
+      inode = File.lstat!(aside).inode
+      File.write!(aside, "other contents")
+      assert File.lstat!(aside).inode == inode
+      assert :ok = Stack.stop(stack)
+      assert File.read!(aside) == "other contents"
+    after
+      File.chmod!(c.dir, 0o700)
     end
   end
 

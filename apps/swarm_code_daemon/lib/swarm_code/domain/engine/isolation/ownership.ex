@@ -155,7 +155,8 @@ defmodule SwarmCode.Domain.Engine.Isolation.Ownership do
     if File.exists?(Path.join(subdir, ".git")) do
       # spec 74 BUGS-4: a tree whose work could not be committed is kept —
       # `reclaim/2` used to `rm_rf` it whatever the commit said.
-      with :ok <- commit_stopped(subdir) do
+      with :ok <- Clone.verify_worktree(subdir),
+           :ok <- commit_stopped(subdir) do
         with true <- Clone.clone_dir?(subdir),
              "swarm/" <> _ = branch <- Git.current_branch(subdir) do
           Clone.export_branch(project_root, subdir, branch)
