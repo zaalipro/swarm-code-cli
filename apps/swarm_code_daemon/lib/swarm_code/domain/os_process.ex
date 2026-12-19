@@ -229,7 +229,7 @@ defmodule SwarmCode.Domain.OSProcess do
     ref = make_ref()
 
     guardian =
-      spawn(fn ->
+      spawn_guard(port, on_owner_exit, fn ->
         mon = Process.monitor(owner)
 
         if track? do
@@ -261,6 +261,24 @@ defmodule SwarmCode.Domain.OSProcess do
     end
 
     guardian
+  end
+
+  # A serve may retire the caller while its partial clone is still being
+  # reclaimed. Count the guardian as cleanup, not as a hook OS pid: the
+  # native process has already been reaped by the time cleanup runs.
+  defp spawn_guard(port, cleanup, fun) do
+    if is_function(cleanup, 0) and is_pid(Process.whereis(SwarmCode.Domain.Runtime)) do
+      {:ok, guardian} =
+        Task.Supervisor.start_child(SwarmCode.Domain.Engine.CleanupSupervisor, fun)
+
+      guardian
+    else
+      spawn(fun)
+    end
+  catch
+    _, _ ->
+      close_run(port)
+      raise "could not start command guardian"
   end
 
   @doc "Stands the guardian from `guard_port/1` down once the caller has finished with the port."

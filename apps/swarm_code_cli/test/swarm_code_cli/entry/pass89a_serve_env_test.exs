@@ -78,7 +78,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeEnvTest do
 
     File.write!(Path.join(bin, "swarm_code_cli"), @stub)
     Enum.each(["ncode", "swarm_code_cli"], &File.chmod!(Path.join(bin, &1), 0o755))
-    File.write!(Path.join(base, "release/releases/start_erl.data"), "16.0 1.0.0\n")
+    File.write!(Path.join(base, "release/releases/start_erl.data"), "16.0 1.1.0\n")
     File.write!(Path.join(base, "background.sh"), ServeControl.background_script())
     on_exit(fn -> File.rm_rf!(base) end)
 

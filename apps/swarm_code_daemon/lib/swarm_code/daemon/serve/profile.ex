@@ -10,38 +10,29 @@ defmodule SwarmCode.Daemon.Serve.Profile do
   alias SwarmCode.Domain.Providers.Provider
   alias SwarmCode.Domain.Tools.{Path, RunCommand}
 
-  def request(server, %{"epoch" => epoch} = params) do
+  def request(server, %{"epoch" => epoch} = params, connection \\ nil) do
     result =
-      with {:ok, previous} <- GenServer.call(server, {:profile_read, epoch, params["id"]}) do
-        case params do
-          %{"id" => _, "root" => root} when map_size(params) == 3 ->
-            case previous do
-              %{root: ^root, ref: ref, receipt: receipt, conversation: cid} ->
-                {:ok, %{"profile" => ref, "names" => receipt["names"], "conversation" => cid}}
+      case params do
+        %{"update" => "if_idle", "installation" => id} when map_size(params) == 3 ->
+          GenServer.call(server, {:update_if_idle, epoch, id, connection})
 
-              nil ->
-                {:error, "expired"}
+        %{"update" => _} ->
+          {:error, "invalid"}
 
-              _ ->
-                {:error, "stale"}
-            end
+        %{"id" => id} ->
+          with {:ok, previous} <- GenServer.call(server, {:profile_read, epoch, id}) do
+            profile(server, params, previous)
+          end
 
-          %{"id" => _, "root" => root} when map_size(params) == 4 ->
-            with %{ref: ref, root: ^root, receipt: receipt, snapshot: snapshot} <- previous,
-                 true <- ref == Map.delete(params, "root") and folder?(root),
-                 :ok <- verify([snapshot.().chat, snapshot.().worker]) do
-              {:ok, receipt}
-            else
-              {:error, _} = failure -> failure
-              _ -> {:error, "stale"}
-            end
-
-          %{"id" => _} ->
-            apply_change(server, params, previous)
-
-          _ ->
-            {:ok, %{"epoch" => epoch, "protocol" => 1, "existing" => existing_providers()}}
-        end
+        _ when map_size(params) == 1 ->
+          with {:ok, info} <- SwarmCode.Daemon.Serve.Sessions.profile_status(server, epoch) do
+            {:ok,
+             Map.merge(info, %{
+               "epoch" => epoch,
+               "protocol" => 1,
+               "existing" => existing_providers()
+             })}
+          end
       end
 
     reply(result)
@@ -50,6 +41,32 @@ defmodule SwarmCode.Daemon.Serve.Profile do
   catch
     _, _ -> reply({:error, "unavailable"})
   end
+
+  defp profile(_server, %{"root" => root} = params, previous) when map_size(params) == 3 do
+    case previous do
+      %{root: ^root, ref: ref, receipt: receipt, conversation: cid} ->
+        {:ok, %{"profile" => ref, "names" => receipt["names"], "conversation" => cid}}
+
+      nil ->
+        {:error, "expired"}
+
+      _ ->
+        {:error, "stale"}
+    end
+  end
+
+  defp profile(_server, %{"root" => root} = params, previous) when map_size(params) == 4 do
+    with %{ref: ref, root: ^root, receipt: receipt, snapshot: snapshot} <- previous,
+         true <- ref == Map.delete(params, "root") and folder?(root),
+         :ok <- verify([snapshot.().chat, snapshot.().worker]) do
+      {:ok, receipt}
+    else
+      {:error, _} = failure -> failure
+      _ -> {:error, "stale"}
+    end
+  end
+
+  defp profile(server, params, previous), do: apply_change(server, params, previous)
 
   # The desktop matches kind + exact endpoint. Never disclose keys, names, or URLs in status.
   defp existing_providers do

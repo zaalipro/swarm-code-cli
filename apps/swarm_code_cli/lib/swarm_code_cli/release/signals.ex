@@ -123,6 +123,33 @@ defmodule SwarmCodeCLI.Release.Signals do
     end
   end
 
+  @doc false
+  @spec watch_update(pos_integer()) :: pid()
+  def watch_update(deadline_ms) when is_integer(deadline_ms) and deadline_ms > 0 do
+    owner = self()
+    due = System.monotonic_time(:millisecond) + deadline_ms
+
+    spawn(fn ->
+      ref = Process.monitor(owner)
+
+      receive do
+        :cancel -> :ok
+        {:DOWN, ^ref, :process, ^owner, _} -> :ok
+      after
+        wait_ms(due) -> halt(1, :deadline)
+      end
+    end)
+  end
+
+  @doc false
+  @spec cancel_update(pid() | nil) :: :ok
+  def cancel_update(nil), do: :ok
+
+  def cancel_update(pid) when is_pid(pid) do
+    send(pid, :cancel)
+    :ok
+  end
+
   @doc "The exit code for a signal: 128 + its number."
   @spec exit_code(:sigterm | :sighup) :: 129 | 143
   def exit_code(:sigterm), do: 143

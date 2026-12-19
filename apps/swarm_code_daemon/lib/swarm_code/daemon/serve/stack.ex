@@ -101,6 +101,7 @@ defmodule SwarmCode.Daemon.Serve.Stack do
                 |> Enum.max()
 
   @session_keys [
+    :installation,
     :opener,
     :backend_spec,
     :discard,
@@ -294,7 +295,13 @@ defmodule SwarmCode.Daemon.Serve.Stack do
       {:ok, options} ->
         case clear_stale(options) do
           :ok ->
-            start_tree(options, Keyword.take(opts, @session_keys), {caller, caller_ref, tag})
+            # Only an opting-in foreground caller owns the ordered update close.
+            owner = if opts[:update_owner] == caller, do: caller
+
+            session_opts =
+              [update_owner: owner, version: options.version] ++ Keyword.take(opts, @session_keys)
+
+            start_tree(options, session_opts, {caller, caller_ref, tag})
 
           {:error, :socket_path_taken} ->
             {:stop, {:shutdown, :socket_path_taken}}

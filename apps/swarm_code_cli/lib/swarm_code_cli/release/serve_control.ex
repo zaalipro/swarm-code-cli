@@ -311,6 +311,20 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           | :unknown
   def probe(overrides \\ []), do: deps(overrides).probe.()
 
+  @doc false
+  # The socket is shared by every copy for this account. Capture the physical
+  # installation at boot: the same pathname can later hold a different tree.
+  def installation(root \\ :code.root_dir()) do
+    with {:ok, %{type: :directory} = runtime} <- File.stat(root),
+         path when is_list(path) <- :code.which(__MODULE__),
+         {:ok, %{type: :regular} = beam} <- File.stat(path) do
+      ids = for s <- [runtime, beam], do: {s.major_device, s.minor_device, s.inode}
+      :crypto.hash(:sha256, :erlang.term_to_binary(ids)) |> Base.encode16(case: :lower)
+    else
+      _ -> nil
+    end
+  end
+
   defp probe_with(paths, opts) do
     case paths.() do
       {:ok, found} ->

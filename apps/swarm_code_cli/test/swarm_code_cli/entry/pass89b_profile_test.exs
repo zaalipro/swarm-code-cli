@@ -24,7 +24,7 @@ defmodule SwarmCodeCLI.Release.Pass89bProfileTest do
 
     opts = [
       socket_path: socket,
-      version: "1.0.0",
+      version: "1.1.0",
       env: %{},
       grace_ms: 1_000
     ]

@@ -13,6 +13,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   - `run.pending` answers `RunProcesses.pending?/1`, which an attached
     `ncode -p` asks while a finished workflow may still be starting its
     continuation.
+  - `profile.v1` also carries the managed service status and the epoch-bound
+    `if_idle` update. Only a foreground owner accepts an update. The table
+    fences admission before the reply, then notifies that owner at EOF or
+    after a bounded wait; the owner performs the normal ordered close.
 
   Opens, the rollback of an open nobody waits for any more, and the stop of a
   retiring backend run one at a time, in order, in one lane of owned tasks:
@@ -137,10 +141,12 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
 
   alias SwarmCode.Daemon.Serve.{Claim, Profile}
   alias SwarmCode.Daemon.Service
-  alias SwarmCode.Daemon.Service.{PersistedBackend, QueueRecovery, RunProcesses}
+  alias SwarmCode.Daemon.Service.{LiveRuns, PersistedBackend, QueueRecovery, RunProcesses}
   alias SwarmCode.Daemon.Service.{SessionConfiguration, SessionSelection}
+  alias SwarmCode.Domain
   alias SwarmCode.Domain.Conversations.{Conversation, Message}
   alias SwarmCode.Domain.Projects.Project
+  alias SwarmCode.Domain.Tools.BackgroundProcs
   alias SwarmCode.Domain.Tools.Path, as: ProjectPath
   alias SwarmCode.Protocol.{Envelope, ServiceRequest}
 
@@ -151,6 +157,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   @idle_check_ms 5_000
   @retire_call_ms 5_000
   @admit_call_ms 1_000
+  @activity_ms 250
+  @update_ack_ms 2_000
   # An open answers this long before its request's own timeout at most.
   @deadline_margin_ms 250
   # GB4/E35: an open that names no conversation scans the project's
@@ -216,6 +224,20 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   end
 
   def admit(_server, _nonce), do: :error
+
+  @doc false
+  def profile_status(server, epoch) do
+    # Advisory inventories run in the connection's request worker. A set of
+    # slow probes must not spend successive hello deadlines in the lobby.
+    case GenServer.call(server, {:profile_status, epoch}) do
+      {:inventory, info, tasks, backends} ->
+        activity = if runtime_idle?(tasks, backends), do: "idle", else: "busy"
+        {:ok, Map.put(info, "update", activity)}
+
+      result ->
+        result
+    end
+  end
 
   @doc "How many sessions have a backend (retiring ones included)."
   @spec count(pid()) :: non_neg_integer()
@@ -345,6 +367,10 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     {:ok,
      %{
        profiles: %{},
+       version: opts[:version],
+       update_owner: opts[:update_owner],
+       installation: opts[:installation],
+       update_ack: nil,
        tasks: Keyword.fetch!(opts, :tasks),
        backends: Keyword.fetch!(opts, :backends),
        lobby: %{digest: digest(nonce), source_epoch: Keyword.fetch!(opts, :source_epoch)},
@@ -385,7 +411,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
        sessions: %{},
        # sha256(nonce) => backend pid (a retiring backend has none)
        digests: %{},
-       # monitor ref => {:client, backend} | {:backend, backend}
+       # monitor ref => {:client, backend} | {:backend, backend} | :profile
        watchers: %{},
        # the lane: job ids waiting, the job table, the one job running
        jobs: :queue.new(),
@@ -410,6 +436,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       end)
 
     cond do
+      :atomics.get(state.closing, 1) != 0 ->
+        {:reply, :error, state}
+
       lobby? ->
         {:reply,
          {:ok,
@@ -457,10 +486,57 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
-  def handle_call({:profile_read, epoch, id}, _from, state) do
-    if state.lobby.source_epoch == epoch and :atomics.get(state.closing, 1) == 0,
-      do: {:reply, {:ok, state.profiles[id]}, state},
-      else: {:reply, {:error, "stale"}, state}
+  def handle_call({:profile_read, epoch, id}, {worker, _}, state) do
+    if state.lobby.source_epoch == epoch and :atomics.get(state.closing, 1) == 0 do
+      # A profile may still be verifying a provider outside this callback.
+      watchers = Map.put(state.watchers, Process.monitor(worker), :profile)
+      {:reply, {:ok, state.profiles[id]}, %{state | watchers: watchers}}
+    else
+      {:reply, {:error, "stale"}, state}
+    end
+  end
+
+  def handle_call({:profile_status, epoch}, _from, state) do
+    if state.lobby.source_epoch == epoch and :atomics.get(state.closing, 1) == 0 do
+      info = if state.version, do: %{"version" => state.version}, else: %{}
+
+      if update_owner?(state) do
+        info = Map.put(info, "installation", state.installation)
+
+        if lobby_idle?(state),
+          do: {:reply, {:inventory, info, state.tasks, state.backends}, state},
+          else: {:reply, {:ok, Map.put(info, "update", "busy")}, state}
+      else
+        {:reply, {:ok, info}, state}
+      end
+    else
+      {:reply, {:error, "stale"}, state}
+    end
+  end
+
+  def handle_call({:update_if_idle, epoch, installation, connection}, {worker, _}, state) do
+    cond do
+      not update_owner?(state) ->
+        {:reply, {:error, "busy"}, state}
+
+      state.lobby.source_epoch != epoch or state.installation != installation ->
+        {:reply, {:error, "stale"}, state}
+
+      idle_for_update?(state) and is_pid(connection) and
+        Process.alive?(connection) and Process.alive?(worker) and
+          :atomics.compare_exchange(state.closing, 1, 0, 1) == :ok ->
+        # The fence is set in the same callback that admits opens. The
+        # request worker exits *before* the reply is written; wait instead
+        # for its connection (managed-v1 closes after receiving the reply).
+        ref = Process.monitor(connection)
+        timer = Process.send_after(self(), {:update_ack_deadline, ref}, @update_ack_ms)
+
+        {:reply, {:ok, %{"epoch" => epoch, "update" => "closing"}},
+         %{state | update_ack: {ref, timer}}}
+
+      true ->
+        {:reply, {:error, "busy"}, state}
+    end
   end
 
   def handle_call({:profile_publish, next}, _from, state) do
@@ -510,6 +586,9 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     # own; the session limit applies in the open's task, and only where it
     # would start a new backend (`hand_over/4`).
     cond do
+      :atomics.get(state.closing, 1) != 0 ->
+        {:reply, {:ok, refused(:session_unavailable, nil)}, state}
+
       open_jobs(state) >= 2 * state.max ->
         {:reply, {:ok, refused(:capacity_exceeded, nil)}, state}
 
@@ -612,8 +691,17 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     end
   end
 
+  def handle_info({:DOWN, ref, :process, _, _}, %{update_ack: {ref, _}} = state),
+    do: finish_update(state)
+
+  def handle_info({:update_ack_deadline, ref}, %{update_ack: {ref, _}} = state),
+    do: finish_update(state)
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Map.pop(state.watchers, ref) do
+      {:profile, watchers} ->
+        {:noreply, %{state | watchers: watchers}}
+
       {{:client, backend}, watchers} ->
         {:noreply, client_left(%{state | watchers: watchers}, backend)}
 
@@ -686,6 +774,87 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       pair -> pair
     end)
   end
+
+  # -- conditional update ---------------------------------------------------
+
+  defp update_owner?(state) do
+    is_binary(state.installation) and byte_size(state.installation) == 64 and
+      is_pid(state.update_owner) and Process.alive?(state.update_owner) and System.pid() != "1"
+  end
+
+  defp idle_for_update?(state) do
+    # Only this authoritative scan runs inside the admission fence.
+    lobby_idle?(state) and runtime_idle?(state.tasks, state.backends)
+  end
+
+  defp lobby_idle?(state) do
+    :atomics.get(state.closing, 1) == 0 and state.sessions == %{} and state.watchers == %{} and
+      state.job_table == %{} and state.lane == nil and :queue.is_empty(state.jobs) and
+      state.checks == %{} and state.callers == %{}
+  end
+
+  # Bound the entire inventory (including a
+  # supervisor stuck starting a child) well inside the hello deadline. A
+  # missing or silent owner is never an empty one. Count the launch owners
+  # too: a task handing off to a run can exist before its registry entry.
+  defp runtime_idle?(tasks, backends) do
+    check =
+      Task.async(fn ->
+        try do
+          # A retiring research starts its design task before disappearing; the
+          # task in turn starts a report before exiting. Bracket the handoff so
+          # neither it nor the analogous run/continuation can cross the scan.
+          supervisors = [
+            tasks,
+            backends,
+            Domain.Engine.RunSupervisor,
+            Domain.Research.Supervisor,
+            Domain.TaskSupervisor,
+            Domain.Research.Supervisor,
+            Domain.Engine.RunSupervisor,
+            Domain.Engine.CleanupSupervisor,
+            Domain.Hooks.TaskSupervisor,
+            BackgroundProcs.Supervisor
+          ]
+
+          is_pid(Process.whereis(Domain.Runtime)) and is_pid(Process.whereis(Domain.Repo)) and
+            Enum.all?(
+              supervisors,
+              &match?(%{specs: 0, active: 0}, DynamicSupervisor.count_children(&1))
+            ) and
+            LiveRuns.registry_idle?() and Registry.lookup(Domain.OSProcess.Guards, :guard) == [] and
+            is_pid(Process.whereis(BackgroundProcs)) and :ets.info(BackgroundProcs, :size) == 0
+        catch
+          _, _ -> false
+        end
+      end)
+
+    case Task.yield(check, @activity_ms) do
+      {:ok, idle} ->
+        idle
+
+      _ ->
+        _ = Task.shutdown(check, :brutal_kill)
+        false
+    end
+  end
+
+  defp finish_update(state) do
+    cancel_update(state.update_ack)
+    send(state.update_owner, {:serve_update, state.closing})
+    {:noreply, %{state | update_ack: nil}}
+  end
+
+  defp cancel_update(nil), do: :ok
+
+  defp cancel_update({ref, timer}) do
+    Process.cancel_timer(timer)
+    Process.demonitor(ref, [:flush])
+    :ok
+  end
+
+  @impl true
+  def terminate(_reason, state), do: cancel_update(state.update_ack)
 
   # -- the lane --------------------------------------------------------------
 

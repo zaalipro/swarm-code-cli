@@ -18,8 +18,8 @@ defmodule SwarmCode.Daemon.Service.RequestRouter do
 
   # Only the request worker handles the one-shot payload; Sessions sees a
   # receipt and an opaque snapshot, not raw parameters or network waits.
-  def call(backend, _connection, _id, _scope, %ServiceRequest{operation: :profile, params: p}),
-    do: SwarmCode.Daemon.Serve.Profile.request(backend, p)
+  def call(backend, connection, _id, _scope, %ServiceRequest{operation: :profile, params: p}),
+    do: SwarmCode.Daemon.Serve.Profile.request(backend, p, connection)
 
   def call(backend, _connection, id, scope, request) do
     GenServer.call(backend, {:service_request, id, scope, request}, request.timeout_ms)

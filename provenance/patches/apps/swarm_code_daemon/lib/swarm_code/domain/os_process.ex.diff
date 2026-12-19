@@ -1,0 +1,38 @@
+# CLI-local change to lib/swarm_code/os_process.ex at 32305e1, after the rewrite
+# rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
+--- a/apps/swarm_code_daemon/lib/swarm_code/domain/os_process.ex
++++ b/apps/swarm_code_daemon/lib/swarm_code/domain/os_process.ex
+@@ -229,7 +229,7 @@
+     ref = make_ref()
+ 
+     guardian =
+-      spawn(fn ->
++      spawn_guard(port, on_owner_exit, fn ->
+         mon = Process.monitor(owner)
+ 
+         if track? do
+@@ -263,6 +263,24 @@
+     guardian
+   end
+ 
++  # A serve may retire the caller while its partial clone is still being
++  # reclaimed. Count the guardian as cleanup, not as a hook OS pid: the
++  # native process has already been reaped by the time cleanup runs.
++  defp spawn_guard(port, cleanup, fun) do
++    if is_function(cleanup, 0) and is_pid(Process.whereis(SwarmCode.Domain.Runtime)) do
++      {:ok, guardian} =
++        Task.Supervisor.start_child(SwarmCode.Domain.Engine.CleanupSupervisor, fun)
++
++      guardian
++    else
++      spawn(fun)
++    end
++  catch
++    _, _ ->
++      close_run(port)
++      raise "could not start command guardian"
++  end
++
+   @doc "Stands the guardian from `guard_port/1` down once the caller has finished with the port."
+   @spec release_guard(pid()) :: :released
+   def release_guard(guardian), do: send(guardian, :released)

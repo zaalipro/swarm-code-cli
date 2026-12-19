@@ -70,6 +70,17 @@ defmodule SwarmCodeCLI.Release.Managed do
     end
   end
 
+  # Installation is local evidence, never accepted from the SSH input frame.
+  defp dispatch("apply", _probe, %{"installation" => _}), do: {:error, "invalid"}
+
+  defp dispatch("apply", probe, %{"epoch" => _, "update" => "if_idle"} = params)
+       when map_size(params) == 2 do
+    case ServeControl.installation() do
+      nil -> {:error, "stale"}
+      id -> call(probe, Map.put(params, "installation", id))
+    end
+  end
+
   defp dispatch("apply", probe, params), do: call(probe, params)
 
   defp dispatch("turn", probe, %{"root" => root, "conversation" => cid, "profile" => ref})
@@ -108,14 +119,39 @@ defmodule SwarmCodeCLI.Release.Managed do
 
         with {:ok, %{"epoch" => ^epoch, "protocol" => 1} = info} <-
                call(probe, %{"epoch" => epoch}) do
-          {:ok,
-           %{
-             "state" => "running",
-             "epoch" => epoch,
-             "protocol" => 1,
-             "existing" => Map.get(info, "existing", []),
-             "persistence" => persistence
-           }}
+          status = %{
+            "state" => "running",
+            "epoch" => epoch,
+            "protocol" => 1,
+            "existing" => Map.get(info, "existing", []),
+            "persistence" => persistence
+          }
+
+          # An older serve can have the same version and protocol. Only its
+          # authenticated reply (never the installed client's version) opts in.
+          status =
+            case info["version"] || Map.get(probe, :version) do
+              version when is_binary(version) and version != "" ->
+                Map.put(status, "version", version)
+
+              _ ->
+                status
+            end
+
+          case info do
+            %{"update" => state, "installation" => id, "version" => version}
+            when state in ["idle", "busy"] and is_binary(id) and is_binary(version) and
+                   version != "" ->
+              if id == ServeControl.installation(),
+                do: {:ok, Map.put(status, "update", state)},
+                else: {:error, "incompatible"}
+
+            %{"update" => _} ->
+              {:error, "incompatible"}
+
+            _ ->
+              {:ok, status}
+          end
         else
           _ -> {:error, "incompatible"}
         end

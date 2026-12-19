@@ -557,13 +557,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
       {{:value, item}, queue} ->
         if item.delivery.kind == :response or Map.has_key?(state.watches, item.delivery.watch_ref) do
           token = make_ref()
+          receipt = %{token: token, item: item, deadline: now(state) + state.timeout}
+          next = %{state | queue: queue, receipt: receipt}
           send(state.owner, {:swarm_code_ui_data, state.epoch, token, item.delivery})
-
-          %{
-            state
-            | queue: queue,
-              receipt: %{token: token, item: item, deadline: now(state) + state.timeout}
-          }
+          next
         else
           dispatch_next(release_receipt(%{state | queue: queue}, item))
         end

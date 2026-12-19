@@ -361,3 +361,11 @@ project and owner. This brings the shared managed-profile changes, isolated clon
 cleanup fixes, and the database-free clone regression tests into the pinned source. There is
 no migration; the schema contract remains `desktop-1be615c` (60 migrations). The recorded
 copyright, MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commit 32305e19 (Linux catalog, 2026-12-18)
+
+CLI 1.1.0 pins `32305e194c4b0d23fb541a03f60912ecab260822` from the same project and owner.
+Only desktop setup, configuration, documentation and tests changed since `32451687`.
+All 288 mapped upstream file hashes and all 60 migrations are unchanged. The CLI records
+its own MCP/LSP version and supervised process cleanup as patches. The recorded copyright,
+MIT license and NOTICE terms remain in place.

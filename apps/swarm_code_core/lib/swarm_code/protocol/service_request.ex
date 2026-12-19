@@ -340,7 +340,8 @@ defmodule SwarmCode.Protocol.ServiceRequest do
 
   # GB4 (B07): keys a request may leave out (absent = the default).
   defp optional_param_keys(:profile),
-    do: ~w(id root change revision providers chat worker variables remove secrets resume)
+    do:
+      ~w(id root change revision providers chat worker variables remove secrets resume update installation)
 
   defp optional_param_keys(:session_open), do: ~w(skip_held profile)
   # pass 89a (E33): `queue` false asks that a send never wait on the
@@ -548,6 +549,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     do:
       scope.kind == :global and uuid?(p["epoch"]) and
         (map_size(p) == 1 or
+           (exact_keys?(p, ~w(epoch update installation)) and p["update"] == "if_idle" and
+              is_binary(p["installation"]) and byte_size(p["installation"]) == 64 and
+              Regex.match?(~r/\A[0-9a-f]{64}\z/, p["installation"])) or
            (exact_keys?(p, ~w(epoch id root)) and uuid?(p["id"]) and absolute_path?(p["root"])) or
            (exact_keys?(p, ~w(epoch id root revision)) and uuid?(p["id"]) and
               absolute_path?(p["root"]) and counter?(p["revision"])) or profile?(p))

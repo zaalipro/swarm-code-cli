@@ -64,6 +64,7 @@ defmodule SwarmCode.Daemon.R1019AppBoundaryTest do
     "swarm_code_cli/entry/pass89a_attach_e2e_test.exs",
     "swarm_code_cli/entry/pass89a_bridge_test.exs",
     "swarm_code_cli/entry/pass89a_serve_close_test.exs",
+    "swarm_code_cli/entry/pass89b_managed_update_test.exs",
     "swarm_code_cli/entry/pass89b_profile_test.exs",
     "swarm_code_cli/entry/r1019_acp_headless_test.exs",
     "swarm_code_cli/entry/r1019_detach_runs_test.exs",

@@ -1587,7 +1587,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
           "pid" => String.to_integer(String.trim(gone)),
           "source_epoch" => "0b0e4c1e-6d1f-4b5e-9c1a-2f6f1d7e8a90",
           "started_at" => "2026-01-01T00:00:00Z",
-          "version" => "1.0.0"
+          "version" => "1.1.0"
         })
       )
 

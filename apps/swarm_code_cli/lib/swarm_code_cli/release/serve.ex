@@ -240,11 +240,13 @@ defmodule SwarmCodeCLI.Release.Serve do
 
   # Set once `Stack.start/1` answered `{:ok, …}` in this process (T8-F9).
   @started {__MODULE__, :stack_started}
+  @update_watchdog {__MODULE__, :update_watchdog}
 
   @doc "Runs a serve in the foreground; returns its exit code."
   @spec foreground(keyword()) :: non_neg_integer()
   def foreground(opts \\ []) do
     hold = startup_hold(opts)
+    opts = Keyword.put(opts, :installation, ServeControl.installation())
     # Idempotent: `Signals.end_hold/2` on an ended hold changes nothing, and
     # with `signals: false` there is no hold and nothing is touched.
     hold_done = fn -> end_hold(hold) end
@@ -375,6 +377,7 @@ defmodule SwarmCodeCLI.Release.Serve do
         storage.(Keyword.get(opts, :boot), log_path(), &run_stack(&1, hold_done, opts))
       after
         hold_done.()
+        Signals.cancel_update(Process.delete(@update_watchdog))
       end
 
     # T8-F9: whether the stack had started comes from this process's own
@@ -511,7 +514,14 @@ defmodule SwarmCodeCLI.Release.Serve do
 
   defp start_stack(api, socket, version, opts) do
     case api.start.(
-           [socket_path: socket, version: version, setup_words: &Words.setup_words/1] ++
+           [
+             socket_path: socket,
+             version: version,
+             setup_words: &Words.setup_words/1,
+             update_owner:
+               if(ServeControl.stoppable_pid?(String.to_integer(System.pid())), do: self()),
+             installation: Keyword.fetch!(opts, :installation)
+           ] ++
              Keyword.get(opts, :stack, [])
          ) do
       {:error, reason} when reason in [:foreign_manifest, :socket_in_use, :manifest_unverified] ->
@@ -583,7 +593,7 @@ defmodule SwarmCodeCLI.Release.Serve do
   # callback that fails still gets the ordered close, and then fails as it
   # did (`guarded/1` reports it). An exception in `else` is not caught by
   # this `catch`, so the close runs once.
-  defp serve({stack, _closer} = started, socket, watched, opts) do
+  defp serve({stack, closer} = started, socket, watched, opts) do
     stack_ref = Process.monitor(stack)
 
     try do
@@ -592,7 +602,20 @@ defmodule SwarmCodeCLI.Release.Serve do
       _ = PersistedSession.say(:stderr, listening_words(socket, String.to_integer(System.pid())))
 
       Logger.info("ncode serve started (pid #{System.pid()})")
-      await_close(stack, stack_ref, watched)
+
+      case await_close(stack, stack_ref, watched, closer.closing) do
+        :update ->
+          if Keyword.get(opts, :signals, true) do
+            deadline = Keyword.get_lazy(opts, :close_deadline_ms, &close_deadline_ms/0)
+            Process.put(@update_watchdog, Signals.watch_update(deadline))
+          end
+
+          Logger.info("ncode serve: closing for an idle update")
+          0
+
+        code ->
+          code
+      end
     catch
       kind, reason ->
         stacktrace = __STACKTRACE__
@@ -610,8 +633,15 @@ defmodule SwarmCodeCLI.Release.Serve do
   # owner; never the nonce.
   defp closer(info) when is_map(info), do: Map.take(info, [:sessions, :closing])
 
-  defp await_close(stack, stack_ref, watched) do
+  defp await_close(stack, stack_ref, watched, closing) do
     receive do
+      # The local reference belongs to this stack alone, never to a wire
+      # request. A successful update is a normal exit, not a signal or crash.
+      {:serve_update, ^closing} when is_reference(closing) ->
+        if :atomics.get(closing, 1) == 1,
+          do: :update,
+          else: await_close(stack, stack_ref, watched, closing)
+
       {:shutdown_signal, signal} when signal in [:sigterm, :sighup] ->
         Logger.info("ncode serve: closing on #{signal}")
         Signals.exit_code(signal)

@@ -7,7 +7,8 @@ defmodule SwarmCode.Daemon.Service.LiveRuns do
   here so the service does not repeat them.
 
   Every read is one `Registry.select/2` over this VM's registry. A registry
-  that is not started (a test, a shutdown) reads as empty.
+  that is not started (a test, a shutdown) reads as empty for display, but
+  never as idle for an update.
   """
 
   @registry SwarmCode.Domain.Registry
@@ -53,6 +54,22 @@ defmodule SwarmCode.Daemon.Service.LiveRuns do
   @spec any_chain?() :: boolean()
   def any_chain? do
     select([{{{:chain, :_, :_}, :"$1", :_}, [], [:"$1"]}]) |> Enum.any?(&Process.alive?/1)
+  end
+
+  @doc """
+  A serve may close for an update only when no run or launch owner remains.
+  Unlike the display queries, this is fail-closed: only persistent MCP/LSP
+  clients are idle registrations. Include chains, reservations, workflows,
+  research, cleanup and even unrecognised entries; never hide a missing registry.
+  """
+  @spec registry_idle?() :: boolean()
+  def registry_idle? do
+    Registry.select(@registry, [{{:"$1", :_, :_}, [], [:"$1"]}])
+    |> Enum.all?(fn
+      {:mcp, _} -> true
+      {:lsp, _, _} -> true
+      _ -> false
+    end)
   end
 
   defp select(spec) do

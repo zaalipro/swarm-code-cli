@@ -15,8 +15,9 @@ your projects.
 curl -fsSL https://code.llmotions.com/install.sh | sh
 ```
 
-ncode 1.0.0 runs on macOS 15 or later on Apple silicon; it is not signed by
-Apple. The installer downloads the release from code.llmotions.com, checks its
+The hosted installer supports Linux x86_64 and arm64 (glibc 2.35+) and Apple silicon
+on macOS 15 or later. The Mac build is not signed by Apple. The installer downloads
+the release for your platform from code.llmotions.com, checks its
 SHA-256 and installs the `ncode` command. Bring your own model provider: an
 Anthropic key or any OpenAI-compatible endpoint, added with
 `ncode settings providers` or exported as `NCODE_MODEL`, `NCODE_BASE_URL` and
@@ -504,6 +505,7 @@ While it runs, the serve holds your conversations database:
 - `ncode --plain` does not attach; it is refused (exit 2) until `ncode serve stop`, also when ncode picks it because stdin or stdout is not a terminal.
 - `ncode acp` does not attach yet: a prompt that would attach is refused (exit 2, `usage`) with "ncode acp cannot attach to ncode serve yet. Stop ncode serve (ncode serve stop) to use ncode acp."; a serve that does not answer or speaks another protocol fails the prompt as it fails `-p`.
 - `ncode config` commands that need the database are refused with exit 3, because the serve holds the data lease as any open session does: `config list` still prints the `cli.json` rows before it exits 3, and `config doctor` skips the database checks and exits 0 if its other checks pass. The `cli.json` settings (theme, keys, mouse, panel) still work; change the others in an attached `ncode` with `/settings`.
+- The desktop’s **Update & reconnect** asks the authenticated service to close **only if idle**. Finish work, close attached sessions and allow about 30 seconds for the reconnect window to expire. A service started from another installation, pending opens, detached runs, background commands, unfinished cleanup and unconfirmed activity block the update. For a service without this safety check (including the first Linux 1.0.0 build), confirm all work has finished, run `ncode serve stop` on the host and choose **Check again** in the desktop. The desktop never signals a service PID to make room for an update.
 - `ncode update` refuses while ncode serve runs (exit 3): "ncode serve is running (pid P). Run ncode serve stop, then ncode update, then start ncode serve again." It also refuses when the serve does not answer, speaks another protocol, is starting or stopping ("ncode serve (pid P) is starting or stopping."), left its `daemon.json` behind ("ncode serve is not running, but it left … behind. Start ncode serve once (it removes that file when it starts) and stop it with ncode serve stop, then run ncode update again."), or ncode cannot tell whether it runs (`ncode serve status` then says what it could not tell and what to do). It checks before its question and again after your answer, right before the download. When the check itself cannot run (a broken install), nothing is downloaded and ncode says so; stop any running serve, then reinstall with the hosted installer. The hosted installer run directly (`curl -fsSL https://code.llmotions.com/install.sh | sh`) does not check, so stop ncode serve first.
 
 ```
@@ -550,7 +552,7 @@ ncode bridge                    stdin and stdout to the local ncode serve socket
 - An attached client's effort (`NCODE_EFFORT`, else `SWARM_EFFORT` when `NCODE_EFFORT` is unset) is compared when it is a valid effort-key format: a valid level other than the serve's own is refused (exit 2, `usage`); an invalid value is ignored, as without a serve. An empty `NCODE_EFFORT` does not fall back to `SWARM_EFFORT`. Unset both, or pick the effort with `/effort`.
 - A folder named `serve` or `bridge` opens with `./serve` or `./bridge`.
 
-Linux builds target x86_64 and arm64 with glibc 2.35 or later (Ubuntu 22.04+, Debian 12+); musl and Alpine are not supported. The hosted installer does not offer Linux until those releases and their checksums are published.
+Linux builds target x86_64 and arm64 with glibc 2.35 or later (Ubuntu 22.04+, Debian 12+); musl and Alpine are not supported. Starting with 1.1.0, the running service can verify that it is idle and belongs to the release being updated before accepting a restart.
 
 ## Visual companion
 
@@ -633,7 +635,7 @@ migrated through the contract's `forward_compatible` allowlist, and any other pe
 or unknown migration is refused with one sentence
 (a newer desktop's database names the CLI version to replace). The domain itself is
 re-derived with `mix swarm_code.provenance.sync` (see AGENTS.md), now from desktop
-`c057a514` (desktop 1.0.0 on `main`).
+`32305e19` (desktop 1.0.0 with the Linux SSH installer).
 
 - [Approved CLI architecture](docs/superpowers/specs/2026-09-01-swarm-code-cli-design.md)
 - [Foundation safety and macOS residual risk](docs/foundation-safety.md)

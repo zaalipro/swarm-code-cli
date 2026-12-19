@@ -906,6 +906,15 @@ The reviewers' findings on the integration (RC-1 to RC-13) are fixed on the same
   `refusal_test.exs` on beams compiled before the stamp; the same command passes once the apps
   have recompiled.
 
+## ncode 1.1.0 (managed SSH update)
+
+The three apps, umbrella and CLI `clientInfo` are 1.1.0. The desktop pin is `32305e19`
+(no migration since `32451687`). The CLI's `domain/os_process.ex` patch tracks owner-exit
+cleanup under `Engine.CleanupSupervisor` so an update cannot interrupt it. `managed-v1`
+reports update readiness only for a matching installation. An `if_idle` request must recheck
+under the sessions admission fence, then close through the normal serve shutdown path.
+The first 1.0.0 Linux release has no such fence and must be stopped manually before upgrade.
+
 ## Pass 89a (ncode serve) facts
 
 - **`ncode serve`** (`Release.Serve`, `Release.ServeControl`, `Release.Bridge`):
