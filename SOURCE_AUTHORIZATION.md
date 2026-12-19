@@ -369,3 +369,10 @@ Only desktop setup, configuration, documentation and tests changed since `324516
 All 288 mapped upstream file hashes and all 60 migrations are unchanged. The CLI records
 its own MCP/LSP version and supervised process cleanup as patches. The recorded copyright,
 MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commit 3759a698 (SSH update safeguards, 2026-12-19)
+
+CLI 1.1.0 pins `3759a698d247195624c3f101c647aad43b207969` from the same project and owner.
+The only mapped upstream changes since `32305e19` are the MCP and LSP client versions,
+which already matched in the CLI. All 288 derived files and 60 migrations are unchanged.
+The recorded copyright, MIT license and NOTICE terms remain in place.
