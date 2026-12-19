@@ -92,7 +92,17 @@ defmodule SwarmCodeCLI.Release.Serve do
   """
   @spec run([String.t()], keyword()) :: non_neg_integer()
   def run(args, control \\ [])
-  def run([], _control), do: if(linux?(), do: ServeControl.start(), else: foreground())
+
+  def run([], _control) do
+    if linux?() do
+      receipt? = System.get_env("NCODE_UPDATE_LAUNCH") == "1"
+      System.delete_env("NCODE_UPDATE_LAUNCH")
+      ServeControl.start(exit_receipt: receipt?)
+    else
+      foreground()
+    end
+  end
+
   def run(["--foreground"], _control), do: foreground()
   def run(["install"], control), do: ServeControl.install(control)
   def run(["status"], _control), do: ServeControl.status()

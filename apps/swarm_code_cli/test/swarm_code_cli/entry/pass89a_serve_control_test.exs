@@ -2395,9 +2395,74 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     File.mkdir_p!(Path.dirname(c.unit))
     File.write!(c.unit, Plan.unit_text(c.bin, 60))
-    assert ServeControl.start(deps(c, run: runner(self(), [main_pid("7")]))) == 0
+    assert ServeControl.start(deps(c, run: runner(self(), [loaded_unit(c), main_pid("7")]))) == 0
     assert_received {:run, "systemctl", ["--user", "start", "ncode.service"]}
     refute_received {:run, "sh", _}
+  end
+
+  defp loaded_unit(c, reload \\ "no", drop_ins \\ "") do
+    {&match?({"systemctl", ["--user", "show", "--all", "-p", "FragmentPath" | _]}, &1),
+     {"FragmentPath=#{c.unit}\nNeedDaemonReload=#{reload}\nDropInPaths=#{drop_ins}\n", 0}}
+  end
+
+  test "a matching file does not authorize a different or stale loaded unit", c do
+    File.write!(
+      Path.join(c.state, "serve_install.json"),
+      Jason.encode!(%{method: "systemd", bin: c.bin})
+    )
+
+    File.mkdir_p!(Path.dirname(c.unit))
+    File.write!(c.unit, Plan.unit_text(c.bin, 60))
+
+    for unit <- [
+          loaded_unit(c, "yes"),
+          loaded_unit(c, "no", "/override"),
+          loaded_unit(%{c | unit: "/other"})
+        ] do
+      assert ServeControl.start(deps(c, run: runner(self(), [unit, main_pid("7")]))) == 1
+      refute_received {:run, "systemctl", ["--user", "start", _]}
+      refute_received {:run, "sh", _}
+    end
+  end
+
+  test "start refuses another installation's systemd record or command before launching", c do
+    File.mkdir_p!(Path.dirname(c.unit))
+    other = c.home <> "/alternate/bin/ncode"
+    ours = Plan.unit_text(c.bin, 60)
+
+    for {bin, text} <- [
+          {other, ours},
+          {c.bin, Plan.unit_text(other, 60)},
+          {c.bin, ours <> "[Service]\nExecStart=\nExecStart=#{other} serve --foreground\n"}
+        ] do
+      File.write!(
+        Path.join(c.state, "serve_install.json"),
+        Jason.encode!(%{method: "systemd", bin: bin})
+      )
+
+      File.write!(c.unit, text)
+
+      assert ServeControl.start(deps(c, run: runner(self(), [loaded_unit(c), main_pid("7")]))) ==
+               1
+
+      refute_received {:run, "systemctl", ["--user", "start", _]}
+      refute_received {:run, "sh", _}
+      assert Enum.join(said(), " ") =~ "installation"
+    end
+  end
+
+  test "only a confirmed background child exit issues an update rollback receipt", c do
+    for {state, expected} <- [
+          {:alive, []},
+          {:unknown, []},
+          {:gone, [~s(ncode-v1:{"launch":"exited"})]}
+        ] do
+      opts =
+        deps(c, exit_receipt: true, probe: fn -> :stopped end, liveness: fn 7, _ms -> state end)
+
+      assert ServeControl.start(opts) == 1
+      assert {^expected, _warnings} = streams()
+    end
   end
 
   test "a systemctl start that fails at once points to the journal and claims no lines", c do
@@ -2408,6 +2473,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
 
     run =
       runner(self(), [
+        loaded_unit(c),
         {&match?({"systemctl", ["--user", "start", _]}, &1), {"Job failed\n", 1}}
       ])
 
@@ -5925,7 +5991,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     d =
       deps(c,
         probe: sequence([:stopped, {:running, %{pid: 1}}]),
-        run: runner(test, [main_pid("1")])
+        run: runner(test, [loaded_unit(c), main_pid("1")])
       )
 
     assert ServeControl.start(d) == 1
@@ -5940,7 +6006,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     d =
       deps(c,
         probe: sequence([:stopped, {:running, %{pid: 7}}]),
-        run: runner(test, [main_pid("7")])
+        run: runner(test, [loaded_unit(c), main_pid("7")])
       )
 
     assert ServeControl.start(d) == 0
@@ -6214,7 +6280,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
           c,
           [
             probe: sequence([:stopped, answer]),
-            run: runner(test, [main_pid("7"), states.(["failed"])])
+            run: runner(test, [loaded_unit(c), main_pid("7"), states.(["failed"])])
           ] ++ timed.([0, 0, start_ms])
         )
 
@@ -6239,7 +6305,7 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
         c,
         [
           probe: sequence([:stopped, {:running, %{pid: 7}}]),
-          run: runner(test, [main_pid("7"), states.(["inactive"])])
+          run: runner(test, [loaded_unit(c), main_pid("7"), states.(["inactive"])])
         ] ++
           timed.([0, 0, start_ms - 1_200])
       )
@@ -6254,7 +6320,10 @@ defmodule SwarmCodeCLI.Release.Pass89aServeControlTest do
     d =
       deps(
         c,
-        [probe: sequence([:stopped, :stopped]), run: runner(test, [states.(["failed"])])] ++
+        [
+          probe: sequence([:stopped, :stopped]),
+          run: runner(test, [loaded_unit(c), states.(["failed"])])
+        ] ++
           timed.([0, 0, start_ms - 1_200])
       )
 

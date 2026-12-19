@@ -2672,13 +2672,60 @@ defmodule SwarmCodeCLI.Release.ServeControl do
           "ncode serve could not read its install record #{record_path(d)}; run ncode serve install again."
         )
 
+      {:ok, %{"method" => "systemd", "bin" => bin}} when bin != d.bin ->
+        foreign_unit(d)
+
       {:ok, %{"method" => "systemd"}} when is_binary(systemctl) ->
-        if match?({:own, _text}, previous_unit(unit_path(d))),
-          do: start_unit(d, systemctl),
-          else: start_background(d)
+        case previous_unit(unit_path(d)) do
+          {:own, text} ->
+            if launch_unit?(d, systemctl, text),
+              do: start_unit(d, systemctl),
+              else: foreign_unit(d)
+
+          _ ->
+            start_background(d)
+        end
 
       _nohup_or_absent ->
         start_background(d)
+    end
+  end
+
+  defp foreign_unit(d) do
+    fail(
+      d,
+      "ncode serve could not match the systemd service to this installation. Check its unit and install record."
+    )
+  end
+
+  # Older records may omit bin, and the generated stop budget varies by release.
+  # A file with our header can still launch another installation or have overrides.
+  defp launch_unit?(d, systemctl, text) do
+    path = unit_path(d)
+
+    args = [
+      "--user",
+      "show",
+      "--all",
+      "-p",
+      "FragmentPath",
+      "-p",
+      "DropInPaths",
+      "-p",
+      "NeedDaemonReload",
+      @unit
+    ]
+
+    with true <- Plan.valid_path?(d.bin),
+         [seconds] <-
+           Regex.run(~r/^TimeoutStopSec=([0-9]{1,9})$/m, text, capture: :all_but_first),
+         true <- text == Plan.unit_text(d.bin, String.to_integer(seconds)),
+         {output, 0} <- d.run.(systemctl, args, timeout_ms: @check_ms),
+         %{"FragmentPath" => ^path, "DropInPaths" => "", "NeedDaemonReload" => "no"} <-
+           unit_props(output) do
+      previous_unit(path) == {:own, text}
+    else
+      _ -> false
     end
   end
 
@@ -2810,6 +2857,12 @@ defmodule SwarmCodeCLI.Release.ServeControl do
             do:
               "The lines above are the end of what it wrote; #{out} and #{log_path(d)} have the rest.",
             else: "See #{out} and #{log_path(d)}."
+
+        # A timeout can precede the storage marker. Only :gone for this launch's
+        # own background pid permits the updater to consider a second exchange.
+        if how == :exited and Map.get(d, :exit_receipt, false) do
+          d.say.(~s(ncode-v1:{"launch":"exited"}))
+        end
 
         fail(d, what, action)
     end
