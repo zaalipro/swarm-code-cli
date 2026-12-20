@@ -23,7 +23,9 @@ defmodule SwarmCode.Settings.Registry.Desktop do
     {"search", "Search", "meta+k"},
     {"settings", "Settings", "meta+,"},
     {"side", "Toggle side chat", "meta+shift+s"},
-    {"sidebar", "Toggle panel", "meta+b"}
+    {"sidebar", "Toggle panel", "meta+b"},
+    # desktop pass 90: hold or toggle voice (Settings → Voice picks the mode).
+    {"voice", "Voice: talk", "alt+space"}
   ]
 
   @doc false

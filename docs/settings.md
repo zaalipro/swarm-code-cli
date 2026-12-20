@@ -207,6 +207,7 @@ Override: the environment variable or flag that wins over the stored value. The 
 | `desktop.keys.settings` | Key · Settings | global | combo | default (meta+,) | desktop | — |
 | `desktop.keys.side` | Key · Toggle side chat | global | combo | default (meta+shift+s) | desktop | — |
 | `desktop.keys.sidebar` | Key · Toggle panel | global | combo | default (meta+b) | desktop | — |
+| `desktop.keys.voice` | Key · Voice: talk | global | combo | default (alt+space) | desktop | — |
 | `desktop.sidebar_collapsed` | Sidebar hidden | global | toggle | off | desktop | — |
 | `desktop.sidebar_width` | Sidebar width (px) | global | integer | 280 | desktop | — |
 | `desktop.sidebar_sections` | Folded sidebar groups | global | map_readonly | {} | desktop | — |
