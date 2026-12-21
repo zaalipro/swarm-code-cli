@@ -111,7 +111,8 @@ defmodule SwarmCode.Domain.Settings do
     "side" => "meta+shift+s",
     "nudge_left" => "shift+alt+ArrowLeft",
     "nudge_right" => "shift+alt+ArrowRight",
-    "file_finder" => "meta+p"
+    "file_finder" => "meta+p",
+    "voice" => "alt+space"
   }
 
   def default_keybindings, do: @default_keybindings

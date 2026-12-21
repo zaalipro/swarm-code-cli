@@ -635,7 +635,7 @@ migrated through the contract's `forward_compatible` allowlist, and any other pe
 or unknown migration is refused with one sentence
 (a newer desktop's database names the CLI version to replace). The domain itself is
 re-derived with `mix swarm_code.provenance.sync` (see AGENTS.md), now from desktop
-`3759a698` (desktop 1.1.0 with the SSH update safeguards).
+`befc3d93` (desktop `main` after pass 90).
 
 - [Approved CLI architecture](docs/superpowers/specs/2026-09-01-swarm-code-cli-design.md)
 - [Foundation safety and macOS residual risk](docs/foundation-safety.md)

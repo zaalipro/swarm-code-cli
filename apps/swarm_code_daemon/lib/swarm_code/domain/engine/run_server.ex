@@ -3937,7 +3937,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         Prompts.assistant(
           state.project,
           Keyword.put(prompt_opts(state), :tools, assistant_tool_names(state))
-        ),
+        )
+        |> with_addendum(Map.get(state, :system_addendum)),
       messages: state.history,
       model: state.chat_model,
       depth: 0,
@@ -3960,6 +3961,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       project_root: state.project.root_path
     }
   end
+
+  # pass 90: a chat turn's own `system_addendum:` (voice) ends its system prompt.
+  defp with_addendum(system, addendum) when is_binary(addendum), do: system <> "\n\n" <> addendum
+  defp with_addendum(system, _none), do: system
 
   # Spec 23 §4: a `/create-workflow` turn is not "the Assistant" — the agents
   # pane said `Assistant` while the card next to it showed the authoring

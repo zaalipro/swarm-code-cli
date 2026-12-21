@@ -256,7 +256,9 @@ defmodule SwarmCode.Domain.Engine do
         approval_override: opts[:approval_mode],
         # pass 77 C-FEAT-12: extra directories the file-reading tools may read
         # (never written, never persisted); the CLI's `--add-dir`.
-        extra_read_roots: read_roots(opts[:extra_read_roots])
+        extra_read_roots: read_roots(opts[:extra_read_roots]),
+        # pass 90: this turn's own system addendum (voice), nil unless a short binary.
+        system_addendum: addendum(opts[:system_addendum])
       })
     else
       {:error, :database_busy} = busy -> busy
@@ -293,6 +295,10 @@ defmodule SwarmCode.Domain.Engine do
   end
 
   def read_roots(_other), do: []
+
+  # pass 90: `opts[:system_addendum]` is appended to one chat turn's system prompt.
+  defp addendum(text) when is_binary(text) and text != "" and byte_size(text) <= 2_000, do: text
+  defp addendum(_other), do: nil
 
   defp read_root(dir) when is_binary(dir) do
     with :absolute <- Elixir.Path.type(dir),
