@@ -30,6 +30,11 @@ Rust 1.97.1). Run every Mix command as `mise exec -- mix …` from the umbrella 
 command below says otherwise. Native builds also need `cc` (C11), `python3`, and on macOS
 `/usr/bin/clang` plus `codesign`.
 
+After completing changes, install both the CLI (`scripts/install.sh`, then `rm -rf _build/prod`
+before the next `mix test`) and the desktop app (`cd ~/dev/swarm-code && MIX_ENV=prod mix
+assets.deploy && MIX_ENV=prod mix desktop.installer`, then copy `_build.noindex/prod/ncode.app`
+to `/Applications/ncode.app`).
+
 ## Commands
 
 | Task | Command |
