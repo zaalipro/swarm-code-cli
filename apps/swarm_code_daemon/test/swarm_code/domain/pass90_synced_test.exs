@@ -98,7 +98,10 @@ defmodule SwarmCode.Domain.Pass90SyncedTest do
              Engine.start_chat_turn(conv, "list the files", [], system_addendum: oversized)
 
     assert eventually(fn -> Conversations.get_run(run_id).status == "done" end)
-    refute system_prompt!("list the files") =~ oversized
+    system = system_prompt!("list the files")
+    refute system =~ oversized
+    # Ignored, not cut to 2,000 bytes and appended: no run of x's reaches the prompt.
+    refute String.contains?(system, String.duplicate("x", 64))
   end
 
   test "QuestionAnswers answers a waiting ask_user once and records the answers", c do
