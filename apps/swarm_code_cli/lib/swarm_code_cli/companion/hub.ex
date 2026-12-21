@@ -17,7 +17,7 @@ defmodule SwarmCodeCLI.Companion.Hub do
   @interval_ms 100
   @max_subscribers 32
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)
 
   @doc "The current revision and its JSON."
   @spec view(GenServer.server()) :: {:ok, non_neg_integer(), binary()}
@@ -105,24 +105,32 @@ defmodule SwarmCodeCLI.Companion.Hub do
       revision: 0,
       json: nil,
       fingerprint: nil,
+      dirty?: true,
       subscribers: %{},
       timer: nil,
       last_flush: nil
     }
 
-    {:ok, flush(state)}
+    {:ok, ensure_built(%{state | last_flush: System.monotonic_time(:millisecond)})}
   end
 
   @impl true
-  def handle_call(:view, _from, state), do: {:reply, {:ok, state.revision, state.json}, state}
+  def handle_call(:view, _from, state) do
+    state = ensure_built(state)
+    {:reply, {:ok, state.revision, state.json}, state}
+  end
 
-  def handle_call({:view_since, revision}, _from, %{revision: revision} = state),
-    do: {:reply, :unchanged, state}
+  def handle_call({:view_since, revision}, _from, state) do
+    state = ensure_built(state)
 
-  def handle_call({:view_since, _}, _from, state),
-    do: {:reply, {:ok, state.revision, state.json}, state}
+    if state.revision == revision,
+      do: {:reply, :unchanged, state},
+      else: {:reply, {:ok, state.revision, state.json}, state}
+  end
 
   def handle_call(:subscribe, {pid, _}, state) do
+    state = ensure_built(state)
+
     cond do
       Enum.any?(state.subscribers, fn {_, subscriber} -> subscriber == pid end) ->
         {:reply, {:ok, state.revision, state.json}, state}
@@ -185,12 +193,28 @@ defmodule SwarmCodeCLI.Companion.Hub do
     ui = state.pending || state.ui || %State{}
     state = %{state | ui: ui, pending: nil, last_flush: System.monotonic_time(:millisecond)}
 
+    if map_size(state.subscribers) == 0 do
+      %{state | dirty?: true}
+    else
+      rebuild(state, ui)
+    end
+  end
+
+  defp ensure_built(%{dirty?: false, json: json} = state) when is_binary(json), do: state
+
+  defp ensure_built(state) do
+    ui = state.pending || state.ui || %State{}
+    state = %{state | ui: ui, pending: nil}
+    rebuild(state, ui)
+  end
+
+  defp rebuild(state, ui) do
     case build(ui, state.meta) do
       {:ok, view} ->
         fingerprint = View.fingerprint(view)
 
-        if fingerprint == state.fingerprint do
-          state
+        if fingerprint == state.fingerprint and is_binary(state.json) do
+          %{state | dirty?: false}
         else
           revision = state.revision + 1
           json = Jason.encode!(%{view | revision: revision})
@@ -199,11 +223,11 @@ defmodule SwarmCodeCLI.Companion.Hub do
             send(pid, {:companion_view, revision, json})
           end)
 
-          %{state | revision: revision, json: json, fingerprint: fingerprint}
+          %{state | revision: revision, json: json, fingerprint: fingerprint, dirty?: false}
         end
 
       :error ->
-        state
+        %{state | dirty?: false}
     end
   end
 

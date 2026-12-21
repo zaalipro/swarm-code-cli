@@ -204,7 +204,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   `SessionSelection.discard/1` instead would drop that guard (F1), so tests
   inject only a recorder.
   """
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)
 
   @doc """
   Admits a hello's nonce: the lobby, one session, or `:error`.

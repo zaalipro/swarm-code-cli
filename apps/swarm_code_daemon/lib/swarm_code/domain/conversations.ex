@@ -1737,7 +1737,7 @@ defmodule SwarmCode.Domain.Conversations do
         where:
           m.conversation_id == ^conversation_id and m.role == "compact" and m.content != "" and
             is_nil(m.superseded_at),
-        order_by: [desc: m.position, desc: m.inserted_at],
+        order_by: [desc: m.position],
         limit: 1,
         select: m.position
       )
@@ -1771,7 +1771,7 @@ defmodule SwarmCode.Domain.Conversations do
           # Spec 52 §1.3: an edited-and-resent turn is out of the history —
           # in both selects, so the budget and the load agree.
           where: m.conversation_id == ^conversation_id and is_nil(m.superseded_at),
-          order_by: [desc: m.position, desc: m.inserted_at],
+          order_by: [desc: m.position],
           select: {m.id, fragment("coalesce(octet_length(?), 0)", m.content)},
           limit: ^row_limit
         )
@@ -1792,7 +1792,7 @@ defmodule SwarmCode.Domain.Conversations do
         Repo.all(
           from(m in Message,
             where: m.id in ^ids and is_nil(m.superseded_at),
-            order_by: [asc: m.position, asc: m.inserted_at],
+            order_by: [asc: m.position],
             # spec 60 T19
             select: struct(m, ^@history_fields)
           )
@@ -3804,7 +3804,7 @@ defmodule SwarmCode.Domain.Conversations do
             m.conversation_id == ^conversation_id and m.position < ^before_position and
               m.role == "user" and m.content != "" and is_nil(m.superseded_at) and
               not like(m.content, "/%"),
-          order_by: [desc: m.position, desc: m.inserted_at],
+          order_by: [desc: m.position],
           limit: ^row_limit,
           select: struct(m, ^@history_fields)
         )

@@ -672,13 +672,15 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner do
           palette: state.palette
         }
 
-        case encode(fn -> Paint.build(scene, options) end, sequence) do
+        case encode(fn -> Paint.build(scene, options) end, sequence, true) do
           {:ok, _bytes, _plan} = ok ->
             {ok, state}
 
           {:error, reason} ->
             state = note_draw_error(state, reason)
-            {encode(fn -> {:ok, degraded(state.last_plan, scene, reason)} end, sequence), state}
+
+            {encode(fn -> {:ok, degraded(state.last_plan, scene, reason)} end, sequence, false),
+             state}
         end
 
       error ->
@@ -709,9 +711,13 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner do
 
   defp repalette(state, _palette), do: state
 
-  defp encode(build, sequence) do
+  defp encode(build, sequence, validated?) do
     with {:ok, plan} <- build.(),
-         {:ok, bytes} <- Frame.encode(plan, sequence) do
+         {:ok, bytes} <-
+           if(validated?,
+             do: Frame.encode_validated(plan, sequence),
+             else: Frame.encode(plan, sequence)
+           ) do
       {:ok, bytes, plan}
     else
       {:error, reason} when is_atom(reason) -> {:error, reason}

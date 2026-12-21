@@ -2560,23 +2560,28 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp safe(text, state) do
     limits = limits(state)
 
-    text
-    |> String.graphemes()
-    |> Enum.chunk_while(
-      {[], 0},
-      fn grapheme, {parts, bytes} ->
-        if bytes + byte_size(grapheme) > limits.input_bytes do
-          {:cont, parts |> Enum.reverse() |> Enum.join(), {[grapheme], byte_size(grapheme)}}
-        else
-          {:cont, {[grapheme | parts], bytes + byte_size(grapheme)}}
-        end
-      end,
-      fn {parts, _} -> {:cont, parts |> Enum.reverse() |> Enum.join(), {[], 0}} end
-    )
-    |> Enum.map(fn chunk ->
-      {:ok, safe} = SafeText.external(chunk, limits)
+    if byte_size(text) <= limits.input_bytes do
+      {:ok, safe} = SafeText.external(text, limits)
       safe
-    end)
-    |> SafeText.concat()
+    else
+      text
+      |> String.graphemes()
+      |> Enum.chunk_while(
+        {[], 0},
+        fn grapheme, {parts, bytes} ->
+          if bytes + byte_size(grapheme) > limits.input_bytes do
+            {:cont, parts |> Enum.reverse() |> Enum.join(), {[grapheme], byte_size(grapheme)}}
+          else
+            {:cont, {[grapheme | parts], bytes + byte_size(grapheme)}}
+          end
+        end,
+        fn {parts, _} -> {:cont, parts |> Enum.reverse() |> Enum.join(), {[], 0}} end
+      )
+      |> Enum.map(fn chunk ->
+        {:ok, safe} = SafeText.external(chunk, limits)
+        safe
+      end)
+      |> SafeText.concat()
+    end
   end
 end

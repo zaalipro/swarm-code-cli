@@ -30,9 +30,6 @@ defmodule SwarmCodeCLI.UI.Paint.Budget do
   @uint64 18_446_744_073_709_551_615
   @structs [Scene, Size, SafeText, Rect, Region, Dialog, Cursor, Announcement, Span, Style, Color] ++
              Block.modules()
-  @fields Map.new(@structs, fn module ->
-            {module, module.__struct__() |> Map.keys() |> Enum.sort()}
-          end)
   @id_fields [:id, :action_id, :focused_control_id, :before_cursor, :after_cursor]
 
   def limits,
@@ -133,8 +130,7 @@ defmodule SwarmCodeCLI.UI.Paint.Budget do
   defp walk(%{__struct__: module} = map, depth, display_depth, count) when module in @structs do
     display_depth = display_depth + if(module in @display_structs, do: 1, else: 0)
 
-    if map_size(map) == length(Map.fetch!(@fields, module)) and
-         Enum.sort(Map.keys(map)) == Map.fetch!(@fields, module) do
+    if valid_struct_fields?(map) do
       with true <- display_depth <= @max_depth, {:ok, count} <- count_node(count) do
         Enum.reduce_while(Map.to_list(map), {:ok, count}, fn
           {:__struct__, _}, current ->
@@ -218,12 +214,37 @@ defmodule SwarmCodeCLI.UI.Paint.Budget do
 
   defp action(_, _, count), do: {:ok, count}
 
+  for module <- @structs do
+    keys = module.__struct__() |> Map.keys()
+    size = length(keys)
+
+    pairs =
+      Enum.map(keys, fn
+        :__struct__ -> {:__struct__, module}
+        key -> {key, {:_, [], Elixir}}
+      end)
+
+    map_pattern = {:%{}, [], pairs}
+
+    defp valid_struct_fields?(unquote(map_pattern) = map) when map_size(map) == unquote(size),
+      do: true
+  end
+
+  defp valid_struct_fields?(_), do: false
+
   defp identifier(key, value) when key in @id_fields and value != nil do
     if is_binary(value) and byte_size(value) in 1..256 and String.valid?(value) and
-         not Enum.any?(String.to_charlist(value), &(&1 < 32 or &1 in 127..159)),
+         not has_control_cp?(value),
        do: :ok,
        else: {:error, :invalid_scene}
   end
 
   defp identifier(_, _), do: :ok
+
+  defp has_control_cp?(<<>>), do: false
+
+  defp has_control_cp?(<<cp::utf8, _rest::binary>>) when cp < 32 or (cp >= 127 and cp <= 159),
+    do: true
+
+  defp has_control_cp?(<<_cp::utf8, rest::binary>>), do: has_control_cp?(rest)
 end

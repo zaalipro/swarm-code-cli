@@ -1170,11 +1170,27 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   """
   @spec redact(term(), [String.t()]) :: String.t()
   def redact(text, secrets) when is_list(secrets) do
+    redact_prepared(text, prepare_secrets(secrets))
+  end
+
+  @doc """
+  Normalizes a secret list once for repeated `redact_prepared/2` calls.
+  """
+  @spec prepare_secrets([term()]) :: [String.t()]
+  def prepare_secrets(secrets) when is_list(secrets) do
     secrets
     |> Enum.map(&to_string/1)
     |> Enum.filter(&(byte_size(&1) >= @min_secret))
     |> Enum.uniq()
     |> Enum.sort_by(&(-byte_size(&1)))
+  end
+
+  @doc """
+  `redact/1`, plus exact values pre-normalized by `prepare_secrets/1`.
+  """
+  @spec redact_prepared(term(), [String.t()]) :: String.t()
+  def redact_prepared(text, prepared) when is_list(prepared) do
+    prepared
     |> Enum.reduce(to_string(text), &String.replace(&2, &1, "[REDACTED]"))
     |> redact()
   end

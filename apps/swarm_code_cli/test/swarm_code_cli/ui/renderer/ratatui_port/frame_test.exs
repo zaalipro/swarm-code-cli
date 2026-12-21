@@ -111,4 +111,13 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.FrameTest do
       assert length <= 33_554_432
     end
   end
+
+  test "encode_validated matches encode byte-for-byte and rejects bad sequences" do
+    assert :ok = Plan.validate(plan())
+    assert {:ok, a} = Frame.encode(plan(), 42)
+    assert {:ok, b} = Frame.encode_validated(plan(), 42)
+    assert IO.iodata_to_binary(a) == IO.iodata_to_binary(b)
+    assert {:error, :invalid_frame} = Frame.encode_validated(plan(), -1)
+    assert {:error, :invalid_frame} = Frame.encode_validated(nil, 1)
+  end
 end

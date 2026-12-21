@@ -17,7 +17,8 @@ defmodule SwarmCode.Domain.LLM.Gate do
   @type key :: term()
   @type ref :: reference()
 
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   @doc """
   Takes a slot for `key`, waiting for one if the key is at its limit.

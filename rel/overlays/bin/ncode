@@ -104,7 +104,7 @@ SWARM_PROJECT_ROOT is ignored; name the directory instead.'
 }
 
 self="$0"
-if command -v readlink >/dev/null 2>&1; then
+if [[ -L "$self" ]] && command -v readlink >/dev/null 2>&1; then
   resolved=$(readlink -f -- "$self" 2>/dev/null || true)
   [[ -n "$resolved" ]] && self="$resolved"
 fi
@@ -265,15 +265,18 @@ update_cli() {
     esac
     update_check || return $?
   fi
-  local installer_tmp=""
+  local installer_tmp="" rc=0
   installer_tmp=$(mktemp) || return 1
   if [[ "$install_url" == https://* ]]; then
-    curl --proto '=https' --tlsv1.2 -fsSL -o "$installer_tmp" "$install_url" || { rm -f "$installer_tmp"; return 1; }
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$installer_tmp" "$install_url" || rc=$?
   else
-    curl -fsSL -o "$installer_tmp" "$install_url" || { rm -f "$installer_tmp"; return 1; }
+    curl -fsSL -o "$installer_tmp" "$install_url" || rc=$?
   fi
-  sh "$installer_tmp"
-  local rc=$?
+  if [[ $rc -ne 0 ]]; then
+    rm -f "$installer_tmp"
+    return $rc
+  fi
+  sh "$installer_tmp" || rc=$?
   rm -f "$installer_tmp"
   return $rc
 }
@@ -420,7 +423,13 @@ if [[ $# -gt 0 && "$1" == "settings" ]]; then
     shift
   done
   # The TUI opens at a query of 200 bytes at most (§3.10.1).
-  if (($(printf '%s' "$settings_query" | LC_ALL=C wc -c) > 200)); then
+  settings_lc_all="${LC_ALL-}"
+  settings_lc_all_set="${LC_ALL+x}"
+  LC_ALL=C
+  settings_query_bytes=${#settings_query}
+  if [[ -n "$settings_lc_all_set" ]]; then LC_ALL="$settings_lc_all"; else unset LC_ALL; fi
+  unset settings_lc_all settings_lc_all_set
+  if ((settings_query_bytes > 200)); then
     die_usage "the settings query is too long (200 bytes at most)."
   fi
 fi

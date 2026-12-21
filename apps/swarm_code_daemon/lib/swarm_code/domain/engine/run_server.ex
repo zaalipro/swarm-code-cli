@@ -954,6 +954,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         # pass76 eng-answer-checkpoint: `{monotonic ms of the last attempt,
         # signature of the text last written | nil}`; nil until text streams.
         answer_checkpoint: nil,
+        # Monotonic revision bumped on `:text_delta` / `:text_reset`; `saved_rev`
+        # catches up when a checkpoint writes or matches the saved signature.
+        answer_rev: 0,
+        saved_rev: 0,
         checkpoint_ref: nil,
         checkpoint_timer: nil,
         assistant_text: Chunks.new(),
@@ -966,6 +970,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         # `flush/1` sends `{:run_totals}` for it unless `run_dirty` is set too.
         totals_dirty: false,
         totals: %{},
+        tokens_in: 0,
+        tokens_out: 0,
+        totals_cost: nil,
         totals_written: nil,
         root_node_id: nil,
         # Spec 30 §5: one marker per channel. Text and reasoning stream
@@ -2255,7 +2262,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
               state
               | assistant_text: Chunks.append(state.assistant_text, delta),
                 pending_delta: Chunks.append(state.pending_delta, delta),
-                last_text_node: node_id
+                last_text_node: node_id,
+                answer_rev: if(delta == "", do: state.answer_rev, else: state.answer_rev + 1)
             }
             |> count_assistant(node_id, :a_text, delta)
             |> arm_checkpoint()
@@ -2331,7 +2339,12 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
 
     {:noreply,
-     arm_checkpoint(%{state | assistant_text: Chunks.new(kept), pending_delta: Chunks.new()})}
+     arm_checkpoint(%{
+       state
+       | assistant_text: Chunks.new(kept),
+         pending_delta: Chunks.new(),
+         answer_rev: state.answer_rev + 1
+     })}
   end
 
   def handle_cast({:reasoning_reset, node_id}, state) do
@@ -3209,23 +3222,41 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp previous_marker(_marker, _node_id), do: :previous
 
   defp bump_totals(state, node_id, node) do
-    totals =
-      Map.put(
-        state.totals,
-        node_id,
-        {node.tokens_in || 0, node.tokens_out || 0, node.cost_usd}
-      )
+    {old_in, old_out, old_cost} = Map.get(state.totals, node_id, {0, 0, nil})
+    new_in = node.tokens_in || 0
+    new_out = node.tokens_out || 0
+    new_cost = node.cost_usd
+    totals = Map.put(state.totals, node_id, {new_in, new_out, new_cost})
 
-    {tokens_in, tokens_out, cost_usd} =
-      Enum.reduce(totals, {0, 0, nil}, fn {_id, {input, output, cost}},
-                                          {inputs, outputs, total_cost} ->
-        {inputs + input, outputs + output, Pricing.add(total_cost, cost)}
-      end)
+    tokens_in = state.tokens_in - old_in + new_in
+    tokens_out = state.tokens_out - old_out + new_out
+
+    cost_usd =
+      cond do
+        new_cost == old_cost ->
+          state.totals_cost
+
+        is_nil(old_cost) ->
+          Pricing.add(state.totals_cost, new_cost)
+
+        true ->
+          Enum.reduce(totals, nil, fn {_id, {_input, _output, cost}}, total_cost ->
+            Pricing.add(total_cost, cost)
+          end)
+      end
 
     run = struct(state.run, %{tokens_in: tokens_in, tokens_out: tokens_out, cost_usd: cost_usd})
     # spec 74 EFFICIENCY-4: a token bump is not a run change. Persistence is
     # unaffected — `pending_totals/1` compares against `totals_written`.
-    %{state | totals: totals, run: run, totals_dirty: true}
+    %{
+      state
+      | totals: totals,
+        tokens_in: tokens_in,
+        tokens_out: tokens_out,
+        totals_cost: cost_usd,
+        run: run,
+        totals_dirty: true
+    }
   end
 
   # spec 74 EFFICIENCY-4: the payload of `{:run_totals, run_id, totals}`.
@@ -3497,13 +3528,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
         state =
           case {checkpoint, state} do
-            {{{id, text}, sig},
+            {{{id, text}, sig, rev},
              %{assistant_message: %{id: id} = message, answer_checkpoint: current}}
             when current != :retired ->
               %{
                 state
                 | answer_checkpoint: {System.monotonic_time(:millisecond), sig},
-                  assistant_message: %{message | content: text}
+                  assistant_message: %{message | content: text},
+                  saved_rev: max(state.saved_rev, rev)
               }
 
             _none_or_replaced ->
@@ -3678,8 +3710,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
           # `nil` = the row still holds its launch content, the empty string.
           if new_sig == (sig || @empty_sig),
-            do: {%{state | answer_checkpoint: {now, sig}}, nil},
-            else: {%{state | answer_checkpoint: {now, sig}}, {{id, text}, new_sig}}
+            do: {%{state | answer_checkpoint: {now, sig}, saved_rev: state.answer_rev}, nil},
+            else:
+              {%{state | answer_checkpoint: {now, sig}}, {{id, text}, new_sig, state.answer_rev}}
 
         _within_interval ->
           {state, nil}
@@ -3755,23 +3788,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   defp cancel_checkpoint_timer(state), do: %{state | checkpoint_ref: nil}
 
-  defp answer_unsaved?(
-         %{run: %{kind: kind} = run, assistant_message: %{}, assistant_text: chunks} = state
-       )
+  defp answer_unsaved?(%{run: %{kind: kind} = run, assistant_message: %{}} = state)
        when kind in ["chat", "compact"] do
-    if state.answer_checkpoint == :retired or terminal?(run) do
-      false
-    else
-      text = Chunks.to_string(chunks)
-
-      saved =
-        case state.answer_checkpoint do
-          {_at, sig} when sig != nil -> sig
-          _row_still_empty -> @empty_sig
-        end
-
-      {byte_size(text), :erlang.phash2(text)} != saved
-    end
+    if state.answer_checkpoint == :retired or terminal?(run),
+      do: false,
+      else: state.answer_rev != state.saved_rev
   end
 
   defp answer_unsaved?(_state), do: false
@@ -6172,11 +6193,18 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
     position = nodes |> Enum.map(& &1.position) |> Enum.max(fn -> 0 end)
 
-    totals =
-      nodes
-      |> Enum.filter(&(&1.kind == "agent"))
-      |> Map.new(fn node ->
-        {node.id, {node.tokens_in || 0, node.tokens_out || 0, node.cost_usd}}
+    {totals, tokens_in, tokens_out, totals_cost} =
+      Enum.reduce(nodes, {%{}, 0, 0, nil}, fn node, {acc, sum_in, sum_out, sum_cost} ->
+        if node.kind == "agent" do
+          node_in = node.tokens_in || 0
+          node_out = node.tokens_out || 0
+          cost = node.cost_usd
+
+          {Map.put(acc, node.id, {node_in, node_out, cost}), sum_in + node_in, sum_out + node_out,
+           Pricing.add(sum_cost, cost)}
+        else
+          {acc, sum_in, sum_out, sum_cost}
+        end
       end)
 
     %{
@@ -6185,6 +6213,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         children: children,
         position: position,
         totals: totals,
+        tokens_in: tokens_in,
+        tokens_out: tokens_out,
+        totals_cost: totals_cost,
         totals_written: {state.run.tokens_in || 0, state.run.tokens_out || 0, state.run.cost_usd},
         stripped: MapSet.union(state.stripped, MapSet.new(for n <- nodes, light?(n), do: n.id))
     }

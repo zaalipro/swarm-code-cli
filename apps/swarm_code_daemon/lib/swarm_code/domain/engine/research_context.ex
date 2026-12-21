@@ -24,7 +24,8 @@ defmodule SwarmCode.Domain.Engine.ResearchContext do
   @table __MODULE__
   @max_bytes 8_000_000
 
-  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts \\ []),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   @doc """
   Every message with a non-empty `research_ids:` mark gets the reports' block

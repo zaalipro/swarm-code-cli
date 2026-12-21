@@ -26,7 +26,8 @@ defmodule SwarmCode.Domain.Workflows.Runner.Watchdog do
   @probe_timeout 60_000
   @cooldown_slack 120_000
 
-  def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  def start_link(opts \\ []),
+    do: GenServer.start_link(__MODULE__, opts, name: __MODULE__, hibernate_after: 15_000)
 
   @doc "Runs one round now (tests and the resume button), without staggering."
   @spec check() :: [String.t()]

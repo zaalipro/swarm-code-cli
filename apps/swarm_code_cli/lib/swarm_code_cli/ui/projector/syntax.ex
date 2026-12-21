@@ -33,6 +33,22 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
   # A line longer than this is one plain token.
   @line_bytes 4_096
 
+  @regex_specs %{
+    ws: {~S"^\s+", ""},
+    number: {~S"^(0x[0-9a-fA-F_]+|\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?)", ""},
+    word: {~S"^[\p{L}_][\p{L}\p{N}_]*[?!]?", "u"},
+    punct: {~S(^[^\s\p{L}\p{N}_"'`#]+), "u"},
+    html_tag: {~S"^<\/?[A-Za-z][\w-]*", ""},
+    sigil_open: {"^[a-zA-Z]+([\\/|\"'(\\[{<])", ""},
+    sigil_head: {~S"^[a-zA-Z]+", ""},
+    sigil_mods: {~S"^[a-zA-Z]*", ""},
+    atom: {~S"^[a-zA-Z_][\w]*[?!]?", ""},
+    shell_var: {~S"^(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@#?*!$-])", ""},
+    py_var: {~S"^[A-Za-z_][\w.]*", ""},
+    ex_var: {~S"^[a-z_][\w]*", ""},
+    upper: {~S"^\p{Lu}", "u"}
+  }
+
   @keywords %{
     elixir:
       ~w(def defp defmodule defmacro defmacrop defstruct defimpl defprotocol defguard defdelegate do end fn case cond with if else unless when import alias use require quote unquote receive after try rescue catch raise true false nil and or not in for),
@@ -235,14 +251,14 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
       string = string(text, lang) ->
         {string, string_kind(string, text, lang)}
 
-      match = Regex.run(~r/^\s+/, text) ->
+      match = Regex.run(regex(:ws), text) ->
         {hd(match), :plain}
 
       # cli020 E21: an HTML tag with its bracket (`<div`, `</p`).
       tag = html_tag(text, lang) ->
         {tag, :keyword}
 
-      match = Regex.run(~r/^(0x[0-9a-fA-F_]+|\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?)/, text) ->
+      match = Regex.run(regex(:number), text) ->
         {hd(match), :number}
 
       atom = atom(text, lang) ->
@@ -251,10 +267,10 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
       variable = variable(text, lang) ->
         {variable, :variable}
 
-      match = Regex.run(~r/^[\p{L}_][\p{L}\p{N}_]*[?!]?/u, text) ->
+      match = Regex.run(regex(:word), text) ->
         word(hd(match), text, lang)
 
-      match = Regex.run(~r/^[^\s\p{L}\p{N}_"'`#]+/u, text) ->
+      match = Regex.run(regex(:punct), text) ->
         {hd(match), :punct}
 
       true ->
@@ -263,7 +279,7 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
   end
 
   defp html_tag(text, :html) do
-    case Regex.run(~r/^<\/?[A-Za-z][\w-]*/, text) do
+    case Regex.run(regex(:html_tag), text) do
       [tag] -> tag
       nil -> nil
     end
@@ -317,15 +333,15 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
   end
 
   defp sigil("~" <> rest = text, :elixir) do
-    case Regex.run(~r/^[a-zA-Z]+([\/|"'(\[{<])/, rest, capture: :all_but_first) do
+    case Regex.run(regex(:sigil_open), rest, capture: :all_but_first) do
       [open] ->
         close = Map.get(%{"(" => ")", "[" => "]", "{" => "}", "<" => ">"}, open, open)
-        head = byte_size(hd(Regex.run(~r/^[a-zA-Z]+/, rest))) + 1
+        head = byte_size(hd(Regex.run(regex(:sigil_head), rest))) + 1
 
         case :binary.match(text, close, scope: {head + 1, byte_size(text) - head - 1}) do
           {at, 1} ->
             modifiers =
-              Regex.run(~r/^[a-zA-Z]*/, binary_part(text, at + 1, byte_size(text) - at - 1))
+              Regex.run(regex(:sigil_mods), binary_part(text, at + 1, byte_size(text) - at - 1))
 
             binary_part(text, 0, at + 1 + byte_size(hd(modifiers)))
 
@@ -364,7 +380,7 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
   end
 
   defp atom(":" <> rest, :elixir) do
-    case Regex.run(~r/^[a-zA-Z_][\w]*[?!]?/, rest) do
+    case Regex.run(regex(:atom), rest) do
       [name] -> ":" <> name
       nil -> nil
     end
@@ -373,21 +389,21 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
   defp atom(_text, _lang), do: nil
 
   defp variable("$" <> rest, :shell) do
-    case Regex.run(~r/^(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@#?*!$-])/, rest) do
+    case Regex.run(regex(:shell_var), rest) do
       [name | _] -> "$" <> name
       nil -> nil
     end
   end
 
   defp variable("@" <> rest, :python) do
-    case Regex.run(~r/^[A-Za-z_][\w.]*/, rest) do
+    case Regex.run(regex(:py_var), rest) do
       [name] -> "@" <> name
       nil -> nil
     end
   end
 
   defp variable("@" <> rest, :elixir) do
-    case Regex.run(~r/^[a-z_][\w]*/, rest) do
+    case Regex.run(regex(:ex_var), rest) do
       [name] -> "@" <> name
       nil -> nil
     end
@@ -422,7 +438,7 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
       lang == :rust and String.starts_with?(after_name, "!") ->
         {name <> "!", :function}
 
-      Regex.match?(~r/^\p{Lu}/u, name) ->
+      Regex.match?(regex(:upper), name) ->
         {name, :type}
 
       String.starts_with?(after_name, "(") ->
@@ -430,6 +446,21 @@ defmodule SwarmCodeCLI.UI.Projector.Syntax do
 
       true ->
         {name, :plain}
+    end
+  end
+
+  defp regex(name) do
+    key = {__MODULE__, :regex, name}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        {source, opts} = Map.fetch!(@regex_specs, name)
+        compiled = Regex.compile!(source, opts)
+        :persistent_term.put(key, compiled)
+        compiled
+
+      compiled ->
+        compiled
     end
   end
 

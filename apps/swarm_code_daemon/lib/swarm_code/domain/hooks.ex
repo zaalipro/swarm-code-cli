@@ -129,7 +129,7 @@ defmodule SwarmCode.Domain.Hooks do
 
   def run(event, context, root) do
     case cached_config(owner_root(root)) do
-      %{hooks: hooks} ->
+      {_config, hooks} when is_map(hooks) ->
         hooks
         |> Map.get(event, [])
         |> Enum.filter(&matches_tool?(&1, context[:tool_name]))
@@ -153,7 +153,7 @@ defmodule SwarmCode.Domain.Hooks do
   on it check `trusted_root?/1` first (`SwarmCode.Domain.Engine.Rules.for_root/1`).
   """
   @spec project_config(String.t()) :: ProjectConfig.t() | nil
-  def project_config(root) when is_binary(root), do: cached_config(owner_root(root))
+  def project_config(root) when is_binary(root), do: elem(cached_config(owner_root(root)), 0)
 
   defp cached_config(root) do
     path = Path.join(root, ".swarm_code/config.json")
@@ -167,15 +167,38 @@ defmodule SwarmCode.Domain.Hooks do
     key = {:project, {:config, root}}
 
     case SwarmCode.Domain.Cache.get(key) do
-      {^stamp, config} ->
-        config
+      {^stamp, config, compiled_hooks} ->
+        {config, compiled_hooks}
 
       _stale_or_missing ->
         {:ok, config} = ProjectConfig.load(root)
-        SwarmCode.Domain.Cache.put(key, {stamp, config})
-        config
+        compiled_hooks = compile_hooks(config)
+        SwarmCode.Domain.Cache.put(key, {stamp, config, compiled_hooks})
+        {config, compiled_hooks}
     end
   end
+
+  defp compile_hooks(%{hooks: hooks}) when is_map(hooks) do
+    Map.new(hooks, fn {event, list} ->
+      {event, Enum.map(list, &compile_hook_matcher/1)}
+    end)
+  end
+
+  defp compile_hooks(_config), do: nil
+
+  defp compile_hook_matcher(%{matcher: nil} = hook), do: Map.put(hook, :matcher_re, nil)
+
+  defp compile_hook_matcher(%{matcher: pattern} = hook) when is_binary(pattern) do
+    compiled =
+      case Regex.compile(pattern) do
+        {:ok, re} -> re
+        {:error, _} -> :invalid
+      end
+
+    Map.put(hook, :matcher_re, compiled)
+  end
+
+  defp compile_hook_matcher(hook), do: Map.put(hook, :matcher_re, :invalid)
 
   # -- private ---------------------------------------------------------------
 
@@ -229,14 +252,9 @@ defmodule SwarmCode.Domain.Hooks do
   end
 
   defp matches_tool?(_hook, nil), do: true
-  defp matches_tool?(%{matcher: nil}, _tool_name), do: true
-
-  defp matches_tool?(%{matcher: pattern}, tool_name) do
-    case Regex.compile(pattern) do
-      {:ok, re} -> Regex.match?(re, tool_name)
-      {:error, _} -> false
-    end
-  end
+  defp matches_tool?(%{matcher_re: nil}, _tool_name), do: true
+  defp matches_tool?(%{matcher_re: :invalid}, _tool_name), do: false
+  defp matches_tool?(%{matcher_re: %Regex{} = re}, tool_name), do: Regex.match?(re, tool_name)
 
   defp run_hooks(hooks, event, context, root) do
     # spec 73 T95: the tool that fired, for every hook of a tool event — the

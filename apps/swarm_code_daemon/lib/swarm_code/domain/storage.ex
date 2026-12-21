@@ -305,6 +305,8 @@ defmodule SwarmCode.Domain.Storage do
         )
       )
 
+    {isolation_dirs, isolation_bytes} = isolation_stats()
+
     %{
       db_bytes: files.db,
       wal_bytes: files.wal,
@@ -312,8 +314,8 @@ defmodule SwarmCode.Domain.Storage do
       reclaimable_bytes: reclaimable_bytes(),
       free_disk_bytes: free_disk_bytes(),
       # spec 72 D6: isolation directory stats.
-      isolation_dirs: count_isolation_dirs(),
-      isolation_bytes: isolation_disk_usage(),
+      isolation_dirs: isolation_dirs,
+      isolation_bytes: isolation_bytes,
       sessions: Repo.aggregate(visible_conversations(), :count, :id),
       kinds: [
         kind(:sessions, "Sessions", messages),
@@ -1028,16 +1030,28 @@ defmodule SwarmCode.Domain.Storage do
     open = MapSet.new(open_conversation_ids())
     include_pinned? = Map.get(plan, :include_pinned, false)
 
+    {targets, skipped} =
+      Enum.reduce(plan.session_ids, {[], []}, fn id, {targets, skipped} ->
+        with false <- MapSet.member?(live, id) or MapSet.member?(open, id),
+             conversation when not is_nil(conversation) <- Conversations.get(id),
+             false <- conversation.pinned_at != nil and not include_pinned? do
+          {[conversation | targets], skipped}
+        else
+          _ -> {targets, [id | skipped]}
+        end
+      end)
+
+    skipped_set = MapSet.new(skipped)
+    targets_by_id = Map.new(targets, &{&1.id, &1})
+    bytes_by_id = targets |> Enum.map(& &1.id) |> sessions_bytes()
+
     plan.session_ids
     |> Enum.reduce(state, fn id, state ->
-      with false <- MapSet.member?(live, id) or MapSet.member?(open, id),
-           conversation when not is_nil(conversation) <- Conversations.get(id),
-           false <- conversation.pinned_at != nil and not include_pinned? do
-        delete_one(state, conversation, session_bytes(id))
+      if MapSet.member?(skipped_set, id) do
+        Logger.info("swarm_code storage: skipped session #{id} (live, open or pinned)")
+        state
       else
-        _ ->
-          Logger.info("swarm_code storage: skipped session #{id} (live, open or pinned)")
-          state
+        delete_one(state, Map.fetch!(targets_by_id, id), Map.get(bytes_by_id, id, 0))
       end
     end)
     |> log("sessions")
@@ -1054,40 +1068,58 @@ defmodule SwarmCode.Domain.Storage do
     end
   end
 
-  defp session_bytes(id) do
+  defp sessions_bytes([]), do: %{}
+
+  defp sessions_bytes(ids) do
     runs =
-      Repo.one(
+      Repo.all(
         from(r in Run,
           left_join: n in Node,
           on: n.run_id == r.id,
-          where: r.conversation_id == ^id,
-          select: sum(node_bytes(n))
+          where: r.conversation_id in ^ids,
+          group_by: r.conversation_id,
+          select: {r.conversation_id, sum(node_bytes(n))}
         )
-      ) || 0
+      )
+      |> Map.new(fn {id, bytes} -> {id, bytes || 0} end)
 
     messages =
-      Repo.one(from(m in Message, where: m.conversation_id == ^id, select: sum(msg_bytes(m)))) ||
-        0
+      Repo.all(
+        from(m in Message,
+          where: m.conversation_id in ^ids,
+          group_by: m.conversation_id,
+          select: {m.conversation_id, sum(msg_bytes(m))}
+        )
+      )
+      |> Map.new(fn {id, bytes} -> {id, bytes || 0} end)
 
     checkpoints =
-      Repo.one(
+      Repo.all(
         from(c in Checkpoint,
-          where: c.conversation_id == ^id,
-          select: sum(col_bytes(c.previous_content))
+          where: c.conversation_id in ^ids,
+          group_by: c.conversation_id,
+          select: {c.conversation_id, sum(col_bytes(c.previous_content))}
         )
-      ) || 0
+      )
+      |> Map.new(fn {id, bytes} -> {id, bytes || 0} end)
 
     journals =
-      Repo.one(
+      Repo.all(
         from(j in JournalEntry,
           join: r in Run,
           on: r.id == j.run_id,
-          where: r.conversation_id == ^id,
-          select: sum(col_bytes(j.result))
+          where: r.conversation_id in ^ids,
+          group_by: r.conversation_id,
+          select: {r.conversation_id, sum(col_bytes(j.result))}
         )
-      ) || 0
+      )
+      |> Map.new(fn {id, bytes} -> {id, bytes || 0} end)
 
-    runs + messages + checkpoints + journals
+    Map.new(ids, fn id ->
+      {id,
+       Map.get(runs, id, 0) + Map.get(messages, id, 0) +
+         Map.get(checkpoints, id, 0) + Map.get(journals, id, 0)}
+    end)
   end
 
   # Spec 49 §1.5: one line per destructive step, with counts and bytes.
@@ -1281,42 +1313,38 @@ defmodule SwarmCode.Domain.Storage do
   defp due?(nil, _now), do: true
   defp due?(last, now), do: DateTime.diff(now, last, :second) >= 86_400
 
-  # spec 72 D6: count isolation directories across all projects.
-  defp count_isolation_dirs do
+  # spec 72 D6: count and total disk usage of isolation directories in one pass.
+  defp isolation_stats do
     for project <- SwarmCode.Domain.Projects.list(),
         dir = SwarmCode.Domain.Projects.Workspace.worktrees_dir(project.root_path),
         File.dir?(dir),
-        {:ok, entries} = File.ls(dir),
-        reduce: 0 do
-      acc -> acc + length(entries)
-    end
-  rescue
-    _ -> 0
-  end
+        reduce: {0, 0} do
+      {dirs, bytes} ->
+        count =
+          case File.ls(dir) do
+            {:ok, entries} -> length(entries)
+            _ -> 0
+          end
 
-  # spec 72 D6: total disk usage of isolation directories.
-  defp isolation_disk_usage do
-    for project <- SwarmCode.Domain.Projects.list(),
-        dir = SwarmCode.Domain.Projects.Workspace.worktrees_dir(project.root_path),
-        File.dir?(dir),
-        reduce: 0 do
-      acc ->
         # spec 74 ARCHITECTURE-19: a deadline and a byte bound on `du`.
-        case SwarmCode.Domain.OSProcess.run("du", ["-sk", dir],
-               timeout: 30_000,
-               max_bytes: 64 * 1024
-             ) do
-          {:ok, 0, out, _cut?} ->
-            case Integer.parse(out) do
-              {kb, _} -> acc + kb * 1024
-              _ -> acc
-            end
+        usage =
+          case SwarmCode.Domain.OSProcess.run("du", ["-sk", dir],
+                 timeout: 30_000,
+                 max_bytes: 64 * 1024
+               ) do
+            {:ok, 0, out, _cut?} ->
+              case Integer.parse(out) do
+                {kb, _} -> kb * 1024
+                _ -> 0
+              end
 
-          _ ->
-            acc
-        end
+            _ ->
+              0
+          end
+
+        {dirs + count, bytes + usage}
     end
   rescue
-    _ -> 0
+    _ -> {0, 0}
   end
 end

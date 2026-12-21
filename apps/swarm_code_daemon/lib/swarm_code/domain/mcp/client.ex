@@ -114,7 +114,7 @@ defmodule SwarmCode.Domain.MCP.Client do
       server: server,
       # Spec 33 §3: the configured values that must never come back out in an
       # error, a tool result, a status or a log.
-      secrets: Server.secrets(server),
+      secrets: SwarmCode.Domain.LLM.HTTP.prepare_secrets(Server.secrets(server)),
       port: nil,
       # spec 73 T14: the bytes of an incomplete stdio line, newest part first,
       # joined only when a newline arrives — `buffer <> data` re-copied and
@@ -490,13 +490,19 @@ defmodule SwarmCode.Domain.MCP.Client do
 
   defp method_result(_method, _state, _other), do: {:error, "unexpected response"}
 
-  defp redact_deep(state, value) when is_binary(value), do: safe(state, value)
-  defp redact_deep(state, value) when is_list(value), do: Enum.map(value, &redact_deep(state, &1))
+  defp redact_deep(%{secrets: secrets}, value), do: do_redact_deep(secrets, value)
+  defp redact_deep(_state, value), do: do_redact_deep([], value)
 
-  defp redact_deep(state, value) when is_map(value),
-    do: Map.new(value, fn {key, item} -> {key, redact_deep(state, item)} end)
+  defp do_redact_deep(prepared, value) when is_binary(value),
+    do: SwarmCode.Domain.LLM.HTTP.redact_prepared(value, prepared)
 
-  defp redact_deep(_state, value), do: value
+  defp do_redact_deep(prepared, value) when is_list(value),
+    do: Enum.map(value, &do_redact_deep(prepared, &1))
+
+  defp do_redact_deep(prepared, value) when is_map(value),
+    do: Map.new(value, fn {key, item} -> {key, do_redact_deep(prepared, item)} end)
+
+  defp do_redact_deep(_prepared, value), do: value
 
   @impl true
   def handle_call(:status, _from, state), do: {:reply, state.status, state}
@@ -1679,7 +1685,9 @@ defmodule SwarmCode.Domain.MCP.Client do
   end
 
   # One boundary: everything that leaves this module as text goes through it.
-  defp safe(%{secrets: secrets}, text), do: SwarmCode.Domain.LLM.HTTP.redact(text, secrets)
+  defp safe(%{secrets: secrets}, text),
+    do: SwarmCode.Domain.LLM.HTTP.redact_prepared(text, secrets)
+
   defp safe(_state, text), do: SwarmCode.Domain.LLM.HTTP.redact(text)
 
   defp rpc_error(state, %{"code" => code, "message" => message}) when is_binary(message),
@@ -2114,7 +2122,15 @@ defmodule SwarmCode.Domain.MCP.Client do
   defp split_lines(buffer) do
     parts = String.split(buffer, "\n")
     {complete, [rest]} = Enum.split(parts, -1)
-    {Enum.reject(complete, &(String.trim(&1) == "")), rest}
+    {Enum.reject(complete, &(String.trim(&1) == "")), detach_binary(rest)}
+  end
+
+  defp detach_binary(""), do: ""
+
+  defp detach_binary(bin) do
+    if :binary.referenced_byte_size(bin) > byte_size(bin),
+      do: :binary.copy(bin),
+      else: bin
   end
 
   defp notify(%{server: %Server{transport: "stdio"}} = state, method, params) do

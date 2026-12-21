@@ -121,4 +121,22 @@ defmodule SwarmCodeCLI.UI.Paint.BudgetTest do
       assert {:error, :invalid_scene} = Budget.validate_scene(scene([term]))
     end
   end
+
+  test "identifier rejects C0, DEL, and C1 control codepoints including multibyte UTF-8" do
+    for bad_id <- ["ok\n", "a\eb", "x\x7fy", "z" <> <<0x85::utf8>>] do
+      assert {:error, :invalid_scene} =
+               Budget.validate_scene(%{scene() | regions: [%{hd(scene().regions) | id: bad_id}]})
+    end
+
+    assert :ok =
+             Budget.validate_scene(%{
+               scene()
+               | regions: [%{hd(scene().regions) | id: "region-界-ok"}]
+             })
+  end
+
+  test "struct key validation rejects missing or renamed fields with identical map size" do
+    renamed = scene() |> Map.delete(:revision) |> Map.put(:bogus, 0)
+    assert {:error, :invalid_scene} = Budget.validate_scene(renamed)
+  end
 end

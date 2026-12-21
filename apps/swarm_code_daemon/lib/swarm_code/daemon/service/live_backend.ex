@@ -32,7 +32,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
         {:error, :canonical_persistence_required}
 
       true ->
-        GenServer.start_link(__MODULE__, opts)
+        GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)
     end
   end
 
@@ -321,9 +321,9 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
               user_id: Ecto.UUID.generate(),
               attempt_id: Ecto.UUID.generate(),
               prompt: prompt,
-              text: "",
+              text: [],
               attachments: attachments,
-              reasoning: "",
+              reasoning: [],
               status: :running,
               revision: state.revision + 1,
               created: state.revision + 1,
@@ -508,7 +508,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
     run =
       case event do
         %{type: :text_delta, text: text} ->
-          %{run | text: run.text <> text}
+          %{run | text: append_chunk(run.text, text)}
 
         %{type: :tool_started, id: call_id, tool: tool} ->
           %{run | tools: run.tools ++ [new_tool(call_id, tool, revision)]}
@@ -525,13 +525,13 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
           update_tool(run, call_id, text, if(failed, do: "failed", else: "done"), revision)
 
         %{type: :reasoning_delta, text: text} ->
-          %{run | reasoning: run.reasoning <> text}
+          %{run | reasoning: append_chunk(run.reasoning, text)}
 
         %{type: :text_reset} ->
-          %{run | text: ""}
+          %{run | text: []}
 
         %{type: :reasoning_reset} ->
-          %{run | reasoning: ""}
+          %{run | reasoning: []}
 
         %{type: :paused} ->
           %{run | status: :paused}
@@ -588,16 +588,27 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
     publish_run(next, id)
   end
 
-  defp publish_run(state, id, include_user \\ false) do
+  defp publish_run(%{watches: watches} = state, _id, _include_user)
+       when map_size(watches) == 0,
+       do: state
+
+  defp publish_run(state, id, include_user) do
     run = state.runs[id]
 
-    nodes =
-      if include_user, do: transcript(run, state), else: Enum.drop(transcript(run, state), 1)
+    needs_transcript? =
+      Enum.any?(state.watches, fn {_key, entry} -> entry.slot not in ["shell", "activity"] end)
 
     state =
-      Enum.reduce(nodes, state, fn body, acc ->
-        broadcast(acc, delta("node_upsert", run, body["id"], body))
-      end)
+      if needs_transcript? do
+        nodes =
+          if include_user, do: transcript(run, state), else: Enum.drop(transcript(run, state), 1)
+
+        Enum.reduce(nodes, state, fn body, acc ->
+          broadcast(acc, delta("node_upsert", run, body["id"], body))
+        end)
+      else
+        state
+      end
 
     state =
       if run.approval,
@@ -607,6 +618,8 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
     state = broadcast(state, delta("activity_upsert", run, run.id, activity(run, state)))
     broadcast(state, delta("run_update", run, run.id, summary(run, state)))
   end
+
+  defp publish_run(state, id), do: publish_run(state, id, false)
 
   defp delta(kind, run, entity, body),
     do: %{
@@ -622,54 +635,62 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
       "revision" => if(body, do: Map.get(body, "revision", run.revision), else: run.revision)
     }
 
+  defp broadcast(%{watches: watches} = state, _delta) when map_size(watches) == 0, do: state
+
   defp broadcast(state, delta) do
     delta = Map.put(delta, "conversation_id", state.opts[:conversation_id])
 
-    Enum.reduce(state.watches, state, fn {key, entry}, acc ->
-      relevant =
-        member?(state, entry.scope) and
-          (entry.scope.kind != :run or entry.scope.id == delta["run_id"]) and
-          case entry.slot do
-            "shell" -> delta["kind"] == "run_update"
-            "activity" -> delta["kind"] == "activity_upsert"
-            _ -> delta["kind"] != "activity_upsert"
-          end
+    {next_state, _size} =
+      Enum.reduce(state.watches, {state, nil}, fn {key, entry}, {acc, encoded_size} ->
+        relevant =
+          member?(state, entry.scope) and
+            (entry.scope.kind != :run or entry.scope.id == delta["run_id"]) and
+            case entry.slot do
+              "shell" -> delta["kind"] == "run_update"
+              "activity" -> delta["kind"] == "activity_upsert"
+              _ -> delta["kind"] != "activity_upsert"
+            end
 
-      if relevant do
-        size = byte_size(Jason.encode!(delta))
-        # Queued values are complete entity replacements. Replacing an unsent
-        # value does not consume a sequence or lose stream text. Keep removals
-        # ordered after the final upsert and never modify an in-flight value.
-        pending = :queue.to_list(entry.queue)
+        if relevant do
+          size = encoded_size || byte_size(Jason.encode!(delta))
+          # Queued values are complete entity replacements. Replacing an unsent
+          # value does not consume a sequence or lose stream text. Keep removals
+          # ordered after the final upsert and never modify an in-flight value.
+          pending = :queue.to_list(entry.queue)
 
-        pending =
-          Enum.reject(pending, fn {old, _} ->
-            old["kind"] == delta["kind"] and old["entity_id"] == delta["entity_id"]
-          end)
+          pending =
+            Enum.reject(pending, fn {old, _} ->
+              old["kind"] == delta["kind"] and old["entity_id"] == delta["entity_id"]
+            end)
 
-        entry = %{
-          entry
-          | queue: :queue.from_list(pending),
-            bytes: Enum.reduce(pending, 0, fn {_, bytes}, n -> n + bytes end)
-        }
-
-        if :queue.len(entry.queue) >= 128 or entry.bytes + size > 1_048_576 or size > 131_072 do
-          {connection, ref} = key
-          send(connection, {:service_overflow, self(), ref})
-          unwatch(acc, key)
-        else
           entry = %{
             entry
-            | queue: :queue.in({delta, size}, entry.queue),
-              bytes: entry.bytes + size
+            | queue: :queue.from_list(pending),
+              bytes: Enum.reduce(pending, 0, fn {_, bytes}, n -> n + bytes end)
           }
 
-          flush(put_in(acc.watches[key], entry), key)
+          next_acc =
+            if :queue.len(entry.queue) >= 128 or entry.bytes + size > 1_048_576 or size > 131_072 do
+              {connection, ref} = key
+              send(connection, {:service_overflow, self(), ref})
+              unwatch(acc, key)
+            else
+              entry = %{
+                entry
+                | queue: :queue.in({delta, size}, entry.queue),
+                  bytes: entry.bytes + size
+              }
+
+              flush(put_in(acc.watches[key], entry), key)
+            end
+
+          {next_acc, size}
+        else
+          {acc, encoded_size}
         end
-      else
-        acc
-      end
-    end)
+      end)
+
+    next_state
   end
 
   defp flush(state, {connection, ref} = key) do
@@ -969,8 +990,8 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
         state,
         run.node_id,
         "assistant",
-        run.text,
-        run.reasoning,
+        materialize_text(run.text),
+        materialize_text(run.reasoning),
         status(run.status),
         run.revision
       )
@@ -1182,8 +1203,8 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
         values =
           [
             {run.user_id <> ":text", run.prompt},
-            {run.node_id <> ":text", run.text},
-            {run.node_id <> ":reasoning", run.reasoning}
+            {run.node_id <> ":text", materialize_text(run.text)},
+            {run.node_id <> ":reasoning", materialize_text(run.reasoning)}
           ] ++
             Enum.map(run.steers, &{&1.id <> ":text", &1.text}) ++
             Enum.map(run.tools, &{&1.id <> ":text", &1.tool <> "\n" <> &1.text})
@@ -1255,6 +1276,18 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
   defp id_string(value) when is_binary(value), do: value
   defp id_string(value) when is_integer(value), do: Integer.to_string(value)
   defp id_string(value), do: inspect(value)
+
+  defp append_chunk(chunks, ""), do: chunks
+  defp append_chunk(chunks, chunk) when is_binary(chunk) and is_list(chunks), do: [chunk | chunks]
+
+  defp append_chunk(binary, chunk) when is_binary(chunk) and is_binary(binary),
+    do: [chunk, binary]
+
+  defp materialize_text(text) when is_binary(text), do: text
+  defp materialize_text([]), do: ""
+
+  defp materialize_text(chunks) when is_list(chunks),
+    do: chunks |> Enum.reverse() |> IO.iodata_to_binary()
 
   defp detail_ref(id, text),
     do: if(byte_size(text) > 2048, do: %{"id" => id, "total_bytes" => byte_size(text)})

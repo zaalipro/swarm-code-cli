@@ -1,4 +1,4 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at 488189e, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at dd14ba5, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
@@ -59,7 +59,7 @@
            parent_id: String.t(),
            name: String.t(),
            task: String.t(),
-@@ -1340,7 +1378,8 @@
+@@ -1347,7 +1385,8 @@
              from: from,
              permission: permission,
              safety: safety,
@@ -69,7 +69,7 @@
            })
            # spec 66 T3: the card used to render the node title alone — "run: " and
            # 60 characters of the command — and `detail` said "awaiting approval".
-@@ -1670,7 +1709,7 @@
+@@ -1677,7 +1716,7 @@
            parent_id: attrs.parent_id,
            name: name,
            role: "sub",
@@ -78,7 +78,7 @@
            depth: attrs.depth,
            prompt: attrs.task,
            status: if(queued?, do: "queued", else: "running")
-@@ -2026,6 +2065,52 @@
+@@ -2033,6 +2072,52 @@
  
    def handle_call(:get_state, _from, state), do: {:reply, state, state}
  
@@ -131,7 +131,7 @@
    # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
    # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync
    # flush joined that batch with no timeout and took its result out of the mailbox, so the stop
-@@ -5266,7 +5351,13 @@
+@@ -5287,7 +5372,13 @@
  
      state =
        state

@@ -115,7 +115,7 @@ defmodule SwarmCodeCLI.UI.Paint.Markdown do
   end
 
   defp line_style(line, ctx) do
-    case Regex.run(~r/^(\#{1,6}) (.*)$/u, line, capture: :all_but_first) do
+    case Regex.run(heading_regex(), line, capture: :all_but_first) do
       [_, content] ->
         {content, role(:heading, ctx), ""}
 
@@ -190,4 +190,18 @@ defmodule SwarmCodeCLI.UI.Paint.Markdown do
   defp run(text, style), do: %{text: text, style: style, action_id: nil}
   defp unwrap({:ok, result}), do: result
   defp unwrap({:error, reason}), do: throw({:paint, reason})
+
+  defp heading_regex do
+    key = {__MODULE__, :heading_regex}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        compiled = Regex.compile!(~S"^(\#{1,6}) (.*)$", "u")
+        :persistent_term.put(key, compiled)
+        compiled
+
+      compiled ->
+        compiled
+    end
+  end
 end

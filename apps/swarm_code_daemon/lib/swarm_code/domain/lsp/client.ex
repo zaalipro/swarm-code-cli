@@ -392,6 +392,8 @@ defmodule SwarmCode.Domain.LSP.Client do
   defp put_buffer(state, ""), do: %{state | buffer: [], buffer_size: 0, frame_need: nil}
 
   defp put_buffer(state, rest) do
+    rest = detach_binary(rest)
+
     need =
       case :binary.match(rest, "\r\n\r\n") do
         {pos, 4} ->
@@ -405,6 +407,14 @@ defmodule SwarmCode.Domain.LSP.Client do
       end
 
     %{state | buffer: [rest], buffer_size: byte_size(rest), frame_need: need}
+  end
+
+  defp detach_binary(""), do: ""
+
+  defp detach_binary(bin) do
+    if :binary.referenced_byte_size(bin) > byte_size(bin),
+      do: :binary.copy(bin),
+      else: bin
   end
 
   defp parse_content_length(headers) do
@@ -661,7 +671,7 @@ defmodule SwarmCode.Domain.LSP.Client do
         process_await_buffer(port, expected_id, deadline, rest)
 
       :incomplete ->
-        do_await(port, expected_id, deadline, buffer)
+        do_await(port, expected_id, deadline, detach_binary(buffer))
     end
   end
 end

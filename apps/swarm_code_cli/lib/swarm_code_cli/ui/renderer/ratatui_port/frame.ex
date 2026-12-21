@@ -17,25 +17,7 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Frame do
   def encode(plan, sequence)
       when is_integer(sequence) and sequence >= 0 and sequence <= @max_u64 do
     with :ok <- Plan.validate(plan) do
-      {count, glyphs} = encode_cells(plan.cells, 0, 0, [])
-      palette = plan.palette |> Tuple.to_list() |> Enum.map(&style/1)
-      policy = Map.fetch!(@policies, plan.ambiguous_width)
-      mode = Map.fetch!(@modes, plan.color_mode)
-
-      body = [
-        <<1, 3, sequence::64, plan.revision::64, plan.size.columns::16, plan.size.rows::16,
-          policy, mode, tuple_size(plan.palette)::16>>,
-        cursor(plan.cursor),
-        <<count::32>>,
-        palette,
-        glyphs
-      ]
-
-      length = IO.iodata_length(body)
-
-      if length <= @max_bytes,
-        do: {:ok, [<<length::32>>, body]},
-        else: {:error, :capacity_exceeded}
+      do_encode(plan, sequence)
     else
       _ -> {:error, :invalid_frame}
     end
@@ -44,6 +26,40 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Frame do
   end
 
   def encode(_, _), do: {:error, :invalid_frame}
+
+  @doc "Encodes a plan already validated by `Paint.build/2`, skipping duplicate `Plan.validate/1`."
+  @spec encode_validated(Plan.t(), non_neg_integer()) ::
+          {:ok, iodata()} | {:error, :invalid_frame | :capacity_exceeded}
+  def encode_validated(plan, sequence)
+      when is_integer(sequence) and sequence >= 0 and sequence <= @max_u64 do
+    do_encode(plan, sequence)
+  rescue
+    _ -> {:error, :invalid_frame}
+  end
+
+  def encode_validated(_, _), do: {:error, :invalid_frame}
+
+  defp do_encode(plan, sequence) do
+    {count, glyphs} = encode_cells(plan.cells, 0, 0, [])
+    palette = plan.palette |> Tuple.to_list() |> Enum.map(&style/1)
+    policy = Map.fetch!(@policies, plan.ambiguous_width)
+    mode = Map.fetch!(@modes, plan.color_mode)
+
+    body = [
+      <<1, 3, sequence::64, plan.revision::64, plan.size.columns::16, plan.size.rows::16, policy,
+        mode, tuple_size(plan.palette)::16>>,
+      cursor(plan.cursor),
+      <<count::32>>,
+      palette,
+      glyphs
+    ]
+
+    length = IO.iodata_length(body)
+
+    if length <= @max_bytes,
+      do: {:ok, [<<length::32>>, body]},
+      else: {:error, :capacity_exceeded}
+  end
 
   defp encode_cells(cells, index, count, out) when index == tuple_size(cells),
     do: {count, Enum.reverse(out)}

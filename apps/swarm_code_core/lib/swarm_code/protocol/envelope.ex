@@ -312,11 +312,20 @@ defmodule SwarmCode.Protocol.Envelope do
 
   defp validate_body_shape(_value), do: {:error, Error.new(:invalid_envelope)}
 
-  defp canonical_uuid?(value) when byte_size(value) == 36 do
-    Regex.match?(~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/, value)
-  rescue
-    _exception -> false
+  defp canonical_uuid?(
+         <<a::binary-size(8), ?-, b::binary-size(4), ?-, c::binary-size(4), ?-, d::binary-size(4),
+           ?-, e::binary-size(12)>>
+       ) do
+    lower_hex?(a) and lower_hex?(b) and lower_hex?(c) and lower_hex?(d) and lower_hex?(e)
   end
 
   defp canonical_uuid?(_value), do: false
+
+  defp lower_hex?(<<>>), do: true
+
+  defp lower_hex?(<<byte, rest::binary>>)
+       when (byte >= ?0 and byte <= ?9) or (byte >= ?a and byte <= ?f),
+       do: lower_hex?(rest)
+
+  defp lower_hex?(_), do: false
 end

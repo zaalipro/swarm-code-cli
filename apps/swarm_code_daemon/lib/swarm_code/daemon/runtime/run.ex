@@ -34,7 +34,8 @@ defmodule SwarmCode.Daemon.Runtime.Run do
   @options ~w(provider model prompt attachments project_root approval max_steps request_timeout_ms subscriber settings system effort id agent_id canonical_sink canonical_timeout_ms)a
 
   def start_link(opts) do
-    with {:ok, config} <- config(opts), do: GenServer.start_link(__MODULE__, config)
+    with {:ok, config} <- config(opts),
+         do: GenServer.start_link(__MODULE__, config, hibernate_after: 15_000)
   end
 
   def snapshot(run), do: GenServer.call(run, :snapshot)

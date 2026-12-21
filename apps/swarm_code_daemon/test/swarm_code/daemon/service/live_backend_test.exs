@@ -410,6 +410,44 @@ defmodule SwarmCode.Daemon.Service.LiveBackendTest do
            )
   end
 
+  test "streaming deltas accumulate as reversed iodata when no watch is attached", %{
+    backend: backend,
+    scope: scope
+  } do
+    {:ok, %{"value" => %{"identifiers" => [id]}}} =
+      request(backend, "iodata-run", scope, send_request("burst"))
+
+    assert_receive {:provider_waiting, provider}, 5_000
+    send(provider, :release)
+    wait_done(backend, scope, id, 500)
+
+    assert {:ok, %{"value" => %{"items" => items}}} = query(backend, scope, "transcript")
+
+    assert Enum.any?(
+             items,
+             &(&1["role"] == "assistant" and &1["text"] == String.duplicate("a", 500) <> "live")
+           )
+  end
+
+  test "multiple matching watches receive identical final state", %{
+    backend: backend,
+    scope: scope
+  } do
+    watch(backend, scope, "w1")
+    watch(backend, scope, "w2")
+    send(backend, {:service_ready, self(), "w1"})
+    send(backend, {:service_ready, self(), "w2"})
+
+    {:ok, %{"value" => %{"identifiers" => [id]}}} =
+      request(backend, "multi-watch", scope, send_request())
+
+    assert_receive {:provider_waiting, provider}, 5_000
+    send(provider, :release)
+    wait_done(backend, scope, id)
+    assert Enum.any?(drain_to_done(backend, "w1", id), &(&1["kind"] == "run_update"))
+    assert Enum.any?(drain_to_done(backend, "w2", id), &(&1["kind"] == "run_update"))
+  end
+
   test "the unsaved session emits every wire-contract field with defaults", %{
     backend: backend,
     scope: scope

@@ -25,7 +25,8 @@ defmodule SwarmCode.Domain.LLM.Speed do
 
   # ------------------------------------------------------------------ API
 
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   def subscribe, do: SwarmCode.Domain.PubSub.subscribe(SwarmCode.Domain.PubSub, @topic)
 

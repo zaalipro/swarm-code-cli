@@ -30,7 +30,8 @@ defmodule SwarmCode.Domain.MCP.LoginPath do
   @max_output 65_536
   @marker "__SWARM_CODE_LOGIN_PATH__"
 
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   @doc "The login `PATH` once resolved, else nil."
   @spec cached() :: String.t() | nil

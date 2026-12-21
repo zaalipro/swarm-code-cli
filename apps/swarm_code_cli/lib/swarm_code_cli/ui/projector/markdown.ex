@@ -35,6 +35,16 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   @inline_bytes 16_384
   @code_pad 1
 
+  @regex_specs %{
+    heading: {~S"^(\#{1,6})\s+(.*?)\s*#*\s*$", "u"},
+    rule: {~S"^([-*_])(\s*\1){2,}\s*$", ""},
+    table_sep: {~S"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$", ""},
+    list_item: {~S"^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$", "u"},
+    combining_start: {~S"^\p{M}", "u"},
+    word_char: {~S"^[\p{L}\p{N}_]$", "u"},
+    spaces: {~S"( +)", "u"}
+  }
+
   @spec rows(binary(), pos_integer(), :narrow | :wide, keyword()) :: [row()]
   def rows(text, width, policy, opts \\ [])
       when is_binary(text) and is_integer(width) and width > 0 do
@@ -74,7 +84,7 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
       rule?(trimmed) ->
         blocks(rest, [:rule | acc])
 
-      match = Regex.run(~r/^(\#{1,6})\s+(.*?)\s*#*\s*$/u, trimmed, capture: :all_but_first) ->
+      match = Regex.run(regex(:heading), trimmed, capture: :all_but_first) ->
         [marks, content] = match
         blocks(rest, [{:heading, byte_size(marks), content} | acc])
 
@@ -107,12 +117,10 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   # A rule is a short line of marks; a long run of them is text to show, not
   # a separator to swallow it.
   defp rule?(line) when byte_size(line) > 120, do: false
-  defp rule?(line), do: Regex.match?(~r/^([-*_])(\s*\1){2,}\s*$/, line)
+  defp rule?(line), do: Regex.match?(regex(:rule), line)
 
   defp table_start?(line, [next | _]),
-    do:
-      table_line?(line) and
-        Regex.match?(~r/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/, next)
+    do: table_line?(line) and Regex.match?(regex(:table_sep), next)
 
   defp table_start?(_line, []), do: false
 
@@ -145,7 +153,7 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   end
 
   defp list_item(line) do
-    case Regex.run(~r/^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/u, line, capture: :all_but_first) do
+    case Regex.run(regex(:list_item), line, capture: :all_but_first) do
       [indent, marker, content] ->
         level = min(div(String.length(indent), 2), 4)
 
@@ -398,7 +406,7 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
 
   defp whole_clusters({segments, rest} = marked) do
     starts = [rest | Enum.map(segments, &elem(&1, 0))]
-    if Enum.any?(starts, &Regex.match?(~r/^\p{M}/u, &1)), do: nil, else: marked
+    if Enum.any?(starts, &Regex.match?(regex(:combining_start), &1)), do: nil, else: marked
   end
 
   defp flush("", _base, acc), do: acc
@@ -503,7 +511,7 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   end
 
   defp boundary?(nil), do: true
-  defp boundary?(grapheme), do: not Regex.match?(~r/^[\p{L}\p{N}_]$/u, grapheme)
+  defp boundary?(grapheme), do: not Regex.match?(regex(:word_char), grapheme)
 
   defp last_grapheme(""), do: nil
   defp last_grapheme(text), do: String.last(text)
@@ -554,7 +562,7 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
     pieces =
       Enum.flat_map(segments, fn {text, style} ->
         text
-        |> String.split(~r/( +)/u, include_captures: true, trim: true)
+        |> String.split(regex(:spaces), include_captures: true, trim: true)
         |> Enum.map(&{&1, style})
       end)
 
@@ -741,4 +749,19 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   defp bullet(0, %{policy: policy}), do: if(Width.cells("•", policy) == 1, do: "•", else: "∙")
   defp bullet(1, _ctx), do: "◦"
   defp bullet(_level, _ctx), do: "▪"
+
+  defp regex(name) do
+    key = {__MODULE__, :regex, name}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        {source, opts} = Map.fetch!(@regex_specs, name)
+        compiled = Regex.compile!(source, opts)
+        :persistent_term.put(key, compiled)
+        compiled
+
+      compiled ->
+        compiled
+    end
+  end
 end

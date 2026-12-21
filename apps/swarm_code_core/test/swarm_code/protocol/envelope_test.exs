@@ -530,4 +530,21 @@ defmodule SwarmCode.Protocol.EnvelopeTest do
       refute Envelope.nonce?(value)
     end
   end
+
+  test "canonical UUID validation rejects uppercase, non-hex, wrong length, and trailing newlines" do
+    base = wire_message("ping")
+
+    for bad_id <- [
+          @request_id <> "\n",
+          String.upcase(@request_id),
+          String.replace_prefix(@request_id, "0", "g"),
+          String.replace(@request_id, "-", "0"),
+          binary_part(@request_id, 0, 35)
+        ] do
+      assert_error(
+        base |> Map.put("request_id", bad_id) |> Jason.encode!() |> Envelope.decode(),
+        :invalid_envelope
+      )
+    end
+  end
 end

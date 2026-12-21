@@ -1,4 +1,4 @@
-# CLI-local change to lib/swarm_code/storage.ex at 488189e, after the rewrite
+# CLI-local change to lib/swarm_code/storage.ex at dd14ba5, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/storage.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/storage.ex
@@ -95,7 +95,7 @@
    @doc "The bytes the database occupies: the file, its write-ahead log and its shared index."
    @spec file_bytes() :: %{db: non_neg_integer(), wal: non_neg_integer(), shm: non_neg_integer()}
    def file_bytes do
-@@ -676,8 +749,17 @@
+@@ -678,8 +751,17 @@
      else
        Task.Supervisor.start_child(SwarmCode.Domain.TaskSupervisor, fn ->
          case Registry.register(SwarmCode.Domain.Registry, :storage_cleanup, nil) do
@@ -115,7 +115,7 @@
          end
        end)
      end
-@@ -686,14 +768,28 @@
+@@ -688,14 +770,28 @@
    @doc """
    Runs a plan in the calling process — the retention sweep's path (spec 49 §2),
    and what the tests drive.
@@ -147,7 +147,7 @@
      state =
        state
        |> step("Workflow journals", &delete_journals(&1, plan))
-@@ -714,7 +810,8 @@
+@@ -716,7 +812,8 @@
        before: before.db,
        after: file_bytes().db,
        reclaimable: reclaimable_bytes(),
@@ -157,7 +157,7 @@
      }
  
      notify.({:storage_done, result})
-@@ -747,10 +844,15 @@
+@@ -749,10 +846,15 @@
      query = prunable_journals(plan.journal_days, plan.session_ids, plan.planned_at)
  
      state
@@ -177,7 +177,7 @@
      |> log("workflow journal rows")
    end
  
-@@ -762,31 +864,54 @@
+@@ -764,31 +866,54 @@
      query = prunable_checkpoints(plan.checkpoint_days, plan.session_ids, plan.planned_at)
  
      state
@@ -244,7 +244,7 @@
    # 3. payload prune -------------------------------------------------------
  
    defp prune_payloads(state, %{prune_days: nil}), do: state
-@@ -797,59 +922,68 @@
+@@ -799,59 +924,68 @@
      from(r in query, select: r.id)
      |> Repo.all()
      |> Enum.chunk_every(@run_batch)

@@ -241,6 +241,8 @@ defmodule SwarmCode.Daemon.CrossAppLease do
         temp_store: :memory,
         synchronous: :full,
         foreign_keys: :on,
+        cache_size: -2_000,
+        journal_size_limit: 67_108_864,
         busy_timeout: 15_000,
         # pass76: DBConnection's `timeout` counts queue time and kills a checkout
         # that outlives it. Equal to `busy_timeout`, every writer waiting out
@@ -249,7 +251,8 @@ defmodule SwarmCode.Daemon.CrossAppLease do
         # can wait that long at BEGIN IMMEDIATE and again at COMMIT).
         timeout: 60_000,
         default_transaction_mode: :immediate,
-        queue_target: 50,
+        queue_target: 500,
+        queue_interval: 5_000,
         idle_interval: 1_000,
         configure: {__MODULE__, :configure_connection, [self(), generation]},
         database_binding: :requires_slot_authorization,

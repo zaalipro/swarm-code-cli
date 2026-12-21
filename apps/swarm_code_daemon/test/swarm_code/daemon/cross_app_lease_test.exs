@@ -440,9 +440,14 @@ defmodule SwarmCode.Daemon.CrossAppLeaseTest do
 
     assert_receive {:admitted, {:ok, repo_opts}}, 5_000
     assert Keyword.get(repo_opts, :default_transaction_mode) == :immediate
+    assert Keyword.get(repo_opts, :synchronous) == :full
+    assert Keyword.get(repo_opts, :cache_size) == -2_000
+    assert Keyword.get(repo_opts, :journal_size_limit) == 67_108_864
     assert Keyword.get(repo_opts, :busy_timeout) == 15_000
     assert Keyword.get(repo_opts, :timeout) == 60_000
     assert Keyword.get(repo_opts, :timeout) > Keyword.get(repo_opts, :busy_timeout)
+    assert Keyword.get(repo_opts, :queue_target) == 500
+    assert Keyword.get(repo_opts, :queue_interval) == 5_000
 
     GenServer.stop(owner)
     assert is_pid(caller)

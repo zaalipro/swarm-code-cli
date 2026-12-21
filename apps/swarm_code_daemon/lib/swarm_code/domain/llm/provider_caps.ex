@@ -15,7 +15,8 @@ defmodule SwarmCode.Domain.LLM.ProviderCaps do
 
   @table __MODULE__
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  def start_link(opts),
+    do: GenServer.start_link(__MODULE__, opts, name: __MODULE__, hibernate_after: 15_000)
 
   @impl true
   def init(_opts) do

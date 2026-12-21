@@ -32,13 +32,70 @@ defmodule SwarmCode.Domain.Cache do
   @sweep_ms 30_000
   @default_derived_budget 16 * 1024 * 1024
 
-  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts \\ []),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   @impl true
   def init(:ok) do
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
     :ets.new(@derived, [:named_table, :public, :set])
-    {:ok, %{timer: Process.send_after(self(), :sweep, @sweep_ms)}}
+    {:ok, %{timer: Process.send_after(self(), :sweep, @sweep_ms), derived_bytes: 0}}
+  end
+
+  @impl true
+  def handle_call({:put_derived, key, value, expires, bytes}, _from, state) do
+    :ets.insert(@table, {key, value, gen(key)})
+
+    old_bytes =
+      case :ets.lookup(@derived, key) do
+        [{^key, _old_exp, old}] -> old
+        [] -> 0
+      end
+
+    :ets.insert(@derived, {key, expires, bytes})
+
+    budget =
+      Application.get_env(
+        :swarm_code_daemon,
+        :cache_derived_budget_bytes,
+        @default_derived_budget
+      )
+
+    total = evict_over_budget(max(state.derived_bytes - old_bytes, 0) + bytes, budget)
+    {:reply, :ok, %{state | derived_bytes: total}}
+  end
+
+  def handle_call({:invalidate, tag}, _from, state) do
+    bump(tag)
+    :ets.match_delete(@table, {{tag, :_}, :_, :_})
+
+    removed =
+      @derived
+      |> :ets.select([{{{tag, :_}, :_, :"$1"}, [], [:"$1"]}])
+      |> Enum.sum()
+
+    :ets.match_delete(@derived, {{tag, :_}, :_, :_})
+    {:reply, :ok, %{state | derived_bytes: max(state.derived_bytes - removed, 0)}}
+  end
+
+  def handle_call({:delete, key}, _from, state) do
+    bump(tag(key))
+    :ets.delete(@table, key)
+
+    removed =
+      case :ets.take(@derived, key) do
+        [{^key, _exp, bytes}] -> bytes
+        [] -> 0
+      end
+
+    {:reply, :ok, %{state | derived_bytes: max(state.derived_bytes - removed, 0)}}
+  end
+
+  def handle_call(:clear, _from, state) do
+    :ets.update_counter(@table, @epoch, 1, {@epoch, 0})
+    :ets.match_delete(@table, {:_, :_, :_})
+    :ets.delete_all_objects(@derived)
+    {:reply, :ok, %{state | derived_bytes: 0}}
   end
 
   # pass 77 D-ARCH-7: ETS only, no IO. Expired derived values leave both tables; the
@@ -46,8 +103,10 @@ defmodule SwarmCode.Domain.Cache do
   @impl true
   def handle_info(:sweep, state) do
     if state[:timer], do: Process.cancel_timer(state.timer)
-    sweep_expired()
-    {:noreply, %{state | timer: Process.send_after(self(), :sweep, @sweep_ms)}}
+    derived_bytes = sweep_expired(state.derived_bytes)
+
+    {:noreply,
+     %{state | timer: Process.send_after(self(), :sweep, @sweep_ms), derived_bytes: derived_bytes}}
   end
 
   def handle_info(_other, state), do: {:noreply, state}
@@ -104,54 +163,47 @@ defmodule SwarmCode.Domain.Cache do
   """
   @spec put_derived(term(), term(), pos_integer()) :: :ok
   def put_derived(key, value, ttl_ms) when is_integer(ttl_ms) and ttl_ms > 0 do
-    :ets.insert(@table, {key, value, gen(key)})
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) ->
+        expires = System.monotonic_time(:millisecond) + ttl_ms
+        bytes = :erlang.external_size(value)
+        GenServer.call(pid, {:put_derived, key, value, expires, bytes})
 
-    :ets.insert(
-      @derived,
-      {key, System.monotonic_time(:millisecond) + ttl_ms, :erlang.external_size(value)}
-    )
-
-    evict_over_budget()
-    :ok
-  rescue
-    ArgumentError -> :ok
-  end
-
-  defp evict_over_budget do
-    budget =
-      Application.get_env(
-        :swarm_code_daemon,
-        :cache_derived_budget_bytes,
-        @default_derived_budget
-      )
-
-    rows = :ets.tab2list(@derived)
-    total = Enum.reduce(rows, 0, fn {_key, _expires, bytes}, acc -> acc + bytes end)
-
-    if total > budget do
-      rows
-      |> Enum.sort_by(fn {_key, expires, _bytes} -> expires end)
-      |> Enum.reduce_while(total, fn {key, _expires, bytes}, left ->
-        :ets.delete(@derived, key)
-        :ets.delete(@table, key)
-        if left - bytes > budget, do: {:cont, left - bytes}, else: {:halt, left - bytes}
-      end)
+      nil ->
+        :ok
     end
-
-    :ok
+  catch
+    :exit, _ -> :ok
   end
 
-  defp sweep_expired do
-    now = System.monotonic_time(:millisecond)
+  defp evict_over_budget(total, budget) when total <= budget, do: total
 
-    for {key, expires, _bytes} <- :ets.tab2list(@derived), expires <= now do
+  defp evict_over_budget(total, budget) do
+    @derived
+    |> :ets.tab2list()
+    |> Enum.sort_by(fn {_key, expires, _bytes} -> expires end)
+    |> Enum.reduce_while(total, fn {key, _expires, bytes}, left ->
       :ets.delete(@derived, key)
       :ets.delete(@table, key)
-    end
+      next = max(left - bytes, 0)
+      if next > budget, do: {:cont, next}, else: {:halt, next}
+    end)
+  end
 
-    :ok
+  defp sweep_expired(derived_bytes) do
+    now = System.monotonic_time(:millisecond)
+
+    removed =
+      for {key, expires, bytes} <- :ets.tab2list(@derived), expires <= now, reduce: 0 do
+        acc ->
+          :ets.delete(@derived, key)
+          :ets.delete(@table, key)
+          acc + bytes
+      end
+
+    max(derived_bytes - removed, 0)
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> 0
   end
 
   @doc "The value stored under `key`, or `default`."
@@ -170,34 +222,34 @@ defmodule SwarmCode.Domain.Cache do
   @doc "Drops every key whose first element is `tag` (`:provider`, `:project`)."
   @spec invalidate(atom()) :: :ok
   def invalidate(tag) do
-    bump(tag)
-    :ets.match_delete(@table, {{tag, :_}, :_, :_})
-    :ets.match_delete(@derived, {{tag, :_}, :_, :_})
-    :ok
-  rescue
-    ArgumentError -> :ok
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) -> GenServer.call(pid, {:invalidate, tag})
+      nil -> :ok
+    end
+  catch
+    :exit, _ -> :ok
   end
 
   @doc "Drops one key."
   @spec delete(term()) :: :ok
   def delete(key) do
-    bump(tag(key))
-    :ets.delete(@table, key)
-    :ets.delete(@derived, key)
-    :ok
-  rescue
-    ArgumentError -> :ok
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) -> GenServer.call(pid, {:delete, key})
+      nil -> :ok
+    end
+  catch
+    :exit, _ -> :ok
   end
 
   @doc "Empties the table (tests, and any write path that cannot name its key)."
   @spec clear() :: :ok
   def clear do
-    :ets.update_counter(@table, @epoch, 1, {@epoch, 0})
-    :ets.match_delete(@table, {:_, :_, :_})
-    :ets.delete_all_objects(@derived)
-    :ok
-  rescue
-    ArgumentError -> :ok
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) -> GenServer.call(pid, :clear)
+      nil -> :ok
+    end
+  catch
+    :exit, _ -> :ok
   end
 
   defp tag({tag, _}) when is_atom(tag), do: tag

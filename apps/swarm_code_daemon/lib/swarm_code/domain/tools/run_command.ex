@@ -995,6 +995,9 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
     end
   end
 
+  defp rolling_tail(_tail, chunk) when byte_size(chunk) >= @tail_bytes,
+    do: binary_part(chunk, byte_size(chunk) - @tail_bytes, @tail_bytes)
+
   defp rolling_tail(tail, chunk) do
     joined = tail <> chunk
 

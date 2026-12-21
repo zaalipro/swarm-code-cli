@@ -42,6 +42,7 @@ defmodule SwarmCodeCLI.Release.Acp do
   @max_line 1_048_576
   @max_prompt 262_144
   @capture_max 65_536
+  @max_sessions 256
   # EOF on stdin: how long the running prompt gets to stop before it is killed.
   @close_ms 90_000
 
@@ -81,7 +82,9 @@ defmodule SwarmCodeCLI.Release.Acp do
       output: Keyword.get(opts, :output, :stdio),
       run_prompt: Keyword.get(opts, :run_prompt, &SwarmCodeCLI.Release.Headless.run/2),
       close_ms: Keyword.get(opts, :close_ms, @close_ms),
+      max_sessions: Keyword.get(opts, :max_sessions, @max_sessions),
       sessions: %{},
+      session_seq: 0,
       worker: nil
     }
 
@@ -276,9 +279,14 @@ defmodule SwarmCodeCLI.Release.Acp do
   defp request(state, id, "session/new", %{"cwd" => cwd})
        when is_binary(cwd) do
     if Path.type(cwd) == :absolute and File.dir?(cwd) do
+      state = evict_lru_session(state)
+      seq = state.session_seq + 1
       session = uuid()
-      sessions = Map.put(state.sessions, session, %{cwd: cwd, conversation: "new"})
-      reply(%{state | sessions: sessions}, id, %{"sessionId" => session})
+
+      sessions =
+        Map.put(state.sessions, session, %{cwd: cwd, conversation: "new", last_used: seq})
+
+      reply(%{state | sessions: sessions, session_seq: seq}, id, %{"sessionId" => session})
     else
       reply_error(state, id, @invalid_params, "cwd must be an absolute path to a folder")
     end
@@ -288,7 +296,7 @@ defmodule SwarmCodeCLI.Release.Acp do
     do: reply_error(state, id, @invalid_params, "session/new needs a cwd")
 
   defp request(state, id, "session/prompt", %{"sessionId" => session, "prompt" => blocks}) do
-    with {:ok, info} <- fetch_session(state, session),
+    with {:ok, info, state} <- fetch_session(state, session),
          {:ok, text} <- prompt_text(blocks),
          :ok <- idle(state) do
       start_prompt(state, id, session, info, text)
@@ -315,12 +323,36 @@ defmodule SwarmCodeCLI.Release.Acp do
 
   defp fetch_session(state, session) when is_binary(session) do
     case Map.fetch(state.sessions, session) do
-      {:ok, info} -> {:ok, info}
-      :error -> {:error, @invalid_params, "unknown session"}
+      {:ok, info} ->
+        seq = state.session_seq + 1
+        updated = %{info | last_used: seq}
+        sessions = Map.put(state.sessions, session, updated)
+        {:ok, updated, %{state | sessions: sessions, session_seq: seq}}
+
+      :error ->
+        {:error, @invalid_params, "unknown session"}
     end
   end
 
   defp fetch_session(_state, _session), do: {:error, @invalid_params, "unknown session"}
+
+  defp evict_lru_session(%{sessions: sessions, max_sessions: max} = state)
+       when map_size(sessions) < max,
+       do: state
+
+  defp evict_lru_session(state) do
+    active = state.worker && state.worker.session
+
+    oldest =
+      state.sessions
+      |> Enum.reject(fn {id, _info} -> id == active end)
+      |> Enum.min_by(fn {_id, info} -> info.last_used end, fn -> nil end)
+
+    case oldest do
+      {id, _info} -> %{state | sessions: Map.delete(state.sessions, id)}
+      nil -> state
+    end
+  end
 
   defp prompt_text(blocks) when is_list(blocks) and blocks != [] do
     if Enum.all?(blocks, &match?(%{"type" => "text", "text" => text} when is_binary(text), &1)) do
@@ -585,13 +617,15 @@ defmodule SwarmCodeCLI.Release.Acp do
   defp catch_up(_state, _worker, _summary), do: :ok
 
   defp remember_conversation(state, session, id) do
-    sessions =
-      case state.sessions do
-        %{^session => info} -> Map.put(state.sessions, session, %{info | conversation: id})
-        sessions -> sessions
-      end
+    case state.sessions do
+      %{^session => info} ->
+        seq = state.session_seq + 1
+        sessions = Map.put(state.sessions, session, %{info | conversation: id, last_used: seq})
+        %{state | sessions: sessions, session_seq: seq}
 
-    %{state | sessions: sessions}
+      _ ->
+        state
+    end
   end
 
   defp stop_reason(%{cancelled?: true}, _summary, _reason), do: {:ok, "cancelled"}

@@ -29,10 +29,11 @@ defmodule SwarmCodeCLI.Release.R1019AcpTest do
     input = pipe()
     output = sink(self(), Keyword.take(opts, [:block]))
 
-    task =
-      Task.async(fn ->
-        Acp.loop(input, output: output, run_prompt: run_prompt, close_ms: 5_000)
-      end)
+    loop_opts =
+      [output: output, run_prompt: run_prompt, close_ms: 5_000] ++
+        Keyword.take(opts, [:max_sessions])
+
+    task = Task.async(fn -> Acp.loop(input, loop_opts) end)
 
     %{input: input, task: task}
   end
@@ -530,6 +531,56 @@ defmodule SwarmCodeCLI.Release.R1019AcpTest do
       eof(agent.input)
       assert Task.await(agent.task) == 0
     end
+  end
+
+  test "session cap evicts the oldest idle session without touching the active run", %{cwd: cwd} do
+    test = self()
+
+    run_prompt = fn _mode, options ->
+      send(test, {:started, self()})
+
+      receive do
+        :finish ->
+          options[:sink].({:summary, summary(%{"text" => "ok"})})
+          0
+      end
+    end
+
+    agent = start_agent(run_prompt, max_sessions: 2)
+    s1 = new_session(agent, cwd)
+    s2 = new_session(agent, cwd)
+
+    # Start a prompt on s1 so s1 is the active running session.
+    request(agent, 1, "session/prompt", %{"sessionId" => s1, "prompt" => text_prompt("go")})
+    assert_receive {:started, worker}, 2_000
+
+    # Creating s3 must evict idle s2, never active s1.
+    s3 = new_session(agent, cwd)
+    send(worker, :finish)
+    assert_receive {:acp_out, %{"id" => 1, "result" => %{"stopReason" => "end_turn"}}}, 2_000
+
+    # s2 is gone (unknown session), while s1 and s3 remain valid.
+    request(agent, 2, "session/prompt", %{"sessionId" => s2, "prompt" => text_prompt("x")})
+
+    assert_receive {:acp_out,
+                    %{"id" => 2, "error" => %{"code" => -32_602, "message" => "unknown session"}}},
+                   2_000
+
+    request(agent, 3, "session/prompt", %{"sessionId" => s3, "prompt" => text_prompt("hi")})
+    assert_receive {:started, worker2}, 2_000
+    send(worker2, :finish)
+    assert_receive {:acp_out, %{"id" => 3, "result" => %{"stopReason" => "end_turn"}}}, 2_000
+
+    # Creating s4 now evicts s1 (oldest idle since s3 was just used).
+    _s4 = new_session(agent, cwd)
+    request(agent, 4, "session/prompt", %{"sessionId" => s1, "prompt" => text_prompt("x")})
+
+    assert_receive {:acp_out,
+                    %{"id" => 4, "error" => %{"code" => -32_602, "message" => "unknown session"}}},
+                   2_000
+
+    eof(agent.input)
+    assert Task.await(agent.task) == 0
   end
 
   defp chunk(%{

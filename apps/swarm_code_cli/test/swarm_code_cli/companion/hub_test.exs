@@ -132,6 +132,25 @@ defmodule SwarmCodeCLI.Companion.HubTest do
     assert {:error, :unavailable} = Hub.focus(hub, "composer", nil)
   end
 
+  test "skips building and encoding when there are no subscribers until viewed or subscribed" do
+    hub = start_supervised!({Hub, runtime: nil, interval_ms: 0})
+    state = :sys.get_state(hub)
+    assert state.dirty? == false
+    assert state.revision == 1
+    initial_json = state.json
+
+    send(hub, {:companion_state, noticed(fixture(), "first")})
+    send(hub, {:companion_state, noticed(fixture(), "second")})
+    state = :sys.get_state(hub)
+    assert state.dirty? == true
+    assert state.json == initial_json
+    assert state.revision == 1
+
+    assert {:ok, 2, json} = Hub.subscribe(hub)
+    assert decode(json)["notice"] == "second"
+    assert :sys.get_state(hub).dirty? == false
+  end
+
   defp collect(timeout_ms, acc \\ []) do
     receive do
       {:companion_view, revision, json} -> collect(timeout_ms, [{revision, json} | acc])

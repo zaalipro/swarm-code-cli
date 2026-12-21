@@ -7,7 +7,8 @@ defmodule SwarmCode.Domain.Engine.Questions do
   use GenServer
 
   @table __MODULE__
-  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def start_link(_opts \\ []),
+    do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__, hibernate_after: 15_000)
 
   @impl true
   def init(:ok) do
