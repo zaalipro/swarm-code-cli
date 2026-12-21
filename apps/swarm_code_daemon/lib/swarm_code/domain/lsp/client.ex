@@ -41,7 +41,11 @@ defmodule SwarmCode.Domain.LSP.Client do
 
   def start_link({project_root, language, command, env}) do
     name = {:via, Registry, {SwarmCode.Domain.Registry, {:lsp, project_root, language}}}
-    GenServer.start_link(__MODULE__, {project_root, language, command, env}, name: name)
+
+    GenServer.start_link(__MODULE__, {project_root, language, command, env},
+      name: name,
+      hibernate_after: 15_000
+    )
   end
 
   defp default_env, do: SwarmCode.Domain.Tools.RunCommand.clean_env(%{})

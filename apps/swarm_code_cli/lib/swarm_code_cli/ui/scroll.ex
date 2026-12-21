@@ -44,11 +44,21 @@ defmodule SwarmCodeCLI.UI.Scroll do
 
   def apply(scroll, {kind, delta}, ids, page_height, height_for)
       when kind in [:line, :half_page, :page] do
-    follow_anchor = follow_top(ids, page_height, height_for)
-    {id, line, bias} = if scroll.follow?, do: follow_anchor, else: scroll.anchor || follow_anchor
+    id_tuple = List.to_tuple(ids)
+
+    {id, line, bias} =
+      if scroll.follow? or is_nil(scroll.anchor),
+        do: follow_top(id_tuple, page_height, height_for),
+        else: scroll.anchor
+
     index = Enum.find_index(ids, &(&1 == id)) || 0
     movement = delta * lines_per(kind, page_height)
-    anchor = if ids == [], do: nil, else: locate(ids, index, line + movement, bias, height_for)
+
+    anchor =
+      if tuple_size(id_tuple) == 0,
+        do: nil,
+        else: locate(id_tuple, index, line + movement, bias, height_for)
+
     %{scroll | anchor: anchor, follow?: false}
   end
 
@@ -59,7 +69,7 @@ defmodule SwarmCodeCLI.UI.Scroll do
   # starts from that view's top row. It started from the last row, and the
   # projector draws an anchor whose rows do not fill the view from the end
   # (pass70 Q1): the first wheel notches, and PgUp, moved almost nothing.
-  defp follow_top([], _page_height, _height_for), do: {nil, 0, :top}
+  defp follow_top({}, _page_height, _height_for), do: {nil, 0, :top}
 
   #
   # pass73 F9: the bottom row is the last row of the last item that draws one;
@@ -67,21 +77,26 @@ defmodule SwarmCodeCLI.UI.Scroll do
   # folded lane) takes no row here either. Each counted as one row, so the
   # first notch over a turn that ended in three of them moved nothing, and
   # every later notch lost a row per such item it crossed.
-  defp follow_top(ids, page_height, height_for) do
-    last = last_drawn(ids, height_for)
-    bottom = max(0, item_height(height_for, Enum.at(ids, last)) - 1)
-    locate(ids, last, bottom - max(0, page_height - 1), :top, height_for)
+  defp follow_top(id_tuple, page_height, height_for) do
+    {last, last_height} = last_drawn(id_tuple, tuple_size(id_tuple) - 1, height_for)
+    bottom = max(0, last_height - 1)
+    locate(id_tuple, last, bottom - max(0, page_height - 1), :top, height_for, last_height)
   end
 
-  defp last_drawn(ids, height_for) do
-    last = length(ids) - 1
+  defp last_drawn(id_tuple, index, height_for) do
+    height = item_height(height_for, elem(id_tuple, index))
 
-    ids
-    |> Enum.reverse()
-    |> Enum.with_index()
-    |> Enum.find_value(last, fn {id, back} ->
-      if item_height(height_for, id) > 0, do: last - back
-    end)
+    cond do
+      height > 0 ->
+        {index, height}
+
+      index > 0 ->
+        last_drawn(id_tuple, index - 1, height_for)
+
+      true ->
+        {tuple_size(id_tuple) - 1,
+         item_height(height_for, elem(id_tuple, tuple_size(id_tuple) - 1))}
+    end
   end
 
   # Ctrl-D and Ctrl-U move half a viewport, never less than a line, so the keys
@@ -90,22 +105,21 @@ defmodule SwarmCodeCLI.UI.Scroll do
   defp lines_per(:half_page, page_height), do: max(1, div(page_height, 2))
   defp lines_per(:line, _page_height), do: 1
 
-  defp locate(ids, index, line, bias, height_for) do
-    id = Enum.at(ids, index)
-    height = item_height(height_for, id)
+  defp locate(id_tuple, index, line, bias, height_for) do
+    height = item_height(height_for, elem(id_tuple, index))
+    locate(id_tuple, index, line, bias, height_for, height)
+  end
+
+  defp locate(id_tuple, index, line, bias, height_for, height) do
+    id = elem(id_tuple, index)
 
     cond do
       line < 0 and index > 0 ->
-        locate(
-          ids,
-          index - 1,
-          line + item_height(height_for, Enum.at(ids, index - 1)),
-          bias,
-          height_for
-        )
+        prev_height = item_height(height_for, elem(id_tuple, index - 1))
+        locate(id_tuple, index - 1, line + prev_height, bias, height_for, prev_height)
 
-      line >= height and index < length(ids) - 1 ->
-        locate(ids, index + 1, line - height, bias, height_for)
+      line >= height and index < tuple_size(id_tuple) - 1 ->
+        locate(id_tuple, index + 1, line - height, bias, height_for)
 
       true ->
         {id, max(0, min(height - 1, line)), bias}

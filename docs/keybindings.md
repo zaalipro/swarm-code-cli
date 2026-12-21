@@ -33,6 +33,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -154,6 +155,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -239,6 +241,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -310,6 +313,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -395,6 +399,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -468,6 +473,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `t` | From the go-to popup, the next run tab |
 | `T` | From the go-to popup, the previous run tab |
 | `Alt-1` | Switch to the first run tab as drawn |
@@ -594,6 +600,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |
@@ -662,6 +669,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
+| `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `Alt-1` | Switch to the first run tab as drawn |
 | `Alt-2` | Switch to the second run tab as drawn |
 | `Alt-3` | Switch to the third run tab as drawn |

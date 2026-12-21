@@ -18,6 +18,8 @@ defmodule SwarmCode.Domain.Engine.Policy do
   # Policy is ever called. Operation.run always passed MapSet.new().
   def decide(mode, permission, safety \\ :normal)
 
+  def decide("full_access", _permission, _safety), do: :allow
+
   def decide(_mode, :execute, :dangerous), do: :ask
 
   def decide(mode, :execute, :safe) when mode in ["auto", "full_access"], do: :allow
@@ -27,7 +29,7 @@ defmodule SwarmCode.Domain.Engine.Policy do
   # spec 74 BUGS-47: a fetch that reaches loopback, a private range or a
   # link-local address (or a dotless intranet name) asks in Read-only and
   # Auto. It is not `:read`: a page on `localhost` or `10.x` is the user's
-  # own network, not the web. Full access allows it below.
+  # own network, not the web. Full access allows it above.
   def decide(mode, :private_network, _safety) when mode in ["read_only", "auto"], do: :ask
 
   def decide("read_only", permission, _safety) when permission in [:write, :execute],
@@ -37,8 +39,6 @@ defmodule SwarmCode.Domain.Engine.Policy do
 
   # spec 68 T6: unconditionally :ask — the always-allow gate is in RunServer.
   def decide("auto", :execute, _safety), do: :ask
-
-  def decide("full_access", _permission, _safety), do: :allow
 
   def decide(_mode, _permission, _safety), do: :ask
 end

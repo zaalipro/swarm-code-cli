@@ -201,6 +201,25 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       hint: [composer: 6, main: 5, inspector: 5, overlay: 3]
     },
     %Binding{
+      id: :agent_picker,
+      keys: [{{:function, 3}, []}],
+      action: {:special, :agent_picker},
+      contexts: [
+        :composer,
+        :composer_normal,
+        :composer_visual,
+        :main,
+        :inspector,
+        :overlay,
+        :dialog,
+        :picker
+      ],
+      group: :runs,
+      label: "Agents",
+      help: "Pick any agent or sub-agent to inspect (Enter opens, [ and ] step)",
+      hint: [composer: 5, main: 4, inspector: 4, overlay: 2]
+    },
+    %Binding{
       id: :hint_again,
       keys: [{"f", [:control]}, {" ", [:control]}],
       action: {:hint, :again},

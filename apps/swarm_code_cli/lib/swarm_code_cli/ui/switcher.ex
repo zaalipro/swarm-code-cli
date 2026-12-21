@@ -41,6 +41,7 @@ defmodule SwarmCodeCLI.UI.Switcher do
     State
   }
 
+  alias SwarmCodeCLI.UI.Projector.Panel.Model
   alias SwarmCodeCLI.UI.Reducer.Commands
   alias SwarmCodeCLI.UI.Switcher.Entry
 
@@ -81,6 +82,11 @@ defmodule SwarmCodeCLI.UI.Switcher do
       entry("Side panel: full", :action, {:local, {:panel_mode, :full}}),
       entry("Side panel: compact", :action, {:local, {:panel_mode, :compact}}),
       entry("Side panel: hidden", :action, {:local, {:panel_mode, :hidden}}),
+      %{
+        entry("Inspect agents", :action, {:local, :open_agent_picker}, true)
+        | detail: "F3 · Lead & sub-agents",
+          search: "agents subagents workers lead inspect overlay"
+      },
       entry("Open visual companion", :action, {:local, :open_companion}),
       vim_mode_entry(state)
     ]
@@ -123,9 +129,73 @@ defmodule SwarmCodeCLI.UI.Switcher do
       local_entries(state) ++
       domain_entries(state) ++
       conversation_entries(state) ++
+      agent_entries(state) ++
       search_entries(state) ++
       Enum.map(runs, &entry(run_label(&1), :run, {:local, {:navigate, {:run, &1.id}}}))
   end
+
+  defp agent_entries(state) do
+    runs = Model.runs(state) ++ Model.earlier(state, 10)
+    multiple_runs? = length(runs) > 1
+    current_node = state.overlay && state.overlay.node_id
+
+    runs
+    |> Enum.flat_map(fn run ->
+      run_title = Model.title(run)
+
+      state
+      |> Model.agents(run)
+      |> Enum.map(fn view -> {run, run_title, view} end)
+    end)
+    |> Enum.with_index(-500)
+    |> Enum.map(fn {{run, run_title, view}, order} ->
+      indent = if(view.depth > 0, do: String.duplicate("  ", min(view.depth, 3)), else: "")
+      title = indent <> view.display
+      state_word = agent_state_word(view.state)
+
+      snippet =
+        cond do
+          is_binary(view.finding) and view.finding != "" -> view.finding
+          is_binary(view.summary) and view.summary != "" -> view.summary
+          is_binary(view.status_text) and view.status_text != "" -> view.status_text
+          true -> nil
+        end
+
+      detail =
+        [state_word, snippet, if(multiple_runs?, do: run_title)]
+        |> Enum.reject(&(&1 in [nil, ""]))
+        |> Enum.join(" · ")
+
+      right =
+        [Model.clock(view.elapsed), Model.tokens(view.tokens)]
+        |> Enum.reject(&is_nil/1)
+        |> Enum.join(" · ")
+        |> case do
+          "" -> nil
+          words -> words
+        end
+
+      search =
+        [view.id, view.name, view.display, to_string(view.role), state_word, run_title, snippet]
+        |> Enum.reject(&(&1 in [nil, ""]))
+        |> Enum.join(" ")
+
+      %{
+        entry(view.display <> " · " <> detail, :agent, {:local, {:overlay_open, run.id, view.id}})
+        | id: "agent:" <> run.id <> ":" <> view.id,
+          title: title,
+          detail: detail,
+          right: right,
+          current?: current_node == view.id,
+          order: order,
+          search: search
+      }
+    end)
+  end
+
+  defp agent_state_word(:needs_you), do: "needs you"
+  defp agent_state_word(:turn_limit), do: "turn limit"
+  defp agent_state_word(state), do: Atom.to_string(state)
 
   # cli020 E9 (tui-code-11): the last `/search`'s hits (C8's `{:select,
   # %{subject: :search, options}}`, kept by the reducer as
@@ -320,10 +390,27 @@ defmodule SwarmCodeCLI.UI.Switcher do
 
     # cli74: a setting's own row waits for two typed characters (or the
     # `>settings:` prefix) and then ranks below every other kind.
+    # Agent rows appear under `>agents:` or once two characters are typed.
     kinds =
-      if :setting in kinds or String.length(query) >= @setting_min_query,
-        do: kinds ++ [:setting],
-        else: kinds
+      kinds
+      |> then(fn list ->
+        if :setting in list or String.length(query) >= @setting_min_query,
+          do: list ++ [:setting],
+          else: list
+      end)
+      |> then(fn list ->
+        if :agent in list or String.length(query) >= @setting_min_query,
+          do: list ++ [:agent],
+          else: list
+      end)
+      |> Enum.uniq()
+
+    limit =
+      cond do
+        query != "" -> 512
+        kinds == [:agent] -> 128
+        true -> 24
+      end
 
     entries
     |> Enum.filter(&(&1.kind in kinds))
@@ -357,14 +444,15 @@ defmodule SwarmCodeCLI.UI.Switcher do
       if is_nil(score),
         do: [],
         else: [
-          {{if(entry.pinned?, do: 0, else: 1), if(entry.kind == :setting, do: 1, else: 0), score,
+          {{if(entry.pinned?, do: 0, else: 1),
+            if(entry.kind in [:setting, :agent], do: 1, else: 0), score,
             Enum.find_index(@kinds, &(&1 == entry.kind)) || 99, entry.order, label, entry.id},
            entry}
         ]
     end)
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(&elem(&1, 1))
-    |> Enum.take(if(query == "", do: 24, else: 512))
+    |> Enum.take(limit)
   end
 
   def repair_selection(id, previous_index, entries) do
@@ -522,11 +610,15 @@ defmodule SwarmCodeCLI.UI.Switcher do
   defp prefix(">approvals:" <> typed), do: {[:action], "approvals: " <> String.trim(typed)}
   # cli74: every setting, section and the Settings row itself.
   defp prefix(">settings:" <> typed), do: {[:settings, :setting], typed}
+  defp prefix(">agents:" <> typed), do: {[:agent], typed}
   defp prefix(">" <> query), do: {[:action], query}
   defp prefix(query), do: {@kinds, query}
 
   @doc "The switcher query that lists only settings rows (cli74)."
   def settings_query, do: ">settings:"
+
+  @doc "The switcher query that lists every agent and sub-agent of this conversation."
+  def agents_query, do: ">agents:"
 
   # cli74: "Settings" (the Overview), one row per section and one per scalar
   # setting ("Settings › Theme  light"), each opening the layer there.

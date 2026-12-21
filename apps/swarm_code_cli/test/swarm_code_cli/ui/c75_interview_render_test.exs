@@ -54,10 +54,13 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     "│                                                                                    │",
     "│    1  CSV                                                                          │",
     "│       One row per ticket; opens in Excel and Sheets.                               │",
+    "│                                                                                    │",
     "│  ▌ 2  JSON                                                                         │",
     "│  ▌    Nested comments and tags; the shape a re-import reads.                       │",
+    "│                                                                                    │",
     "│    3  CSV and JSON                                                                 │",
     "│       Two buttons in the toolbar; doubles the export tests.                        │",
+    "│                                                                                    │",
     "│    4  XLSX                                                                         │",
     "│       A native spreadsheet; adds the elixlsx dependency.                           │",
     "│                                                                                    │",
@@ -80,10 +83,13 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     "│                                                                                    │",
     "│    1  [✓] Status and priority                                                      │",
     "│           Always there and cheap, straight from tickets.                           │",
+    "│                                                                                    │",
     "│    2  [✓] Assignee                                                                 │",
     "│           Joins users; empty for 6% of tickets.                                    │",
+    "│                                                                                    │",
     "│    3  [ ] Customer email                                                           │",
     "│           Personal data: the export then needs the admin role.                     │",
+    "│                                                                                    │",
     "│    4  [ ] Comments                                                                 │",
     "│           From ticket_comments; adds ~30 MB to a full export.                      │",
     "│                                                                                    │",
@@ -107,10 +113,13 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     "│                                                                                  │",
     "│    1  CSV                                                                        │",
     "│       One row per ticket; opens in Excel and Sheets.                             │",
+    "│                                                                                  │",
     "│  ▌ 2  JSON                                                                       │",
     "│  ▌    Nested comments and tags; the shape a re-import reads.                     │",
+    "│                                                                                  │",
     "│    3  CSV and JSON                                                               │",
     "│       Two buttons in the toolbar; doubles the export tests.                      │",
+    "│                                                                                  │",
     "│    4  XLSX                                                                       │",
     "│       A native spreadsheet; adds the elixlsx dependency.                         │",
     "│                                                                                  │",
@@ -322,12 +331,12 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
       :bold in entry.modifiers == bold?
   end
 
-  test "QA1 at 176x45: 86 wide at x 21, 21 rows, row for row" do
+  test "QA1 at 176x45: 86 wide at x 21, 24 rows, row for row" do
     state = qa1(176, 45)
     {scene, plan} = paint(state)
     rect = scene.overlay.rect
 
-    assert {rect.x, rect.width, rect.height} == {21, 86, 21}
+    assert {rect.x, rect.width, rect.height} == {21, 86, 24}
     assert note_rows(scene, plan) == @qa1
   end
 
@@ -371,12 +380,12 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     assert role?(plan, state, {name + 2, y}, :run_swarm, true)
     assert role?(plan, state, {column(plan, y, "asks you", x), y}, :text_primary)
 
-    assert role?(plan, state, {x + 3, y + 8}, :accent)
-    assert Enum.at(screen(plan), y + 8) |> String.slice(x + 3, 1) == "▌"
-    assert role?(plan, state, {x + 8, y + 9}, :text_primary)
+    assert role?(plan, state, {x + 3, y + 9}, :accent)
+    assert Enum.at(screen(plan), y + 9) |> String.slice(x + 3, 1) == "▌"
+    assert role?(plan, state, {x + 8, y + 10}, :text_primary)
     assert role?(plan, state, {x + 8, y + 7}, :text_muted)
 
-    for {cx, cy} <- [{x, y}, {x + 85, y}, {x, y + 20}, {x + 85, y + 20}, {x, y + 5}] do
+    for {cx, cy} <- [{x, y}, {x + 85, y}, {x, y + 23}, {x + 85, y + 23}, {x, y + 5}] do
       assert role?(plan, state, {cx, cy}, :text_faint)
     end
 
@@ -401,7 +410,7 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     rect = scene.overlay.rect
     %{x: x, y: y} = rect
 
-    assert {rect.x, rect.width, rect.height} == {21, 86, 26}
+    assert {rect.x, rect.width, rect.height} == {21, 86, 29}
 
     # The frame draws the "other" caret as `█`; the note draws the CLI's one
     # caret glyph (`Support.glyph(:caret, state)`, task 243b step 4).
@@ -409,11 +418,11 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     assert note_rows(scene, plan) == Enum.map(@qa2, &String.replace(&1, "█", caret))
 
     # Ledger headers are text_muted and never bold, the current row's too.
-    for dy <- 20..22 do
+    for dy <- 23..25 do
       assert role?(plan, state, {x + 7, y + dy}, :text_muted)
     end
 
-    assert role?(plan, state, {column(plan, y + 22, "not answered yet", x), y + 22}, :text_faint)
+    assert role?(plan, state, {column(plan, y + 25, "not answered yet", x), y + 25}, :text_faint)
   end
 
   test "QA3 at 100x30: 84 wide at x 8, every block kept" do
@@ -421,7 +430,7 @@ defmodule SwarmCodeCLI.UI.C75InterviewRenderTest do
     {scene, plan} = paint(state)
     rect = scene.overlay.rect
 
-    assert {rect.x, rect.width, rect.height} == {8, 84, 21}
+    assert {rect.x, rect.width, rect.height} == {8, 84, 24}
     assert note_rows(scene, plan) == @qa3
   end
 end

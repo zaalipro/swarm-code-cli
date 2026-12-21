@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "c365d48411c69fb9cfa9015f59017024932da20d",
+  "upstream_commit": "488189e437687733826ee9cd0bcbd27a7d1331ca",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -184,6 +184,7 @@
     "lib/swarm_code/desktop/**",
     "lib/swarm_code/menu_bar.ex",
     "lib/swarm_code/quit.ex",
+    "lib/swarm_code/settings/appearance.ex",
     "lib/swarm_code/tray_menu.ex"
   ]
 }

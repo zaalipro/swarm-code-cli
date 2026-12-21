@@ -68,7 +68,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
     slot = slot(state, key)
     ids = ScrollMetrics.order(state, key, slot)
     before = Map.get(state.scrolls, key, %Scroll{})
-    height_for = &ScrollMetrics.height(state, key, &1)
+    height_for = ScrollMetrics.height_fun(state, key)
     page_height = max(1, ScrollMetrics.content_height(state, key))
 
     scroll =
@@ -213,7 +213,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
   # current one.
   defp drawn(ids, state, :main, current) do
     unselected = %{state | selection: Map.delete(state.selection, "main")}
-    Enum.filter(ids, &(&1 == current or ScrollMetrics.height(unselected, :main, &1) > 0))
+    height_for = ScrollMetrics.height_fun(unselected, :main)
+    Enum.filter(ids, &(&1 == current or height_for.(&1) > 0))
   end
 
   defp drawn(ids, _state, _region, _current), do: ids

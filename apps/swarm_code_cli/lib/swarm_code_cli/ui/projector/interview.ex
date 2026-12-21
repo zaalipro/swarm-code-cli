@@ -480,7 +480,7 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
 
     row.question.options
     |> Enum.with_index(1)
-    |> Enum.flat_map(fn {option, n} ->
+    |> Enum.map(fn {option, n} ->
       focused? = state.focus == option.id
       tick? = multiple and option.id in ticked
       number = Integer.to_string(n)
@@ -550,6 +550,8 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
           end
       end
     end)
+    |> Enum.intersperse([{:blank, blank()}])
+    |> List.flatten()
   end
 
   # In monochrome the focus words mark the focused option once, on its row.

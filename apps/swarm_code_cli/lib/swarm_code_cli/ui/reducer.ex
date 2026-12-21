@@ -376,13 +376,58 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
-  # The overlay's band carries the request, so a request card on top gives
-  # way (closed the way Esc closes it) before the overlay covers the chat.
+  # The overlay's band carries the request, so a request card or switcher on
+  # top gives way (closed the way Esc closes it) before the overlay covers the
+  # chat.
   defp transition(%{layers: [{kind, _} | _]} = state, {:overlay_open, run, node})
-       when kind in [:approval, :question] do
+       when kind in [:approval, :question, :switcher] do
     {state, effects} = transition(state, :close_top_layer)
     {state, more} = transition(state, {:overlay_open, run, node})
     {state, effects ++ more}
+  end
+
+  defp transition(%{layers: [{:switcher, _} | _]} = state, :open_agent_picker) do
+    {state, closed} = transition(state, :close_top_layer)
+    {state, opened} = transition(state, :open_agent_picker)
+    {state, closed ++ opened}
+  end
+
+  defp transition(state, :open_agent_picker) do
+    state = %{state | hint: nil}
+    layer = SwarmCodeCLI.UI.Switcher.open(state, state.focus)
+    {state, opened} = transition(state, {:open_layer, layer})
+
+    {state, typed} =
+      case SwarmCodeCLI.UI.Switcher.field_key(layer) do
+        nil ->
+          {state, []}
+
+        key ->
+          Editing.apply(
+            state,
+            :field_editor,
+            key,
+            {:insert, SwarmCodeCLI.UI.Switcher.agents_query()}
+          )
+      end
+
+    entries = SwarmCodeCLI.UI.Switcher.visible(state)
+
+    case entries do
+      [] ->
+        {closed, close_effects} = transition(state, :close_top_layer)
+        {notice_state, notice_effects} = feedback(closed, "No agents in this conversation yet.")
+        {notice_state, opened ++ typed ++ close_effects ++ notice_effects}
+
+      [first | _] ->
+        focus_id =
+          case Enum.find(entries, &Map.get(&1, :current?)) do
+            %{id: id} -> id
+            nil -> first.id
+          end
+
+        {%{state | focus: focus_id}, opened ++ typed}
+    end
   end
 
   defp transition(state, {:overlay_open, run, node}) do

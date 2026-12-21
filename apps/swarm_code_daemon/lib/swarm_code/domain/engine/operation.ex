@@ -371,6 +371,8 @@ defmodule SwarmCode.Domain.Engine.Operation do
     end
   end
 
+  defp rule_allow("full_access", _permission, _safety), do: :allow
+
   defp rule_allow(_mode, _permission, :dangerous), do: :ask
 
   defp rule_allow(mode, :private_network, safety),

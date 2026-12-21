@@ -70,6 +70,24 @@ defmodule SwarmCodeCLI.UI.Keymap do
 
   def typing?(_input, _state), do: false
 
+  @doc """
+  Whether `input` may take the frame-coalesced path in `SessionRuntime`:
+  plain typing or scroll inputs (trackpad/wheel bursts and PageUp/PageDown)
+  that never read the action table, so rapid scrolling paints once per frame
+  instead of projecting synchronously on every event.
+  """
+  @spec coalescable?(term(), map()) :: boolean()
+  def coalescable?({:scroll, _, _}, _state), do: true
+
+  def coalescable?({:mouse, kind, _, _, _, _}, _state) when kind in [:wheel_up, :wheel_down],
+    do: true
+
+  def coalescable?({:key, phase, code, []}, %{settings: nil})
+      when phase in [:press, :repeat] and code in [:page_up, :page_down],
+      do: true
+
+  def coalescable?(input, state), do: typing?(input, state)
+
   # The agent overlay's composer types the same way (pass72): its own
   # letters (`o [ ] y a …`) are bindings and take the full path.
   defp plain_typing?(code, mods, phase, state) do

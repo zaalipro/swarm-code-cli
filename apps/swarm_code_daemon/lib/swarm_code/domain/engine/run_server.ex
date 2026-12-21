@@ -3512,6 +3512,24 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
         state = SwarmCode.Domain.Engine.RunServer.Nodes.ack_batch(state, batch, failed_inserts)
 
+        # Finished ops whose INSERT was deferred during SQLite contention were skipped
+        # by `drop_finished_text/2` until the INSERT landed; strip them now once broadcast.
+        inserted = MapSet.difference(batch.uninserted, failed_inserts)
+
+        state =
+          if MapSet.size(inserted) > 0 do
+            settled =
+              for id <- inserted,
+                  not MapSet.member?(state.dirty, id),
+                  node = state.nodes[id],
+                  node != nil,
+                  do: node
+
+            drop_finished_text(state, settled)
+          else
+            state
+          end
+
         cond do
           # pass 78 ENG-02: a refused INSERT stays owed (`ack_batch/3`); like a raise, it is
           # retried on the backoff, not every 100 ms, so one bad row cannot spin the writer.

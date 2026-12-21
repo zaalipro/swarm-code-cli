@@ -147,6 +147,7 @@ defmodule SwarmCodeCLI.UI.Action do
           | {:panel_mode, :auto | :full | :compact | :hidden | :cycle}
           | {:panel_preferences_loaded, :auto | :full | :compact | :hidden}
           | {:hint, :open | :again | :cancel | :backspace | {:key, binary()}}
+          | :open_agent_picker
           | {:overlay_open, binary(), binary()}
           | {:overlay,
              :close
@@ -457,6 +458,8 @@ defmodule SwarmCodeCLI.UI.Action do
       )
 
   # The agent overlay (P8): opened on one agent of one run.
+  def validate(:open_agent_picker = action), do: {:ok, action}
+
   def validate({:overlay_open, run_id, node_id} = action),
     do: valid_action(action, Intent.valid_id?(run_id) and Intent.valid_id?(node_id))
 

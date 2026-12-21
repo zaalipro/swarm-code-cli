@@ -38,14 +38,14 @@ defmodule SwarmCode.Daemon.Platform.DirectoryBroker do
     rescue
       _error ->
         cleanup_state(state)
-        :init.stop(1)
+        System.halt(1)
     catch
       _kind, _reason ->
         cleanup_state(state)
-        :init.stop(1)
+        System.halt(1)
     end
   catch
-    _kind, _reason -> :init.stop(1)
+    _kind, _reason -> System.halt(1)
   end
 
   defp loop(state) do
@@ -299,7 +299,7 @@ defmodule SwarmCode.Daemon.Platform.DirectoryBroker do
     state = cancel_operation(state)
     cleanup_state(state)
     write_reply(:stop, :ok)
-    :init.stop(0)
+    System.halt(0)
   end
 
   defp cancel_operation(%{operation: nil} = state), do: state
@@ -1551,7 +1551,7 @@ defmodule SwarmCode.Daemon.Platform.DirectoryBroker do
   defp write_ready(ready) do
     case DirectoryProtocol.encode_ready(ready) do
       {:ok, frame} -> IO.binwrite(:stdio, frame)
-      {:error, _reason} -> :init.stop(1)
+      {:error, _reason} -> System.halt(1)
     end
   end
 

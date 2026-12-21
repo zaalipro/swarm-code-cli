@@ -233,8 +233,8 @@ defmodule SwarmCodeCLI.UI.C75InterviewModesTest do
     rows = Interview.rows(state, :wide, ask, interview, 78)
     tags = Enum.map(rows, &elem(&1, 0))
 
-    assert length(rows) == 19
-    assert Enum.count(tags, &(&1 == :blank)) == 6
+    assert length(rows) == 22
+    assert Enum.count(tags, &(&1 == :blank)) == 9
     assert hd(tags) == :blank
 
     {kept, 0} = Interview.fit(rows, 14, {:option, "json"})
@@ -293,17 +293,22 @@ defmodule SwarmCodeCLI.UI.C75InterviewModesTest do
   test "the deadline words: minutes, a warning under five, no clock, a legacy daemon" do
     deadline = @now + 29 * 60_000 + 30_000
     state = qa1(176, 45)
-    bottom = fn state -> overlay_row(elem(paint(state), 0), elem(paint(state), 1), 20) end
+
+    bottom = fn state ->
+      {scene, plan} = paint(state)
+      overlay_row(scene, plan, scene.overlay.rect.height - 1)
+    end
 
     assert bottom.(state) =~ "Esc later: the Lead keeps waiting, 29 min left"
 
     late = %{state | now: deadline - 4 * 60_000}
     {scene, plan} = paint(late)
     rect = scene.overlay.rect
-    assert overlay_row(scene, plan, 20) =~ "Esc later: the Lead keeps waiting, 4 min left"
+    last = rect.height - 1
+    assert overlay_row(scene, plan, last) =~ "Esc later: the Lead keeps waiting, 4 min left"
     x = rect.x + 3 + String.length("Esc ")
     warning = Theme.style(:warning, late.capabilities).foreground.value
-    assert cell_style(plan, x, rect.y + 20).foreground == warning
+    assert cell_style(plan, x, rect.y + last).foreground == warning
 
     no_clock =
       update_in(state.read_model.interactions["q1"], &%{&1 | deadline: 0})

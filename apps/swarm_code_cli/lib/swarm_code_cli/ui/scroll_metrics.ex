@@ -35,4 +35,9 @@ defmodule SwarmCodeCLI.UI.ScrollMetrics do
   # The main transcript's rows come from one place, Workspace.Turns, so the
   # height an anchor counts is exactly the height the painter draws.
   def height(state, region, id), do: Turns.height(state, viewport(state, region).width, id)
+
+  @doc "Reusable per-item height function for `region`, avoiding repeated context scans."
+  def height_fun(_, :navigator), do: fn _ -> 1 end
+
+  def height_fun(state, region), do: Turns.height_fun(state, viewport(state, region).width)
 end

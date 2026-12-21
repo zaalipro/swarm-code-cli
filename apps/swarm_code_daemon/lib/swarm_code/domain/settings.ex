@@ -112,7 +112,24 @@ defmodule SwarmCode.Domain.Settings do
     "nudge_left" => "shift+alt+ArrowLeft",
     "nudge_right" => "shift+alt+ArrowRight",
     "file_finder" => "meta+p",
-    "voice" => "alt+space"
+    "voice" => "alt+space",
+    "zoom_in" => "meta+=",
+    "zoom_out" => "meta+-",
+    "zoom_reset" => "meta+0",
+    "toggle_pane" => "meta+shift+b",
+    "focus_composer" => "meta+l",
+    "shortcuts" => "meta+/",
+    "toggle_mode" => "meta+shift+d",
+    "prev_chat" => "meta+[",
+    "next_chat" => "meta+]",
+    "close_window" => "meta+w",
+    "minimize_window" => "meta+m",
+    "reload" => "meta+r",
+    "nav_chats" => "meta+1",
+    "nav_scheduled" => "meta+2",
+    "nav_workflows" => "meta+3",
+    "nav_research" => "meta+4",
+    "nav_history" => "meta+5"
   }
 
   def default_keybindings, do: @default_keybindings

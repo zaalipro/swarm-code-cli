@@ -13,7 +13,17 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   still type into a switcher's query.
   """
 
-  alias SwarmCodeCLI.UI.{Keymap, Layout, Question, SlashPalette, State, Switcher}
+  alias SwarmCodeCLI.UI.{
+    Editor,
+    FieldEditors,
+    Keymap,
+    Layout,
+    Question,
+    SlashPalette,
+    State,
+    Switcher
+  }
+
   alias SwarmCodeCLI.UI.Keymap.Bindings
   alias SwarmCodeCLI.UI.Reducer.PathCompletion
   alias SwarmCodeCLI.UI.Projector.RunsDashboard
@@ -54,6 +64,22 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   def run(:run_palette, _key, state, _table),
     do: toggle_layer(state, :run_palette)
+
+  # F3 opens the searchable agent picker (Lead & every sub-agent); pressing it
+  # again while the agent picker is on top closes it.
+  def run(:agent_picker, _key, %{layers: [{:switcher, _} = layer | _]} = state, _table) do
+    text =
+      case Switcher.field_key(layer) do
+        nil -> ""
+        key -> state.field_editors |> FieldEditors.fetch(key) |> Editor.text()
+      end
+
+    if String.starts_with?(text, Switcher.agents_query()),
+      do: ok(:close_top_layer),
+      else: ok(:open_agent_picker)
+  end
+
+  def run(:agent_picker, _key, _state, _table), do: ok(:open_agent_picker)
 
   # The Ctrl-C ladder lives in the reducer: it knows the draft, the turn in
   # view and whether the second-press quit is armed.

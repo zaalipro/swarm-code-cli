@@ -96,7 +96,9 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   destination, every run of the conversation that has not been replaced by a
   newer turn for a conversation destination.
   """
-  def view_runs(state) do
+  def view_runs(state), do: view_runs(state, order(state))
+
+  defp view_runs(state, ordered) do
     case state.destination do
       {:run, id} ->
         [id]
@@ -105,8 +107,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         transcript = state.read_model.transcript
         runs = state.read_model.runs
 
-        state
-        |> order()
+        ordered
         |> Enum.map(&Map.get(transcript, &1))
         |> Enum.filter(&(&1 && &1.conversation_id == conversation))
         |> Enum.map(& &1.run_id)
@@ -127,12 +128,15 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   @doc "The ids the main view shows, in reading order."
   def view_order(state) do
-    runs = view_runs(state)
+    ordered = order(state)
+    view_order(state, ordered, view_runs(state, ordered))
+  end
+
+  defp view_order(state, ordered, runs) do
     rank = runs |> Enum.with_index() |> Map.new()
     transcript = state.read_model.transcript
 
-    state
-    |> order()
+    ordered
     |> Enum.filter(fn id ->
       case Map.get(transcript, id) do
         %{run_id: run_id} -> Map.has_key?(rank, run_id)
@@ -164,6 +168,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         end
       end)
 
+    context_for_items(state, run_id, items)
+  end
+
+  defp context_for_items(state, run_id, items) do
     run = Map.get(state.read_model.runs, run_id)
     agents = state.read_model.agents
     worker? = &worker?(&1, agents)
@@ -219,6 +227,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       run: run,
       run_id: run_id,
       items: items,
+      items_by_id: Map.new(items, &{&1.id, &1}),
       late: late,
       before_notice: before_notice,
       first_id: items |> List.first() |> then(&(&1 && &1.id)),
@@ -376,35 +385,76 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   def rows(state, ctx, id, width) do
     width = max(8, min(width, 500))
 
-    case Enum.find(ctx.items, &(&1.id == id)) do
+    item =
+      case Map.fetch(ctx, :items_by_id) do
+        {:ok, map} -> Map.get(map, id)
+        :error -> Enum.find(ctx.items, &(&1.id == id))
+      end
+
+    case item do
       nil -> []
       item -> item_rows(item, ctx, state, width)
     end
   end
 
   @doc "The height `ScrollMetrics` reports for item `id`: exactly the rows painted."
-  def height(state, width, id) do
-    case Map.get(state.read_model.transcript, id) do
-      nil ->
-        1
+  def height(state, width, id), do: height_fun(state, width).(id)
 
-      %{run_id: run_id} ->
-        runs = view_runs(state)
+  @doc """
+  A reusable item-height function for one transcript snapshot at `width`.
+  Precomputes run contexts once in O(N) instead of rebuilding them per item,
+  so scrolling and select-mode stepping stay smooth on large sessions.
+  """
+  def height_fun(state, width) do
+    width = max(8, min(width, 500))
+    transcript = state.read_model.transcript
+    ordered = order(state)
+    runs = view_runs(state, ordered)
+    first_run = List.first(runs)
+    pending = pending_run(state, runs)
+    items_by_run = group_items_by_run(ordered, transcript)
 
-        # An item of a run the view does not show (a superseded turn) takes no
-        # row, so scrolling over the daemon's order skips it as the paint does.
-        if runs == [] or run_id in runs do
-          ctx = %{
-            context(state, run_id)
-            | view_first?: List.first(runs) == run_id,
-              pending?: run_id == pending_run(state, runs)
-          }
+    allowed_runs =
+      if runs == [],
+        do: Map.keys(items_by_run),
+        else: runs
 
-          length(rows(state, ctx, id, width))
-        else
-          0
-        end
+    ctxs =
+      Map.new(allowed_runs, fn run_id ->
+        items = Map.get(items_by_run, run_id, [])
+
+        ctx = %{
+          context_for_items(state, run_id, items)
+          | view_first?: first_run == run_id,
+            pending?: run_id == pending
+        }
+
+        {run_id, ctx}
+      end)
+
+    fn id ->
+      case Map.get(transcript, id) do
+        nil ->
+          1
+
+        %{run_id: run_id} ->
+          case Map.fetch(ctxs, run_id) do
+            {:ok, ctx} -> length(rows(state, ctx, id, width))
+            :error -> 0
+          end
+      end
     end
+  end
+
+  defp group_items_by_run(ordered, transcript) do
+    ordered
+    |> Enum.reduce(%{}, fn id, acc ->
+      case Map.get(transcript, id) do
+        %{run_id: run_id} = item -> Map.update(acc, run_id, [item], &[item | &1])
+        _ -> acc
+      end
+    end)
+    |> Map.new(fn {run_id, rev} -> {run_id, Enum.reverse(rev)} end)
   end
 
   # cli020 E15 (decision 4c, C15): a `!command` the user ran stands alone:
@@ -2188,9 +2238,11 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   # not fill the view, the view is drawn from the end instead, like following:
   # the last row sits on the bottom edge and nothing is left blank below it.
   defp viewport(state, width, height, follow?) do
-    ids = view_order(state)
+    ordered = order(state)
     transcript = state.read_model.transcript
-    runs = view_runs(state)
+    runs = view_runs(state, ordered)
+    ids = view_order(state, ordered, runs)
+    items_by_run = group_items_by_run(ordered, transcript)
     first_run = List.first(runs)
     pending_run = pending_run(state, runs)
     scroll = Map.get(state.scrolls, :main)
@@ -2220,7 +2272,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
               :error ->
                 ctx = %{
-                  context(state, run_id)
+                  context_for_items(state, run_id, Map.get(items_by_run, run_id, []))
                   | view_first?: run_id == first_run,
                     pending?: run_id == pending_run
                 }

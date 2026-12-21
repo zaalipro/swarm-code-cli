@@ -250,7 +250,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # needs the action table of what is on screen, so a pending projection is
   # made first.
   def handle_call({:input, input}, _, %{phase: :running} = state) do
-    if Keymap.typing?(input, state.ui) do
+    if Keymap.coalescable?(input, state.ui) do
       state = %{state | lazy?: true}
       next = resolved(state, Keymap.resolve(input, state.ui, state.table))
       {:reply, :ok, %{next | lazy?: false}}

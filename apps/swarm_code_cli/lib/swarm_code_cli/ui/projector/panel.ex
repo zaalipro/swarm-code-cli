@@ -250,8 +250,9 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     # One blank row between the blocks that are drawn (air, not rules). In the
     # full candidate one also parts a run's found block from the next (task
     # 145: "then a blank row"), so a run's refs never run into the next
-    # `found`; the tighter ones are the found, gauge and why rows only (147a).
-    for level <- [:full, :summary, :bare] do
+    # `found`; `:compact` keeps one clickable/hintable line per finished agent
+    # before dropping to the found/gauge/why summary-only rows (147a).
+    for level <- [:full, :compact, :summary, :bare] do
       fn ->
         found =
           runs
@@ -757,7 +758,13 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
           _ -> []
         end
 
-      details = if level == :full, do: found_details(ctx, run, views, subs), else: []
+      details =
+        case level do
+          :full -> found_details(ctx, run, views, subs)
+          :compact -> found_compact_details(ctx, run, views, subs)
+          _ -> []
+        end
+
       details = if details == [], do: [], else: [blank(ctx) | details]
 
       Enum.map([count, gauge | why], &target(&1, {:run, run.id})) ++ details
@@ -766,6 +773,44 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
 
   defp files_words(n) when is_integer(n) and n > 0, do: count(n, "file changed", "files changed")
   defp files_words(_), do: "no files changed"
+
+  # Compact 1-line finished sub-agent rows (used when full multi-line findings
+  # overflow panel height) so every finished sub-agent remains visible and
+  # receives a Ctrl-F hint badge.
+  defp found_compact_details(ctx, run, views, subs) do
+    done =
+      subs
+      |> Enum.filter(&(&1.state == :done))
+      |> Enum.sort_by(&finished_key/1)
+      |> Enum.map(&found_agent_compact(ctx, run, &1))
+
+    lead =
+      case Enum.find(views, &(&1.role == :lead and &1.state == :done)) do
+        nil -> []
+        view -> [found_lead_compact(ctx, run, view)]
+      end
+
+    done ++ lead
+  end
+
+  defp found_agent_compact(ctx, run, view) do
+    row(
+      ctx,
+      found_lead_in(ctx, view) ++ [{view.display, view.name_role}],
+      found_meta(view)
+    )
+    |> target({:agent, run.id, view.id, false})
+  end
+
+  defp found_lead_compact(ctx, run, view) do
+    row(
+      ctx,
+      found_lead_in(ctx, view) ++
+        [{"Lead", :text_primary, [:bold]}, {" · the report", :text_muted}],
+      found_meta(view)
+    )
+    |> target({:agent, run.id, view.id, false})
+  end
 
   # Each finished sub agent in the order it finished, one blank row between,
   # then the Lead's report.

@@ -352,10 +352,15 @@ defmodule SwarmCode.Domain.Settings.Setting do
   end
 
   # spec 70 E3: the actions the keybindings map may contain.
-  @keybind_actions ~w(sidebar new search settings quit side nudge_left nudge_right file_finder voice)
+  @keybind_actions ~w(
+    sidebar new search settings quit side nudge_left nudge_right file_finder voice
+    zoom_in zoom_out zoom_reset toggle_pane focus_composer shortcuts toggle_mode
+    prev_chat next_chat close_window minimize_window reload
+    nav_chats nav_scheduled nav_workflows nav_research nav_history
+  )
 
   # pass 90 §7.11: `space` and F1-F12 join the key names; a bare F-key is valid, a bare space is not.
-  @combo_re ~r"^(meta|ctrl|shift|alt)(\+(meta|ctrl|shift|alt))*\+([a-zA-Z0-9,.;=\-]|space|f([1-9]|1[0-2]))$"
+  @combo_re ~r"^(meta|ctrl|shift|alt)(\+(meta|ctrl|shift|alt))*\+([a-zA-Z0-9,.;=\-\[\]\/\\]|space|f([1-9]|1[0-2]))$"
   @fkey_re ~r"^((meta|ctrl|shift|alt)\+)*f([1-9]|1[0-2])$"
 
   defp validate_keybindings(changeset) do

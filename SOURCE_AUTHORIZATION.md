@@ -395,3 +395,12 @@ owner. Shared domain security and lifecycle fixes (Workflows.Smoke, Tools.Path, 
 Engine.Rules, Sandbox, RunServer, MCP/LSP clients, Workflows, Cron, Research, Tools, Scheduled,
 Setting) are synced into `SwarmCode.Domain.*`; the 60 migrations are unchanged. The recorded
 copyright, MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commit 488189e4 (full_access policy, 2026-12-21)
+
+The CLI pins `488189e437687733826ee9cd0bcbd27a7d1331ca`, desktop `main` after allowing
+`:dangerous` commands without approval under `full_access` mode (while preserving explicit
+`.swarm_code/config.json` `deny`/`ask` rules), from the same project and owner. The mapped
+upstream changes since `c365d484` are `lib/swarm_code/engine/policy.ex`,
+`lib/swarm_code/engine/operation.ex`, and `test/swarm_code/engine/policy_test.exs`; the 60
+migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in place.

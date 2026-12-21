@@ -1395,6 +1395,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   # pass73 G2 (QA Q2-08): what is typed after it filters the three modes;
   # the title shows it, where "NO RESULTS" alone never said why.
   defp switcher_title(">approvals:" <> typed), do: "Approvals: " <> typed
+  defp switcher_title(">agents:" <> query), do: titled("Agents", query)
   defp switcher_title(">" <> query), do: titled("Actions", query)
   # cli020 E9: the hits of the last `/search` (C8), titled by its words.
   defp switcher_title("?" <> query), do: titled("Search results", query)
