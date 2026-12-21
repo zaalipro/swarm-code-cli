@@ -107,6 +107,29 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
       assert {:commit, "Escape", _} = KeyCapture.handle(state, {:raw, {:escape, []}}, ctx())
     end
 
+    # desktop pass 90: the voice key's default is alt+space, and F-keys need no modifier.
+    test "Space is space and an F-key needs no modifier" do
+      {:ok, state} = KeyCapture.init(row(), %{mode: :desktop, action: "voice"}, ctx())
+
+      assert {:commit, "alt+space", _} = KeyCapture.handle(state, {:raw, {" ", [:alt]}}, ctx())
+
+      assert {:commit, "ctrl+shift+space", _} =
+               KeyCapture.handle(state, {:raw, {" ", [:control, :shift]}}, ctx())
+
+      assert {:commit, "f5", _} = KeyCapture.handle(state, {:raw, {{:function, 5}, []}}, ctx())
+
+      assert {:commit, "shift+f12", _} =
+               KeyCapture.handle(state, {:raw, {{:function, 12}, [:shift]}}, ctx())
+
+      assert {:cont, bare} = KeyCapture.handle(state, {:raw, {" ", []}}, ctx())
+      assert bare.phase == :refused
+      assert bare.message =~ "needs a modifier"
+
+      assert {:cont, typing} = KeyCapture.handle(bare, {:text, "t"}, ctx())
+      {:cont, typing} = KeyCapture.handle(typing, {:text, "alt+space"}, ctx())
+      assert {:commit, "alt+space", _} = KeyCapture.handle(typing, {:key, :enter}, ctx())
+    end
+
     test "a bare key needs a modifier; t types a combo instead" do
       {:ok, state} = KeyCapture.init(row(), %{mode: :desktop, action: "side"}, ctx())
       assert {:cont, refused} = KeyCapture.handle(state, {:raw, {"p", []}}, ctx())
@@ -125,6 +148,17 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
       assert KeyCapture.combo?("Escape")
       refute KeyCapture.combo?("p")
       refute KeyCapture.combo?("meta+Enter")
+
+      # desktop pass 90 (SwarmCode.Domain.Settings.Setting): space and F1-F12, an F-key alone
+      assert KeyCapture.combo?("alt+space")
+      assert KeyCapture.combo?("meta+shift+space")
+      assert KeyCapture.combo?("f5")
+      assert KeyCapture.combo?("shift+f12")
+      assert KeyCapture.combo?("alt+f")
+      refute KeyCapture.combo?("space")
+      refute KeyCapture.combo?("alt+f13")
+      refute KeyCapture.combo?("f0")
+      refute KeyCapture.combo?("alt+ ")
     end
   end
 

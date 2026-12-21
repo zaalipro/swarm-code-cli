@@ -16,8 +16,9 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
       and `Esc keep`. A fixed or unreportable key offers `k` and `Esc`.
     * `:desktop` (the desktop app's shortcuts, a web combo string): opts
       `%{mode: :desktop, action: "file_finder"}`. A modifier is required
-      except for Esc; ⌘ cannot be captured in a terminal, so after a capture
-      `t` types a combo instead (`meta+shift+s`), Enter commits it.
+      except for Esc and the F-keys (Space is `space`: `alt+space`); ⌘ cannot
+      be captured in a terminal, so after a capture `t` types a combo instead
+      (`meta+shift+s`), Enter commits it.
 
   Esc pressed once is captured as `Esc` (refused as fixed); Esc twice within
   1.5 s cancels. Pure: time is `ctx.now`.
@@ -29,7 +30,9 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
 
   @double_esc_ms 1_500
   @max_keys 4
-  @combo ~r/\A(?:Escape|(?:meta|ctrl|shift|alt)(?:\+(?:meta|ctrl|shift|alt))*\+(?:[a-zA-Z0-9,.;=\-]|Arrow(?:Left|Right|Up|Down)))\z/
+  # The desktop's grammar (`SwarmCode.Domain.Settings.Setting`, desktop pass 90): after
+  # the modifiers one character, `space`, F1-F12 or an arrow; an F-key also alone.
+  @combo ~r/\A(?:Escape|(?:(?:meta|ctrl|shift|alt)\+)*f(?:[1-9]|1[0-2])|(?:meta|ctrl|shift|alt)(?:\+(?:meta|ctrl|shift|alt))*\+(?:[a-zA-Z0-9,.;=\-]|space|Arrow(?:Left|Right|Up|Down)))\z/
 
   @type state :: %{
           mode: :binding | :desktop,
@@ -259,7 +262,8 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
   @doc """
   A captured terminal key as the desktop's web combo (`ctrl+shift+s`,
   `shift+alt+ArrowLeft`): modifiers in the order meta, ctrl, shift, alt, the
-  key lower-cased; a modifier is required except for Esc.
+  key lower-cased (Space is `space`, F5 is `f5`); a modifier is required
+  except for Esc and an F-key.
   """
   @spec combo({term(), [atom()]}) :: {:ok, String.t()} | {:error, String.t()}
   def combo({:escape, []}), do: {:ok, "Escape"}
@@ -271,6 +275,8 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
         :right -> "ArrowRight"
         :up -> "ArrowUp"
         :down -> "ArrowDown"
+        {:function, n} when n in 1..12 -> "f#{n}"
+        space when space in [" ", :space] -> "space"
         text when is_binary(text) -> String.downcase(text)
         _ -> nil
       end
@@ -285,9 +291,14 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
     combo = Enum.join(prefix ++ [key || ""], "+")
 
     cond do
-      prefix == [] -> {:error, "the desktop needs a modifier (Ctrl, Alt or Shift) with the key"}
-      is_nil(key) or not Regex.match?(@combo, combo) -> {:error, "invalid key combo"}
-      true -> {:ok, combo}
+      prefix == [] and not match?({:function, _}, code) ->
+        {:error, "the desktop needs a modifier (Ctrl, Alt or Shift) with the key"}
+
+      is_nil(key) or not Regex.match?(@combo, combo) ->
+        {:error, "invalid key combo"}
+
+      true ->
+        {:ok, combo}
     end
   end
 
