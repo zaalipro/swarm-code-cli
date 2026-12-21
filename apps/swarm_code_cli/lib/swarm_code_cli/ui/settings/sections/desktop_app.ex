@@ -5,7 +5,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.DesktopApp do
   Theme can follow). Every row says `no effect in the terminal`. The window
   state the desktop writes as you drag is one collapsed row that opens a
   sub-page. The desktop's shortcuts use the key-capture editor in desktop
-  mode (⌘ cannot reach a terminal: Ctrl stands in, or `t` types a combo);
+  mode (⌘ is not captured: Ctrl stands in, or `t` types a combo);
   `▸ Reset all desktop keys` puts every one back.
   """
 

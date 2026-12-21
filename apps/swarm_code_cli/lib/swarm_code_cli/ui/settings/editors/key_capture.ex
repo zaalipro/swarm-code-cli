@@ -16,9 +16,11 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
       and `Esc keep`. A fixed or unreportable key offers `k` and `Esc`.
     * `:desktop` (the desktop app's shortcuts, a web combo string): opts
       `%{mode: :desktop, action: "file_finder"}`. A modifier is required
-      except for Esc and the F-keys (Space is `space`: `alt+space`); ⌘ cannot
-      be captured in a terminal, so after a capture `t` types a combo instead
-      (`meta+shift+s`), Enter commits it.
+      except for Esc and the F-keys (Space is `space`: `alt+space`; the
+      no-break space ⌥Space types in a macOS terminal is `alt+space` too); ⌘
+      cannot be captured in a terminal (a Super or Hyper a terminal reports is
+      refused, never dropped; Meta counts as Alt), so after a capture `t` types
+      a combo instead (`meta+shift+s`), Enter commits it.
 
   Esc pressed once is captured as `Esc` (refused as fixed); Esc twice within
   1.5 s cancels. Pure: time is `ctx.now`.
@@ -152,7 +154,7 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
 
       {:error, message} ->
         {:cont,
-         %{state | phase: :refused, pressed: KeyName.name(key), message: message, last_esc: nil}}
+         %{state | phase: :refused, pressed: pressed_name(key), message: message, last_esc: nil}}
     end
   end
 
@@ -180,6 +182,12 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
           {:cont, %{state | phase: :refused, message: message, proposal: nil}}
         end
     end
+  end
+
+  # KeyName names Ctrl, Alt and Shift only; a refused Super or Hyper is shown too.
+  defp pressed_name({_code, mods} = key) do
+    unnamed = for mod <- [:super, :hyper], mod in mods, do: String.capitalize("#{mod}-")
+    Enum.join(unnamed) <> KeyName.name(key)
   end
 
   defp proposal(state, names, ctx) do
@@ -263,10 +271,16 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
   A captured terminal key as the desktop's web combo (`ctrl+shift+s`,
   `shift+alt+ArrowLeft`): modifiers in the order meta, ctrl, shift, alt, the
   key lower-cased (Space is `space`, F5 is `f5`); a modifier is required
-  except for Esc and an F-key.
+  except for Esc and an F-key. Super and Hyper have no captured name (⌘ is
+  typed), so a key that carries one is refused; Meta counts as Alt (the Alt
+  key sets both on some systems).
   """
   @spec combo({term(), [atom()]}) :: {:ok, String.t()} | {:error, String.t()}
   def combo({:escape, []}), do: {:ok, "Escape"}
+
+  # ⌥Space types a no-break space in a macOS terminal; the desktop's capture names
+  # that key by its code for the same reason.
+  def combo({"\u00a0", mods}) when is_list(mods), do: combo({" ", Enum.uniq([:alt | mods])})
 
   def combo({code, mods}) do
     key =
@@ -284,13 +298,16 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
     shift? = :shift in mods or (is_binary(code) and code != String.downcase(code))
 
     prefix =
-      [{"ctrl", :control in mods}, {"shift", shift?}, {"alt", :alt in mods}]
+      [{"ctrl", :control in mods}, {"shift", shift?}, {"alt", :alt in mods or :meta in mods}]
       |> Enum.filter(&elem(&1, 1))
       |> Enum.map(&elem(&1, 0))
 
     combo = Enum.join(prefix ++ [key || ""], "+")
 
     cond do
+      Enum.any?(mods, &(&1 in [:super, :hyper])) ->
+        {:error, "only Ctrl, Alt and Shift are captured: t types the combo (Cmd is meta+…)"}
+
       prefix == [] and not match?({:function, _}, code) ->
         {:error, "the desktop needs a modifier (Ctrl, Alt or Shift) with the key"}
 
@@ -385,8 +402,7 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
           value: [{"press the new keys…", :text_muted}],
           lines: [
             [
-              {"⌘ cannot reach a terminal: Ctrl stands in; t types meta+… after a key",
-               :text_faint}
+              {"⌘ is not captured: Ctrl stands in; t types meta+… after a key", :text_faint}
             ]
           ],
           popover: nil,
@@ -400,7 +416,10 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
 
         %{
           value: [{state.typed, :code}],
-          lines: [[{"a combo such as meta+shift+s · ctrl+alt+ArrowLeft", :text_faint}] | lines],
+          lines: [
+            [{"a combo such as meta+shift+s · alt+space · shift+alt+ArrowLeft", :text_faint}]
+            | lines
+          ],
           popover: nil,
           context: :settings_edit,
           footer: [{"Enter", "save"}, {"Esc", "cancel"}]

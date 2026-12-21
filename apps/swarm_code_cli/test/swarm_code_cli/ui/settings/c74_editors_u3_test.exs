@@ -113,6 +113,10 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
 
       assert {:commit, "alt+space", _} = KeyCapture.handle(state, {:raw, {" ", [:alt]}}, ctx())
 
+      # ⌥Space in a macOS terminal that does not send Option as Alt: a no-break space
+      assert {:commit, "alt+space", _} =
+               KeyCapture.handle(state, {:raw, {"\u00a0", []}}, ctx())
+
       assert {:commit, "ctrl+shift+space", _} =
                KeyCapture.handle(state, {:raw, {" ", [:control, :shift]}}, ctx())
 
@@ -128,6 +132,31 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
       assert {:cont, typing} = KeyCapture.handle(bare, {:text, "t"}, ctx())
       {:cont, typing} = KeyCapture.handle(typing, {:text, "alt+space"}, ctx())
       assert {:commit, "alt+space", _} = KeyCapture.handle(typing, {:key, :enter}, ctx())
+    end
+
+    # A kitty-protocol terminal reports ⌘ as Super: ⌘F6 must not be saved as f6.
+    test "Super and Hyper are refused, never dropped; Meta counts as Alt" do
+      {:ok, state} = KeyCapture.init(row(), %{mode: :desktop, action: "voice"}, ctx())
+
+      for {code, mods} <- [
+            {{:function, 6}, [:super]},
+            {"s", [:control, :super]},
+            {{:function, 1}, [:hyper]}
+          ] do
+        assert {:cont, refused} = KeyCapture.handle(state, {:raw, {code, mods}}, ctx())
+        assert refused.phase == :refused
+        assert refused.message =~ "t types the combo"
+      end
+
+      {:cont, refused} = KeyCapture.handle(state, {:raw, {"s", [:control, :super]}}, ctx())
+      assert refused.pressed =~ "Super-"
+
+      # Some systems set Meta with Alt on the Alt key.
+      assert {:commit, "alt+space", _} =
+               KeyCapture.handle(state, {:raw, {" ", [:alt, :meta]}}, ctx())
+
+      assert {:commit, "alt+f5", _} =
+               KeyCapture.handle(state, {:raw, {{:function, 5}, [:meta]}}, ctx())
     end
 
     test "a bare key needs a modifier; t types a combo instead" do

@@ -1001,7 +1001,9 @@ The first 1.0.0 Linux release has no such fence and must be stopped manually bef
   `c74_registry_parity_test` compares with the domain's defaults, so the registry holds 181
   entries and 141 scalar keys and `docs/settings.md` has its row. The settings TUI's key capture
   (`UI.Settings.Editors.KeyCapture`, `:desktop` mode) follows the same grammar: a captured Space
-  is `space`, F1-F12 are `f1`-`f12`, and an F-key needs no modifier.
+  is `space`, F1-F12 are `f1`-`f12`, and an F-key needs no modifier; the no-break space a macOS
+  terminal sends for ⌥Space is `alt+space`, a key that carries Super or Hyper (a kitty-protocol
+  terminal reports ⌘ as Super) is refused, never saved without it, and Meta counts as Alt.
 - Covered by the CLI-local test
   `apps/swarm_code_daemon/test/swarm_code/domain/pass90_synced_test.exs`.
 - Outside the sync: the rest of desktop pass 90 is desktop-only (`lib/swarm_code/desktop/voice/**`,
