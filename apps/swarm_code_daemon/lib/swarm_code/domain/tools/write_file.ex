@@ -39,27 +39,39 @@ defmodule SwarmCode.Domain.Tools.WriteFile do
 
   @impl true
   def run(args, ctx, progress) do
-    # spec 66 T11: `.git/`, `.swarm_code/` and `.claude/` are read-only to tools.
-    with {:ok, abs} <- Path.resolve_write(ctx.project_root, args["path"]) do
-      rel = Path.relative(ctx.project_root, abs)
-      content = args["content"]
-      progress.(50, "writing")
+    content = args["content"]
 
-      # spec 55 T16 (55a A17): no checkpoint, no write.
-      with :ok <- SwarmCode.Domain.Checkpoints.snapshot(ctx, abs) do
-        # Spec 32 §1: temp beside the target, then rename. A write that fails
-        # halfway used to leave the file truncated.
-        case AtomicFile.replace(ctx.project_root, abs, content) do
-          :ok ->
-            progress.(100, "#{byte_size(content)} bytes")
-            {:ok, "wrote #{byte_size(content)} bytes to #{rel}"}
+    if not is_binary(content) do
+      {:error, "write_file requires a string content argument"}
+    else
+      # spec 66 T11: `.git/`, `.swarm_code/` and `.claude/` are read-only to tools.
+      with {:ok, abs} <- Path.resolve_write(ctx.project_root, args["path"]) do
+        rel = Path.relative(ctx.project_root, abs)
+        progress.(50, "writing")
 
-          {:error, reason} ->
-            {:error, "cannot write #{rel}: #{AtomicFile.format_error(reason)}"}
+        # spec 55 T16 (55a A17): no checkpoint, no write — and failed writes release
+        # their reserved snapshot so a later rewind cannot delete a future file.
+        case SwarmCode.Domain.Checkpoints.with_edit_snapshots(ctx, [abs], fn ->
+               # Spec 32 §1: temp beside the target, then rename. A write that fails
+               # halfway used to leave the file truncated.
+               case AtomicFile.replace(ctx.project_root, abs, content) do
+                 :ok ->
+                   progress.(100, "#{byte_size(content)} bytes")
+                   {:ok, "wrote #{byte_size(content)} bytes to #{rel}"}
+
+                 {:error, reason} ->
+                   {:error, "cannot write #{rel}: #{AtomicFile.format_error(reason)}"}
+               end
+             end) do
+          {:ok, message} ->
+            {:ok, message}
+
+          {:error, {:checkpoint, reason}} ->
+            {:error, SwarmCode.Domain.Checkpoints.error_message(reason)}
+
+          {:error, message} ->
+            {:error, message}
         end
-      else
-        # spec 60 T26: any failure, not only busy, refuses the write.
-        {:error, reason} -> {:error, SwarmCode.Domain.Checkpoints.error_message(reason)}
       end
     end
   end

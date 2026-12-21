@@ -544,7 +544,13 @@ defmodule SwarmCode.Daemon.Service.Connection do
     case request.operation do
       :watch ->
         ref = request.params["watch_ref"]
-        entry = %{scope: message.scope, phase: :pending, request_id: message.request_id}
+
+        entry = %{
+          scope: message.scope,
+          phase: :pending,
+          request_id: message.request_id,
+          task_ref: task.ref
+        }
 
         {:ok,
          %{
@@ -566,10 +572,18 @@ defmodule SwarmCode.Daemon.Service.Connection do
   defp without_secrets(message), do: message
 
   defp watch_capacity(%ServiceRequest{operation: :watch, params: params}, state) do
+    watch_tasks =
+      Enum.count(state.requests, fn {_, %{operation: operation}} -> operation == :watch end)
+
     cond do
-      map_size(state.watches) >= @watches -> "a watch past the limit of #{@watches}"
-      recent?(state.used_watches, params["watch_ref"]) -> "a watch reused its reference"
-      true -> :ok
+      map_size(state.watches) >= @watches or watch_tasks >= @watches ->
+        "a watch past the limit of #{@watches}"
+
+      recent?(state.used_watches, params["watch_ref"]) ->
+        "a watch reused its reference"
+
+      true ->
+        :ok
     end
   end
 
@@ -624,7 +638,8 @@ defmodule SwarmCode.Daemon.Service.Connection do
       nil ->
         acknowledge(state, message)
 
-      %{scope: scope} when scope == message.scope ->
+      %{scope: scope} = entry when scope == message.scope ->
+        state = cancel_pending_watch(state, entry)
         send(state.config.backend, {:service_unwatch, self(), watch_ref})
         acknowledge(%{state | watches: Map.delete(state.watches, watch_ref)}, message)
 
@@ -632,6 +647,21 @@ defmodule SwarmCode.Daemon.Service.Connection do
         {:close, "an unwatch named another scope's watch"}
     end
   end
+
+  defp cancel_pending_watch(state, %{phase: :pending, task_ref: ref}) do
+    case Map.pop(state.requests, ref) do
+      {nil, _} ->
+        state
+
+      {pending, requests} ->
+        Process.cancel_timer(pending.timer)
+        Process.demonitor(ref, [:flush])
+        Task.Supervisor.terminate_child(state.workers, pending.task.pid)
+        %{state | requests: requests}
+    end
+  end
+
+  defp cancel_pending_watch(state, _entry), do: state
 
   defp acknowledge(state, message) do
     case write(state, %{message | type: :response, body: acknowledged()}) do

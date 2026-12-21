@@ -146,10 +146,11 @@ int main(int argc, char **argv) {
       }
       if (result_queued && queued == 0 && final_ack) break;
     }
+    int want_output = !output_eof && (cancelled || credits > 0) && queued < CAP - 8197;
     struct pollfd fds[4] = {
       {STDIN_FILENO, POLLIN, 0},
-      {output_eof ? -1 : output[0], (cancelled || credits > 0) && queued < CAP - 8197 ? POLLIN : 0, 0},
-      {STDOUT_FILENO, queued ? POLLOUT : 0, 0},
+      {want_output ? output[0] : -1, POLLIN, 0},
+      {queued ? STDOUT_FILENO : -1, POLLOUT, 0},
       {group_ready ? -1 : ready[0], POLLIN, 0}
     };
     int result = poll(fds, 4, 20);
@@ -178,17 +179,22 @@ int main(int argc, char **argv) {
         }
       }
     }
-    if (!group_ready && (fds[3].revents & (POLLIN | POLLHUP))) {
+    if (!group_ready && (fds[3].revents & (POLLIN | POLLHUP | POLLERR))) {
       char r;
-      if (read(ready[0], &r, 1) == 1 && r == 'R') {
+      ssize_t rn = read(ready[0], &r, 1);
+      if (rn == 1 && r == 'R') {
         group_ready = 1;
         if (!cancelled && !timed_out && !kill_at) {
           if (write(launch[1], "G", 1) != 1) cancelled = 1;
         }
         close(launch[1]);
         launch[1] = -1;
+      } else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
+        /* EOF or error before R means the child failed before opening a session;
+         * stop polling ready[0] so POLLHUP cannot spin. */
+        group_ready = 1;
+        if (launch[1] >= 0) { close(launch[1]); launch[1] = -1; }
       }
-      /* EOF before R means the child failed before opening a session. */
     }
     if (!output_eof && (cancelled || credits > 0) && queued < CAP - 8197 && (fds[1].revents & (POLLIN | POLLHUP))) {
       unsigned char data[8192];

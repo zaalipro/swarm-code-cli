@@ -386,3 +386,12 @@ The CLI pins `befc3d9352e5ac9a7d6698828f1bf33962d2e10e`, desktop `main` after th
 `lib/swarm_code/settings/setting.ex`) and one new file, `lib/swarm_code/engine/question_answers.ex`,
 so 289 files are derived; the 60 migrations are unchanged. The recorded copyright, MIT license
 and NOTICE terms remain in place.
+
+## Addendum: desktop commit c365d484 (hardening waves 1-2, 2026-12-21)
+
+The CLI pins `c365d48411c69fb9cfa9015f59017024932da20d`, desktop `main` after the Wave 1–2
+security, runtime lifecycle, web, and voice mode hardening commit, from the same project and
+owner. Shared domain security and lifecycle fixes (Workflows.Smoke, Tools.Path, CommandSafety,
+Engine.Rules, Sandbox, RunServer, MCP/LSP clients, Workflows, Cron, Research, Tools, Scheduled,
+Setting) are synced into `SwarmCode.Domain.*`; the 60 migrations are unchanged. The recorded
+copyright, MIT license and NOTICE terms remain in place.

@@ -419,7 +419,7 @@ defmodule SwarmCode.Domain.Workflows.Smoke do
     if receiver?, do: acc, else: [unsafe_value_problem(line(meta)) | acc]
   end
 
-  defp context_problem({:&, meta, [{:/, _, [call, _arity]}]}, _parents, acc) do
+  defp context_problem({:&, meta, [{:/, _, [call, arity]}]}, _parents, acc) do
     case call do
       {{:., _, [module, name]}, _, _} ->
         cond do
@@ -433,8 +433,20 @@ defmodule SwarmCode.Domain.Workflows.Smoke do
             acc
         end
 
-      {sigil, _, context} when sigil in @atom_sigils and is_atom(context) ->
-        [unsafe_value_problem(line(meta)) | acc]
+      {name, _, context} when is_atom(name) and is_atom(context) and is_integer(arity) ->
+        cond do
+          name in @api_internal ->
+            ["line #{line(meta)}: #{name}/#{arity} is internal to the runner" | acc]
+
+          name in @atom_sigils ->
+            [unsafe_value_problem(line(meta)) | acc]
+
+          name in @allowed_kernel or MapSet.member?(api_functions(), {name, arity}) ->
+            acc
+
+          true ->
+            ["line #{line(meta)}: #{name}/#{arity} " <> @denied | acc]
+        end
 
       _ ->
         acc

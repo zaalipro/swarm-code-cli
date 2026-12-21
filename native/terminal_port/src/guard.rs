@@ -8,23 +8,33 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::net::UnixStream,
     },
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
+const BIT_TSTP: u32 = 1;
+const BIT_CONT: u32 = 2;
+static SIGNAL_MASK: AtomicU32 = AtomicU32::new(0);
 static TERMINATE: AtomicI32 = AtomicI32::new(0);
 extern "C" fn signal(sig: libc::c_int) {
     if matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP) {
         TERMINATE.store(sig, Ordering::Relaxed);
-    } else {
-        SIGNAL.store(sig, Ordering::Relaxed);
+    } else if sig == libc::SIGTSTP {
+        SIGNAL_MASK.fetch_or(BIT_TSTP, Ordering::Relaxed);
+    } else if sig == libc::SIGCONT {
+        SIGNAL_MASK.fetch_or(BIT_CONT, Ordering::Relaxed);
     }
 }
 pub fn terminating() -> bool {
     TERMINATE.load(Ordering::Relaxed) != 0
 }
 pub fn take_signal() -> i32 {
-    SIGNAL.swap(0, Ordering::Relaxed)
+    if SIGNAL_MASK.fetch_and(!BIT_TSTP, Ordering::Relaxed) & BIT_TSTP != 0 {
+        libc::SIGTSTP
+    } else if SIGNAL_MASK.fetch_and(!BIT_CONT, Ordering::Relaxed) & BIT_CONT != 0 {
+        libc::SIGCONT
+    } else {
+        0
+    }
 }
 fn install() -> io::Result<()> {
     for sig in [

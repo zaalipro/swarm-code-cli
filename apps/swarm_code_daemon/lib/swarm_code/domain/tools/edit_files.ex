@@ -73,7 +73,7 @@ defmodule SwarmCode.Domain.Tools.EditFiles do
 
   @impl true
   def title(args) do
-    count = length(args["files"] || [])
+    count = if is_list(args["files"]), do: length(args["files"]), else: 0
     "edit #{count} file#{if count == 1, do: "", else: "s"}"
   end
 

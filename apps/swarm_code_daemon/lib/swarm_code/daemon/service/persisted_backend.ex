@@ -2189,9 +2189,35 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     {{:job, %{key: nil, replace: false, work: work, finish: &{&1, &2}}}, state}
   end
 
-  defp execute(%{operation: :feature_command} = request, scope, id, state) do
-    scoped = feature_scope(scope, state)
-    {SwarmCode.Daemon.Service.FeatureRequest.execute(request, scoped, id, state.revision), state}
+  defp execute(%{operation: :feature_command, params: p} = request, scope, id, state) do
+    mismatch =
+      case {state.opts[:approval_mode], p} do
+        {mode, %{"feature" => "workflows", "action" => "resume", "id" => handle}}
+        when is_binary(mode) and is_binary(handle) ->
+          workflow_resume_mismatch(state, state.opts[:conversation_id], handle, mode)
+
+        _ ->
+          nil
+      end
+
+    if mismatch do
+      {refuse(id, {:approval_mismatch, mismatch}, "", "feature.command"), state}
+    else
+      scoped = feature_scope(scope, state)
+
+      opts = [
+        approval_mode: state.opts[:approval_mode],
+        extra_read_roots: state.extra_read_roots
+      ]
+
+      {SwarmCode.Daemon.Service.FeatureRequest.execute(
+         request,
+         scoped,
+         id,
+         state.revision,
+         opts
+       ), state}
+    end
   end
 
   # pass72 S: one agent's detail for the overlay. The rows are read by a job

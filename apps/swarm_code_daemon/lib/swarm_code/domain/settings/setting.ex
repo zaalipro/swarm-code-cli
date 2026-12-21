@@ -7,6 +7,7 @@ defmodule SwarmCode.Domain.Settings.Setting do
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
+  @derive {Inspect, except: [:tavily_api_key]}
 
   schema "settings" do
     field(:theme, :string, default: "carbon")

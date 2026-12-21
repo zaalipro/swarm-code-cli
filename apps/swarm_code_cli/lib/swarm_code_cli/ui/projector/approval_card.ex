@@ -470,6 +470,16 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   defp hard(rows, text, room, rest, policy) do
     {head, tail, _} = Width.take_cells(text, max(1, room), policy)
 
+    {head, tail} =
+      if head == "" do
+        case String.next_grapheme(text) do
+          {g, rest_text} -> {g, rest_text}
+          nil -> {"", ""}
+        end
+      else
+        {head, tail}
+      end
+
     if tail == "" do
       {rows, head}
     else

@@ -294,17 +294,24 @@ defmodule SwarmCode.Domain.Scheduler.Cron do
 
   defp add_minutes(dt, n) do
     dt
-    |> DateTime.to_naive()
-    |> NaiveDateTime.add(n * 60, :second)
-    |> to_zone(dt.time_zone, dt)
+    |> DateTime.add(n * 60, :second)
+    |> shift_zone(dt.time_zone)
   end
 
   defp start_of_next_hour(dt) do
+    seconds = (60 - dt.minute) * 60 - dt.second
+
     dt
-    |> DateTime.to_naive()
-    |> Map.merge(%{minute: 0, second: 0, microsecond: {0, 0}})
-    |> NaiveDateTime.add(3600, :second)
-    |> to_zone(dt.time_zone, dt)
+    |> Map.put(:microsecond, {0, 0})
+    |> DateTime.add(seconds, :second)
+    |> shift_zone(dt.time_zone)
+  end
+
+  defp shift_zone(dt, zone) do
+    case DateTime.shift_zone(dt, zone) do
+      {:ok, shifted} -> shifted
+      {:error, _} -> dt
+    end
   end
 
   defp start_of_next_day(dt) do

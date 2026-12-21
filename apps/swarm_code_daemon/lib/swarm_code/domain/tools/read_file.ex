@@ -59,6 +59,9 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
         {:ok, %{type: :directory}} ->
           {:error, "#{rel} is a directory"}
 
+        {:ok, %{type: type}} when type != :regular ->
+          {:error, "#{rel} is not a regular file (#{type})"}
+
         {:ok, %{size: size}} when size > @max_size ->
           {:error, "file too large: #{rel} (#{size} bytes)"}
 
@@ -167,30 +170,38 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
         {:error, "cannot read #{rel}: #{reason}"}
 
       {:ok, fd} ->
-        content =
+        result =
           try do
             read_loop(fd, size, 0, [], progress)
           after
             File.close(fd)
           end
 
-        {:ok, format(content, rel, args, progress)}
+        case result do
+          {:ok, content} -> {:ok, format(content, rel, args, progress)}
+          {:error, :too_large} -> {:error, "file too large: #{rel} (exceeds #{@max_size} bytes)"}
+        end
     end
   end
 
   defp read_loop(fd, size, read, acc, progress) do
     case IO.binread(fd, @chunk) do
       :eof ->
-        acc |> Enum.reverse() |> IO.iodata_to_binary()
+        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
 
       {:error, _reason} ->
-        acc |> Enum.reverse() |> IO.iodata_to_binary()
+        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
 
       data ->
         read = read + byte_size(data)
-        pct = min(99, div(read * 100, max(size, 1)))
-        progress.(pct, "#{pct}%")
-        read_loop(fd, size, read, [data | acc], progress)
+
+        if read > @max_size do
+          {:error, :too_large}
+        else
+          pct = min(99, div(read * 100, max(size, 1)))
+          progress.(pct, "#{pct}%")
+          read_loop(fd, size, read, [data | acc], progress)
+        end
     end
   end
 

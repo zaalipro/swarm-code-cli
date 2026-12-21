@@ -203,6 +203,7 @@ defmodule SwarmCode.Domain.LSP.Client do
         {:ok, state}
 
       {:error, reason} ->
+        close_port(port)
         {:stop, reason}
     end
   end
@@ -317,22 +318,25 @@ defmodule SwarmCode.Domain.LSP.Client do
       GenServer.reply(from, {:error, "client shutting down"})
     end)
 
-    if port do
-      port |> SwarmCode.Domain.OSProcess.port_pid() |> SwarmCode.Domain.OSProcess.kill_tree()
-
-      try do
-        Port.close(port)
-      rescue
-        _ -> :ok
-      catch
-        _, _ -> :ok
-      end
-    end
-
+    close_port(port)
     :ok
   end
 
   def terminate(_reason, _state), do: :ok
+
+  defp close_port(nil), do: :ok
+
+  defp close_port(port) do
+    port |> SwarmCode.Domain.OSProcess.port_pid() |> SwarmCode.Domain.OSProcess.kill_tree()
+
+    try do
+      Port.close(port)
+    rescue
+      _ -> :ok
+    catch
+      _, _ -> :ok
+    end
+  end
 
   ## ----------------------------------------------------------------- private
 
@@ -407,8 +411,8 @@ defmodule SwarmCode.Domain.LSP.Client do
         [key, value] ->
           if String.downcase(String.trim(key)) == "content-length" do
             case Integer.parse(String.trim(value)) do
-              {n, _} -> {:ok, n}
-              :error -> nil
+              {n, ""} when is_integer(n) and n >= 0 -> {:ok, n}
+              _ -> nil
             end
           end
 

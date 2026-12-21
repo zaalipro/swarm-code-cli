@@ -529,7 +529,24 @@ defmodule SwarmCode.Domain.Research do
         # two finds it and can cancel the design (spec 48 §2).
         case build_report(id) do
           :ok ->
-            update_id(id, %{design_state: "designing"})
+            # Only move to "designing" if the :report server hasn't already settled
+            # to a terminal state ("designed" / "failed") during async boot.
+            {updated_count, _} =
+              Repo.update_all(
+                from(r in Row,
+                  where:
+                    r.id == ^id and
+                      (is_nil(r.design_state) or r.design_state not in ["designed", "failed"])
+                ),
+                set: [design_state: "designing"]
+              )
+
+            if updated_count == 1 do
+              if updated = get(id) do
+                Events.broadcast(updated.id, {:research_updated, updated}, ui: false)
+              end
+            end
+
             :ok
 
           {:error, reason} ->

@@ -97,10 +97,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          wire_refs: %{},
          rewatches: 0,
          used_watches: recent(),
+         retired_watches: recent(),
          controls: %{},
          requests: %{},
          used_requests: recent(),
-         retired_requests: %{},
+         retired_requests: recent(),
          queue: :queue.new(),
          # pass73 T11: messages read from the socket while the delivery queue
          # was at its budget, in order; admitted as the owner makes room.
@@ -177,7 +178,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
         end
 
       %{token: ^token} when caller == state.owner and disposition == :discarded ->
-        {:reply, :ok, shutdown(state)}
+        {:reply, :ok, shutdown(%{state | receipt: nil})}
 
       _ ->
         {:reply, {:error, AdmissionError.new(:invalid_request)}, state}
@@ -228,7 +229,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
              %{
                next
                | watches: Map.delete(next.watches, ref),
-                 wire_refs: Map.delete(next.wire_refs, entry.wire_ref)
+                 wire_refs: Map.delete(next.wire_refs, entry.wire_ref),
+                 retired_watches: remember(next.retired_watches, entry.wire_ref, @recent_watches)
              }}
 
           :error ->
@@ -416,11 +418,104 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   end
 
   defp receive_message(%Message{type: type, request_id: id} = message, %{phase: :bound} = state)
-       when type in [:response, :error] and is_map_key(state.retired_requests, id) do
-    if message.nonce == state.nonce, do: {:ok, state}, else: :error
+       when type in [:response, :error] do
+    if recent?(state.retired_requests, id) do
+      if message.nonce == state.nonce, do: {:ok, state}, else: :error
+    else
+      receive_non_retired_reply(message, state)
+    end
   end
 
-  defp receive_message(%Message{type: :response} = message, %{phase: :bound} = state) do
+  # pass70 C4: the daemon dropped this watch's backlog (a slow consumer, a
+  # conversation switch). Tell the UI it is resyncing and re-open the watch
+  # under a fresh wire reference; the new snapshot arrives as `watch_ready`.
+  defp receive_message(
+         %Message{type: :snapshot_required, request_id: nil, occurred_at: at} = message,
+         %{phase: :bound} = state
+       )
+       when is_binary(at) do
+    with %{"op" => "snapshot_required", "watch_ref" => wire, "reason" => reason} = body <-
+           message.body,
+         true <- map_size(body) == 3 and reason in ["overflow", "gap", "epoch_changed"],
+         true <- message.nonce == state.nonce and is_integer(message.sequence) do
+      case state.wire_refs[wire] do
+        nil ->
+          if recent?(state.retired_watches, wire), do: {:ok, state}, else: :error
+
+        ui when is_binary(ui) ->
+          with %{watch: watch} <- state.watches[ui],
+               true <- message.scope == watch.scope,
+               {:ok, next} <- rewatch(state, ui),
+               {:ok, next} <- queue_delivery(next, resyncing(watch), 0) do
+            # pass72 F: a resync is rare and costly; cli.log says when and why.
+            Logger.info(
+              "SwarmCode: the daemon asked for a fresh #{watch.slot} snapshot (#{reason})"
+            )
+
+            {:ok, next}
+          else
+            _ -> :error
+          end
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp receive_message(%Message{type: :event} = message, %{phase: :bound} = state) do
+    wire = message.body["watch_ref"]
+    ref = state.wire_refs[wire]
+
+    cond do
+      is_nil(ref) and is_binary(wire) and recent?(state.retired_watches, wire) and
+          message.nonce == state.nonce ->
+        {:ok, state}
+
+      true ->
+        with %{watch: watch} = entry <- state.watches[ref],
+             {:ok, delivery} <- Codec.event(message, %{watch | watch_ref: wire}, state.nonce),
+             true <- admissible_sequence?(entry, delivery),
+             {:ok, frame} <- Frame.encode(message),
+             bytes = IO.iodata_length(frame),
+             delivery = ui_delivery(delivery, ref, entry.offset),
+             decoded = :erlang.external_size(delivery) do
+          sequence = message.sequence
+          entry = %{entry | phase: :ready, sequence: sequence}
+
+          item = %{
+            delivery: delivery,
+            wire_bytes: bytes,
+            decoded_bytes: decoded,
+            wire_ref: wire,
+            wire_sequence: sequence
+          }
+
+          {:ok,
+           %{
+             state
+             | watches: Map.put(state.watches, ref, entry),
+               queue: :queue.in(item, state.queue),
+               delivery_count: state.delivery_count + 1,
+               wire_bytes: state.wire_bytes + bytes,
+               decoded_bytes: state.decoded_bytes + decoded
+           }}
+        else
+          reason ->
+            # A message the client cannot accept closes the connection; naming it
+            # in the log turns a silent exit into something that can be fixed.
+            Logger.warning(
+              "SwarmCode: rejected a daemon message (#{inspect(message.type)} " <>
+                "#{inspect(Map.get(message.body, "op"))}): #{inspect(reason, limit: 60, printable_limit: 400)}"
+            )
+
+            :error
+        end
+    end
+  end
+
+  defp receive_message(_, _), do: :error
+
+  defp receive_non_retired_reply(%Message{type: :response} = message, state) do
     case state.controls[message.request_id] do
       %{scope: scope} ->
         if message.nonce == state.nonce and message.scope == scope and
@@ -440,76 +535,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     end
   end
 
-  # pass70 C4: the daemon dropped this watch's backlog (a slow consumer, a
-  # conversation switch). Tell the UI it is resyncing and re-open the watch
-  # under a fresh wire reference; the new snapshot arrives as `watch_ready`.
-  defp receive_message(
-         %Message{type: :snapshot_required, request_id: nil, occurred_at: at} = message,
-         %{phase: :bound} = state
-       )
-       when is_binary(at) do
-    with %{"op" => "snapshot_required", "watch_ref" => wire, "reason" => reason} = body <-
-           message.body,
-         true <- map_size(body) == 3 and reason in ["overflow", "gap", "epoch_changed"],
-         true <- message.nonce == state.nonce and is_integer(message.sequence),
-         ui when is_binary(ui) <- state.wire_refs[wire],
-         %{watch: watch} <- state.watches[ui],
-         true <- message.scope == watch.scope,
-         {:ok, next} <- rewatch(state, ui),
-         {:ok, next} <- queue_delivery(next, resyncing(watch), 0) do
-      # pass72 F: a resync is rare and costly; cli.log says when and why.
-      Logger.info("SwarmCode: the daemon asked for a fresh #{watch.slot} snapshot (#{reason})")
-      {:ok, next}
-    else
-      _ -> :error
-    end
-  end
-
-  defp receive_message(%Message{type: :event} = message, %{phase: :bound} = state) do
-    wire = message.body["watch_ref"]
-    ref = state.wire_refs[wire]
-
-    with %{watch: watch} = entry <- state.watches[ref],
-         {:ok, delivery} <- Codec.event(message, %{watch | watch_ref: wire}, state.nonce),
-         true <- admissible_sequence?(entry, delivery),
-         {:ok, frame} <- Frame.encode(message),
-         bytes = IO.iodata_length(frame),
-         delivery = ui_delivery(delivery, ref, entry.offset),
-         decoded = :erlang.external_size(delivery) do
-      sequence = message.sequence
-      entry = %{entry | phase: :ready, sequence: sequence}
-
-      item = %{
-        delivery: delivery,
-        wire_bytes: bytes,
-        decoded_bytes: decoded,
-        wire_ref: wire,
-        wire_sequence: sequence
-      }
-
-      {:ok,
-       %{
-         state
-         | watches: Map.put(state.watches, ref, entry),
-           queue: :queue.in(item, state.queue),
-           delivery_count: state.delivery_count + 1,
-           wire_bytes: state.wire_bytes + bytes,
-           decoded_bytes: state.decoded_bytes + decoded
-       }}
-    else
-      reason ->
-        # A message the client cannot accept closes the connection; naming it
-        # in the log turns a silent exit into something that can be fixed.
-        Logger.warning(
-          "SwarmCode: rejected a daemon message (#{inspect(message.type)} " <>
-            "#{inspect(Map.get(message.body, "op"))}): #{inspect(reason, limit: 60, printable_limit: 400)}"
-        )
-
-        :error
-    end
-  end
-
-  defp receive_message(_, _), do: :error
+  defp receive_non_retired_reply(_, _), do: :error
 
   defp receive_reply(message, request, state) do
     case Codec.response(message, request, message.request_id, state.nonce) do
@@ -665,6 +691,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          state
          | watches: Map.put(state.watches, ref, entry),
            wire_refs: state.wire_refs |> Map.delete(old.wire_ref) |> Map.put(wire, ref),
+           retired_watches: remember(state.retired_watches, old.wire_ref, @recent_watches),
            rewatches: count
        }}
     else
@@ -986,7 +1013,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
       delivery =
         failure_delivery(entry.request, AdmissionError.new(:deadline_expired), status, acc.epoch)
 
-      next = %{acc | retired_requests: Map.put(acc.retired_requests, wire_id, true)}
+      next = %{
+        acc
+        | retired_requests: remember(acc.retired_requests, wire_id, @recent_requests)
+      }
 
       case queue_delivery(next, delivery, 0) do
         {:ok, result} -> result

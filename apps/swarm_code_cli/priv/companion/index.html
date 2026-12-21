@@ -921,7 +921,8 @@
       const sig = `${kind}|${str(a.url)}|${color}`;
       if (thumb.dataset.sig !== sig) {
         thumb.dataset.sig = sig;
-        if (str(a.url) && kind === 'image') { thumb.innerHTML = ''; const img = document.createElement('img'); img.alt = str(a.name); img.src = a.url; img.loading = 'lazy'; thumb.appendChild(img); }
+        const safeUrl = /^(https?:\/\/|\/(?!\/))/i.test(str(a.url));
+        if (safeUrl && kind === 'image') { thumb.innerHTML = ''; const img = document.createElement('img'); img.alt = str(a.name); img.src = a.url; img.loading = 'lazy'; thumb.appendChild(img); }
         else thumb.innerHTML = placeholder(kind, color);
       }
       setText($('.cap b', el), str(a.name, str(a.id)));
@@ -971,7 +972,7 @@
       arr(view.tabs).forEach((t) => { if (t && t.id === need.run_id) t.needs = Math.max(0, num(t.needs, 0) - 1); });
       arr(view.transcript).forEach((t) => { if (t && t.agent_id === need.agent_id && str(t.state).startsWith('waiting')) t.state = 'done'; });
       index(); renderAll();
-      toast(action === 'deny' ? `Denied · ${agentName(need.agent_id) || 'agent'} will explain and retry` : `${label} · ${agentName(need.agent_id) || 'agent'} continues`);
+      toast(action === 'deny' ? `Denied · ${esc(agentName(need.agent_id) || 'agent')} will explain and retry` : `${esc(label)} · ${esc(agentName(need.agent_id) || 'agent')} continues`);
       return;
     }
     disabledNeeds.set(String(need.id), `sending ${label}…`); renderNeeds();

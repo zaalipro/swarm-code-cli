@@ -189,24 +189,48 @@ defmodule SwarmCode.Domain.Engine.Rules do
       [args["path"], args["from"], args["to"]] ++
         for(%{"path" => p} <- List.wrap(args["files"]), do: p)
 
-    case for(p <- paths, is_binary(p) and p != "", do: relative(p, root)) do
+    resolved =
+      paths
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.flat_map(&relative_variants(&1, root))
+      |> Enum.uniq()
+
+    case resolved do
       [] -> :none
       paths -> {:paths, paths}
     end
   end
 
-  defp relative(path, root) when is_binary(root) and root != "" do
-    root = Path.expand(root)
-    abs = Path.expand(path, root)
+  defp relative_variants(path, root) when is_binary(root) and root != "" do
+    expanded_root = Path.expand(root)
+    abs = Path.expand(path, expanded_root)
+    lexical = relative_to_root(abs, expanded_root)
 
+    case real_relative(abs, expanded_root) do
+      nil -> [lexical]
+      ^lexical -> [lexical]
+      real -> [lexical, real]
+    end
+  end
+
+  defp relative_variants(path, _root), do: [String.trim_leading(path, "./")]
+
+  defp real_relative(abs, expanded_root) do
+    with {:ok, real_root} <- SwarmCode.Domain.Tools.Path.real_path(expanded_root),
+         {:ok, real_abs} <- SwarmCode.Domain.Tools.Path.real_path(abs) do
+      relative_to_root(real_abs, real_root)
+    else
+      _ -> nil
+    end
+  end
+
+  defp relative_to_root(abs, root) do
     cond do
       abs == root -> "."
       String.starts_with?(abs, root <> "/") -> Path.relative_to(abs, root)
       true -> abs
     end
   end
-
-  defp relative(path, _root), do: String.trim_leading(path, "./")
 
   # -- matching ----------------------------------------------------------------
 

@@ -76,9 +76,15 @@ defmodule SwarmCode.Domain.Tools.Sandbox do
         roots = write_roots(ctx.project_root)
         tmp = tmp_dirs()
         protected = policy_files(ctx.project_root)
+        protected_subtrees = protected_dirs(ctx.project_root)
 
-        if Enum.all?(roots ++ tmp ++ protected, &quotable?/1) do
-          {@exec, ["-p", profile(roots, tmp, network?(ctx), protected), shell | args]}
+        if Enum.all?(roots ++ tmp ++ protected ++ protected_subtrees, &quotable?/1) do
+          {@exec,
+           [
+             "-p",
+             profile(roots, tmp, network?(ctx), protected, protected_subtrees),
+             shell | args
+           ]}
         else
           {:error, "sandbox: the project path cannot be expressed in a sandbox profile"}
         end
@@ -97,8 +103,9 @@ defmodule SwarmCode.Domain.Tools.Sandbox do
   directory above it, so the file cannot be swapped by replacing a parent. A
   command can therefore not switch its own sandbox off for the next command.
   """
-  @spec profile(String.t() | [String.t()], [String.t()], boolean(), [String.t()]) :: String.t()
-  def profile(roots, tmp_dirs, network?, protected \\ []) do
+  @spec profile(String.t() | [String.t()], [String.t()], boolean(), [String.t()], [String.t()]) ::
+          String.t()
+  def profile(roots, tmp_dirs, network?, protected \\ [], protected_dirs \\ []) do
     subpaths =
       (List.wrap(roots) ++ tmp_dirs ++ ["/private/tmp", "/private/var/folders"])
       |> Enum.uniq()
@@ -113,6 +120,7 @@ defmodule SwarmCode.Domain.Tools.Sandbox do
         ~s[(regex #"^/dev/tty") (regex #"^/dev/fd/"))]
     ]
     |> Kernel.++(protect_rules(protected))
+    |> Kernel.++(protect_dir_rules(protected_dirs))
     |> Kernel.++([if(network?, do: nil, else: "(deny network*)")])
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n")
@@ -135,6 +143,21 @@ defmodule SwarmCode.Domain.Tools.Sandbox do
     ]
   end
 
+  defp protect_dir_rules([]), do: []
+
+  defp protect_dir_rules(dirs) do
+    subpaths = Enum.map_join(dirs, " ", &~s[(subpath "#{&1}")])
+    literals = fn paths -> Enum.map_join(paths, " ", &~s[(literal "#{&1}")]) end
+    parents = dirs |> Enum.map(&Path.dirname/1) |> Enum.uniq()
+    above = dirs |> Enum.flat_map(&ancestors/1) |> Enum.uniq()
+
+    [
+      "(deny file-write* file-link #{subpaths})",
+      "(deny file-write* #{literals.(parents)})",
+      "(deny file-write-unlink file-write-mode file-write-owner #{literals.(above)})"
+    ]
+  end
+
   # Every directory above `path`, the filesystem root excluded.
   defp ancestors(path) do
     path
@@ -147,16 +170,31 @@ defmodule SwarmCode.Domain.Tools.Sandbox do
     end)
   end
 
-  # The one file `mode/1` rereads: the owning project's config.json (an
-  # isolation directory answers for its project), resolved like the roots.
+  # The policy files `mode/1` and unsandboxed git commands reread: the owning
+  # project's config.json (plus its real path if symlinked) and `.git/config`.
   defp policy_files(root) do
-    owner =
-      case root |> Path.split() |> Enum.reverse() do
-        [_name, "worktrees", ".swarm_code" | up] -> up |> Enum.reverse() |> Path.join()
-        _plain -> root
-      end
+    owner = owner_root(root)
+    real_owner = real(owner)
+    config = Path.join(real_owner, ".swarm_code/config.json")
+    git_config = Path.join(real_owner, ".git/config")
 
-    [Path.join(real(owner), ".swarm_code/config.json")]
+    [config, real(config), git_config, real(git_config)]
+    |> Enum.uniq()
+  end
+
+  # Subtrees inside the writable project that must never be written (`.git/hooks`
+  # would run unsandboxed on the next git_commit / integrate_agent).
+  defp protected_dirs(root) do
+    real_owner = real(owner_root(root))
+    hooks = Path.join(real_owner, ".git/hooks")
+    Enum.uniq([hooks, real(hooks)])
+  end
+
+  defp owner_root(root) do
+    case root |> Path.split() |> Enum.reverse() do
+      [_name, "worktrees", ".swarm_code" | up] -> up |> Enum.reverse() |> Path.join()
+      _plain -> root
+    end
   end
 
   @doc "The network is open only in Full access (the mode this op was decided in)."

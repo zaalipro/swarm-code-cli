@@ -15,6 +15,7 @@ defmodule SwarmCodeCLI.Companion.Hub do
   alias SwarmCodeCLI.UI.{Intent, SessionRuntime, State}
 
   @interval_ms 100
+  @max_subscribers 32
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -122,12 +123,17 @@ defmodule SwarmCodeCLI.Companion.Hub do
     do: {:reply, {:ok, state.revision, state.json}, state}
 
   def handle_call(:subscribe, {pid, _}, state) do
-    subscribers =
-      if Enum.any?(state.subscribers, fn {_, subscriber} -> subscriber == pid end),
-        do: state.subscribers,
-        else: Map.put(state.subscribers, Process.monitor(pid), pid)
+    cond do
+      Enum.any?(state.subscribers, fn {_, subscriber} -> subscriber == pid end) ->
+        {:reply, {:ok, state.revision, state.json}, state}
 
-    {:reply, {:ok, state.revision, state.json}, %{state | subscribers: subscribers}}
+      map_size(state.subscribers) >= @max_subscribers ->
+        {:reply, {:error, :capacity_exceeded}, state}
+
+      true ->
+        subscribers = Map.put(state.subscribers, Process.monitor(pid), pid)
+        {:reply, {:ok, state.revision, state.json}, %{state | subscribers: subscribers}}
+    end
   end
 
   def handle_call(:unsubscribe, {pid, _}, state) do

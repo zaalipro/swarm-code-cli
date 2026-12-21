@@ -139,7 +139,7 @@ defmodule SwarmCode.Domain.Tools.FindFiles do
     rg = Ripgrep.rg_path()
     include_ignored = args["include_ignored"] == true
 
-    base_args = ["--files", "--no-follow", "--color", "never", "--hidden"]
+    base_args = ["--no-config", "--files", "--no-follow", "--color", "never", "--hidden"]
 
     # spec 73 T99: the skip globs apply either way — `include_ignored` adds
     # the .gitignore'd files on top, as the description says and as the
@@ -147,7 +147,7 @@ defmodule SwarmCode.Domain.Tools.FindFiles do
     # include_ignored listed _build and deps.
     skip = Enum.flat_map(@ignored_globs, &["--glob", "!#{&1}"])
     ignore_args = if include_ignored, do: ["--no-ignore"], else: []
-    all_args = base_args ++ skip ++ ignore_args ++ [start]
+    all_args = base_args ++ skip ++ ignore_args ++ ["--", start]
     keep? = matcher(pattern)
 
     # spec 74 ARCHITECTURE-19: one path per line, filtered and ranked as it

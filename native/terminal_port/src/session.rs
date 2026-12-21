@@ -236,7 +236,7 @@ impl Session<'_> {
     fn restore_title(&mut self) {
         if self.title_saved {
             self.title_saved = false;
-            let _ = FdWriter::new(self.tty, true).write_all(b"\x1b[23;2t");
+            let _ = FdWriter::new(self.tty, false).write_all(b"\x1b[23;2t");
         }
     }
     fn suspend(&mut self) -> Result<(), u8> {

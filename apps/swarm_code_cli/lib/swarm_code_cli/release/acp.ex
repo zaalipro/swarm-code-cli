@@ -59,6 +59,7 @@ defmodule SwarmCodeCLI.Release.Acp do
     SwarmCodeCLI.Release.configure_io()
     # Nothing but the protocol may reach stdout: the logs go to cli.log.
     _ = SwarmCodeCLI.Release.PersistedSession.route_logs()
+    SwarmCodeCLI.Release.Signals.install(self())
     code = loop(:stdio, [])
     SwarmCodeCLI.Release.flush_logs()
     System.halt(code)
@@ -118,6 +119,11 @@ defmodule SwarmCodeCLI.Release.Acp do
         await_credit(ref)
         read_loop(device, owner, ref)
 
+      :bad_utf8 ->
+        send(owner, {:acp_bad_utf8, ref})
+        await_credit(ref)
+        read_loop(device, owner, ref)
+
       :eof ->
         send(owner, {:acp_eof, ref})
     end
@@ -133,6 +139,7 @@ defmodule SwarmCodeCLI.Release.Acp do
     case :io.request(device, {:get_until, :unicode, ~c"", __MODULE__, :collect, [@max_line]}) do
       {:ok, line} when is_binary(line) -> {:ok, line}
       :too_long -> :too_long
+      {:error, {:no_translation, _, _}} -> :bad_utf8
       _eof_or_error -> :eof
     end
   rescue
@@ -197,6 +204,16 @@ defmodule SwarmCodeCLI.Release.Acp do
         |> reply_error(nil, @invalid_request, "that message is too long")
         |> credit()
         |> serve()
+
+      {:acp_bad_utf8, ^ref} ->
+        state
+        |> reply_error(nil, @parse_error, "invalid UTF-8 in message")
+        |> credit()
+        |> serve()
+
+      {:shutdown_signal, signal} ->
+        _ = close(state)
+        SwarmCodeCLI.Release.Signals.exit_code(signal)
 
       {:acp_eof, ^ref} ->
         close(state)
@@ -439,15 +456,36 @@ defmodule SwarmCodeCLI.Release.Acp do
   end
 
   defp handle_worker(
-         %{worker: %{monitor: monitor} = worker} = state,
+         %{worker: %{monitor: monitor, ref: ref} = worker} = state,
          {:DOWN, monitor, :process, _pid, reason}
        ) do
+    io_mon = Process.monitor(worker.io)
     send(worker.io, :acp_stop)
+
+    receive do
+      {:DOWN, ^io_mon, :process, _, _} -> :ok
+    after
+      200 -> Process.demonitor(io_mon, [:flush])
+    end
+
+    worker = drain_worker_messages(state, worker, ref)
     finish_prompt(state, worker, reason)
   end
 
   # Anything else (a late line of a finished prompt, a stray message).
   defp handle_worker(state, _message), do: state
+
+  defp drain_worker_messages(state, worker, ref) do
+    receive do
+      {:acp_sink, ^ref, event} ->
+        drain_worker_messages(state, sink_event(state, worker, event), ref)
+
+      {:acp_line, ^ref, line} ->
+        drain_worker_messages(state, worker_line(worker, line), ref)
+    after
+      0 -> worker
+    end
+  end
 
   # The one-shot's typed events (`Plain.OneShot`): the bytes of the turn's answer and
   # reasoning as they were appended. Nothing is inferred from text.

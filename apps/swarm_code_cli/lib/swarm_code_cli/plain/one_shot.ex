@@ -597,6 +597,18 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     cost = runs |> Enum.map(& &1.cost_usd) |> Enum.filter(&is_number/1) |> Enum.sum()
 
     cond do
+      live == [] and is_number(state.max_budget_usd) and cost > state.max_budget_usd ->
+        subject = if length(runs) == 1, do: "the run", else: "the runs"
+
+        words =
+          "stopped at --max-budget-usd #{budget(state.max_budget_usd)} " <>
+            "(#{subject} cost $#{:erlang.float_to_binary(cost * 1.0, decimals: 2)})."
+
+        state
+        |> note_stop_reason(:max_budget)
+        |> Map.put(:limited?, true)
+        |> say(words)
+
       live == [] ->
         state
 
@@ -1602,6 +1614,9 @@ defmodule SwarmCodeCLI.Plain.OneShot do
           # cli020 B3: `--fail-on-denied` fails a done run that had denials.
           state.fail_on_denied? and state.denied != [] ->
             finish_with(state, :denied, 1)
+
+          state.limited? ->
+            finish_with(state, state.stop_reason || :max_turns, 1)
 
           true ->
             finish(state, 0)

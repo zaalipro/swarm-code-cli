@@ -359,7 +359,17 @@ defmodule SwarmCode.Domain.Scheduled do
       {:error, reason} ->
         # Whatever the launch managed to start belongs to nobody now.
         stop_staged_runs(claimed)
-        {:ok, _} = record_failure(claimed, reason)
+
+        case record_failure(claimed, reason) do
+          {:ok, _} ->
+            :ok
+
+          other ->
+            Logger.warning(
+              "swarm_code scheduled #{task.id}: could not record failure: #{inspect(other)}"
+            )
+        end
+
         bump(task, scheduled_for, opts)
         broadcast()
         {:error, reason}
@@ -617,22 +627,38 @@ defmodule SwarmCode.Domain.Scheduled do
 
   defp bump(task, scheduled_for, opts) do
     now = DateTime.utc_now()
+    reschedule? = Keyword.get(opts, :reschedule, true)
 
-    next =
-      if Keyword.get(opts, :reschedule, true) do
-        # Compute from the occurrence we just fired so a late catch-up does not
-        # swallow the following one.
-        from = if DateTime.compare(scheduled_for, now) == :gt, do: scheduled_for, else: now
-        Next.next_run(task, from)
-      else
-        task.next_run_at
-      end
-
-    # spec 60 T39
+    # spec 60 T39: reload fresh task inside retry so concurrent edits, disables,
+    # or deletes are never overwritten with a stale struct.
     Repo.retry(:scheduled_bump, fn ->
-      task
-      |> Ecto.Changeset.change(%{last_run_at: DateTime.truncate(now, :second), next_run_at: next})
-      |> Repo.update()
+      case Repo.get(Task, task.id) do
+        nil ->
+          {:ok, nil}
+
+        fresh ->
+          next =
+            cond do
+              not reschedule? ->
+                fresh.next_run_at
+
+              not fresh.enabled ->
+                nil
+
+              true ->
+                from =
+                  if DateTime.compare(scheduled_for, now) == :gt, do: scheduled_for, else: now
+
+                Next.next_run(fresh, from)
+            end
+
+          fresh
+          |> Ecto.Changeset.change(%{
+            last_run_at: DateTime.truncate(now, :second),
+            next_run_at: next
+          })
+          |> Repo.update()
+      end
     end)
   end
 

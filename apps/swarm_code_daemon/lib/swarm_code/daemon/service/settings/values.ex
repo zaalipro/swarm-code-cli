@@ -1116,16 +1116,12 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
     # As `/model` and `/swarm_model` do: an explicit choice ends the --model override.
     # cli021 qa: the worker row ends only the worker half.
-    cond do
-      # pass 89a: under a serve, for this conversation only.
-      Enum.any?(changes, &(&1.key == "session.model")) ->
-        SessionConfiguration.release(:chat, conversation_id(ctx))
+    if Enum.any?(changes, &(&1.key == "session.model")) do
+      SessionConfiguration.release(:chat, conversation_id(ctx))
+    end
 
-      Enum.any?(changes, &(&1.key == "session.sub_agent_model")) ->
-        SessionConfiguration.release(:swarm, conversation_id(ctx))
-
-      true ->
-        :ok
+    if Enum.any?(changes, &(&1.key == "session.sub_agent_model")) do
+      SessionConfiguration.release(:swarm, conversation_id(ctx))
     end
 
     :ok
@@ -1216,10 +1212,19 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
         {:ok, %Result{status: :accepted, results: rows}}
 
       true ->
-        attrs = Map.new(fields, fn {column, _key, value} -> {column, value} end)
+        attrs =
+          fields
+          |> Map.new(fn {column, _key, value} -> {column, value} end)
+          |> resolve_profile_providers()
 
         case Repo.retry(:settings_values, fn -> Conversations.update(conversation, attrs) end) do
           {:ok, _} ->
+            if Map.has_key?(attrs, :chat_model),
+              do: SessionConfiguration.release(:chat, conversation.id)
+
+            if Map.has_key?(attrs, :swarm_model),
+              do: SessionConfiguration.release(:swarm, conversation.id)
+
             {:ok, %Result{status: :accepted, results: rows}}
 
           {:error, %Ecto.Changeset{}} ->
@@ -1227,6 +1232,46 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
           {:error, _} ->
             {:error, Error.unavailable()}
+        end
+    end
+  end
+
+  defp resolve_profile_providers(attrs) do
+    providers = safe(fn -> Providers.list() end, [])
+
+    attrs
+    |> put_profile_provider(:chat_model, :chat_provider_id, providers)
+    |> put_profile_provider(:swarm_model, :swarm_provider_id, providers)
+  end
+
+  defp put_profile_provider(attrs, model_key, provider_key, providers) do
+    case Map.get(attrs, model_key) do
+      value when is_binary(value) ->
+        case find_profile_provider(providers, value) do
+          {provider_id, model} ->
+            attrs |> Map.put(provider_key, provider_id) |> Map.put(model_key, model)
+
+          nil ->
+            attrs
+        end
+
+      _ ->
+        attrs
+    end
+  end
+
+  defp find_profile_provider(providers, value) do
+    case Providers.parse_option(value) do
+      {provider_id, model} ->
+        case Enum.find(providers, &(&1.id == provider_id and model in (&1.models || []))) do
+          %{id: id} -> {id, model}
+          nil -> nil
+        end
+
+      nil ->
+        case Enum.find(providers, &(value in (&1.models || []))) do
+          %{id: id} -> {id, value}
+          nil -> nil
         end
     end
   end

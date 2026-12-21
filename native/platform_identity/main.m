@@ -75,8 +75,9 @@ static int ancestry(pid_t pid, uid_t uid) {
         if (before.pbi_uid != uid || before.pbi_ruid != uid) return 0;
         char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
         if (proc_pidpath(pid, path, sizeof(path)) <= 0) return (errno == ESRCH || errno == ENOENT) ? 0 : -1;
-        if (!info(pid, &after) || before.pbi_start_tvsec != after.pbi_start_tvsec ||
-            before.pbi_start_tvusec != after.pbi_start_tvusec || before.pbi_ppid != after.pbi_ppid) return -1;
+        if (!info(pid, &after)) return (errno == ESRCH || errno == ENOENT) ? 0 : -1;
+        if (before.pbi_start_tvsec != after.pbi_start_tvsec ||
+            before.pbi_start_tvusec != after.pbi_start_tvusec || before.pbi_ppid != after.pbi_ppid) return 0;
         NSString *executable = [[NSString alloc] initWithUTF8String:path];
         if (!executable) return -1;
         if (desktopExecutable(executable)) return 1;
@@ -92,9 +93,13 @@ static int desktop(void) {
     for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
         if (![app.bundleIdentifier isEqualToString:bundleID]) continue;
         struct proc_bsdinfo process;
-        if (!info(app.processIdentifier, &process)) return 1;
+        if (!info(app.processIdentifier, &process)) {
+            if (errno == ESRCH || errno == ENOENT) continue;
+            return 1;
+        }
         if (process.pbi_uid != uid || process.pbi_ruid != uid) continue;
         int match = ancestry(app.processIdentifier, uid);
+        if (match == 0) continue;
         if (match != 1) return 1;
         return emit(@{@"version": @1, @"kind": @"desktop", @"active": @YES,
                       @"pid": @(app.processIdentifier), @"uid": @(uid), @"application": bundleID});
@@ -112,7 +117,10 @@ static int desktop(void) {
         uid_t process_uid;
         int present = owner(pids[i], &process_uid);
         if (present == 0 || (present == 1 && process_uid != uid)) continue;
-        if (present < 0) { free(pids); return 1; }
+        if (present < 0) {
+            if (errno == ESRCH || errno == ENOENT || errno == EPERM) continue;
+            free(pids); return 1;
+        }
         struct proc_bsdinfo process;
         if (!info(pids[i], &process)) {
             if (errno == ESRCH || errno == ENOENT) continue;

@@ -591,45 +591,60 @@ defmodule SwarmCodeCLI.UI.Projector.Markdown do
   defp split_word(text, style, rows, current, used, limit, rest, rest_cells, policy) do
     room = limit - used
 
-    if room <= 0 do
-      split_word(text, style, [current | rows], rest, rest_cells, limit, rest, rest_cells, policy)
-    else
-      {head, tail, head_cells} = Width.take_cells(text, room, policy)
+    cond do
+      room <= 0 and (used == rest_cells or limit <= rest_cells) ->
+        {rows, current ++ [{text, style}], used + Width.cells(text, policy)}
 
-      cond do
-        head == "" and used == rest_cells ->
-          # Not even one grapheme fits an empty row: keep it whole.
-          {rows, current ++ [{text, style}], used + Width.cells(text, policy)}
+      room <= 0 ->
+        split_word(
+          text,
+          style,
+          [current | rows],
+          rest,
+          rest_cells,
+          limit,
+          rest,
+          rest_cells,
+          policy
+        )
 
-        head == "" ->
-          split_word(
-            text,
-            style,
-            [current | rows],
-            rest,
-            rest_cells,
-            limit,
-            rest,
-            rest_cells,
-            policy
-          )
+      true ->
+        {head, tail, head_cells} = Width.take_cells(text, room, policy)
 
-        tail == "" ->
-          {rows, current ++ [{head, style}], used + head_cells}
+        cond do
+          head == "" and used == rest_cells ->
+            # Not even one grapheme fits an empty row: keep it whole.
+            {rows, current ++ [{text, style}], used + Width.cells(text, policy)}
 
-        true ->
-          split_word(
-            tail,
-            style,
-            [current ++ [{head, style}] | rows],
-            rest,
-            rest_cells,
-            limit,
-            rest,
-            rest_cells,
-            policy
-          )
-      end
+          head == "" ->
+            split_word(
+              text,
+              style,
+              [current | rows],
+              rest,
+              rest_cells,
+              limit,
+              rest,
+              rest_cells,
+              policy
+            )
+
+          tail == "" ->
+            {rows, current ++ [{head, style}], used + head_cells}
+
+          true ->
+            split_word(
+              tail,
+              style,
+              [current ++ [{head, style}] | rows],
+              rest,
+              rest_cells,
+              limit,
+              rest,
+              rest_cells,
+              policy
+            )
+        end
     end
   end
 

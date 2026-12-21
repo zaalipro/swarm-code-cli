@@ -1227,8 +1227,47 @@ defmodule SwarmCode.Domain.Workflows do
         {:error, :journal_pruned}
 
       true ->
-        do_resume(wf, run, opts)
+        prior = run.status
+
+        {claimed, _} =
+          Repo.update_all(
+            from(r in Conversations.Run, where: r.id == ^run_id and r.status == ^prior),
+            set: [status: "running", finished_at: nil, interrupted: false]
+          )
+
+        if claimed == 1 do
+          claim_resume(wf, run, prior, opts)
+        else
+          {:error, :not_paused}
+        end
     end
+  end
+
+  defp claim_resume(wf, run, prior, opts) do
+    result =
+      try do
+        do_resume(wf, %{run | status: prior}, Keyword.put(opts, :claimed?, true))
+      catch
+        kind, reason ->
+          restore_claimed_run(run.id, prior)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, _} = error ->
+        restore_claimed_run(run.id, prior)
+        error
+    end
+  end
+
+  defp restore_claimed_run(run_id, prior) do
+    Repo.update_all(
+      from(r in Conversations.Run, where: r.id == ^run_id and r.status == "running"),
+      set: [status: prior]
+    )
   end
 
   @doc """
@@ -1333,11 +1372,15 @@ defmodule SwarmCode.Domain.Workflows do
              gate_options: []
            }),
          {:ok, run} <-
-           Conversations.update_run(run, %{
-             status: "running",
-             finished_at: nil,
-             interrupted: false
-           }) do
+           if(Keyword.get(opts, :claimed?, false),
+             do: {:ok, %{run | status: "running", finished_at: nil, interrupted: false}},
+             else:
+               Conversations.update_run(run, %{
+                 status: "running",
+                 finished_at: nil,
+                 interrupted: false
+               })
+           ) do
       start_resumed(wf, run, was, prior, conversation, project, settings, opts)
     else
       {:error, %Ecto.Changeset{} = changeset} -> {:error, changeset_message(changeset)}
@@ -1440,26 +1483,50 @@ defmodule SwarmCode.Domain.Workflows do
             {:error, :nothing_to_retry}
 
           entries ->
-            # Spec 51 §5.11: the entries go and the resume recomputes the
-            # admissions from what is left of the journal — no refund
-            # arithmetic (spec 13 §11 A-12 did it by hand).
-            ids = Enum.map(entries, & &1.id)
-            Repo.delete_all(from(e in JournalEntry, where: e.id in ^ids))
+            prior = run.status
+            conversation = Conversations.get!(wf.conversation_id)
+            project = SwarmCode.Domain.Projects.get!(conversation.project_id)
 
-            {:ok, _run} =
-              Conversations.update_run(run, %{
-                status: "paused",
-                finished_at: nil,
-                interrupted: false
-              })
+            with :ok <- check_retry_budget(wf),
+                 {:ok, definition} <- parse(wf.source, wf.scope || "adhoc", nil),
+                 {:ok, _definition} <- resume_validated(definition, project) do
+              {claimed, _} =
+                Repo.update_all(
+                  from(r in Conversations.Run,
+                    where: r.id == ^run_id and r.status == ^prior and r.status != "running"
+                  ),
+                  set: [status: "running", finished_at: nil, interrupted: false]
+                )
 
-            # pass74 (spec 74) BUGS-58: a retried slot that now returns text
-            # changes every call it feeds; from the first deleted seq on, the
-            # Runner re-runs a changed call instead of failing on it.
-            control(run_id, :resume, retry_from_seq: entries |> Enum.map(& &1.seq) |> Enum.min())
+              if claimed == 1 do
+                # Spec 51 §5.11: the entries go and the resume recomputes the
+                # admissions from what is left of the journal — no refund
+                # arithmetic (spec 13 §11 A-12 did it by hand).
+                ids = Enum.map(entries, & &1.id)
+                Repo.delete_all(from(e in JournalEntry, where: e.id in ^ids))
+
+                # pass74 (spec 74) BUGS-58: a retried slot that now returns text
+                # changes every call it feeds; from the first deleted seq on, the
+                # Runner re-runs a changed call instead of failing on it.
+                claim_resume(
+                  wf,
+                  run,
+                  prior,
+                  retry_from_seq: entries |> Enum.map(& &1.seq) |> Enum.min()
+                )
+              else
+                {:error, :running}
+              end
+            else
+              {:error, :budget_too_low} -> {:error, :budget_too_low}
+              {:error, problems} -> {:error, {:invalid, problems}}
+            end
         end
     end
   end
+
+  defp check_retry_budget(%{pause_kind: "budget"}), do: {:error, :budget_too_low}
+  defp check_retry_budget(_wf), do: :ok
 
   @doc """
   Spec 51 §5.11: the admissions the journal proves — one per committed `agent`

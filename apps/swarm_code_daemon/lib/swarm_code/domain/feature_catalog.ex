@@ -111,13 +111,19 @@ defmodule SwarmCode.Domain.FeatureCatalog do
 
   @spec start_workflow(map()) :: result()
   def start_workflow(attrs) do
-    with {:ok, a} <- attributes(attrs, ~w(conversation_id name args budget max_live model)a),
+    with {:ok, a} <-
+           attributes(
+             attrs,
+             ~w(conversation_id name args budget max_live model approval_mode extra_read_roots)a
+           ),
          {:ok, conv} <- fetch_uuid(a[:conversation_id], &Conversations.get/1),
          :ok <- text(a[:name], 80),
          {:ok, wf} <- found(Workflows.get(conv.project, a.name)),
          :ok <- optional_integer(a[:budget], 1, 1024),
          :ok <- optional_integer(a[:max_live], 1, 64),
          :ok <- optional_text(a[:model], 256),
+         :ok <- optional_text(a[:approval_mode], 32),
+         true <- is_nil(a[:extra_read_roots]) or is_list(a[:extra_read_roots]),
          true <- is_map(Map.get(a, :args, %{})),
          {:ok, args} <-
            Workflows.Args.cast(
@@ -132,6 +138,8 @@ defmodule SwarmCode.Domain.FeatureCatalog do
         budget: a[:budget],
         max_live: a[:max_live],
         model: a[:model],
+        approval_mode: a[:approval_mode],
+        extra_read_roots: a[:extra_read_roots] || [],
         created_by: "user"
       })
       |> mapped(&workflow/1)

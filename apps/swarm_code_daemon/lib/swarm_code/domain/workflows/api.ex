@@ -297,13 +297,32 @@ defmodule SwarmCode.Domain.Workflows.API do
         end
 
       with {:ok, abs} <- SwarmCode.Domain.Tools.Path.resolve(ctx.root, rel),
-           {:ok, text} <- File.read(abs) do
+           {:ok, %File.Stat{type: :regular, size: size}} when size <= 5_000_000 <- File.stat(abs),
+           {:ok, text} <- read_bounded_report(abs, 5_000_000) do
         # spec 74 BUGS-16: valid UTF-8 before the journal encodes it.
         text |> String.replace_invalid() |> String.slice(0, 200_000)
       else
         _ -> nil
       end
     end)
+  end
+
+  defp read_bounded_report(abs, max_bytes) do
+    case File.open(abs, [:read, :binary]) do
+      {:ok, fd} ->
+        try do
+          case IO.binread(fd, max_bytes) do
+            :eof -> {:ok, ""}
+            data when is_binary(data) -> {:ok, data}
+            {:error, reason} -> {:error, reason}
+          end
+        after
+          File.close(fd)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @doc """
@@ -354,7 +373,7 @@ defmodule SwarmCode.Domain.Workflows.API do
 
       with {:ok, abs} <- SwarmCode.Domain.Tools.Path.resolve(ctx.root, rel),
            :ok <- File.mkdir_p(Path.dirname(abs)),
-           :ok <- File.write(abs, text) do
+           :ok <- SwarmCode.Domain.AtomicFile.replace(ctx.root, abs, text) do
         %{"path" => rel, "hash" => hash}
       else
         {:error, reason} when is_binary(reason) ->

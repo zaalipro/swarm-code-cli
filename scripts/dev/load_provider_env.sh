@@ -44,7 +44,7 @@ swarm_load_provider_env() {
   # Shell exports win over the file, per variable: only unset names are taken.
   while IFS= read -r -d '' swarm_env_name && IFS= read -r -d '' swarm_env_value; do
     case "$swarm_env_name" in
-      SWARM_MODEL_OVERRIDE | NCODE_MODEL_OVERRIDE) continue ;;
+      SWARM_MODEL_OVERRIDE | NCODE_MODEL_OVERRIDE | SWARM_HEADLESS_APPROVAL | NCODE_HEADLESS_APPROVAL) continue ;;
       SWARM_* | NCODE_* | OPENAI_* | ANTHROPIC_*) ;;
       *) continue ;;
     esac

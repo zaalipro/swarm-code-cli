@@ -39,24 +39,29 @@ defmodule SwarmCodeCLI.Release.SocketSweep do
     with {:ok, %File.Stat{type: :directory, uid: ^uid, mtime: mtime} = stat}
          when is_integer(mtime) <- File.lstat(dir, time: :posix),
          true <- now - mtime > @min_age_s,
-         false <- live?(Path.join(dir, "s")) do
+         false <- live?(Path.join(dir, "s")),
+         true <- same_dir?(dir, stat) do
       _ = File.rm(Path.join(dir, "s"))
-
-      case File.lstat(dir) do
-        {:ok, current}
-        when current.inode == stat.inode and current.major_device == stat.major_device and
-               current.type == :directory ->
-          File.rmdir(dir) == :ok
-
-        _ ->
-          false
-      end
+      same_dir?(dir, stat) and File.rmdir(dir) == :ok
     else
       _ -> false
     end
   end
 
-  # A socket that accepts is a live session; anything else is not.
+  defp same_dir?(dir, stat) do
+    case File.lstat(dir) do
+      {:ok, current}
+      when current.inode == stat.inode and current.major_device == stat.major_device and
+             current.type == :directory ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  # Only :econnrefused or :enoent proves no live session is behind the socket;
+  # transient errors (:timeout, :emfile, :eagain, :eacces) leave it alone.
   defp live?(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :other}} ->
@@ -65,11 +70,11 @@ defmodule SwarmCodeCLI.Release.SocketSweep do
             :gen_tcp.close(socket)
             true
 
-          {:error, :timeout} ->
-            true
+          {:error, reason} when reason in [:econnrefused, :enoent] ->
+            false
 
           {:error, _} ->
-            false
+            true
         end
 
       {:ok, _} ->
@@ -85,9 +90,21 @@ defmodule SwarmCodeCLI.Release.SocketSweep do
   end
 
   defp own_uid do
-    case File.lstat(System.user_home!()) do
-      {:ok, %File.Stat{uid: uid}} -> uid
-      _ -> -1
+    case SwarmCode.Daemon.Platform.ProcessIdentity.current() do
+      {:ok, %{uid: uid}} when is_integer(uid) ->
+        uid
+
+      _ ->
+        case File.lstat(System.user_home!()) do
+          {:ok, %File.Stat{uid: uid}} -> uid
+          _ -> -1
+        end
     end
+  rescue
+    _ ->
+      case File.lstat(System.user_home!()) do
+        {:ok, %File.Stat{uid: uid}} -> uid
+        _ -> -1
+      end
   end
 end

@@ -1167,6 +1167,9 @@ defmodule SwarmCode.Domain.MCP.Client do
       {_id, {{:list_tools, _ctx}, timer, _mref}} ->
         Process.cancel_timer(timer)
 
+      {_id, {{:list_prompts, _ctx}, timer, _mref}} ->
+        Process.cancel_timer(timer)
+
       # pass74 (spec 74) ARCHITECTURE-3: the handshake is failed by its owner.
       {_id, {{:handshake, _step}, _timer, _mref}} ->
         :ok

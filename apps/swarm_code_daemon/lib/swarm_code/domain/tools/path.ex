@@ -187,10 +187,16 @@ defmodule SwarmCode.Domain.Tools.Path do
   Returns `{:error, :symlink_cycle}` when the links loop instead of recursing
   until the scheduler gives up.
   """
+  @max_symlinks 64
+
   @spec real_path(String.t()) :: {:ok, String.t()} | {:error, :symlink_cycle}
   def real_path(path) do
     expanded = Elixir.Path.expand(path)
-    do_real(expanded, [], MapSet.new())
+
+    case Elixir.Path.split(expanded) do
+      ["/" | segments] -> resolve_segments("/", segments, 0)
+      segments -> resolve_segments("/", segments, 0)
+    end
   end
 
   @doc """
@@ -234,39 +240,42 @@ defmodule SwarmCode.Domain.Tools.Path do
     end
   end
 
-  defp do_real("/", tail, _seen), do: {:ok, Elixir.Path.join(["/" | tail])}
+  defp resolve_segments(resolved, [], _steps), do: {:ok, resolved}
 
-  defp do_real(path, tail, seen) do
-    case :file.read_link_all(String.to_charlist(path)) do
+  defp resolve_segments(resolved, [seg | rest], steps) when seg in ["", ".", "/"],
+    do: resolve_segments(resolved, rest, steps)
+
+  defp resolve_segments(resolved, [".." | rest], steps),
+    do: resolve_segments(Elixir.Path.dirname(resolved), rest, steps)
+
+  defp resolve_segments(resolved, [seg | rest], steps) do
+    cand = join_segment(resolved, seg)
+
+    case :file.read_link_all(String.to_charlist(cand)) do
       {:ok, target} ->
-        if MapSet.member?(seen, path) do
+        if steps >= @max_symlinks do
           {:error, :symlink_cycle}
         else
           target = List.to_string(target)
 
-          target =
-            if Elixir.Path.type(target) == :absolute,
-              do: target,
-              else: Elixir.Path.expand(target, Elixir.Path.dirname(path))
-
-          # A link may point at another link; resolve from the top again.
-          do_real(Elixir.Path.expand(target), tail, MapSet.put(seen, path))
+          if Elixir.Path.type(target) == :absolute do
+            case Elixir.Path.split(target) do
+              ["/" | segs] -> resolve_segments("/", segs ++ rest, steps + 1)
+              segs -> resolve_segments("/", segs ++ rest, steps + 1)
+            end
+          else
+            segs = Elixir.Path.split(target)
+            resolve_segments(resolved, segs ++ rest, steps + 1)
+          end
         end
 
       {:error, _reason} ->
-        # An existing entry that is not a link (`:einval`), or one that cannot
-        # be read at all: its parent may still be a link.
-        parent = Elixir.Path.dirname(path)
-        base = Elixir.Path.basename(path)
-
-        if parent == path,
-          do: {:ok, join_tail(path, tail)},
-          else: do_real(parent, [base | tail], seen)
+        resolve_segments(cand, rest, steps)
     end
   end
 
-  defp join_tail(path, []), do: path
-  defp join_tail(path, tail), do: Elixir.Path.join([path | tail])
+  defp join_segment("/", seg), do: "/" <> seg
+  defp join_segment(dir, seg), do: dir <> "/" <> seg
 
   @doc "True when `path` sits inside `root` (both already real paths)."
   @spec inside?(String.t(), String.t()) :: boolean()

@@ -255,8 +255,9 @@ update_cli() {
   # decides before the question, and again after it (a serve can start while
   # the question waits), right before the download; --yes never skips it.
   update_check || return $?
+  local install_url="${NCODE_INSTALL_URL:-https://code.llmotions.com/install.sh}"
   if [[ $yes -eq 0 ]]; then
-    printf '%s' 'This downloads and runs the ncode installer from https://code.llmotions.com/install.sh (it checks the download'\''s SHA-256). Continue? [y/N] ' >&2
+    printf '%s' "This downloads and runs the ncode installer from ${install_url} (it checks the download's SHA-256). Continue? [y/N] " >&2
     read -r answer || true
     case "$answer" in
       y | Y) ;;
@@ -264,7 +265,17 @@ update_cli() {
     esac
     update_check || return $?
   fi
-  curl -fsSL "${NCODE_INSTALL_URL:-https://code.llmotions.com/install.sh}" | sh
+  local installer_tmp=""
+  installer_tmp=$(mktemp) || return 1
+  if [[ "$install_url" == https://* ]]; then
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$installer_tmp" "$install_url" || { rm -f "$installer_tmp"; return 1; }
+  else
+    curl -fsSL -o "$installer_tmp" "$install_url" || { rm -f "$installer_tmp"; return 1; }
+  fi
+  sh "$installer_tmp"
+  local rc=$?
+  rm -f "$installer_tmp"
+  return $rc
 }
 
 # pass 89a (Q19, T15-F2): the release's serve check. Only exit 0 together with

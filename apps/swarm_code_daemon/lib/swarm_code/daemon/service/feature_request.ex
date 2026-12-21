@@ -3,9 +3,9 @@ defmodule SwarmCode.Daemon.Service.FeatureRequest do
   alias SwarmCode.Domain.{Conversations, FeatureCatalog, MCP, Memory, Projects}
   alias SwarmCode.Protocol.ServiceRequest
 
-  def execute(request, scope, request_id, revision) do
+  def execute(request, scope, request_id, revision, opts \\ []) do
     case ServiceRequest.encode(request, scope) do
-      {:ok, _} -> execute_valid(request, scope, request_id, revision)
+      {:ok, _} -> execute_valid(request, scope, request_id, revision, opts)
       _ -> failure(request, request_id, :invalid_request)
     end
   rescue
@@ -14,7 +14,7 @@ defmodule SwarmCode.Daemon.Service.FeatureRequest do
     :exit, _ -> failure(request, request_id, :source_unavailable)
   end
 
-  defp execute_valid(%{operation: :feature_query, params: p}, scope, id, revision) do
+  defp execute_valid(%{operation: :feature_query, params: p}, scope, id, revision, _opts) do
     case FeatureCatalog.query(p["feature"], scope,
            id: p["id"],
            cursor: p["cursor"],
@@ -59,8 +59,12 @@ defmodule SwarmCode.Daemon.Service.FeatureRequest do
     end
   end
 
-  defp execute_valid(%{operation: :feature_command, params: p}, scope, id, _revision) do
+  defp execute_valid(%{operation: :feature_command, params: p}, scope, id, _revision, opts) do
     with {:ok, ctx} <- context(scope),
+         ctx =
+           ctx
+           |> Map.put(:approval_mode, Keyword.get(opts, :approval_mode))
+           |> Map.put(:extra_read_roots, Keyword.get(opts, :extra_read_roots, [])),
          :ok <- authorize(p, scope),
          {:ok, value} <- mutate(p["feature"], p["action"], p["id"], p["attributes"], ctx) do
       ids =
@@ -79,7 +83,7 @@ defmodule SwarmCode.Daemon.Service.FeatureRequest do
     end
   end
 
-  defp execute_valid(_, _, id, _), do: outcome(id, "rejected", [], error(:invalid_request))
+  defp execute_valid(_, _, id, _, _), do: outcome(id, "rejected", [], error(:invalid_request))
 
   # Query through the same scope before resolving a mutable row. A raw row id
   # alone never grants access to another project's research, schedule or run.
@@ -176,11 +180,26 @@ defmodule SwarmCode.Daemon.Service.FeatureRequest do
   defp mutate("schedules", "delete", id, attrs, _) when map_size(attrs) == 0,
     do: FeatureCatalog.delete_schedule(id)
 
-  defp mutate("workflows", "start", id, attrs, %{conversation_id: c}) when is_binary(c) do
-    if Enum.all?(Map.keys(attrs), &(&1 in ~w(args budget max_live model))),
-      do:
-        FeatureCatalog.start_workflow(Map.merge(attrs, %{"conversation_id" => c, "name" => id})),
-      else: {:error, :invalid_request}
+  defp mutate("workflows", "start", id, attrs, %{conversation_id: c} = ctx) when is_binary(c) do
+    if Enum.all?(Map.keys(attrs), &(&1 in ~w(args budget max_live model))) do
+      merged =
+        attrs
+        |> Map.merge(%{"conversation_id" => c, "name" => id})
+        |> then(fn map ->
+          if is_binary(ctx[:approval_mode]),
+            do: Map.put(map, "approval_mode", ctx[:approval_mode]),
+            else: map
+        end)
+        |> then(fn map ->
+          if is_list(ctx[:extra_read_roots]) and ctx[:extra_read_roots] != [],
+            do: Map.put(map, "extra_read_roots", ctx[:extra_read_roots]),
+            else: map
+        end)
+
+      FeatureCatalog.start_workflow(merged)
+    else
+      {:error, :invalid_request}
+    end
   end
 
   # pass 77 C-VER-1: `workflows resume ID` with an answer resumes a run parked

@@ -101,13 +101,18 @@ defmodule SwarmCode.Domain.Search.Body do
           {:halt, {req, Req.Response.put_private(resp, :skip, :length)}}
 
         true ->
-          body = (resp.private[:body] || "") <> chunk
+          {chunks, bytes} = resp.private[:body_chunks] || {[], 0}
+          next_bytes = bytes + byte_size(chunk)
 
-          if byte_size(body) > @max_body,
-            do:
-              {:halt,
-               {req, Req.Response.put_private(resp, :body, binary_part(body, 0, @max_body))}},
-            else: {:cont, {req, Req.Response.put_private(resp, :body, body)}}
+          if next_bytes > @max_body do
+            keep = max(@max_body - bytes, 0)
+            tail = binary_part(chunk, 0, keep)
+            body = [tail | chunks] |> Enum.reverse() |> IO.iodata_to_binary()
+            {:halt, {req, Req.Response.put_private(resp, :body, body)}}
+          else
+            {:cont,
+             {req, Req.Response.put_private(resp, :body_chunks, {[chunk | chunks], next_bytes})}}
+          end
       end
     end
   end
@@ -125,9 +130,26 @@ defmodule SwarmCode.Domain.Search.Body do
     case resp.private[:skip] do
       nil ->
         cond do
-          not text_type?(resp) -> {:skip, :type, content_type(resp)}
-          too_long?(resp) -> {:skip, :length, content_type(resp)}
-          true -> {:ok, resp.private[:body] || ""}
+          not text_type?(resp) ->
+            {:skip, :type, content_type(resp)}
+
+          too_long?(resp) ->
+            {:skip, :length, content_type(resp)}
+
+          true ->
+            body =
+              case resp.private[:body] do
+                bin when is_binary(bin) ->
+                  bin
+
+                nil ->
+                  case resp.private[:body_chunks] do
+                    {chunks, _bytes} -> chunks |> Enum.reverse() |> IO.iodata_to_binary()
+                    nil -> ""
+                  end
+              end
+
+            {:ok, body}
         end
 
       reason ->

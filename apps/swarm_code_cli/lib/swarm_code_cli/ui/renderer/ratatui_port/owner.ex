@@ -367,7 +367,7 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner do
   # cli020 R1: a mode change is never dropped on a busy port; it waits in the
   # outbox, and a newer choice replaces one that has not left yet (back to
   # what the terminal has means nothing is left to send).
-  defp set_mouse(%{port: port} = state, on?) when port != nil do
+  defp set_mouse(%{port: port, phase: :running} = state, on?) when port != nil do
     state = %{state | outbox: Enum.reject(state.outbox, &match?({:mouse, _}, &1))}
 
     if Map.get(state.flags, :mouse?, false) == on?,
@@ -375,9 +375,14 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner do
       else: control(state, {:mouse, on?})
   end
 
+  defp set_mouse(%{flags: flags} = state, on?) when is_map(flags) do
+    %{state | flags: Map.put(flags, :mouse?, on?)}
+  end
+
   defp set_mouse(state, _on?), do: state
 
-  defp record({:resume_needed, 1}, %{phase: :running} = state) do
+  defp record({:resume_needed, 1}, %{phase: phase} = state)
+       when phase in [:running, :suspending, :suspended] do
     if state.pending && not state.pending_replied? do
       {_, revision, token} = state.pending
       send(state.runtime, {:draw_result, token, revision, {:error, :stale_revision}})
@@ -399,6 +404,8 @@ defmodule SwarmCodeCLI.UI.Renderer.RatatuiPort.Owner do
       :resume
     )
   end
+
+  defp record({:resume_needed, 1}, state), do: state
 
   defp record({:ready, 1, size, bits}, state) do
     mouse? = Map.get(state.flags, :mouse?, false)

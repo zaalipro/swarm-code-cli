@@ -415,13 +415,20 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
 
     used = Enum.reduce(columns, 0, &(&1.width + &2))
     total = ctx.tw + 2
-    pad = max(total - used - width(right, ctx), 0)
-    tail = [{String.duplicate(" ", pad), :text_faint} | right]
+    right_w = width(right, ctx)
 
-    %Block.Columns{
-      columns: columns ++ [%{width: width(tail, ctx), blocks: [rich(ctx, tail)]}],
-      gap: 0
-    }
+    if used + right_w > total do
+      compact = rail ++ right
+      rich(ctx, compact)
+    else
+      pad = max(total - used - right_w, 0)
+      tail = [{String.duplicate(" ", pad), :text_faint} | right]
+
+      %Block.Columns{
+        columns: columns ++ [%{width: width(tail, ctx), blocks: [rich(ctx, tail)]}],
+        gap: 0
+      }
+    end
   end
 
   defp mark(:current, state), do: {Glyph.get(:dot_on, state), :accent}
@@ -730,22 +737,29 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
     left = fit_groups(groups, left_room, ctx)
     left_spans = rail(ctx, false) ++ left
     left_width = ctx.tw + 2 - enter_width
-    pad = max(left_width - width(left_spans, ctx), 0)
-    left_spans = left_spans ++ [{String.duplicate(" ", pad), :text_faint}]
 
-    if enter == [] do
-      rich(ctx, left_spans)
-    else
-      %Block.Columns{
-        columns: [
-          %{width: left_width, blocks: [rich(ctx, left_spans)]},
-          %{
-            width: enter_width,
-            blocks: [answer_spans(ctx, enter, {:local, {:interview, {:confirm, ctx.node}}})]
-          }
-        ],
-        gap: 0
-      }
+    cond do
+      enter == [] ->
+        pad = max(ctx.tw + 2 - width(left_spans, ctx), 0)
+        rich(ctx, left_spans ++ [{String.duplicate(" ", pad), :text_faint}])
+
+      left_width < 1 ->
+        answer_spans(ctx, enter, {:local, {:interview, {:confirm, ctx.node}}})
+
+      true ->
+        pad = max(left_width - width(left_spans, ctx), 0)
+        left_spans = left_spans ++ [{String.duplicate(" ", pad), :text_faint}]
+
+        %Block.Columns{
+          columns: [
+            %{width: left_width, blocks: [rich(ctx, left_spans)]},
+            %{
+              width: enter_width,
+              blocks: [answer_spans(ctx, enter, {:local, {:interview, {:confirm, ctx.node}}})]
+            }
+          ],
+          gap: 0
+        }
     end
   end
 

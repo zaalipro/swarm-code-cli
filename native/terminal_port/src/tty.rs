@@ -176,12 +176,14 @@ impl Tty {
         // which may be blocking. Reestablish nonblocking on EVERY attempt so a
         // saturated sink cannot trap the guard inside write before its deadline.
         // Preserve setup failure as a result, never return before termios reset.
-        let kitty = std::mem::replace(&mut self.kitty, false);
+        let kitty = self.kitty;
         let modes = nonblocking(self.file.as_raw_fd()).and_then(|()| {
             // cli020 D2: pop the kitty keyboard mode before anything else, so
-            // the shell gets its legacy keys back.
+            // the shell gets its legacy keys back. Clear self.kitty only once
+            // the pop sequence has been written so a retry still emits it.
             if kitty {
                 out.write_all(b"\x1b[<u")?;
+                self.kitty = false;
             }
             out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l")?;
             out.write_all(b"\x1b[?1007l")?;

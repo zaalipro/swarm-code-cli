@@ -920,14 +920,55 @@ defmodule SwarmCode.Domain.Tools.CommandSafety do
 
   defp operands_inside?(argv0, rest) do
     {flags, operands} = Enum.split_with(rest, &String.starts_with?(&1, "-"))
+    pattern_first? = argv0 in @pattern_first and not Enum.any?(flags, &long?(&1, @pattern_flags))
+
+    yq_ok? =
+      if argv0 == "yq" and pattern_first? do
+        case operands do
+          [expr | _] -> yq_expr_safe?(expr)
+          [] -> true
+        end
+      else
+        true
+      end
 
     operands =
-      if argv0 in @pattern_first and not Enum.any?(flags, &long?(&1, @pattern_flags)),
+      if pattern_first?,
         do: Enum.drop(operands, 1),
         else: operands
 
-    values = for flag <- flags, [_name, value] <- [String.split(flag, "=", parts: 2)], do: value
-    not Enum.any?(operands ++ values, &escapes?/1)
+    values = flag_values(flags)
+    yq_ok? and not Enum.any?(operands ++ values, &escapes?/1)
+  end
+
+  defp flag_values(flags) do
+    Enum.flat_map(flags, fn flag ->
+      case String.split(flag, "=", parts: 2) do
+        [_name, value] ->
+          [value]
+
+        [single] ->
+          short_attached_value(single)
+      end
+    end)
+  end
+
+  # Attached short-flag arguments without `=` (e.g. `-f/etc/passwd`, `-if../x`,
+  # `-C/etc`). Long options without `=` (`--list`) are not attached values.
+  defp short_attached_value("--" <> _), do: []
+
+  defp short_attached_value("-" <> rest) when byte_size(rest) > 1 do
+    case Regex.run(~r/^[A-Za-z]+([\/~${].*|\.\.\/.*)$/, rest) do
+      [_full, value] -> [value]
+      nil -> [String.slice(rest, 1..-1//1)]
+    end
+  end
+
+  defp short_attached_value(_flag), do: []
+
+  defp yq_expr_safe?(expr) do
+    not Regex.match?(~r/\b(?:load(?:_[a-z0-9]+)?|strenv|env|file)\s*\(/i, expr) and
+      not escapes?(expr)
   end
 
   # True when `token`, unquoted, may name a path outside the working directory.
@@ -1037,9 +1078,13 @@ defmodule SwarmCode.Domain.Tools.CommandSafety do
           sub in @git_read
       end
 
-    values = for flag <- flags, [_name, value] <- [String.split(flag, "=", parts: 2)], do: value
+    values = flag_values(flags)
 
-    read? and not Enum.any?(flags, &(&1 in ["-c", "-C"] or long?(&1, @git_unsafe_long))) and
+    read? and
+      not Enum.any?(
+        flags,
+        &(String.starts_with?(&1, ["-c", "-C"]) or long?(&1, @git_unsafe_long))
+      ) and
       not Enum.any?(args ++ values, &git_escapes?/1)
   end
 

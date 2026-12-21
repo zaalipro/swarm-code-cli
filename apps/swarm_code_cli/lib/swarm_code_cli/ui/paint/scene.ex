@@ -301,12 +301,10 @@ defmodule SwarmCodeCLI.UI.Paint.Scene do
       Enum.reduce(runs, {x, ctx}, fn {text, style, id}, {x, acc} ->
         {index, acc} = index(acc, style)
 
-        Enum.reduce(Width.graphemes(text), {x, acc}, fn grapheme, {x, acc} ->
-          width = Width.cells(grapheme, acc.policy)
-
+        Enum.reduce(Width.units(text, acc.policy), {x, acc}, fn {unit, width}, {x, acc} ->
           if width == 0,
             do: {x, acc},
-            else: {x + width, glyph(acc, x, y, grapheme, width, index, id)}
+            else: {x + width, glyph(acc, x, y, unit, width, index, id)}
         end)
       end)
 

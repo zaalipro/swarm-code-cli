@@ -159,7 +159,16 @@ defmodule SwarmCode.Domain.Research.Server do
                 fail(state, research, @busy_boot)
 
               {:ok, research} ->
-                launch(state, research, run, conversation, project, model, settings)
+                launch(
+                  state,
+                  research,
+                  run,
+                  conversation,
+                  created_conversation?,
+                  project,
+                  model,
+                  settings
+                )
             end
         end
     end
@@ -186,7 +195,7 @@ defmodule SwarmCode.Domain.Research.Server do
     end)
   end
 
-  defp launch(state, research, run, conversation, project, model, settings) do
+  defp launch(state, research, run, conversation, created_conversation?, project, model, settings) do
     args = %{
       run: run,
       conversation: conversation,
@@ -239,6 +248,16 @@ defmodule SwarmCode.Domain.Research.Server do
         {:noreply, %{state | run_id: run.id, ctx: ctx}}
 
       {:error, reason} ->
+        SwarmCode.Domain.Repo.retry(:research_boot_undo, fn ->
+          Conversations.update_run(run, %{status: "failed", finished_at: now()})
+        end)
+
+        if created_conversation? do
+          SwarmCode.Domain.Repo.retry(:research_boot_undo, fn ->
+            Conversations.delete(conversation)
+          end)
+        end
+
         fail(state, research, "could not start the run: " <> inspect(reason))
     end
   end

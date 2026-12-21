@@ -24,7 +24,8 @@ defmodule SwarmCode.Governance.Provenance do
     "324516872380a26670acd4ef3caef38e13dc44b3",
     "32305e194c4b0d23fb541a03f60912ecab260822",
     "3759a698d247195624c3f101c647aad43b207969",
-    "befc3d9352e5ac9a7d6698828f1bf33962d2e10e"
+    "befc3d9352e5ac9a7d6698828f1bf33962d2e10e",
+    "c365d48411c69fb9cfa9015f59017024932da20d"
   ]
   @authorization_flags ~w(public_source_copying_allowed copyright_terms_recorded license_terms_recorded notice_terms_recorded)
   @classifications ~w(source test spec)

@@ -2561,8 +2561,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       do: {:noreply, state}
 
   # spec 55 T8 (55a A2): the bounded retry of a busy terminal write.
-  def handle_info(:finish_retry, %{finish_pending: %{status: s, result: r}} = state),
-    do: finish_run(state, s, r) |> stop_or_retry()
+  def handle_info(:finish_retry, %{finish_pending: %{status: s, result: r} = fp} = state),
+    do: finish_run(state, s, r, Map.get(fp, :error_kind)) |> stop_or_retry()
 
   def handle_info(:finish_retry, state), do: {:noreply, state}
 
@@ -4418,7 +4418,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   # When an isolated agent finishes we commit its worktree so the branch can be
   # merged, and report the diff stat back to the lead's spawn_agent call.
-  defp begin_agent_completion(state, node_id, {:ok, _text} = result) do
+  # Agents hitting `:turn_budget` still produced real edits and must finalize too.
+  defp begin_agent_completion(state, node_id, result)
+       when (tuple_size(result) == 2 and elem(result, 0) == :ok) or
+              (tuple_size(result) == 3 and elem(result, 0) == :ok and
+                 elem(result, 1) == :turn_budget) do
     case state.nodes[node_id] do
       %{branch: branch, workspace_path: path} = node
       when is_binary(branch) and is_binary(path) ->
@@ -4487,7 +4491,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # only producer of `{:finalized, …}` and always returns
   # `{:ok, {stat, delta_info}}` or `{:error, reason}`; the bare-stat clause
   # that used to follow had no producer.
-  defp finalized_result(state, node_id, {:ok, text} = result, {:ok, {stat, delta_info}}) do
+  defp finalized_result(state, node_id, result, {:ok, {stat, delta_info}})
+       when (tuple_size(result) == 2 and elem(result, 0) == :ok) or
+              (tuple_size(result) == 3 and elem(result, 0) == :ok and
+                 elem(result, 1) == :turn_budget) do
     # spec 72 D3: append delta info to the report.
     # pass 72 F4 (CLI review ux-live-2): only when the patch has content — an
     # empty delta ("0 bytes, 0 files changed") under "[No file changes.]" read
@@ -4504,9 +4511,22 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     if structured?(state, node_id) do
       {put_node(state, node_id, %{changes_stat: stat}), result}
     else
+      text =
+        case result do
+          {:ok, t} -> t
+          {:ok, :turn_budget, t} -> t
+        end
+
       branch = state.nodes[node_id].branch
       {state, {:ok, note}} = report_with_note(state, node_id, text, branch, stat)
-      {state, {:ok, note <> delta_note}}
+
+      wrapped =
+        case result do
+          {:ok, _} -> {:ok, note <> delta_note}
+          {:ok, :turn_budget, _} -> {:ok, :turn_budget, note <> delta_note}
+        end
+
+      {state, wrapped}
     end
   end
 
@@ -4514,6 +4534,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     reason = task_reason(reason)
     Logger.warning("swarm_code could not finalize agent changes: #{reason}")
     result = {:ok, text <> "\n\n[Could not finalize agent changes: " <> reason <> "]"}
+    {state, result}
+  end
+
+  defp finalized_result(state, _node_id, {:ok, :turn_budget, text}, {:error, reason}) do
+    reason = task_reason(reason)
+    Logger.warning("swarm_code could not finalize agent changes: #{reason}")
+
+    result =
+      {:ok, :turn_budget, text <> "\n\n[Could not finalize agent changes: " <> reason <> "]"}
+
     {state, result}
   end
 
@@ -5774,7 +5804,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           %{state | finish_pending: nil} |> announce_run() |> tap(&queue_after_finish/1)
         else
           Process.send_after(self(), :finish_retry, 250)
-          %{state | finish_pending: %{status: status, result: result, attempts: rounds + 1}}
+
+          %{
+            state
+            | finish_pending: %{
+                status: status,
+                result: result,
+                error_kind: error_kind,
+                attempts: rounds + 1
+              }
+          }
         end
 
       {:error, changeset} ->

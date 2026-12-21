@@ -143,12 +143,53 @@ defmodule SwarmCodeCLI.Companion.Server do
       method = to_string(mod(data, :method))
       {path, query} = split_uri(to_string(mod(data, :request_uri)))
 
-      with "/c/" <> rest <- path,
+      with true <- valid_loopback_headers?(method, mod(data, :parsed_header)),
+           "/c/" <> rest <- path,
            {given, subpath} <- split_token(rest),
            true <- token?(given, token) do
         route(method, subpath, query, data, companion)
       else
+        :forbidden -> respond(403, nil, "")
         _ -> not_found()
+      end
+    end
+
+    defp valid_loopback_headers?(method, headers) when is_list(headers) do
+      host = header_value(headers, ~c"host")
+      origin = header_value(headers, ~c"origin")
+
+      cond do
+        host != nil and not loopback_host?(host) -> :forbidden
+        method == "POST" and origin != nil and not loopback_origin?(origin) -> :forbidden
+        true -> true
+      end
+    end
+
+    defp valid_loopback_headers?(_, _), do: true
+
+    defp header_value(headers, key) do
+      case List.keyfind(headers, key, 0) do
+        {_, value} -> value |> to_string() |> String.trim()
+        nil -> nil
+      end
+    end
+
+    defp loopback_host?(host) do
+      host = String.downcase(host)
+
+      String.starts_with?(host, "127.0.0.1:") or host == "127.0.0.1" or
+        String.starts_with?(host, "localhost:") or host == "localhost" or
+        String.starts_with?(host, "[::1]:") or host == "[::1]"
+    end
+
+    defp loopback_origin?(origin) do
+      case URI.parse(origin) do
+        %URI{scheme: scheme, host: host}
+        when scheme in ["http", "https"] and host in ["127.0.0.1", "localhost", "::1"] ->
+          true
+
+        _ ->
+          false
       end
     end
 
@@ -222,7 +263,13 @@ defmodule SwarmCodeCLI.Companion.Server do
 
     defp respond(code, type, body) do
       headers =
-        [code: code, cache_control: ~c"no-store"] ++
+        [
+          code: code,
+          cache_control: ~c"no-store",
+          x_content_type_options: ~c"nosniff",
+          x_frame_options: ~c"DENY",
+          referrer_policy: ~c"no-referrer"
+        ] ++
           if(type, do: [content_type: String.to_charlist(type)], else: []) ++
           if(code in [204, 304],
             do: [],
@@ -274,26 +321,34 @@ defmodule SwarmCodeCLI.Companion.Server do
     # ends the loop at once instead of at the next ping.
     defp stream(data, hub, ping_ms) do
       if to_string(mod(data, :http_version)) == "HTTP/1.1" do
-        {:ok, _revision, json} = Hub.subscribe(hub)
+        case Hub.subscribe(hub) do
+          {:ok, _revision, json} ->
+            headers = [
+              {~c"content-type", ~c"text/event-stream"},
+              {~c"cache-control", ~c"no-store"},
+              {~c"transfer-encoding", ~c"chunked"},
+              {~c"x-accel-buffering", ~c"no"},
+              {~c"x-content-type-options", ~c"nosniff"}
+            ]
 
-        headers = [
-          {~c"content-type", ~c"text/event-stream"},
-          {~c"cache-control", ~c"no-store"},
-          {~c"transfer-encoding", ~c"chunked"},
-          {~c"x-accel-buffering", ~c"no"}
-        ]
+            socket = mod(data, :socket)
 
-        socket = mod(data, :socket)
+            try do
+              with :ok <- :httpd_response.send_header(data, 200, headers),
+                   :ok <- chunk(data, event("view", json)) do
+                :inet.setopts(socket, active: :once)
+                loop(data, socket, ping_ms)
+              end
+            after
+              Hub.unsubscribe(hub)
+              drain()
+            end
 
-        with :ok <- :httpd_response.send_header(data, 200, headers),
-             :ok <- chunk(data, event("view", json)) do
-          :inet.setopts(socket, active: :once)
-          loop(data, socket, ping_ms)
+            {:proceed, [{:response, {:already_sent, 200, 0}}]}
+
+          {:error, :capacity_exceeded} ->
+            respond(503, nil, "")
         end
-
-        Hub.unsubscribe(hub)
-        drain()
-        {:proceed, [{:response, {:already_sent, 200, 0}}]}
       else
         not_found()
       end

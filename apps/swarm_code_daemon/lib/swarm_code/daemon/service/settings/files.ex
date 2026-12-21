@@ -20,7 +20,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Files do
   @max_content 262_144
   @in_place 16_384
   @max_ref 512
-  @hook_events ~w(session_start pre_tool_use post_tool_use)
+  @hook_events ~w(session_start user_prompt_submit pre_tool_use post_tool_use stop notification pre_compact session_end)
 
   # kind → {scopes, name rule}
   @kinds %{

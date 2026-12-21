@@ -806,9 +806,13 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   defp detach({:signal, :sighup}) do
     if Detach.progressing?() do
       Signals.hold_deadline()
-      Detach.await()
-      Signals.release_deadline()
-      true
+
+      try do
+        Detach.await()
+        true
+      after
+        Signals.release_deadline()
+      end
     else
       false
     end
