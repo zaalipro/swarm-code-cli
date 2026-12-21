@@ -224,7 +224,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def start_link(opts) do
     if Keyword.keyword?(opts) and opts[:mode] == :persisted and opts[:repo] == Repo and
          is_pid(Process.whereis(Repo)),
-       do: normalize_start(GenServer.start_link(__MODULE__, opts)),
+       do: normalize_start(GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)),
        else: {:error, :admitted_repo_required}
   end
 
@@ -3193,7 +3193,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       )
 
     if is_integer(floor) and
-         not Repo.exists?(from(m in Message, where: m.run_id == ^run_id and m.role == "user")) do
+         not Repo.exists?(
+           from(m in Message,
+             where:
+               m.conversation_id == ^conversation_id and m.run_id == ^run_id and m.role == "user"
+           )
+         ) do
       {:ok,
        Repo.one(
          from(m in Message,

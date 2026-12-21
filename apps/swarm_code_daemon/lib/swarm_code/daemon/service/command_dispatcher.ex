@@ -1192,8 +1192,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
             not exists(
               from(m in SwarmCode.Domain.Conversations.Message,
                 where:
-                  m.run_id == parent_as(:run).id and not is_nil(m.reply_to_run_id) and
-                    m.reply_to_run_id != m.run_id,
+                  m.conversation_id == ^conv.id and m.run_id == parent_as(:run).id and
+                    not is_nil(m.reply_to_run_id) and m.reply_to_run_id != m.run_id,
                 select: 1
               )
             ),

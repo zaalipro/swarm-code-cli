@@ -61,14 +61,13 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
 
   def records_by_ids(conversation, ids) do
     Repo.all(
-      from(x in subquery(records_query(conversation, nil)),
-        where: x.id in ^ids,
+      from(x in records_query(conversation, nil, ids),
         order_by: [asc: x.inserted_at, asc: x.id]
       )
     )
   end
 
-  defp records_query(conversation, scope) do
+  defp records_query(conversation, scope, ids \\ nil) do
     m =
       from(m in Message,
         join: r in Run,
@@ -76,7 +75,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         where: m.conversation_id == ^conversation
       )
 
-    represented_answer = represented_answer_query()
+    represented_answer = represented_answer_query(conversation)
 
     n =
       from(n in Node,
@@ -85,9 +84,14 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         as: :record_run,
         on: r.id == n.run_id,
         where: r.conversation_id == ^conversation,
-        where: not exists(subquery(represented_answer))
+        where:
+          not ((n.id == r.root_node_id or
+                  (n.status == "done" and n.parent_id == r.root_node_id and n.kind == "op" and
+                     n.op_type == "llm")) and exists(subquery(represented_answer)))
       )
 
+    m = if ids, do: from([m, r] in m, where: m.id in ^ids), else: m
+    n = if ids, do: from([n, r] in n, where: n.id in ^ids), else: n
     m = if scope && scope.kind == :run, do: from([m, r] in m, where: r.id == ^scope.id), else: m
     n = if scope && scope.kind == :run, do: from([n, r] in n, where: r.id == ^scope.id), else: n
 
@@ -196,7 +200,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   def represented_node_ids(_conversation, []), do: []
 
   def represented_node_ids(conversation, ids) do
-    answer = represented_answer_query()
+    answer = represented_answer_query(conversation)
 
     Repo.all(
       from(n in Node,
@@ -204,7 +208,11 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         join: r in Run,
         as: :record_run,
         on: r.id == n.run_id,
-        where: r.conversation_id == ^conversation and n.id in ^ids and exists(subquery(answer)),
+        where:
+          r.conversation_id == ^conversation and n.id in ^ids and
+            (n.id == r.root_node_id or
+               (n.status == "done" and n.parent_id == r.root_node_id and n.kind == "op" and
+                  n.op_type == "llm")) and exists(subquery(answer)),
         select: n.id
       )
     )
@@ -215,10 +223,11 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   # before the agent node, and two "Assistant · thinking" lines for one
   # answer read as two answers. The answering llm op is represented only
   # once the answer is complete and equal to its result.
-  defp represented_answer_query do
+  defp represented_answer_query(conversation) do
     from(m in Message,
       where:
-        m.run_id == parent_as(:record_run).id and m.role == "assistant" and
+        m.conversation_id == ^conversation and
+          m.run_id == parent_as(:record_run).id and m.role == "assistant" and
           (parent_as(:record_node).id == parent_as(:record_run).root_node_id or
              (m.content != "" and parent_as(:record_node).status == "done" and
                 parent_as(:record_node).parent_id == parent_as(:record_run).root_node_id and

@@ -22,7 +22,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   @partial_ms 2_000
   @handshake_ms 2_000
 
-  def start_link(config), do: GenServer.start_link(__MODULE__, config)
+  def start_link(config), do: GenServer.start_link(__MODULE__, config, hibernate_after: 15_000)
 
   @impl true
   def init(config) do

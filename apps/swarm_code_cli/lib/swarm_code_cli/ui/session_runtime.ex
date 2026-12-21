@@ -64,7 +64,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # auto`); any other gets the bell.
   @osc9_terminals ["iTerm.app", "ghostty", "WezTerm"]
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)
 
   def register_terminal(server, terminal, generation, capabilities),
     do: GenServer.call(server, {:terminal, terminal, generation, capabilities})
