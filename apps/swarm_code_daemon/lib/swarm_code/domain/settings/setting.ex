@@ -351,9 +351,11 @@ defmodule SwarmCode.Domain.Settings.Setting do
   end
 
   # spec 70 E3: the actions the keybindings map may contain.
-  @keybind_actions ~w(sidebar new search settings quit side nudge_left nudge_right file_finder)
+  @keybind_actions ~w(sidebar new search settings quit side nudge_left nudge_right file_finder voice)
 
-  @combo_re ~r"^(meta|ctrl|shift|alt)(\+(meta|ctrl|shift|alt))*\+[a-zA-Z0-9,.;=\-]$"
+  # pass 90 §7.11: `space` and F1-F12 join the key names; a bare F-key is valid, a bare space is not.
+  @combo_re ~r"^(meta|ctrl|shift|alt)(\+(meta|ctrl|shift|alt))*\+([a-zA-Z0-9,.;=\-]|space|f([1-9]|1[0-2]))$"
+  @fkey_re ~r"^((meta|ctrl|shift|alt)\+)*f([1-9]|1[0-2])$"
 
   defp validate_keybindings(changeset) do
     validate_change(changeset, :keybindings, fn :keybindings, bindings ->
@@ -378,7 +380,7 @@ defmodule SwarmCode.Domain.Settings.Setting do
 
   defp valid_combo?(combo) when is_binary(combo) do
     # Allow Arrow keys and single-char keys with modifiers
-    Regex.match?(@combo_re, combo) or
+    Regex.match?(@combo_re, combo) or Regex.match?(@fkey_re, combo) or
       Regex.match?(
         ~r/^(meta|ctrl|shift|alt)(\+(meta|ctrl|shift|alt))*\+Arrow(Left|Right|Up|Down)$/,
         combo
