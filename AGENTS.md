@@ -113,7 +113,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `c057a514` (desktop 1.0.0 on `main`; before it `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `befc3d93` (desktop `main` after pass 90; before it `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -187,7 +187,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration); its schema contract is
   `desktop-1be615c` (60 migrations, `apps/swarm_code_daemon/priv/schema/desktop-1be615c.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329` and `20261125051910`
@@ -345,7 +345,7 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   snapshot that would not fit its byte limit falls back to 2 KB items (pass 71).
 - The plain launcher closes at stdin EOF, so hold stdin open to see a model reply.
 - Settings (pass 74, `docs/research/2026-09-25-cli74-settings-outcome.md`): the catalogue is
-  `SwarmCode.Settings.Registry` in core (180 entries: key, section, home layer
+  `SwarmCode.Settings.Registry` in core (181 entries: key, section, home layer
   `global|project|conversation|cli`, type, default, synonyms); a new setting is a registry entry
   plus its section's row, and `c74_acceptance_test.exs` (A3) fails until it is on its page once.
   The daemon side is `SwarmCode.Daemon.Service.Settings.*` (`Router`, one handler per area,
@@ -580,8 +580,8 @@ Projector, theme, settings (lane E):
   the bounded cache. Measure with `scripts/dev/bench_markdown.exs` on
   `UI.Fixtures.long_conversation/3`; `cli020/e31_markdown_cache_test.exs` is the golden
   equivalence test (empty, warm, half-evicted).
-- Settings registry counts (`c74_registry_test`): 180 entries, 140 scalar keys, 27 cli entries
-  after cli020 E; a new entry updates the counts, its section's key list and `docs/settings.md`
+- Settings registry counts (`c74_registry_test`): 181 entries, 141 scalar keys, 27 cli entries
+  after cli020 E and the desktop pass 90 re-sync (`desktop.keys.voice`); a new entry updates the counts, its section's key list and `docs/settings.md`
   (`mix swarm_code.settings --write` from `apps/swarm_code_cli`).
 - Lane-E test helpers: `test/support/cli020_e_helpers.ex` (`fixture/3`, `screen/1`,
   `put_workspace/2` which `Map.merge`s fields other lanes add, `cell_style/3`, `item/2`).
@@ -977,3 +977,32 @@ The first 1.0.0 Linux release has no such fence and must be stopped manually bef
   - `.github/workflows/linux-release.yml` (on `v*` tags, a push to the exact branch `ci/linux-89a`, or by hand; ubuntu-22.04 x86_64 with the full suite, ubuntu-22.04-arm arm64; both run the port's PTY suite (debug and release builds), unpack the uploaded archive into an empty folder with `scripts/ci/unpack_release.sh` (its sidecar, members under `ncode-<version>/` only, the runtime `start_erl.data` names), check that its terminal port is the tested release build and runs, and run the serve smoke on that unpacked tree, which also drives a turn through `ncode bridge` via `scripts/ci/bridge_proxy.py`, checks that a packaged `ncode bridge` exits 143 on SIGTERM and 129 on SIGHUP, and checks that `ncode update --yes` exits 3 while the serve runs; the sums job's `scripts/ci/release_sums.py` takes each sidecar only as the one line naming its own archive with its digest) is written but **not pushed**, so Linux is **not verified**: pushing `ci/linux-89a` (only) needs the owner's OK.
   - The hosted installer (llmotions `code/install.sh`): the one on `main` installs only `darwin-arm64`. Task 18's change is written as a local commit on the llmotions branch `pass89a/installer` (`4d03884c`), **not pushed and not deployed**: `release_target` maps `darwin-arm64`, `linux-x86_64` (`x86_64`, `amd64`) and `linux-arm64` (`aarch64`, `arm64`) and refuses any other system in one sentence; Linux needs glibc 2.35 or later (`getconf GNU_LIBC_VERSION`; no glibc, as on musl and Alpine, is refused); it downloads `ncode-<version>-<target>.tar.gz`, the name `package_release.sh` writes; `SHA256_LINUX_X86_64` and `SHA256_LINUX_ARM64` are empty until they are stamped at publish, so it refuses Linux ("ncode: this installer has no checksum yet for <target>.", exit 1) before any download. It does not check for a running `ncode serve`. Its own tests stand in for `uname` and the glibc version (`NCODE_TEST_UNAME_S`, `NCODE_TEST_UNAME_M`, `NCODE_TEST_LIBC`); it has not run on a Linux system.
 - **Not in 89a**: hosts, ssh, the mirror, `--host`, a launchd unit on macOS, DesktopWatch for serve sessions, `ncode serve uninstall`, and `ncode acp` attached to a serve with cancel (89e). 89e: an attached `-p` over `ncode bridge` keeps one lobby client open for the whole turn for `run.pending` instead of a fresh lobby per check; 89d: decide where mirror watches live. A vanished remote client is a later pass's work. Open questions are in `~/dev/swarm-code/.claude/specs/89_ssh_remote/plan-89a.md`.
+
+## Desktop pass 90 re-sync facts
+
+- Pin: `provenance/sync-rules.json` pins `befc3d93` (desktop `main` after the pass 90 voice-mode
+  merge, no migration; schema contract still `desktop-1be615c`, 60 migrations), admitted in
+  `@adaptation_pins` with a `SOURCE_AUTHORIZATION.md` addendum. Since `3759a698` four synced
+  files changed upstream (`domain/engine.ex`, `domain/engine/run_server.ex`, `domain/settings.ex`,
+  `domain/settings/setting.ex`) and one is new (`domain/engine/question_answers.ex`); the
+  patched `run_server.ex` merged without conflict and the other 15 patched files only had their
+  recorded patches re-pinned.
+- `Engine.start_chat_turn/4` takes `system_addendum:`, a non-empty binary of at most 2,000 bytes
+  (anything else is ignored) that ends that one turn's system prompt.
+- `Engine.QuestionAnswers.submit/3` is the desktop's one path that answers an `ask_user` wait:
+  it records the answers as a user message with an `answers` attachment, then delivers them; a
+  wait that is no longer pending is `{:error, :gone}` and records nothing. The CLI keeps its own
+  answer path (`question.answer` through `RunServer.answer_question/5`) and calls neither this
+  module nor the addendum yet.
+- The keybindings map takes the `voice` action (default `alt+space`), `space` and F1-F12 as key
+  names and a bare F-key; before this re-sync a CLI keybindings change or a settings import that
+  held the desktop's `voice` binding was refused ("unknown action: voice"). The registry's
+  desktop keys (`Registry.Desktop`) gained `desktop.keys.voice` ("Key · Voice: talk"), which
+  `c74_registry_parity_test` compares with the domain's defaults, so the registry holds 181
+  entries and 141 scalar keys and `docs/settings.md` has its row. The settings TUI's key capture
+  (`UI.Settings.Editors.KeyCapture`, `:desktop` mode) follows the same grammar: a captured Space
+  is `space`, F1-F12 are `f1`-`f12`, and an F-key needs no modifier.
+- Covered by the CLI-local test
+  `apps/swarm_code_daemon/test/swarm_code/domain/pass90_synced_test.exs`.
+- Outside the sync: the rest of desktop pass 90 is desktop-only (`lib/swarm_code/desktop/voice/**`,
+  the web layer, assets) or tests and docs.

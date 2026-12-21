@@ -376,3 +376,13 @@ CLI 1.1.0 pins `3759a698d247195624c3f101c647aad43b207969` from the same project 
 The only mapped upstream changes since `32305e19` are the MCP and LSP client versions,
 which already matched in the CLI. All 288 derived files and 60 migrations are unchanged.
 The recorded copyright, MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commit befc3d93 (desktop pass 90, 2026-12-20)
+
+The CLI pins `befc3d9352e5ac9a7d6698828f1bf33962d2e10e`, desktop `main` after the pass 90
+(voice mode) merge, from the same project and owner. The mapped upstream changes since
+`3759a698` are four synced files (`lib/swarm_code/engine.ex`,
+`lib/swarm_code/engine/run_server.ex`, `lib/swarm_code/settings.ex`,
+`lib/swarm_code/settings/setting.ex`) and one new file, `lib/swarm_code/engine/question_answers.ex`,
+so 289 files are derived; the 60 migrations are unchanged. The recorded copyright, MIT license
+and NOTICE terms remain in place.
