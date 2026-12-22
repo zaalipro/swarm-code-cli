@@ -505,30 +505,31 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
       assert length(lane.(:verbose)) == 4
     end
 
-    test "a spawned agent is counted; a group of nothing else stays a count" do
-      items = [
-        asked(),
-        tool("sp", "spawn_agent", "spawn scout"),
-        call("k0", "a", "scout", 80, "read lib/a.ex", name: "read_file")
-      ]
+    test "a spawn has its agent's line at every level: no count has it and no group" do
+      said = [asked(), answer("First."), step("w1", "First.")]
+      spawn = tool("sp", "spawn_agent", "spawn scout")
+      work = call("k0", "a", "scout", 80, "read lib/a.ex", name: "read_file")
+      state = %{with_worker(said ++ [spawn, work]) | expansions: MapSet.new()}
 
+      for level <- @levels do
+        assert row_of(at(state, level), "sp") == [], "#{level}"
+        refute Turns.count_row?(at(state, level), "sp")
+      end
+
+      # One that failed has no line: its own row says so.
+      state = change(state, "sp", &%{&1 | tool: %{&1.tool | status: :failed}})
+      for level <- @levels, do: assert([_row] = row_of(at(state, level), "sp"))
+
+      # Among other calls it is not counted, and the group is theirs.
+      items = said ++ [spawn, read("r1", "lib/b.ex"), work]
       state = %{with_worker(items) | expansions: MapSet.new()}
-      assert Enum.any?(row_of(at(state, :medium), "sp"), &(&1 == "      started 1 agent"))
-      refute Enum.any?(rows(at(state, :minimal)), &(&1 =~ "spawn"))
-      opened = %{at(state, :medium) | expansions: MapSet.new(["tools:sp"])}
-      assert rows(opened) == rows(at(state, :medium))
-
-      # Opened with other calls, the cursor goes to the first that has a row.
-      [ask, spawn, work] = items
-      spawns = [spawn, %{spawn | id: "sp2"}]
-      calls = [step("w1", "First."), answer("First.")] ++ spawns ++ [read("r1", "lib/b.ex")]
-      state = %{with_worker([ask | calls] ++ [work]) | expansions: MapSet.new()}
-      folded = state |> at(:medium) |> select("sp")
+      folded = state |> at(:medium) |> select("r1")
+      assert ["      read 1 file"] = row_of(folded, "r1")
       opened = press!(folded, @enter)
       assert selected(opened) == "r1"
-      assert MapSet.to_list(opened.expansions) == ["tools:sp"]
+      assert MapSet.to_list(opened.expansions) == ["tools:r1"]
       refolded = press!(opened, letter("h"))
-      assert {selected(refolded), MapSet.size(refolded.expansions)} == {"sp", 0}
+      assert {selected(refolded), MapSet.size(refolded.expansions)} == {"r1", 0}
     end
 
     test "Enter on the worker's line is no count" do
@@ -611,6 +612,26 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
       assert medium =~ "opened 1 page" and medium =~ "read 1 file"
       assert medium =~ "searched the web once" and not (medium =~ "@@")
       assert verbose =~ "fetch the Oban guides" and verbose =~ "@@"
+    end
+
+    test "its lead's count leaves out the agents, which have a frame each" do
+      spawned =
+        for {name, status} <- [{"Oban", :done}, {"Broadway", :done}, {"Exq", :running}] do
+          call("sp-#{name}", "s", "lead-s", 241, "agent #{name}",
+            name: "spawn_agent",
+            status: status
+          )
+        end
+
+      state = open_swarm(rows: 60)
+      kept = Enum.map(state.read_model.order.workspace, &item!(state, &1))
+      state = put_items(state, Enum.sort_by(spawned ++ kept, & &1.at))
+
+      for level <- @levels do
+        text = state |> at(level) |> list() |> Enum.join("\n")
+        refute text =~ "started" or text =~ "agent Exq"
+        assert text =~ "searched the web once" == (level == :medium)
+      end
     end
 
     test "at minimal a frame still says what its agent does now" do

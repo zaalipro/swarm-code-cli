@@ -1400,7 +1400,6 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   defp lead_rows(%{kind: :tool} = item, ctx, state, width) do
     cond do
-      # The count stands before what follows: a spawn is counted too.
       calls = ctx.tool_groups[item.id] -> [count_row(calls, @body)]
       call_drawn?(item, ctx, state) -> tool_rows(item, state, width)
       true -> []
@@ -1518,20 +1517,21 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   end
 
   # The turn's own groups: `tool_groups` those that are a count, `open_calls`
-  # the calls of the opened ones, each with the key that folds its group.
+  # the calls of the opened ones, each with the key that folds its group. A
+  # spawn whose agent has a line or a frame has no row to stand for.
   defp with_tool_groups(ctx, state) do
     if level(state) == :medium and not is_map_key(ctx.marker.runs, ctx.run_id) do
       groups =
         ctx.items
-        |> Enum.reject(&worker_item?(&1, ctx))
+        |> Enum.reject(&(worker_item?(&1, ctx) or silent_spawn?(&1, ctx)))
         |> tool_groups(state, &says?(&1, ctx))
 
       {opened, folded} =
-        Enum.split_with(groups, fn {_id, calls} -> open_key(calls, ctx, state) end)
+        Enum.split_with(groups, fn {_id, calls} -> open_key(calls, state) end)
 
       open_calls =
         for {_id, calls} <- opened,
-            key = open_key(calls, ctx, state),
+            key = open_key(calls, state),
             call <- calls,
             into: %{},
             do: {call.id, key}
@@ -1543,11 +1543,9 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   end
 
   # A call that ended later can become the first of an opened group, which
-  # stays open. One without a row to show stays a count.
-  defp open_key(calls, ctx, state) do
-    key = Enum.find_value(calls, &(group_key(&1.id) in state.expansions && group_key(&1.id)))
-    if key && not Enum.all?(calls, &silent_spawn?(&1, ctx)), do: key
-  end
+  # stays open.
+  defp open_key(calls, state),
+    do: Enum.find_value(calls, &(group_key(&1.id) in state.expansions && group_key(&1.id)))
 
   defp group_key(id), do: "tools:" <> id
 
