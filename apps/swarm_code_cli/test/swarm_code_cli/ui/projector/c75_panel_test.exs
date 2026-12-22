@@ -505,6 +505,21 @@ defmodule SwarmCodeCLI.UI.Projector.C75PanelTest do
     refute Enum.any?(heavy, &(&1 =~ ~r/scan   plan|^ positions$|^ phases /))
   end
 
+  test "a paused phase draws the paused mark, not the queued one" do
+    st = state(:panel_workflow, 176, 45)
+
+    runs =
+      Map.new(st.read_model.runs, fn {id, run} ->
+        phases =
+          Enum.map(run.phases, &if(&1.state == :running, do: %{&1 | state: :paused}, else: &1))
+
+        {id, %{run | phases: phases}}
+      end)
+
+    rows = rows(put_in(st.read_model.runs, runs))
+    assert "   ✓──────✓──────⏸───────────○────────○" in rows
+  end
+
   # The rules behind the rows, value by value (tasks 141, 142, 147b): the
   # demo scene exercises only its own values.
   describe "Model and Shapes rules" do

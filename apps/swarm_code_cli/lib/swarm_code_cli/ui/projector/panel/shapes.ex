@@ -326,6 +326,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Shapes do
   defp phase_state(st) when st in [:failed, "failed"], do: :failed
   defp phase_state(st) when st in [:running, :active, "running"], do: :working
   defp phase_state(st) when st in [:waiting, :needs_you], do: :needs_you
+  defp phase_state(:paused), do: :paused
   defp phase_state(_), do: :queued
 
   defp iterations(ctx, run) do
