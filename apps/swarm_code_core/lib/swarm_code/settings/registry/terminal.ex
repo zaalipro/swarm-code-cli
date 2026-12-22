@@ -109,7 +109,7 @@ defmodule SwarmCode.Settings.Registry.Terminal do
     ),
     cli("terminal.reduced_motion", :appearance, "Reduced motion",
       group: "colour and glyphs",
-      description: @next_launch,
+      description: "#{@next_launch} Over SSH the default is on.",
       storage: {:cli, "reduced_motion"},
       type: :toggle,
       default: false,
