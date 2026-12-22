@@ -1,26 +1,30 @@
 """A loopback OpenAI-compatible model that plays a whole session (stdlib only).
 
-    python3 -I scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS]
+    python3 -I scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS [PORT]]
 
 For looking at the TUI with several live runs and no real provider. The port
-is written to PORT_FILE. It never connects anywhere. What it answers depends
-on who asks (the system prompt) and on words in the task:
+is written to PORT_FILE; give PORT to start again on the port that ncode saved
+with its provider. It never connects anywhere. What it answers depends on who
+asks (the system prompt) and on words in the task:
 
     assistant   plain text; "slow": text for SLOW_SECONDS (default 40);
                 "plan": a plan, a file read and slow text;
                 "check": a command that needs an approval in auto mode;
                 /create-workflow: runs a small three-phase workflow
-    lead        starts three sub-agents, then reports
+    lead        starts three sub-agents, then reports; with "check" one of
+                them asks for an approval, with "fail" all three fail
     sub-agent   "[read]", "[write]", "[check]", "[slow]" in its task
     worker      "[read]", "[slow]", or "[fail]": a refused request
 """
 import json
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT_FILE = sys.argv[1]
 SLOW_SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 40.0
+PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 
 WORKFLOW = '''meta = %{
   name: "outdated-packages",
@@ -67,6 +71,7 @@ def script(request):
     system = " ".join(text_of(m) for m in messages if m.get("role") == "system")
     users = [text_of(m) for m in messages if m.get("role") == "user"]
     last = users[-1] if users else ""
+    words = set(re.findall(r"\w+", last))
     after = []
     for message in messages:
         if message.get("role") == "user":
@@ -86,7 +91,7 @@ def script(request):
             return {"text": "The workflow is running. I say more when it is done."}
         return {"text": "I write a workflow with three phases.",
                 "calls": [call("workflow_run", {"source": WORKFLOW, "args": {}})]}
-    if "plan" in last and not after:
+    if "plan" in words and not after:
         steps = ["Read the code", "Run the tests", "Write the fix"]
         items = [{"text": s, "status": "in_progress" if i == 0 else "pending"}
                  for i, s in enumerate(steps)]
@@ -94,9 +99,9 @@ def script(request):
                 "calls": [call("update_plan", {"items": items}),
                           call("read_file", {"path": "README.md"}),
                           call("list_dir", {"path": "."})]}
-    if "check" in last and not after:
+    if "check" in words and not after:
         return {"text": "I run the checks.", "calls": [call("run_command", {"command": "make check"})]}
-    if "slow" in last or "plan" in last:
+    if "slow" in words or "plan" in words:
         return {"text": SLOW_TEXT, "slow": True}
     return {"text": "The checkout code is fine. One total is rounded twice; I would round it once at the end."}
 
@@ -104,9 +109,14 @@ def script(request):
 def lead(messages):
     if any(m.get("role") == "tool" for m in messages):
         return {"text": "## Result\n\nUse the first library: it needs no server of its own."}
+    words = set(re.findall(r"\w+", " ".join(text_of(m) for m in messages if m.get("role") == "user")))
     agents = [("notes-one", "First notes", "[read] Read the first notes."),
               ("notes-two", "Second notes", "[write] Write notes/two.md."),
               ("notes-three", "Third notes", "[slow] Compare the third notes.")]
+    if "check" in words:
+        agents[1] = ("notes-check", "Check the notes", "[check] [slow] Check the notes.")
+    if "fail" in words:
+        agents = [(n, t, "[fail] " + task) for n, t, task in agents]
     return {"text": "I split this in three: one agent for each library.",
             "calls": [call("spawn_agent", {"name": n, "title": t, "task": task})
                       for n, t, task in agents]}
@@ -193,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
     with open(PORT_FILE, "w") as port_file:
         port_file.write(str(server.server_address[1]))
