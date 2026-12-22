@@ -197,9 +197,10 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
     {most, _count} = Enum.max_by(groups, &elem(&1, 1))
     share = fn count -> max(1, div(count * cells, n)) end
     others = for {part, count} <- groups, part != most, do: share.(count)
-    rest = max(0, cells - Enum.sum(others))
+    rest = max(1, cells - Enum.sum(others))
 
-    # The running total only matters in a bar of fewer cells than states.
+    # Where the cells are too few for that, the running total cuts the last
+    # states, never the failure.
     {widths, _left} =
       Enum.map_reduce(groups, cells, fn {part, count}, left ->
         width = min(left, if(part == most, do: rest, else: share.(count)))

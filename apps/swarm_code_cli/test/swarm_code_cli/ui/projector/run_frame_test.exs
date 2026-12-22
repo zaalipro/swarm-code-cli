@@ -230,6 +230,13 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrameTest do
              "#####" <> "-##--" <> "----------"
   end
 
+  test "fewer cells than states: the failure is never the one cut" do
+    text = &seg_text(RunFrame.bar(parts(&1), &2, ascii()))
+    assert text.([:none, :live, :ended, :waiting, :warn, :fail], 3) == "x!?"
+    assert text.([:fail, :warn, :ended], 2) == "x!"
+    assert text.([:ended, :fail], 1) == "x"
+  end
+
   test "the light stays inside its piece, reaches both ends and moves one cell a tick" do
     for n <- [1, 2, 3, 7, 20, 60], i <- [0, 3] do
       before = List.duplicate(:none, i)
