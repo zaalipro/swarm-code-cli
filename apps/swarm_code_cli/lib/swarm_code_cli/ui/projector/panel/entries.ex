@@ -237,7 +237,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
 
     counts =
       for {n, word, role} <- [
-            {Enum.count(agents, &failed?/1), "failed", :error},
+            {Enum.count(agents, &AllRuns.failed?/1), "failed", :error},
             {part.(:warn), "changed no files", :text_muted}
           ],
           n > 0,
@@ -256,7 +256,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
   # Every agent, or why: what the run says itself, the one error its agents
   # stopped on, or how many failed. The frame has no body that would say it.
   defp failed_words(%{run: run} = entry, agents, state) do
-    failed = Enum.count(agents, &failed?/1)
+    failed = Enum.count(agents, &AllRuns.failed?/1)
 
     cond do
       agents == [] and run.all_failed ->
@@ -287,9 +287,6 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
       _ -> nil
     end
   end
-
-  # A stopped agent has a failed piece of the bar, but it did not fail.
-  defp failed?(agent), do: agent.state in [:failed, :turn_limit]
 
   defp parted(words), do: Enum.intersperse(words, {" · ", :text_muted})
 
@@ -326,6 +323,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
 
   defp growth(_ctx, _entry, _people), do: []
 
+  defp phase_words(%{agent_count: 0, state: :queued}, _agents), do: {"not started", :text_muted}
   defp phase_words(%{agent_count: 0}, _agents), do: {"no agents", :text_muted}
 
   # Nothing says whose the agents are: what the phase counts itself.
@@ -336,7 +334,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
     do: {"#{done || 0} of #{count} ended", :text_muted}
 
   defp phase_words(%{agent_count: count}, agents) do
-    case Enum.count(agents, &failed?/1) do
+    case Enum.count(agents, &AllRuns.failed?/1) do
       0 ->
         ended = Enum.count(agents, &(MainView.agent_part(&1) in [:ended, :warn, :fail]))
         {"#{ended} of #{count} ended", :text_muted}

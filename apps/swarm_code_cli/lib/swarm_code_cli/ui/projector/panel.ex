@@ -386,13 +386,15 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   end
 
   # pass 75 (7.4, 9.3): `spent $0.82 · 4.1M tokens · 2 runs`, the priced
-  # runs' sum and every run's tokens; tokens only when no run is priced.
+  # runs' sum and every run's tokens; tokens only when no run is priced. It
+  # counts the runs the panel has: a list has one entry for an assistant's turns.
   defp spent_row(ctx) do
     pairs = Enum.map(ctx.runs, &{&1, Map.get(ctx.views, &1.id, [])})
     priced = Enum.filter(ctx.runs, &is_number(&1.cost_usd))
     tokens = pairs |> Enum.map(fn {run, views} -> tokens(run, views) end) |> Enum.sum()
     tokens = Model.tokens(tokens) || "0"
-    words = count(length(ctx.runs), "run", "runs")
+    listed = if ctx.many?, do: ctx.entries, else: ctx.runs
+    words = count(length(listed), "run", "runs")
 
     left =
       case priced do

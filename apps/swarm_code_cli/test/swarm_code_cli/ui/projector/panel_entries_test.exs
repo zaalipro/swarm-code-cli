@@ -161,7 +161,7 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
              "all 8 agents failed",
              "✗ Baseline                   2 of 2 failed",
              "✗ Hunt                       4 of 4 failed",
-             "· Verify                         no agents",
+             "· Verify                       not started",
              "✗ Report                     2 of 2 failed"
            ]
 
@@ -169,8 +169,14 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
              "● Hunt",
              "✓ Baseline                    1 of 1 ended",
              "● Hunt                        0 of 2 ended",
-             "· Report                         no agents"
+             "· Report                       not started"
            ]
+
+    # A phase that came to its end without an agent never had one.
+    [first, second, _report] = open_workflow().read_model.runs["f"].phases
+    ended = %DTO.Phase{name: "Report", state: :done, agent_count: 0}
+    state = update_run(open_workflow(), "f", phases: [first, second, ended])
+    assert "· Report                         no agents" in frame(state, "Workflow")
 
     # An agent that is no phase's: only the phases' own counts are left.
     state = open_workflow()
@@ -378,8 +384,8 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
     state = crowd(12)
     rows = drawn(state, 28)
     [_keys, spent, "", last | _] = Enum.reverse(rows)
-    # The earlier chat turns belong to the assistant and are counted as spent.
-    assert spent == " spent 0 tokens · 15 runs"
+    # The runs the list has: the earlier chat turns are the assistant's.
+    assert spent == " spent 0 tokens · 12 runs"
     assert last =~ ~r/^  \S \S/u
     assert Enum.count(targets(state, 28), &match?({:run, _}, &1)) == 12
     refute Enum.any?(rows, &(&1 =~ "earlier"))

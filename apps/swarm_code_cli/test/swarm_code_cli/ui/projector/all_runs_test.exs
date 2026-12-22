@@ -536,7 +536,50 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
           state -> update_agent(state, "w#{n}", error: error)
         end
 
-      assert ["✗ one", "✗ two", "✗ three"] = state |> frame({:run, "w"}) |> Enum.drop(2)
+      assert ["8 failed", "✗ one", "✗ two", "✗ three"] =
+               state |> frame({:run, "w"}) |> Enum.drop(2)
+
+      whole!(state)
+    end
+
+    test "an ended run says first how many of its agents failed" do
+      state = update_run(example(), "s", state: :done, finished_at: now())
+      state = update_agent(state, "lead-s", said: "Oban fits best.", panel_state: :done)
+      assert ["Oban fits best."] = tl(frame(state, {:run, "s"}))
+
+      failed =
+        for id <- ["broadway", "exq"], reduce: state do
+          state ->
+            update_agent(state, id, state: :failed, panel_state: :failed, error: "HTTP 500")
+        end
+
+      assert ["2 failed", "Oban fits best."] = tl(frame(failed, {:run, "s"}))
+      whole!(failed)
+
+      rows = frame_rows(failed, {:run, "s"})
+      span = rows |> Enum.flat_map(& &1.spans) |> Enum.find(&(value(&1) == "2 failed"))
+      assert span.style.foreground == Theme.style(:error, failed.capabilities).foreground
+
+      # An agent that ran out of turns failed too, one that was stopped did not.
+      stopped =
+        failed
+        |> update_agent("exq", state: :stopped, panel_state: :stopped)
+        |> update_agent("oban", panel_state: :turn_limit)
+        |> update_run("s", state: :stopped)
+
+      assert ["2 failed", "Oban fits best."] = tl(frame(stopped, {:run, "s"}))
+
+      # The one error of a failed run says itself how many stopped on it.
+      failed = update_run(failed, "s", state: :failed)
+
+      assert ["2 of 3 agents stopped on the same error: HTTP 500"] =
+               tl(frame(failed, {:run, "s"}))
+
+      # The turn of the assistant has helpers, not agents.
+      helper = agent("h", "a", 2, state: :failed, panel_state: :failed)
+      state = update_run(state, "a", state: :done, finished_at: now(), plan: nil)
+      state = put_agents(state, [helper | Map.values(state.read_model.agents)])
+      assert [_bar, "The retry path looks wrong, I am checking it."] = frame(state, :assistant)
     end
 
     test "a swarm whose agents all failed on the model names its own setting" do

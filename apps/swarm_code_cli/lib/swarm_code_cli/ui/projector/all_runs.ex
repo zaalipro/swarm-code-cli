@@ -469,10 +469,29 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp body(entry, %{lead: lead, agents: agents}, _now, inner, state) do
     failures = if entry.state == :failed, do: failure_rows(entry, agents, inner, state), else: []
 
-    if failures == [],
-      do: Enum.map(List.wrap(last_words(entry, lead, state)), &{[{&1, :text_muted}], []}),
-      else: failures
+    cond do
+      failures == [] ->
+        said = List.wrap(last_words(entry, lead, state))
+        failed_rows(entry, agents) ++ Enum.map(said, &{[{&1, :text_muted}], []})
+
+      # The one error says itself how many agents stopped on it.
+      match?([_], errors(entry, agents)) ->
+        failures
+
+      true ->
+        failed_rows(entry, agents) ++ failures
+    end
   end
+
+  defp failed_rows(%{kind: kind, run: %{kind: run}}, agents)
+       when kind in [:swarm, :workflow] and run != :chat do
+    case Enum.count(agents, &failed?/1) do
+      0 -> []
+      failed -> [{[{"#{failed} failed", :error}], []}]
+    end
+  end
+
+  defp failed_rows(_entry, _agents), do: []
 
   # What the run found, or the last its agent said. A chat turn's finding is
   # only how its answer begins.
@@ -672,6 +691,10 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp indent, do: String.duplicate(" ", @agent_indent)
 
   # --------------------------------------------------------------- failures
+
+  @doc "Whether an agent failed: a stopped one has a failed piece of the bar, but it did not."
+  @spec failed?(map()) :: boolean()
+  def failed?(agent), do: agent.state in [:failed, :turn_limit]
 
   @doc """
   The different errors the agents of a swarm or workflow stopped on. A turn's
