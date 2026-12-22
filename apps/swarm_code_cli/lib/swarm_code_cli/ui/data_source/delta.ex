@@ -28,6 +28,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Delta do
     vitals: DTO.Vitals,
     # pass76: the live runs and waits of the session's other conversations (shell).
     elsewhere: DTO.Elsewhere,
+    # Runs in frames: the project's deep researches (shell).
+    researches: DTO.Researches,
     # orbit §3.2: Home's invalidation (shell watch): re-ask `home.overview`.
     home_stale: DTO.HomeStale,
     # cli020 C15: a `!` shell command of the conversation (workspace watch).
@@ -86,6 +88,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Delta do
           | :desktop_running
           | :vitals
           | :elsewhere
+          | :researches
           | :home_stale
           | :shell_upsert
           | :shell_remove
@@ -116,6 +119,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Delta do
             | DTO.DesktopPresence.t()
             | DTO.Vitals.t()
             | DTO.Elsewhere.t()
+            | DTO.Researches.t()
             | DTO.HomeStale.t()
             | nil,
           sequence: non_neg_integer(),
@@ -235,6 +239,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Delta do
   defp correlated_body?(%{kind: :elsewhere, body: %DTO.Elsewhere{}} = delta),
     do: is_nil(delta.entity_id) and is_nil(delta.run_id) and is_nil(delta.attempt_id)
 
+  # Runs in frames: about the project; the envelope may name the conversation
+  # the daemon shows.
+  defp correlated_body?(%{kind: :researches, body: %DTO.Researches{}} = delta),
+    do: is_nil(delta.entity_id) and is_nil(delta.run_id) and is_nil(delta.attempt_id)
+
   # orbit §3.2: about the database; the envelope may name the conversation the
   # daemon shows (it stamps every delta).
   defp correlated_body?(%{kind: :home_stale, body: %DTO.HomeStale{}} = delta),
@@ -312,6 +321,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Delta do
         :desktop_running -> DTO.DesktopPresence
         :vitals -> DTO.Vitals
         :elsewhere -> DTO.Elsewhere
+        :researches -> DTO.Researches
         :home_stale -> DTO.HomeStale
         :shell_upsert -> DTO.ShellItem
         _ -> nil

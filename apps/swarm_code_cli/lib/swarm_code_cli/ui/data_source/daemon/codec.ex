@@ -129,7 +129,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :local_zone,
       :slash_extras
     ],
-    DTO.ShellSnapshot => [:rate_limits, :vitals, :elsewhere],
+    DTO.ShellSnapshot => [:rate_limits, :vitals, :elsewhere, :researches],
     # cli020 C8/C9/C18: structured command answers.
     DTO.Feedback => [:subject, :rows],
     DTO.Approval => [
@@ -482,6 +482,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
               :desktop_running,
               :vitals,
               :elsewhere,
+              :researches,
               :home_stale
             ],
        do: true

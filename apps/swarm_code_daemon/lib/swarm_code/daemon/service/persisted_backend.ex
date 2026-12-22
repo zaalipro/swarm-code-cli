@@ -53,6 +53,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   alias SwarmCode.Daemon.Service.Elsewhere
   alias SwarmCode.Daemon.Service.Vitals
   alias SwarmCode.Daemon.Service.PanelFacts
+  alias SwarmCode.Daemon.Service.Researches
   alias SwarmCode.Daemon.Service.Settings.Deltas, as: SettingsDeltas
   alias SwarmCode.Daemon.Service.Settings.Jobs, as: SettingsJobs
   alias SwarmCode.Daemon.Service.Settings.Tasks, as: SettingsTasks
@@ -128,6 +129,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :vitals,
     :elsewhere,
     :elsewhere_timer,
+    :researches,
     :clipboard_slots,
     :shell,
     :shells,
@@ -1068,6 +1070,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # timer (`:erlang.start_timer` ref) that recomputes them.
         elsewhere: nil,
         elsewhere_timer: nil,
+        # Runs in frames: the project's deep researches as the shell watch was
+        # last told them, the task reading them, the timer of the next read and
+        # when the last one began. Those that ended before `since` are not news.
+        researches: %{
+          facts: [],
+          since: ledger_started_at,
+          task: nil,
+          timer: nil,
+          read_at: nil,
+          again?: false
+        },
         # cli020 C3 (bugs-19): the ledger prune this backend started (owned
         # work under the job supervisor, never the init callback itself),
         # pass76: and the timer (`:erlang.start_timer` ref) of the next one.
@@ -1264,6 +1277,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> sync_vitals()
         |> track_client(connection)
 
+      state = if entry.slot == "shell", do: read_researches(state), else: state
       {:reply, {:watch, 0, revision, kind, body}, state}
     else
       _ -> {:reply, wire_error(:invalid_request), state}
@@ -1484,6 +1498,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   def handle_info({:git_timeout, _ref}, state), do: {:noreply, state}
+
+  # Runs in frames: the project's researches were read, or the read failed and
+  # what is held stays.
+  def handle_info({ref, facts}, %{researches: %{task: %Task{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, researches_read(state, facts)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{researches: %{task: %Task{ref: ref}}} = state),
+    do: {:noreply, researches_read(state, state.researches.facts)}
 
   # cli020 C3: the ledger prune ended (its count is only logged).
   def handle_info({ref, pruned}, %{ledger_prune: %Task{ref: ref}} = state) do
@@ -1712,6 +1736,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   def handle_info({:timeout, _stale, :elsewhere_due}, state), do: {:noreply, state}
 
+  # Runs in frames: the next read of the project's researches is due.
+  def handle_info({:timeout, ref, :researches_due}, %{researches: %{timer: ref}} = state),
+    do: {:noreply, state |> put_in([Access.key(:researches), :timer], nil) |> read_researches()}
+
+  def handle_info({:timeout, _stale, :researches_due}, state), do: {:noreply, state}
+
   # orbit S5: the debounce ended; Home's shell watch hears one `home_stale`
   # with the new revision (an invalidation: the client reads `home.overview`).
   def handle_info(:home_stale_due, state) do
@@ -1737,9 +1767,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # itself is read on demand, so a changed workflow file needs no delta.
   # orbit int (lane S issue 6): the two run events are global (any
   # conversation's research or workflow run), so they are Home triggers too.
+  # Runs in frames: a research of the project may be one of the frames.
   def handle_info({event}, state)
-      when event in [:research_runs_changed, :workflow_runs_changed],
-      do: {:noreply, state |> arm_home_stale() |> schedule_refresh()}
+      when event in [:research_runs_changed, :workflow_runs_changed] do
+    state = if event == :research_runs_changed, do: read_researches(state), else: state
+    {:noreply, state |> arm_home_stale() |> schedule_refresh()}
+  end
 
   def handle_info({:workflows_changed}, state), do: {:noreply, schedule_refresh(state)}
 
@@ -1951,6 +1984,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     cancel_facts_job(state.facts_job, state.task_supervisor)
     AgentStatus.cancel_all(state.agent_status, state.task_supervisor)
     cancel_elsewhere(state)
+    cancel_researches(state)
+    with %{task: %Task{} = task} <- state.researches, do: Task.shutdown(task, :brutal_kill)
 
     SwarmCode.Domain.PubSub.unsubscribe(
       SwarmCode.Domain.PubSub,
@@ -4345,7 +4380,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end)
 
       reload(%{
-        release_elsewhere(%{state | watches: watches})
+        release_shell(%{state | watches: watches})
         | opts: Keyword.put(state.opts, :conversation_id, id),
           watches: watches,
           runs: %{},
@@ -4742,12 +4777,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp baseline_elsewhere(state, _slot), do: state
 
-  defp release_elsewhere(state) do
+  defp release_shell(state) do
     if shell_watch?(state) do
       state
     else
       cancel_elsewhere(state)
-      %{state | elsewhere: nil, elsewhere_timer: nil}
+      cancel_researches(state)
+
+      %{
+        state
+        | elsewhere: nil,
+          elsewhere_timer: nil,
+          researches: %{state.researches | timer: nil, again?: false}
+      }
     end
   end
 
@@ -4778,6 +4820,83 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "revision" => revision
     })
   end
+
+  # Runs in frames: the project's deep researches (`Researches`), read by one
+  # owned task at a time, at most every 2 s and only while a client is on the
+  # shell watch: when that watch opens, when a research of the VM changed, and
+  # again while one that is listed is live (a round moves without an event).
+  # The timer is this process's own; the last shell watch leaving and
+  # `terminate/2` cancel it.
+  @researches_ms 2_000
+
+  defp read_researches(%{researches: researches} = state) do
+    cond do
+      not shell_watch?(state) or researches.timer != nil ->
+        state
+
+      researches.task != nil ->
+        %{state | researches: %{researches | again?: true}}
+
+      true ->
+        now = System.monotonic_time(:millisecond)
+
+        case researches.read_at do
+          at when is_integer(at) and now - at < @researches_ms ->
+            timer = :erlang.start_timer(at + @researches_ms - now, self(), :researches_due)
+            %{state | researches: %{researches | timer: timer}}
+
+          _long_ago ->
+            read = state.work.researches
+            project_id = state.opts[:project_id]
+            since = researches.since
+
+            task =
+              Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+                read.(project_id, since)
+              end)
+
+            %{state | researches: %{researches | task: task, read_at: now}}
+        end
+    end
+  end
+
+  defp researches_read(%{researches: %{again?: again?} = researches} = state, facts) do
+    state = %{state | researches: %{researches | task: nil, again?: false}}
+    state = if facts == researches.facts, do: state, else: send_researches(state, facts)
+    if again? or Researches.live?(facts), do: read_researches(state), else: state
+  end
+
+  defp send_researches(state, facts) do
+    revision = state.revision + 1
+
+    broadcast(
+      %{state | revision: revision, researches: %{state.researches | facts: facts}},
+      %{
+        "kind" => "researches",
+        "entity_id" => nil,
+        "run_id" => nil,
+        "conversation_id" => nil,
+        "channel" => nil,
+        "attempt_id" => nil,
+        "text" => nil,
+        "body" => Researches.body(facts),
+        "sequence" => 0,
+        "revision" => revision
+      }
+    )
+  end
+
+  # Sent only while there are any: a terminal of an earlier version refuses a
+  # snapshot with a key it does not know.
+  defp put_researches(body, %{researches: %{facts: []}}), do: body
+
+  defp put_researches(body, %{researches: %{facts: facts}}),
+    do: Map.put(body, "researches", Researches.body(facts))
+
+  defp cancel_researches(%{researches: %{timer: timer}}) when is_reference(timer),
+    do: Process.cancel_timer(timer)
+
+  defp cancel_researches(_state), do: :ok
 
   defp conversation_title(id) do
     case Conversations.get(id) do
@@ -7310,6 +7429,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               "desktop_running" => ~w(shell),
               "vitals" => ~w(shell),
               "elsewhere" => ~w(shell),
+              "researches" => ~w(shell),
               "home_stale" => ~w(shell),
               "activity_upsert" => ~w(activity),
               "workspace_metadata" => ~w(workspace),
@@ -7500,7 +7620,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       {entry, watches} ->
         Process.demonitor(entry.monitor, [:flush])
-        sync_vitals(release_elsewhere(%{state | watches: watches}))
+        sync_vitals(release_shell(%{state | watches: watches}))
     end
   end
 
@@ -7581,6 +7701,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                 },
                 "counts" => counts(runs)
               })
+              |> put_researches(state)
 
             "workspace" ->
               Map.merge(base, %{
@@ -8526,6 +8647,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # orbit S4: `project |> build.(options, month, revision)` answers
       # `{body, [{run_id, pid}]}` (DAEMON-F3: the registry rows it read).
       home_overview: &HomeOverview.build_watched/4,
+      # Runs in frames: `project_id |> read.(since)` answers the wire items.
+      researches: &Researches.facts/2,
       # pass 89a (A1): an idle holder's route (read in a switch refusal's
       # job) and the ledger write of a command a job answers (owned work).
       resume_route: &__MODULE__.resume_route/3,
