@@ -322,8 +322,9 @@ defmodule SwarmCodeCLI.UI.Theme do
     0x1E1E1E => 0xFFFFFF,
     0x1C1C1C => 0xFFFFFF,
     0x262626 => 0xECEBE8,
-    # on-accent text, ok, warn, err, info
+    # on-accent text, ink on a run kind's chip (`tone/3`), ok, warn, err, info
     0x111111 => 0xFFFFFF,
+    0x121212 => 0xFFFFFF,
     0x3DDC5A => 0x16A34A,
     0xF5B400 => 0xB98300,
     0xFF4D4F => 0xDC2626,
@@ -338,6 +339,7 @@ defmodule SwarmCodeCLI.UI.Theme do
     0xB08CFF => 0x7C3AED,
     0x2FD0B8 => 0x0F766E,
     0xFF9F45 => 0xC2410C,
+    0xF27BB8 => 0xBE185D,
     0xB8E356 => 0x4D7C0F,
     0x9B5CFF => 0x7C3AED,
     0xFF5DB1 => 0xBE185D,
@@ -379,10 +381,123 @@ defmodule SwarmCodeCLI.UI.Theme do
     135 => 92,
     205 => 162,
     215 => 166,
-    209 => 166
+    209 => 166,
+    211 => 162
   }
   @light_index_page 255
   @light_index_text 234
+
+  # ---------------------------------------------------------------- tones
+
+  # A run kind's colour and its `:half` index in 256 colours. Research has its
+  # own colour in the frames: its role's orange is too close to the
+  # assistant's and to the yellow of an agent that changed no files.
+  @research_frame 0xF27BB8
+  @tone_kinds %{
+    run_assistant: {@carbon_accent, 130},
+    run_goal: {0xB08CFF, 97},
+    run_swarm: {0x2FD0B8, 30},
+    run_workflow: {0x4DA3FF, 61},
+    run_research_frame: {@research_frame, 132},
+    run_consensus_judge: {0xB8E356, 101},
+    run_ultra: {0x9B5CFF, 61}
+  }
+
+  # tone => {amount over the dark page, over a light page, 256 colours, 16
+  # colours}; `:half` has its index per kind.
+  @tones %{
+    tint: {0.10, 0.06, 235, nil},
+    quiet: {0.20, 0.20, 236, :black},
+    dark: {0.24, 0.24, 238, :bright_black},
+    dim: {0.42, 0.42, 240, :bright_black},
+    half: {0.62, 0.62, nil, :bright_black}
+  }
+
+  # Every blended dark value and what it was made from: painting exchanges
+  # colours by their dark value, so a tone is found here and blended again
+  # over the palette's own page (`toned/3`).
+  @tone_of (
+             blend = fn rgb, amount ->
+               for shift <- [16, 8, 0], reduce: 0 do
+                 acc ->
+                   channel = rgb |> Bitwise.bsr(shift) |> Bitwise.band(0xFF)
+                   acc * 256 + round(0x11 + (channel - 0x11) * amount)
+               end
+             end
+
+             for {_role, {rgb, _index}} <- @tone_kinds,
+                 {tone, {amount, _light, _indexed, _ansi}} <- @tones,
+                 into: %{},
+                 do: {blend.(rgb, amount), {rgb, tone}}
+           )
+
+  @type tone :: :tint | :quiet | :dark | :dim | :half | :full | :ink
+
+  @doc """
+  A run kind's colour blended over the page, for the run frames: `:tint` fills
+  the selected frame, `:quiet` and `:full` are chip backgrounds, `:ink` the
+  text on a `:full` one, `:dim` a frame's edge, `:dark` and `:half` the bar's
+  pieces. `kind_role` is a run kind's role or `:run_research_frame`, which is
+  no theme role: as a colour, a frame's kind is always
+  `tone(kind_role, :full, caps)`. Nil where the terminal has no such colour.
+  """
+  @spec tone(atom(), tone(), Capabilities.t()) :: Color.t() | nil
+  def tone(_kind_role, _tone, %Capabilities{color_mode: :monochrome}), do: nil
+
+  def tone(:run_research_frame, :full, %Capabilities{color_mode: mode}),
+    do: plain_color(mode, @research_frame, 211, :bright_magenta)
+
+  def tone(kind_role, :full, caps), do: style(kind_role, caps).foreground
+
+  def tone(_kind_role, :ink, %Capabilities{color_mode: mode}),
+    do: plain_color(mode, 0x121212, 233, :black)
+
+  def tone(kind_role, tone, %Capabilities{color_mode: mode}) do
+    {rgb, half} = Map.fetch!(@tone_kinds, kind_role)
+    {amount, _light, index, ansi} = Map.fetch!(@tones, tone)
+    custom = if kind_role == :run_assistant, do: accent()
+    blend = tint(custom || rgb, 0x111111, amount)
+
+    cond do
+      mode == :ansi16 and is_nil(ansi) -> nil
+      index -> plain_color(mode, blend, index, ansi)
+      custom -> plain_color(mode, blend, accent_twins(blend).ansi256, ansi)
+      true -> plain_color(mode, blend, half, ansi)
+    end
+  end
+
+  # The value of the dark tone `hex` in `palette` and `mode`, or nil when it is
+  # no tone. A custom accent's tones are known only at run time; its `:quiet`
+  # is also its chip tint, whose twin `light_accent_tint/2` decides.
+  defp toned(palette, mode, hex) do
+    case accent() do
+      ^hex -> nil
+      accent -> hex |> tone_source(accent) |> toned_value(palette, mode)
+    end
+  end
+
+  defp tone_source(hex, accent) do
+    case Map.fetch(@tone_of, hex) do
+      {:ok, source} ->
+        source
+
+      :error when is_integer(accent) ->
+        Enum.find_value(@tones, fn {tone, {amount, _light, _index, _ansi}} ->
+          if tone != :quiet and hex == tint(accent, 0x111111, amount), do: {accent, tone}
+        end)
+
+      :error ->
+        nil
+    end
+  end
+
+  defp toned_value(nil, _palette, _mode), do: nil
+
+  defp toned_value({kind, tone}, palette, mode) do
+    {dark, light, _index, _ansi} = Map.fetch!(@tones, tone)
+    amount = if mode == :light, do: light, else: dark
+    tint(palette_value(palette, mode, kind), page(palette, mode), amount)
+  end
 
   # ---------------------------------------------------------------- palettes
 
@@ -707,6 +822,9 @@ defmodule SwarmCodeCLI.UI.Theme do
     75 => 0x4DA3FF
   }
 
+  # The `:half` tones of the two kinds whose colour a palette exchanges.
+  @tone_indexed %{130 => {0xFF6A1A, 0.62}, 61 => {0x4DA3FF, 0.62}}
+
   @doc "The palette names, Carbon first."
   @spec palettes() :: [atom()]
   def palettes, do: @palette_names
@@ -726,9 +844,17 @@ defmodule SwarmCodeCLI.UI.Theme do
   def palette_value(palette, mode, hex) do
     case @palettes |> Map.fetch!(palette) |> Map.fetch!(mode) |> Map.fetch(hex) do
       {:ok, value} -> value
-      :error -> if mode == :light, do: palette_value(:carbon, :light, hex), else: hex
+      :error -> toned(palette, mode, hex) || untoned_value(mode, hex)
     end
   end
+
+  defp untoned_value(:light, hex), do: palette_value(:carbon, :light, hex)
+  defp untoned_value(:dark, hex), do: hex
+
+  defp page(:carbon, mode), do: page_color(mode)
+
+  defp page(palette, mode),
+    do: @palettes |> Map.fetch!(palette) |> Map.fetch!(mode) |> Map.fetch!(:page)
 
   @doc """
   cli020 E27: a painted palette entry in `palette` (`theme` the mode). Carbon
@@ -755,7 +881,7 @@ defmodule SwarmCodeCLI.UI.Theme do
   defp swap(nil, palette, :light, mode, slot) do
     hex =
       case slot do
-        :page -> @palettes |> Map.fetch!(palette) |> Map.fetch!(:light) |> Map.fetch!(:page)
+        :page -> page(palette, :light)
         :text -> palette_value(palette, :light, 0xF3F2F0)
       end
 
@@ -768,11 +894,19 @@ defmodule SwarmCodeCLI.UI.Theme do
   defp swap({:indexed, index} = value, palette, theme, :ansi256, slot) do
     case Map.fetch(@palette_indexed, index) do
       {:ok, carbon} -> {:indexed, nearest_index(palette_value(palette, theme, carbon))}
-      :error -> if theme == :light, do: light(value, slot, :ansi256), else: value
+      :error -> swap_tone(value, Map.get(@tone_indexed, index), palette, theme, slot)
     end
   end
 
   defp swap(value, _palette, _theme, _mode, _slot), do: value
+
+  defp swap_tone(_value, {kind, amount}, palette, theme, _slot) do
+    blend = tint(palette_value(palette, theme, kind), page(palette, theme), amount)
+    {:indexed, nearest_index(blend)}
+  end
+
+  defp swap_tone(value, nil, _palette, :light, slot), do: light(value, slot, :ansi256)
+  defp swap_tone(value, nil, _palette, :dark, _slot), do: value
 
   defp nearest_index(hex), do: accent_twins(hex).ansi256
 
@@ -799,8 +933,14 @@ defmodule SwarmCodeCLI.UI.Theme do
     hex = r * 65_536 + g * 256 + b
 
     case Map.fetch(@light_rgb, hex) do
-      {:ok, twin} -> rgb(twin)
-      :error -> light_accent_tint(hex, value)
+      {:ok, twin} ->
+        rgb(twin)
+
+      :error ->
+        case toned(:carbon, :light, hex) do
+          nil -> light_accent_tint(hex, value)
+          twin -> rgb(twin)
+        end
     end
   end
 
