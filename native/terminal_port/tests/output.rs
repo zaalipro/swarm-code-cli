@@ -504,3 +504,80 @@ fn a_streamed_delta_writes_under_fifty_kilobytes_at_160x45() {
         "a streamed delta wrote {worst} bytes (full frame {full})"
     );
 }
+
+#[test]
+fn painter_reuses_double_buffers_and_clears_stale_continuation_symbols() {
+    use swarm_terminal_port::frame::DrawFrame;
+
+    let mut p = Painter::new();
+    let f1 = plain(4, 1, &[(1, 0, "a"), (1, 0, "b"), (1, 0, "c"), (1, 0, "d")]);
+    let f2 = plain(4, 1, &[(1, 0, "e"), (1, 0, "f"), (1, 0, "g"), (1, 0, "h")]);
+    let f3 = plain(4, 1, &[(2, 0, "界"), (2, 0, "ok")]);
+    let f4 = plain(4, 1, &[(2, 0, "界"), (2, 0, "ok")]);
+
+    let mut out1 = Vec::new();
+    p.draw_frame(&DrawFrame::decode(&f1).unwrap(), &mut out1)
+        .unwrap();
+    let mut out2 = Vec::new();
+    p.draw_frame(&DrawFrame::decode(&f2).unwrap(), &mut out2)
+        .unwrap();
+    let (prev_a, next_a) = p.buffer_stats();
+    assert!(prev_a.1 >= 4 && next_a.1 >= 4);
+
+    // Steady-state frames swap the two buffers with zero reallocation.
+    let mut out3 = Vec::new();
+    p.draw_frame(&DrawFrame::decode(&f3).unwrap(), &mut out3)
+        .unwrap();
+    let (prev_b, next_b) = p.buffer_stats();
+    assert_eq!(prev_b, next_a);
+    assert_eq!(next_b, prev_a);
+
+    // Identical wide frame diffs cleanly against the swapped buffer even though
+    // `next` previously held narrow glyph symbols where continuations now sit.
+    let mut out4 = Vec::new();
+    p.draw_frame(&DrawFrame::decode(&f4).unwrap(), &mut out4)
+        .unwrap();
+    assert!(out4.is_empty(), "expected no bytes, got {out4:?}");
+    let (prev_c, next_c) = p.buffer_stats();
+    assert_eq!(prev_c, next_b);
+    assert_eq!(next_c, prev_b);
+
+    // Shrinking and growing back within retained capacity never reallocates.
+    let small = plain(2, 1, &[(2, 0, "hi")]);
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        p.draw_frame(&DrawFrame::decode(&small).unwrap(), &mut out)
+            .unwrap();
+    }
+    let (prev_s, next_s) = p.buffer_stats();
+    assert_eq!(prev_s.1, prev_a.1);
+    assert_eq!(next_s.1, next_a.1);
+    let mut out_back = Vec::new();
+    p.draw_frame(&DrawFrame::decode(&f4).unwrap(), &mut out_back)
+        .unwrap();
+    let (prev_r, next_r) = p.buffer_stats();
+    assert_eq!(prev_r.0, next_s.0);
+    assert_eq!(next_r.0, prev_s.0);
+}
+
+#[test]
+fn draw_frame_matches_draw_output_byte_for_byte() {
+    use swarm_terminal_port::frame::DrawFrame;
+
+    let frames = [
+        plain(4, 1, &[(1, 0, "a"), (2, 0, "界"), (1, 0, "b")]),
+        plain(4, 1, &[(1, 0, "a"), (1, 0, "x"), (1, 0, "y"), (1, 0, "b")]),
+        plain(6, 2, &[(6, 0, "hello!"), (6, 0, "world!")]),
+    ];
+    let mut by_bytes = Painter::new();
+    let mut by_frame = Painter::new();
+    for bytes in &frames {
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        let meta_a = by_bytes.draw(bytes, &mut out_a).unwrap();
+        let decoded = DrawFrame::decode(bytes).unwrap();
+        let meta_b = by_frame.draw_frame(&decoded, &mut out_b).unwrap();
+        assert_eq!(meta_a, meta_b);
+        assert_eq!(out_a, out_b);
+    }
+}

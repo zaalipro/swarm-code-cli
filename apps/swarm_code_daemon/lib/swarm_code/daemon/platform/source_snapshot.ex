@@ -71,7 +71,9 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
         directory_stat: nil,
         helper: nil,
         receipts: %{},
-        connections: []
+        connections: [],
+        clone_mode: false,
+        fallback_used: false
       })
 
     notify(state, {:snapshot_owner_started, self()})
@@ -97,7 +99,13 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
                  true <- private_stat?(current, state.uid, :directory) do
               case DirectoryHelper.start(directory) do
                 {:ok, helper} ->
-                  create_outputs(%{state | helper: helper, directory_stat: current}, @files)
+                  clone? = clone_capable?(state.expected, current)
+                  initial = if clone?, do: clone_precreated(state.expected), else: @files
+
+                  create_outputs(
+                    %{state | helper: helper, directory_stat: current, clone_mode: clone?},
+                    initial
+                  )
 
                 _ ->
                   # The helper startup API may retain a reaper on failure without
@@ -131,6 +139,38 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
     end
   end
 
+  defp clone_capable?(expected, dir_stat) do
+    :os.type() == {:unix, :darwin} and
+      expected.main.major_device == dir_stat.major_device and
+      (is_nil(expected.wal) or expected.wal.major_device == dir_stat.major_device)
+  end
+
+  defp clone_precreated(%{wal: nil}), do: ["snapshot.db-wal", "snapshot.db-shm"]
+  defp clone_precreated(_expected), do: ["snapshot.db-shm"]
+
+  defp fallback_to_copy(state) do
+    missing = Enum.reject(@files, &Map.has_key?(state.receipts, &1))
+
+    with {:ok, next} <-
+           create_missing_outputs(%{state | clone_mode: false, fallback_used: true}, missing) do
+      start_copy(next)
+    else
+      _ -> finish(%{state | clone_mode: false, fallback_used: true}, {:error, :snapshot_failed})
+    end
+  end
+
+  defp create_missing_outputs(state, []), do: {:ok, state}
+
+  defp create_missing_outputs(state, [name | rest]) do
+    case DirectoryHelper.write_private(state.helper, name, <<>>, state.uid) do
+      {:ok, identity} ->
+        create_missing_outputs(%{state | receipts: Map.put(state.receipts, name, identity)}, rest)
+
+      _ ->
+        :error
+    end
+  end
+
   defp start_copy(state) do
     with :ok <- validate_source(state.path, state.uid, state.expected),
          {:ok, executable} <- executable(),
@@ -153,10 +193,26 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
 
       {:DOWN, ^monitor, :process, ^owner, :normal} ->
         cond do
-          cancelled -> finish(state, {:error, :snapshot_timeout})
-          valid_response?(state, result) -> run_worker(state, state.after_copy, &run_callback/1)
-          result == {:error, :command_timeout} -> finish(state, {:error, :snapshot_timeout})
-          true -> finish(state, {:error, :snapshot_failed})
+          cancelled ->
+            finish(state, {:error, :snapshot_timeout})
+
+          state.clone_mode and not state.fallback_used and clone_fallback_response?(result) ->
+            fallback_to_copy(state)
+
+          state.clone_mode ->
+            case validate_clone_response(state, result) do
+              {:ok, updated} -> run_worker(updated, updated.after_copy, &run_callback/1)
+              :error -> finish(state, {:error, :snapshot_failed})
+            end
+
+          valid_response?(state, result) ->
+            run_worker(state, state.after_copy, &run_callback/1)
+
+          result == {:error, :command_timeout} ->
+            finish(state, {:error, :snapshot_timeout})
+
+          true ->
+            finish(state, {:error, :snapshot_failed})
         end
 
       {:DOWN, ^monitor, :process, ^owner, _reason} ->
@@ -529,9 +585,10 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
     expected = state.expected
     main = state.receipts["snapshot.db"]
     wal = state.receipts["snapshot.db-wal"]
+    version = if state.clone_mode, do: "v2", else: "v1"
 
     [
-      "v1",
+      version,
       Path.dirname(state.path),
       Path.basename(state.path),
       expected.parent.major_device,
@@ -543,10 +600,10 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
       stat_number(expected.wal, :inode),
       stat_number(expected.shm, :major_device),
       stat_number(expected.shm, :inode),
-      elem(main, 1),
-      elem(main, 3),
-      elem(wal, 1),
-      elem(wal, 3),
+      if(main, do: elem(main, 1), else: "-"),
+      if(main, do: elem(main, 3), else: "-"),
+      if(wal, do: elem(wal, 1), else: "-"),
+      if(wal, do: elem(wal, 3), else: "-"),
       state.directory_stat.major_device,
       state.directory_stat.inode,
       state.timeout,
@@ -557,6 +614,82 @@ defmodule SwarmCode.Daemon.Platform.SourceSnapshot do
 
   defp stat_number(nil, _), do: "-"
   defp stat_number(stat, key), do: Map.fetch!(stat, key)
+
+  defp clone_fallback_response?({:ok, response}),
+    do: response in ["snapshot-v2-fallback", "snapshot-v2-fallback\n"]
+
+  defp clone_fallback_response?(_), do: false
+
+  defp validate_clone_response(state, {:ok, response}) do
+    pattern =
+      ~r/\Asnapshot-v2 (0|[1-9][0-9]*) (0|[1-9][0-9]*) ([01]) (0|[1-9][0-9]*) (0|[1-9][0-9]*) (0|[1-9][0-9]*) (0|[1-9][0-9]*)\n?\z/
+
+    with [_, main_s, wal_s, present, main_dev_s, main_ino_s, wal_dev_s, wal_ino_s] <-
+           Regex.run(pattern, response),
+         expected_presence = if(is_nil(state.expected.wal), do: "0", else: "1"),
+         true <- present == expected_presence,
+         main_size = String.to_integer(main_s),
+         wal_size = String.to_integer(wal_s),
+         true <- main_size + wal_size <= @maximum_copy_bytes,
+         true <- present == "1" or wal_size == 0,
+         {:ok, state} <-
+           record_clone_receipt(
+             state,
+             "snapshot.db",
+             String.to_integer(main_dev_s),
+             String.to_integer(main_ino_s),
+             main_size
+           ),
+         {:ok, state} <-
+           verify_or_record_wal(
+             state,
+             present,
+             String.to_integer(wal_dev_s),
+             String.to_integer(wal_ino_s),
+             wal_size
+           ),
+         true <- output_matches?(state, "snapshot.db-shm", 0) do
+      {:ok, state}
+    else
+      _ -> :error
+    end
+  end
+
+  defp validate_clone_response(_, _), do: :error
+
+  defp record_clone_receipt(state, name, dev, ino, size) do
+    case DirectoryHelper.private_identity(state.helper, name, state.uid) do
+      {:ok, identity} ->
+        if elem(identity, 1) == dev and elem(identity, 3) == ino and elem(identity, 6) == size do
+          # Store the 5-tuple object identity so DirectoryHelper.unlink_identity
+          # removes this exact cloned inode even if SQLite later changes its size.
+          {:ok,
+           %{
+             state
+             | receipts:
+                 Map.put(
+                   state.receipts,
+                   name,
+                   :erlang.delete_element(6, :erlang.delete_element(7, identity))
+                 )
+           }}
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp verify_or_record_wal(state, "1", dev, ino, size),
+    do: record_clone_receipt(state, "snapshot.db-wal", dev, ino, size)
+
+  defp verify_or_record_wal(state, "0", 0, 0, 0) do
+    if output_matches?(state, "snapshot.db-wal", 0), do: {:ok, state}, else: :error
+  end
+
+  defp verify_or_record_wal(_, _, _, _, _), do: :error
 
   defp valid_response?(state, {:ok, response}) do
     case Regex.run(~r/\Asnapshot-v1 (0|[1-9][0-9]*) (0|[1-9][0-9]*) ([01])\n?\z/, response) do

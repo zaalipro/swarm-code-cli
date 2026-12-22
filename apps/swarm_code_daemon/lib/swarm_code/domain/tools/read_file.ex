@@ -66,18 +66,7 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
           {:error, "file too large: #{rel} (#{size} bytes)"}
 
         {:ok, %{size: size}} ->
-          case sniff_head(abs) do
-            {:image, mime} ->
-              read_image(abs, rel, size, mime)
-
-            :binary ->
-              {:error,
-               "#{rel} is a binary file (#{size} bytes) — use run_command with a decoder " <>
-                 "(file, strings, xxd, base64) rather than reading it"}
-
-            :text ->
-              read_content(abs, rel, size, args, progress)
-          end
+          open_and_read(abs, rel, size, args, progress)
       end
     end
   end
@@ -87,26 +76,59 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
   # ended with a crash instead of "that is a binary file". `Grep.binary?/1` has
   # sniffed for a NUL byte since spec 13; nothing called it from here.
   # pass 77 D3-1: the same head also tells an image (magic bytes) from other binaries.
-  defp sniff_head(abs) do
-    case File.open(abs, [:read, :binary]) do
+  defp open_and_read(abs, rel, size, args, progress) do
+    case :file.open(abs, [:read, :binary, :raw]) do
+      {:error, reason} ->
+        {:error, "cannot read #{rel}: #{reason}"}
+
       {:ok, fd} ->
-        try do
-          case IO.binread(fd, @sniff) do
-            data when is_binary(data) ->
-              case SwarmCode.Domain.Attachments.sniff(data) do
-                {:ok, mime} -> {:image, mime}
-                _ -> if SwarmCode.Domain.Tools.Grep.binary?(data), do: :binary, else: :text
-              end
+        head_result =
+          try do
+            case :file.read(fd, @sniff) do
+              {:ok, data} ->
+                case SwarmCode.Domain.Attachments.sniff(data) do
+                  {:ok, mime} ->
+                    {:image, mime}
 
-            _eof_or_error ->
-              :text
+                  _ ->
+                    if SwarmCode.Domain.Tools.Grep.binary?(data), do: :binary, else: {:text, data}
+                end
+
+              :eof ->
+                {:text, <<>>}
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+          catch
+            kind, reason ->
+              :file.close(fd)
+              :erlang.raise(kind, reason, __STACKTRACE__)
           end
-        after
-          File.close(fd)
-        end
 
-      _error ->
-        :text
+        case head_result do
+          {:image, mime} ->
+            :file.close(fd)
+            read_image(abs, rel, size, mime)
+
+          :binary ->
+            :file.close(fd)
+
+            {:error,
+             "#{rel} is a binary file (#{size} bytes) — use run_command with a decoder " <>
+               "(file, strings, xxd, base64) rather than reading it"}
+
+          {:error, reason} ->
+            :file.close(fd)
+            {:error, "cannot read #{rel}: #{reason}"}
+
+          {:text, head} ->
+            try do
+              stream_content(fd, head, rel, size, args, progress)
+            after
+              :file.close(fd)
+            end
+        end
     end
   end
 
@@ -164,103 +186,196 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
       (mime == "image/webp" or SwarmCode.Domain.Attachments.dimensions(raw, mime) != nil)
   end
 
-  defp read_content(abs, rel, size, args, progress) do
-    case File.open(abs, [:read, :binary]) do
-      {:error, reason} ->
-        {:error, "cannot read #{rel}: #{reason}"}
+  defp stream_content(fd, head, rel, size, args, progress) do
+    offset = max(args["offset"] || 1, 1)
+    limit = (args["limit"] || 2000) |> max(1) |> min(5000)
+    last_wanted = offset + limit - 1
 
-      {:ok, fd} ->
-        result =
-          try do
-            read_loop(fd, size, 0, [], progress)
-          after
-            File.close(fd)
-          end
+    state = %{
+      offset: offset,
+      last_wanted: last_wanted,
+      read: 0,
+      line_num: 1,
+      nl_count: 0,
+      last_byte: nil,
+      collecting?: true,
+      carry: [],
+      carry_bytes: 0,
+      taken: [],
+      taken_count: 0,
+      taken_chars: 0,
+      cut_first: nil
+    }
 
-        case result do
-          {:ok, content} -> {:ok, format(content, rel, args, progress)}
-          {:error, :too_large} -> {:error, "file too large: #{rel} (exceeds #{@max_size} bytes)"}
-        end
-    end
-  end
-
-  defp read_loop(fd, size, read, acc, progress) do
-    case IO.binread(fd, @chunk) do
-      :eof ->
-        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
-
-      {:error, _reason} ->
-        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
-
-      data ->
-        read = read + byte_size(data)
-
-        if read > @max_size do
-          {:error, :too_large}
-        else
-          pct = min(99, div(read * 100, max(size, 1)))
-          progress.(pct, "#{pct}%")
-          read_loop(fd, size, read, [data | acc], progress)
-        end
-    end
-  end
-
-  defp format(content, rel, args, progress) do
-    lines = String.split(content, "\n")
-
-    lines =
-      if String.ends_with?(content, "\n") and lines != [] do
-        Enum.drop(lines, -1)
+    result =
+      if byte_size(head) == 0 do
+        {:ok, state}
       else
-        lines
+        case feed_chunk(head, state, size, progress) do
+          {:ok, state} -> stream_loop(fd, state, size, progress)
+          {:error, :too_large} -> {:error, :too_large}
+        end
       end
 
-    total = length(lines)
-    offset = max(args["offset"] || 1, 1)
-    limit = args["limit"] || 2000
-    limit = limit |> max(1) |> min(5000)
-    slice = Enum.slice(lines, offset - 1, limit)
-    progress.(100, "#{total} lines")
+    case result do
+      {:error, :too_large} ->
+        {:error, "file too large: #{rel} (exceeds #{@max_size} bytes)"}
 
-    "#{rel} (#{total} lines)\n" <> page(slice, offset, total)
-  end
-
-  # spec 74 BUGS-44: the resume offset was computed from the `limit` slice
-  # *before* the character cap cut the body, so a 3 000-line file came back
-  # ending at line 800 with "call again with offset=2001" — a model following
-  # the hint never read lines 801–2000. Whole lines are taken while the body
-  # stays within `@max_chars`, and the one suffix is built from the lines
-  # actually returned.
-  defp page([], _offset, _total), do: ""
-
-  defp page([first | _] = slice, offset, total) do
-    case take_lines(slice) do
-      [] ->
-        # One line longer than the whole cap: its head, and the next line.
-        chars = String.length(first)
-
-        String.slice(first, 0, @max_chars) <>
-          suffix(
-            offset,
-            offset,
-            total,
-            " (line #{offset} cut at #{@max_chars} of #{chars} characters)"
-          )
-
-      taken ->
-        last = offset + length(taken) - 1
-        Enum.join(taken, "\n") <> suffix(offset, last, total, "")
+      {:ok, state} ->
+        state = finalize_stream(state)
+        total = total_lines(state)
+        progress.(100, "#{total} lines")
+        {:ok, "#{rel} (#{total} lines)\n" <> format_window(state, total)}
     end
   end
 
-  defp take_lines(slice) do
-    slice
-    |> Enum.reduce_while({[], 0}, fn line, {acc, chars} ->
-      chars = chars + String.length(line) + if(acc == [], do: 0, else: 1)
-      if chars <= @max_chars, do: {:cont, {[line | acc], chars}}, else: {:halt, {acc, chars}}
-    end)
-    |> elem(0)
-    |> Enum.reverse()
+  defp stream_loop(fd, state, size, progress) do
+    case :file.read(fd, @chunk) do
+      :eof ->
+        {:ok, state}
+
+      {:error, _reason} ->
+        {:ok, state}
+
+      {:ok, chunk} ->
+        case feed_chunk(chunk, state, size, progress) do
+          {:ok, state} -> stream_loop(fd, state, size, progress)
+          {:error, :too_large} -> {:error, :too_large}
+        end
+    end
+  end
+
+  defp feed_chunk(chunk, state, size, progress) do
+    read = state.read + byte_size(chunk)
+
+    if read > @max_size do
+      {:error, :too_large}
+    else
+      pct = min(99, div(read * 100, max(size, 1)))
+      progress.(pct, "#{pct}%")
+      last_byte = if byte_size(chunk) > 0, do: :binary.last(chunk), else: state.last_byte
+      state = %{state | read: read, last_byte: last_byte}
+      {:ok, process_chunk(chunk, state)}
+    end
+  end
+
+  # When we are not collecting (either done with `[offset, offset + limit)` or
+  # hit `@max_chars`), scan only newlines with `:binary.matches/2`.
+  defp process_chunk(chunk, %{collecting?: false} = state) do
+    nls = count_newlines(chunk)
+    %{state | nl_count: state.nl_count + nls, line_num: state.line_num + nls}
+  end
+
+  # Fast-skip chunks that fall entirely before `offset`.
+  defp process_chunk(chunk, %{line_num: line_num, offset: offset} = state)
+       when line_num < offset do
+    matches = :binary.matches(chunk, "\n")
+    need = offset - line_num
+
+    if length(matches) < need do
+      nls = length(matches)
+      %{state | nl_count: state.nl_count + nls, line_num: line_num + nls}
+    else
+      {pos, 1} = Enum.at(matches, need - 1)
+      start = pos + 1
+      rest = binary_part(chunk, start, byte_size(chunk) - start)
+
+      state = %{state | nl_count: state.nl_count + need, line_num: offset}
+      process_collecting(rest, state)
+    end
+  end
+
+  defp process_chunk(chunk, state), do: process_collecting(chunk, state)
+
+  defp process_collecting(<<>>, state), do: state
+
+  defp process_collecting(_bin, %{collecting?: false} = state), do: state
+
+  defp process_collecting(bin, state) do
+    case :binary.match(bin, "\n") do
+      :nomatch ->
+        append_carry(bin, state)
+
+      {pos, 1} ->
+        piece = binary_part(bin, 0, pos)
+        rest = binary_part(bin, pos + 1, byte_size(bin) - pos - 1)
+        state = append_carry(piece, state)
+        state = finish_line(state)
+        state = %{state | nl_count: state.nl_count + 1, line_num: state.line_num + 1}
+
+        if state.collecting? do
+          process_collecting(rest, state)
+        else
+          nls = count_newlines(rest)
+          %{state | nl_count: state.nl_count + nls, line_num: state.line_num + nls}
+        end
+    end
+  end
+
+  defp append_carry(<<>>, state), do: state
+
+  defp append_carry(piece, state) do
+    %{state | carry: [piece | state.carry], carry_bytes: state.carry_bytes + byte_size(piece)}
+  end
+
+  defp finish_line(state) do
+    line = state.carry |> Enum.reverse() |> IO.iodata_to_binary()
+    state = %{state | carry: [], carry_bytes: 0}
+    chars = String.length(line)
+    sep = if state.taken_count == 0, do: 0, else: 1
+    new_chars = state.taken_chars + chars + sep
+
+    cond do
+      new_chars <= @max_chars ->
+        collecting? = state.line_num < state.last_wanted
+
+        %{
+          state
+          | taken: [line | state.taken],
+            taken_count: state.taken_count + 1,
+            taken_chars: new_chars,
+            collecting?: collecting?
+        }
+
+      state.taken_count == 0 ->
+        # One line longer than the whole cap: keep its head and its full length.
+        %{state | cut_first: {String.slice(line, 0, @max_chars), chars}, collecting?: false}
+
+      true ->
+        %{state | collecting?: false}
+    end
+  end
+
+  defp finalize_stream(%{collecting?: true, line_num: line_num, offset: offset} = state)
+       when line_num >= offset and (state.last_byte == nil or state.last_byte != ?\n) do
+    finish_line(state)
+  end
+
+  defp finalize_stream(state), do: %{state | carry: [], carry_bytes: 0}
+
+  defp total_lines(%{read: 0}), do: 1
+  defp total_lines(%{nl_count: n, last_byte: ?\n}), do: n
+  defp total_lines(%{nl_count: n}), do: n + 1
+
+  defp count_newlines(chunk), do: length(:binary.matches(chunk, "\n"))
+
+  # spec 74 BUGS-44: the resume offset is built from the lines actually returned
+  # after applying `@max_chars`.
+  defp format_window(%{cut_first: {head, chars}, offset: offset}, total) do
+    head <>
+      suffix(
+        offset,
+        offset,
+        total,
+        " (line #{offset} cut at #{@max_chars} of #{chars} characters)"
+      )
+  end
+
+  defp format_window(%{taken: []}, _total), do: ""
+
+  defp format_window(%{taken: taken, taken_count: count, offset: offset}, total) do
+    last = offset + count - 1
+    (taken |> Enum.reverse() |> Enum.join("\n")) <> suffix(offset, last, total, "")
   end
 
   defp suffix(_first, last, total, "") when last >= total, do: ""

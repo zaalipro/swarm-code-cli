@@ -1,7 +1,7 @@
 use swarm_terminal_port::input::{Event, Key, Modifiers, Phase, Rejection};
 use swarm_terminal_port::protocol::{
-    Command, MAX_COPY_BYTES, ProtocolError, decode_command, encode_event, failure, osc52, painted,
-    ready, resize, restored, resume_needed, skipped,
+    Command, MAX_COPY_BYTES, ParsedCommand, ProtocolError, decode_command, decode_command_parsed,
+    encode_event, failure, osc52, painted, ready, resize, restored, resume_needed, skipped,
 };
 fn packet(body: &[u8]) -> Vec<u8> {
     let mut p = (body.len() as u32).to_be_bytes().to_vec();
@@ -427,4 +427,43 @@ fn mouse_commands_turn_wheel_reports_on_or_off_live() {
         assert_ne!(byte, 8);
     }
     assert_ne!(GUARD_MOUSE_ON, GUARD_MOUSE_OFF);
+}
+
+#[test]
+fn decode_command_parsed_returns_borrowed_frame_in_one_decode() {
+    let mut body = vec![1, 3];
+    body.extend_from_slice(&42u64.to_be_bytes());
+    body.extend_from_slice(&7u64.to_be_bytes());
+    body.extend_from_slice(&[0, 2, 0, 1, 0, 0, 0, 1, 0]);
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&[0, 0, 0]);
+    body.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 2]);
+    body.extend_from_slice(b"hi");
+    match decode_command_parsed(&body).unwrap() {
+        ParsedCommand::Draw(frame) => {
+            assert_eq!(frame.sequence, 42);
+            assert_eq!(frame.revision, 7);
+            assert_eq!((frame.columns, frame.rows), (2, 1));
+            assert_eq!(frame.glyphs.len(), 1);
+            assert_eq!(frame.glyphs[0].text, "hi");
+            let base = body.as_ptr() as usize;
+            let text_ptr = frame.glyphs[0].text.as_ptr() as usize;
+            assert!(text_ptr >= base && text_ptr < base + body.len());
+        }
+        ParsedCommand::Control(_) => panic!("expected parsed draw frame"),
+    }
+    assert!(matches!(
+        decode_command_parsed(&body[..10]),
+        Err(ProtocolError)
+    ));
+    let mut init = vec![1, 1];
+    init.extend_from_slice(&3u64.to_be_bytes());
+    init.push(7);
+    assert!(matches!(
+        decode_command_parsed(&init).unwrap(),
+        ParsedCommand::Control(Command::Init {
+            generation: 3,
+            flags: 7
+        })
+    ));
 }

@@ -33,7 +33,7 @@ defmodule SwarmCodeCLI.UI.Paint.Text do
           if width == 0 or max_rows == 0 do
             {:ok, []}
           else
-            wrap(runs, width, policy, max_rows, [], "", 0, [], false)
+            wrap(runs, width, policy, max_rows, [], Width.new_line_state(), 0, [], false)
           end
         end
     end
@@ -63,10 +63,10 @@ defmodule SwarmCodeCLI.UI.Paint.Text do
 
   defp envelope(_, _, _), do: {:error, :invalid_text}
 
-  defp wrap(_runs, _width, _policy, 0, _units, _text, _cells, acc, _line_open),
+  defp wrap(_runs, _width, _policy, 0, _units, _line_state, _cells, acc, _line_open),
     do: {:ok, Enum.reverse(acc)}
 
-  defp wrap(runs, width, policy, rows, units, text, cells, acc, line_open) do
+  defp wrap(runs, width, policy, rows, units, line_state, cells, acc, line_open) do
     case next(runs) do
       :eof ->
         result = if line_open, do: [line(units, cells) | acc], else: acc
@@ -78,26 +78,71 @@ defmodule SwarmCodeCLI.UI.Paint.Text do
       {:ok, grapheme, owner, rest} ->
         cond do
           grapheme in ["\n", "\r\n"] ->
-            wrap(rest, width, policy, rows - 1, [], "", 0, [line(units, cells) | acc], true)
+            wrap(
+              rest,
+              width,
+              policy,
+              rows - 1,
+              [],
+              Width.new_line_state(),
+              0,
+              [line(units, cells) | acc],
+              true
+            )
 
           not printable?(grapheme) ->
             {:error, :invalid_text}
 
           true ->
-            {grapheme, rest} =
-              if Width.cells(text <> grapheme, policy) > width,
-                do: complete_context(grapheme, rest, policy),
-                else: {grapheme, rest}
+            {occupied, g_width, next_state} =
+              Width.append_grapheme(line_state, grapheme, policy)
 
-            place(grapheme, owner, rest, width, policy, rows, units, text, cells, acc)
+            {grapheme, rest, occupied, g_width, next_state} =
+              if occupied > width do
+                case complete_context(grapheme, g_width, rest, policy) do
+                  {^grapheme, ^rest} ->
+                    {grapheme, rest, occupied, g_width, next_state}
+
+                  {combined, tail} ->
+                    {c_occ, c_w, c_next} = Width.append_grapheme(line_state, combined, policy)
+                    {combined, tail, c_occ, c_w, c_next}
+                end
+              else
+                {grapheme, rest, occupied, g_width, next_state}
+              end
+
+            place(
+              grapheme,
+              owner,
+              rest,
+              width,
+              policy,
+              rows,
+              units,
+              cells,
+              acc,
+              occupied,
+              g_width,
+              next_state
+            )
         end
     end
   end
 
-  defp place(grapheme, owner, rest, width, policy, rows, units, text, cells, acc) do
-    candidate = text <> grapheme
-    occupied = Width.cells(candidate, policy)
-
+  defp place(
+         grapheme,
+         owner,
+         rest,
+         width,
+         policy,
+         rows,
+         units,
+         cells,
+         acc,
+         occupied,
+         g_width,
+         next_state
+       ) do
     cond do
       byte_size(grapheme) > @max_unit_bytes ->
         {:error, :capacity_exceeded}
@@ -108,46 +153,74 @@ defmodule SwarmCodeCLI.UI.Paint.Text do
       occupied <= width ->
         unit = %{
           text: grapheme,
-          width: Width.cells(grapheme, policy),
+          width: g_width,
           style: owner.style,
           action_id: owner.action_id
         }
 
         case append(units, unit, cells, occupied, policy) do
           {:ok, updated} ->
-            wrap(rest, width, policy, rows, updated, candidate, occupied, acc, true)
+            wrap(rest, width, policy, rows, updated, next_state, occupied, acc, true)
 
           error ->
             error
         end
 
       units == [] ->
-        wrap(rest, width, policy, rows - 1, [], "", 0, [line([], 0) | acc], false)
+        wrap(
+          rest,
+          width,
+          policy,
+          rows - 1,
+          [],
+          Width.new_line_state(),
+          0,
+          [line([], 0) | acc],
+          false
+        )
 
       rows == 1 ->
         {:ok, Enum.reverse([line(units, cells) | acc])}
 
       true ->
         # Reuse the selected grapheme. Re-segmenting a suffix changes RI pairs.
-        place(grapheme, owner, rest, width, policy, rows - 1, [], "", 0, [
-          line(units, cells) | acc
-        ])
+        fresh = Width.new_line_state()
+        {fresh_occ, fresh_w, fresh_next} = Width.append_grapheme(fresh, grapheme, policy)
+
+        place(
+          grapheme,
+          owner,
+          rest,
+          width,
+          policy,
+          rows - 1,
+          [],
+          0,
+          [line(units, cells) | acc],
+          fresh_occ,
+          fresh_w,
+          fresh_next
+        )
     end
   end
 
   # Some ligatures have an intermediate grapheme wider than their completed
   # unit (Tifinagh consonant + joiner + consonant). Check the following complete
   # cluster before declaring that intermediate prefix clipped.
-  defp complete_context(grapheme, rest, policy) do
+  defp complete_context(grapheme, grapheme_width, rest, policy) do
     case next(rest) do
       {:ok, following, _owner, tail} ->
-        combined = grapheme <> following
+        if printable?(following) do
+          combined = grapheme <> following
+          combined_width = Width.cells(combined, policy)
 
-        if printable?(following) and Width.cells(combined, policy) > 0 and
-             Width.cells(combined, policy) <
-               Width.cells(grapheme, policy) + Width.cells(following, policy),
-           do: {combined, tail},
-           else: {grapheme, rest}
+          if combined_width > 0 and
+               combined_width < grapheme_width + Width.cells(following, policy),
+             do: {combined, tail},
+             else: {grapheme, rest}
+        else
+          {grapheme, rest}
+        end
 
       _ ->
         {grapheme, rest}

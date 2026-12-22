@@ -84,9 +84,9 @@ defmodule SwarmCode.Domain.Tools.Grep do
     all_files = fn -> candidates(abs, glob, root) end
 
     if File.dir?(abs) and use_rg?() do
-      case rg_matching_set(source, abs, SwarmCode.Domain.Tools.timeout(ctx)) do
+      case rg_matching_set(source, abs, glob, SwarmCode.Domain.Tools.timeout(ctx)) do
         {:ok, rg_set} when map_size(rg_set) > 0 ->
-          all_files.() |> Enum.filter(&Map.has_key?(rg_set, &1))
+          Path.filter_candidates(root, abs, Map.keys(rg_set), glob: glob)
 
         {:ok, _empty} ->
           []
@@ -109,14 +109,17 @@ defmodule SwarmCode.Domain.Tools.Grep do
   # failure falls back to the Elixir scan, and the process tree is reaped.
   @rg_max_bytes 8_000_000
 
-  defp rg_matching_set(pattern, abs_path, timeout) do
+  defp rg_matching_set(pattern, abs_path, glob, timeout) do
     rg = Ripgrep.rg_path()
     skip = Enum.flat_map(@ignored_globs, &["--glob", "!#{&1}"])
 
+    # Search `.` with `cd: abs_path` so `--glob` matches relative to `abs_path`
+    # just like `Path.walk/3`; `skip` comes after the user's glob so ignored
+    # directories stay excluded under ripgrep's last-match-wins precedence.
     args =
       ["--no-config", "--pcre2", "--files-with-matches", "--no-follow", "--color", "never"] ++
         ["--no-messages", "--max-filesize", "1M", "--hidden"] ++
-        skip ++ ["--regexp=" <> pattern, "--", abs_path]
+        rg_glob_args(glob) ++ skip ++ ["--regexp=" <> pattern, "--", "."]
 
     # spec 74 ARCHITECTURE-19: the shared bounded runner. A cut at the byte
     # bound would silently drop matches, so it falls back like a timeout.
@@ -131,7 +134,7 @@ defmodule SwarmCode.Domain.Tools.Grep do
         set =
           output
           |> String.split("\n", trim: true)
-          |> Map.new(&{Elixir.Path.expand(&1), true})
+          |> Map.new(&{Elixir.Path.expand(&1, abs_path), true})
 
         {:ok, set}
 
@@ -141,6 +144,17 @@ defmodule SwarmCode.Domain.Tools.Grep do
   rescue
     _ -> :fallback
   end
+
+  defp rg_glob_args(glob) when is_binary(glob) and glob != "" do
+    if String.starts_with?(glob, "!") or String.starts_with?(glob, "/") or
+         String.contains?(glob, ["\\", <<0>>]) do
+      []
+    else
+      ["--glob=" <> glob]
+    end
+  end
+
+  defp rg_glob_args(_glob), do: []
 
   # Spec 51 §7.1: 539 files of this repository are 191 000 lines, and one
   # `:re.run` per line is 140 ms of NIF overhead for a pattern that matches

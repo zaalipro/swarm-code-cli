@@ -499,6 +499,136 @@ defmodule SwarmCode.Domain.Tools.Path do
   defp keep_unless_checkout(name, type, full, real), do: [{name, type, full, real}]
 
   @doc """
+  Filters pre-enumerated candidate paths (such as ripgrep matches) with the same
+  confinement, ignored-directory, nested-checkout and glob contracts as
+  `walk/3`, without listing the whole tree or spawning `git ls-files`.
+  """
+  @spec filter_candidates(String.t(), String.t(), [String.t()], keyword()) :: [String.t()]
+  def filter_candidates(root, start, paths, opts \\ []) do
+    root = Elixir.Path.expand(root)
+    start = Elixir.Path.expand(to_string(start || "."), root)
+    glob = opts[:glob]
+    matcher = if glob in [nil, ""], do: nil, else: compile_glob(to_string(glob))
+    dot? = Keyword.get(opts, :dot, true)
+
+    with {:ok, real_root} <- real_path(root),
+         {:ok, real_start} <- real_confined(real_root, root, start),
+         true <- File.dir?(start) do
+      {kept, _cache} =
+        Enum.reduce(paths, {[], %{}}, fn raw, {acc, cache} ->
+          full = Elixir.Path.expand(raw, start)
+          rel = relative(start, full)
+
+          if rel == "." or not inside?(start, full) do
+            {acc, cache}
+          else
+            segments = Elixir.Path.split(rel)
+            name = List.last(segments)
+
+            cond do
+              not dot? and Enum.any?(segments, &String.starts_with?(&1, ".")) ->
+                {acc, cache}
+
+              Enum.any?(segments, &ignored_dir?/1) ->
+                {acc, cache}
+
+              not matches?(matcher, start, full, name) ->
+                {acc, cache}
+
+              true ->
+                dir_segs = Enum.drop(segments, -1)
+
+                case check_candidate_ancestors(
+                       start,
+                       real_start,
+                       real_root,
+                       root,
+                       dir_segs,
+                       cache
+                     ) do
+                  {{:ok, real_dir}, cache} ->
+                    if confined_regular_child?(real_root, root, real_dir, full, name) do
+                      {[full | acc], cache}
+                    else
+                      {acc, cache}
+                    end
+
+                  {:reject, cache} ->
+                    {acc, cache}
+                end
+            end
+          end
+        end)
+
+      kept |> Enum.uniq() |> Enum.sort()
+    else
+      _ -> []
+    end
+  end
+
+  defp check_candidate_ancestors(_dir, real_dir, _real_root, _root, [], cache),
+    do: {{:ok, real_dir}, cache}
+
+  defp check_candidate_ancestors(dir, real_dir, real_root, root, [seg | rest], cache) do
+    next_dir = Elixir.Path.join(dir, seg)
+
+    case Map.get(cache, next_dir) do
+      :reject ->
+        {:reject, cache}
+
+      {:ok, next_real} ->
+        check_candidate_ancestors(next_dir, next_real, real_root, root, rest, cache)
+
+      nil ->
+        status = inspect_candidate_dir(real_root, root, real_dir, next_dir, seg)
+        cache = Map.put(cache, next_dir, status)
+
+        case status do
+          {:ok, next_real} ->
+            check_candidate_ancestors(next_dir, next_real, real_root, root, rest, cache)
+
+          :reject ->
+            {:reject, cache}
+        end
+    end
+  end
+
+  defp inspect_candidate_dir(real_root, root, real_parent, full, name) do
+    case File.lstat(full, time: :posix) do
+      {:ok, %{type: :directory}} ->
+        if File.exists?(Elixir.Path.join(full, ".git")),
+          do: :reject,
+          else: {:ok, Elixir.Path.join(real_parent, name)}
+
+      {:ok, %{type: :symlink}} ->
+        with {:ok, real} <- real_confined(real_root, root, full),
+             {:ok, %{type: :directory}} <- File.stat(full, time: :posix),
+             false <- File.exists?(Elixir.Path.join(full, ".git")) do
+          {:ok, real}
+        else
+          _ -> :reject
+        end
+
+      _other ->
+        :reject
+    end
+  end
+
+  defp confined_regular_child?(real_root, root, real_dir, full, name) do
+    case File.lstat(full, time: :posix) do
+      {:ok, %{type: :regular}} ->
+        inside?(real_root, Elixir.Path.join(real_dir, name))
+
+      {:ok, %{type: :symlink}} ->
+        match?({:ok, _real}, real_confined(real_root, root, full)) and
+          match?({:ok, %{type: :regular}}, File.stat(full, time: :posix))
+
+      _other ->
+        false
+    end
+  end
+
+  @doc """
   Every regular file under `start` (itself inside `root`), sorted, with the
   build and vendor directories pruned **before** they are entered.
 

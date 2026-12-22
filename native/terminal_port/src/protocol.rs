@@ -166,54 +166,72 @@ impl fmt::Debug for Command<'_> {
     }
 }
 
-/// Decodes one complete unframed body, rejecting trailing bytes and unknown
-/// values. The drawing route borrows input; temporary validation tables drop
-/// before return and the owner retains only its bounded body buffer.
-pub fn decode_command(body: &[u8]) -> Result<Command<'_>, ProtocolError> {
+/// One decoded command where `Draw` carries its parsed frame directly so the
+/// caller never decodes a draw body more than once.
+pub enum ParsedCommand<'a> {
+    Control(Command<'a>),
+    Draw(DrawFrame<'a>),
+}
+
+/// Decodes one complete unframed body once, returning a borrowed `DrawFrame`
+/// for draw commands so validation, dimension checks, and painting share a
+/// single parse.
+pub fn decode_command_parsed(body: &[u8]) -> Result<ParsedCommand<'_>, ProtocolError> {
     if body.len() > MAX_COMMAND_BYTES || body.len() < 2 || body[0] != 1 {
         return Err(ProtocolError);
     }
     if body[1] == 3 {
         let frame = DrawFrame::decode(body).map_err(|_| ProtocolError)?;
-        return Ok(Command::Draw {
-            sequence: frame.sequence,
-            body,
-        });
+        return Ok(ParsedCommand::Draw(frame));
     }
-    if body[1] == 7 {
-        return decode_copy(body);
-    }
-    if body[1] == 8 {
-        return decode_mouse(body);
-    }
-    if body[1] == 9 {
-        return decode_notify(body);
-    }
-    let expected = match body[1] {
-        1 => 11,
-        2 | 4 | 5 | 6 | 10 => 18,
-        _ => return Err(ProtocolError),
-    };
-    if body.len() != expected {
-        return Err(ProtocolError);
-    }
-    let generation = u64::from_be_bytes(body[2..10].try_into().map_err(|_| ProtocolError)?);
-    if body[1] == 1 {
-        let flags = body[10];
-        if flags & !FLAGS != 0 {
+    let command = if body[1] == 7 {
+        decode_copy(body)?
+    } else if body[1] == 8 {
+        decode_mouse(body)?
+    } else if body[1] == 9 {
+        decode_notify(body)?
+    } else {
+        let expected = match body[1] {
+            1 => 11,
+            2 | 4 | 5 | 6 | 10 => 18,
+            _ => return Err(ProtocolError),
+        };
+        if body.len() != expected {
             return Err(ProtocolError);
         }
-        return Ok(Command::Init { generation, flags });
+        let generation = u64::from_be_bytes(body[2..10].try_into().map_err(|_| ProtocolError)?);
+        if body[1] == 1 {
+            let flags = body[10];
+            if flags & !FLAGS != 0 {
+                return Err(ProtocolError);
+            }
+            Command::Init { generation, flags }
+        } else {
+            let token = u64::from_be_bytes(body[10..18].try_into().map_err(|_| ProtocolError)?);
+            match body[1] {
+                2 => Command::Credit { generation, token },
+                4 => Command::Shutdown { generation, token },
+                5 => Command::Suspend { generation, token },
+                6 => Command::Resume { generation, token },
+                10 => Command::Redraw { generation, token },
+                _ => return Err(ProtocolError),
+            }
+        }
+    };
+    Ok(ParsedCommand::Control(command))
+}
+
+/// Decodes one complete unframed body, rejecting trailing bytes and unknown
+/// values. The drawing route borrows input; temporary validation tables drop
+/// before return and the owner retains only its bounded body buffer.
+pub fn decode_command(body: &[u8]) -> Result<Command<'_>, ProtocolError> {
+    match decode_command_parsed(body)? {
+        ParsedCommand::Control(command) => Ok(command),
+        ParsedCommand::Draw(frame) => Ok(Command::Draw {
+            sequence: frame.sequence,
+            body,
+        }),
     }
-    let token = u64::from_be_bytes(body[10..18].try_into().map_err(|_| ProtocolError)?);
-    Ok(match body[1] {
-        2 => Command::Credit { generation, token },
-        4 => Command::Shutdown { generation, token },
-        5 => Command::Suspend { generation, token },
-        6 => Command::Resume { generation, token },
-        10 => Command::Redraw { generation, token },
-        _ => return Err(ProtocolError),
-    })
 }
 
 /// `1, 8, generation, token, on:u8` (0 off, 1 on): wheel reports live (pass73 T9).

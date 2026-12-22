@@ -1809,10 +1809,33 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass71 S6 (C9): a streaming tick (`Node.patch_cols/0`: status while
   # running, progress, detail, tokens, cost, turn) and the run totals written
   # in the same flush refresh only the rows they name.
+  @panel_op_keys MapSet.new([
+                   :status,
+                   :detail,
+                   :title,
+                   :started_at,
+                   :finished_at,
+                   "status",
+                   "detail",
+                   "title",
+                   "started_at",
+                   "finished_at"
+                 ])
+
   def handle_info({:nodes_patch, run_id, patches}, state)
       when is_binary(run_id) and is_list(patches) do
-    ids = for {id, cols} <- patches, is_binary(id) and is_map(cols), do: id
-    {:noreply, schedule_partial(state, [run_id], ids)}
+    {ids, op_dirty} =
+      Enum.reduce(patches, {[], []}, fn
+        {id, cols}, {ids, dirty} when is_binary(id) and is_map(cols) ->
+          if Enum.any?(Map.keys(cols), &MapSet.member?(@panel_op_keys, &1)),
+            do: {[id | ids], [id | dirty]},
+            else: {[id | ids], dirty}
+
+        _, acc ->
+          acc
+      end)
+
+    {:noreply, schedule_partial(state, [run_id], ids, op_dirty)}
   end
 
   # A token-only flush or a late label usage. The payload is cumulative, so
@@ -4483,16 +4506,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass71 S6: a partial refresh accumulates the runs and nodes of the ticks
   # coalesced into it; a pending full reload already covers them.
-  defp schedule_partial(%{full_pending: true} = state, _runs, _nodes), do: arm_refresh(state)
+  defp schedule_partial(state, runs, nodes, op_dirty \\ [])
 
-  defp schedule_partial(state, runs, nodes) do
-    partial = state.partial || %{runs: MapSet.new(), nodes: MapSet.new()}
+  defp schedule_partial(%{full_pending: true} = state, _runs, _nodes, _op_dirty),
+    do: arm_refresh(state)
+
+  defp schedule_partial(state, runs, nodes, op_dirty) do
+    partial = state.partial || %{runs: MapSet.new(), nodes: MapSet.new(), op_dirty: MapSet.new()}
+    existing_dirty = Map.get(partial, :op_dirty, MapSet.new())
 
     arm_refresh(%{
       state
       | partial: %{
           runs: MapSet.union(partial.runs, MapSet.new(runs)),
-          nodes: MapSet.union(partial.nodes, MapSet.new(nodes))
+          nodes: MapSet.union(partial.nodes, MapSet.new(nodes)),
+          op_dirty: MapSet.union(existing_dirty, MapSet.new(op_dirty))
         }
     })
   end
@@ -6020,12 +6048,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp partial_reload(%{inputs: nil} = state, _partial), do: reload(state)
 
-  defp partial_reload(%{inputs: inputs} = state, %{runs: runs, nodes: nodes}) do
+  defp partial_reload(%{inputs: inputs} = state, %{runs: runs, nodes: nodes} = partial) do
     state = absorb_streams(state)
     conv = state.opts[:conversation_id]
     run_ids = MapSet.to_list(runs)
     agent_ids = for a <- inputs.agents, MapSet.member?(nodes, a.id), do: a.id
     record_ids = for r <- inputs.records, MapSet.member?(nodes, r.id), do: r.id
+    fresh_records = PersistedProjection.records_by_ids(conv, record_ids)
 
     with true <- Enum.all?(run_ids, fn id -> Enum.any?(inputs.rows, &(&1.id == id)) end),
          {:ok, rows, _, _} <-
@@ -6041,17 +6070,50 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
          {:ok, records} <-
            tick_rows(
              inputs.records,
-             PersistedProjection.records_by_ids(conv, record_ids),
+             fresh_records,
              @record_tick_keys,
              length(record_ids)
            ) do
+      op_dirty = Map.get(partial, :op_dirty, MapSet.new())
+      live_op_changed? = live_op_changed?(rows, inputs, nodes, fresh_records, op_dirty)
+
       state
-      |> build_projection(rows, records, agents, {:partial, inputs})
+      |> build_projection(rows, records, agents, {:partial, inputs, live_op_changed?})
       |> count_projection(:partial)
       |> start_facts_job()
       |> summarize_agents()
     else
       _ -> reload(state)
+    end
+  end
+
+  defp live_op_changed?(rows, inputs, nodes, fresh_records, op_dirty) do
+    cached_panel = Map.get(inputs, :panel)
+
+    if is_nil(cached_panel) do
+      true
+    else
+      live_ids =
+        MapSet.new(
+          for row <- rows,
+              row.status not in ["done", "stopped", "failed", "interrupted"],
+              do: row.id
+        )
+
+      panel_parents = cached_panel.parents
+      old_by_id = Map.new(inputs.records, &{&1.id, &1})
+
+      Enum.any?(fresh_records, fn r ->
+        r.source_kind == "op" and MapSet.member?(live_ids, r.run_id) and
+          (MapSet.member?(op_dirty, r.id) or
+             case old_by_id[r.id] do
+               %{status: s, detail: d} -> r.status != s or r.detail != d
+               _ -> true
+             end)
+      end) or
+        Enum.any?(nodes, fn id ->
+          Map.has_key?(panel_parents, id) and not Map.has_key?(old_by_id, id)
+        end)
     end
   end
 
@@ -6109,7 +6171,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     {ops, checkpoints, checkpoint_counts} =
       case mode do
-        {:partial, inputs} ->
+        {:partial, inputs, _live_op_changed?} ->
           {inputs.ops, inputs.checkpoints, inputs.checkpoint_counts}
 
         _ ->
@@ -6134,13 +6196,35 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     # cli020 C23: the runs' live plans (a partial reload keeps what it read).
     plans =
       case mode do
-        {:partial, inputs} -> Map.get(inputs, :plans, %{})
+        {:partial, inputs, _live_op_changed?} -> Map.get(inputs, :plans, %{})
         _ -> PersistedProjection.plans(conv, ids)
       end
 
     {background_states, background_exits} = background_states(records, state)
     op_facts = Map.put(op_facts, :background_states, background_states)
-    panel = panel_inputs(state, rows)
+
+    panel =
+      case mode do
+        {:partial, %{panel: %{} = cached}, false} ->
+          cached
+
+        {:partial, %{panel: %{} = cached}, true} ->
+          live =
+            for row <- rows,
+                row.status not in ["done", "stopped", "failed", "interrupted"],
+                do: row.id
+
+          live_ops = PersistedProjection.panel_ops(conv, live)
+
+          %{
+            cached
+            | ops: Enum.group_by(live_ops, & &1.parent_id),
+              parents: Map.new(live_ops, &{&1.id, &1.parent_id})
+          }
+
+        _ ->
+          panel_inputs(state, rows)
+      end
 
     runs =
       Map.new(rows, fn row ->
@@ -6302,6 +6386,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               checkpoints: checkpoints,
               checkpoint_counts: checkpoint_counts,
               plans: plans,
+              panel: panel,
               panel_ops: panel.ops
             },
             else: state.inputs

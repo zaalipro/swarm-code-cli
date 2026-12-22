@@ -267,6 +267,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
   }
 
   def watch_request(watch, wire_id, nonce, timeout_ms) do
+    case watch_request_frame(watch, wire_id, nonce, timeout_ms) do
+      {:ok, message, _frame} -> {:ok, message}
+      error -> error
+    end
+  end
+
+  @doc "Validate and encode a watch request once, returning `{:ok, message, frame_iodata}`."
+  def watch_request_frame(watch, wire_id, nonce, timeout_ms) do
     with {:ok, watch} <- Watch.validate(watch),
          body = watch_body(watch, timeout_ms),
          {:ok, _} <- ServiceRequest.decode(body, watch.scope),
@@ -280,19 +288,25 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
            occurred_at: nil,
            body: body
          },
-         {:ok, _} <- Frame.encode(message) do
-      {:ok, message}
+         {:ok, frame} <- Frame.encode(message) do
+      {:ok, message, frame}
     else
       _ -> invalid()
     end
   end
 
   @doc "Validate event correlation and content. The adapter owns sequence/epoch transitions and ACKs."
-  def event(message, watch, nonce) do
+  def event(message, watch, nonce), do: validate_event(message, watch, nonce, true)
+
+  @doc "Validate an event already decoded from the wire without re-encoding its envelope."
+  def event_decoded(message, watch, nonce), do: validate_event(message, watch, nonce, false)
+
+  defp validate_event(message, watch, nonce, check_frame?) do
     with {:watch, {:ok, watch}} <- {:watch, Watch.validate(watch)},
          {:watch_body, {:ok, _}} <-
            {:watch_body, ServiceRequest.decode(watch_body(watch, 1), watch.scope)},
-         {:frame, {:ok, _}} <- {:frame, Frame.encode(message)},
+         {:frame, {:ok, _}} <-
+           {:frame, if(check_frame?, do: Frame.encode(message), else: {:ok, :decoded})},
          {:envelope, true} <-
            {:envelope,
             message.request_id == nil and message.nonce == nonce and
@@ -462,6 +476,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
   # marks every send it encodes `"queue" => false`: the service refuses one
   # that would wait on the conversation's queue instead of queueing it.
   def request(request, wire_id, nonce, now, opts \\ []) do
+    case request_frame(request, wire_id, nonce, now, opts) do
+      {:ok, message, _frame} -> {:ok, message}
+      error -> error
+    end
+  end
+
+  @doc "Validate and encode a request once, returning `{:ok, message, frame_iodata}`."
+  def request_frame(request, wire_id, nonce, now, opts \\ []) do
     with {:ok, request} <- Request.validate(request),
          true <- is_integer(now),
          :ok <- not_expired(request.deadline, now),
@@ -482,17 +504,24 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
            occurred_at: nil,
            body: body
          },
-         {:ok, _} <- Frame.encode(message) do
-      {:ok, message}
+         {:ok, frame} <- Frame.encode(message) do
+      {:ok, message, frame}
     else
       {:error, %AdmissionError{}} = error -> error
       _ -> invalid()
     end
   end
 
-  def response(message, request, wire_id, nonce) do
+  def response(message, request, wire_id, nonce),
+    do: validate_response(message, request, wire_id, nonce, true)
+
+  @doc "Validate a response already decoded from the wire without re-encoding its envelope."
+  def response_decoded(message, request, wire_id, nonce),
+    do: validate_response(message, request, wire_id, nonce, false)
+
+  defp validate_response(message, request, wire_id, nonce, check_frame?) do
     with {:ok, request} <- Request.validate(request),
-         {:ok, _} <- Frame.encode(message),
+         {:ok, _} <- if(check_frame?, do: Frame.encode(message), else: {:ok, :decoded}),
          true <- message.request_id == wire_id and message.nonce == nonce,
          true <- message.scope == request.scope do
       response_body(message, request)

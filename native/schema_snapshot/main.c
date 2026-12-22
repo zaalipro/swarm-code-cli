@@ -6,6 +6,7 @@
 #define _FILE_OFFSET_BITS 64
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -19,6 +20,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 #define COPY_BUFFER_SIZE 65536
 #define PENDING_BYTE ((off_t)0x40000000)
@@ -45,6 +49,7 @@ struct options {
     uint64_t uid;
     uint64_t timeout_ms;
     uint64_t byte_cap;
+    bool clone_mode;
 };
 
 struct file {
@@ -85,7 +90,14 @@ static bool parse_identity(char **args, bool optional, struct identity *id) {
 }
 
 static bool parse_options(int argc, char **argv, struct options *options) {
-    if (argc != 21 || strcmp(argv[1], "v1") != 0) return false;
+    if (argc != 21) return false;
+    if (strcmp(argv[1], "v1") == 0) {
+        options->clone_mode = false;
+    } else if (strcmp(argv[1], "v2") == 0) {
+        options->clone_mode = true;
+    } else {
+        return false;
+    }
     size_t directory_length = strlen(argv[2]);
     size_t name_length = strlen(argv[3]);
     if (argv[2][0] != '/' || directory_length > 16384 || name_length < 1 ||
@@ -98,8 +110,8 @@ static bool parse_options(int argc, char **argv, struct options *options) {
            parse_identity(argv + 7, false, &options->source[0]) &&
            parse_identity(argv + 9, true, &options->source[1]) &&
            parse_identity(argv + 11, true, &options->source[2]) &&
-           parse_identity(argv + 13, false, &options->output[0]) &&
-           parse_identity(argv + 15, false, &options->output[1]) &&
+           parse_identity(argv + 13, options->clone_mode, &options->output[0]) &&
+           parse_identity(argv + 15, options->clone_mode, &options->output[1]) &&
            parse_identity(argv + 17, false, &options->output_directory_id) &&
            parse_number(argv[19], &options->timeout_ms) && options->timeout_ms >= 1 &&
            options->timeout_ms <= 300000 && parse_number(argv[20], &options->byte_cap) &&
@@ -241,8 +253,22 @@ static bool record_size(struct file *file) {
 }
 
 static bool copy_file(struct file *source, struct file *destination) {
-    unsigned char buffer[COPY_BUFFER_SIZE];
     uint64_t copied = 0;
+#ifdef __linux__
+    while (copied < source->size) {
+        if (!still_running()) return false;
+        loff_t off_in = (loff_t)copied;
+        loff_t off_out = (loff_t)copied;
+        size_t wanted = source->size - copied > (uint64_t)(1U << 30) ?
+                        (size_t)(1U << 30) : (size_t)(source->size - copied);
+        ssize_t count = copy_file_range(source->fd, &off_in, destination->fd, &off_out, wanted, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EXDEV || errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)) break;
+        if (count <= 0) return false;
+        copied += (uint64_t)count;
+    }
+#endif
+    unsigned char buffer[COPY_BUFFER_SIZE];
     while (copied < source->size) {
         if (!still_running()) return false;
         size_t wanted = source->size - copied < sizeof(buffer) ?
@@ -265,6 +291,45 @@ static bool copy_file(struct file *source, struct file *destination) {
     return still_running();
 }
 
+#ifdef __APPLE__
+static bool clone_output_file(int output_directory, struct file *source, struct file *destination, uint64_t uid) {
+    struct stat existing;
+    if (fstatat(output_directory, destination->name, &existing, AT_SYMLINK_NOFOLLOW) == 0 ||
+        errno != ENOENT) {
+        return false;
+    }
+    if (!still_running()) return false;
+    if (fclonefileat(source->fd, output_directory, destination->name, CLONE_NOOWNERCOPY) != 0) {
+        return false;
+    }
+    int fd = openat(output_directory, destination->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_uid != uid ||
+        (uint64_t)st.st_size != source->size) {
+        (void)close(fd);
+        return false;
+    }
+    if ((st.st_mode & 07777) != 0600 && fchmod(fd, 0600) != 0) {
+        (void)close(fd);
+        return false;
+    }
+    if (fstat(fd, &st) != 0) {
+        (void)close(fd);
+        return false;
+    }
+    struct identity id = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, true};
+    if (!regular_status(&st, id, uid) || (uint64_t)st.st_size != source->size) {
+        (void)close(fd);
+        return false;
+    }
+    destination->fd = fd;
+    destination->id = id;
+    destination->size = source->size;
+    return true;
+}
+#endif
+
 static bool sync_file(int fd) {
     while (still_running()) {
         if (fsync(fd) == 0) return still_running();
@@ -282,16 +347,39 @@ static bool final_directories(int source_fd, int output_fd, const struct options
            lstat(".", &output_path) == 0 && same_identity(&output_path, options->output_directory_id);
 }
 
-static bool write_success(uint64_t main_size, uint64_t wal_size, bool has_wal) {
-    char line[128];
-    int length = snprintf(line, sizeof(line), "snapshot-v1 %" PRIu64 " %" PRIu64 " %d\n",
-                          main_size, wal_size, has_wal ? 1 : 0);
-    if (length < 0 || (size_t)length >= sizeof(line) || !still_running()) return false;
+static bool write_line(const char *line, int length) {
+    if (length < 0 || !still_running()) return false;
     ssize_t written;
     do {
         written = write(STDOUT_FILENO, line, (size_t)length);
     } while (written < 0 && errno == EINTR && still_running());
     return written == length;
+}
+
+static bool write_success(uint64_t main_size, uint64_t wal_size, bool has_wal) {
+    char line[128];
+    int length = snprintf(line, sizeof(line), "snapshot-v1 %" PRIu64 " %" PRIu64 " %d\n",
+                          main_size, wal_size, has_wal ? 1 : 0);
+    return length >= 0 && (size_t)length < sizeof(line) && write_line(line, length);
+}
+
+#ifdef __APPLE__
+static bool write_clone_success(uint64_t main_size, uint64_t wal_size, bool has_wal,
+                                struct identity main_id, struct identity wal_id) {
+    char line[128];
+    int length = snprintf(line, sizeof(line),
+                          "snapshot-v2 %" PRIu64 " %" PRIu64 " %d %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                          main_size, wal_size, has_wal ? 1 : 0,
+                          main_id.device, main_id.inode,
+                          has_wal ? wal_id.device : (uint64_t)0,
+                          has_wal ? wal_id.inode : (uint64_t)0);
+    return length >= 0 && (size_t)length < sizeof(line) && write_line(line, length);
+}
+#endif
+
+static bool write_clone_fallback(void) {
+    static const char msg[] = "snapshot-v2-fallback\n";
+    return write_line(msg, (int)(sizeof(msg) - 1));
 }
 
 int main(int argc, char **argv) {
@@ -312,8 +400,9 @@ int main(int argc, char **argv) {
     int result = 2;
 
     /* Validate all borrowed objects before obtaining locks or writing outputs. */
-    if (identities_equal(output[0].id, output[1].id)) goto done;
+    if (!options.clone_mode && identities_equal(output[0].id, output[1].id)) goto done;
     for (size_t i = 0; i < 2; ++i) {
+        if (!output[i].id.present) continue;
         for (size_t j = 0; j < 3; ++j) {
             if (identities_equal(output[i].id, source[j].id)) goto done;
         }
@@ -330,8 +419,12 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < 3; ++i) {
         if (!open_file(source_directory, &source[i], options.uid, false)) goto done;
     }
-    for (size_t i = 0; i < 2; ++i) {
-        if (!open_file(output_directory, &output[i], options.uid, true)) goto done;
+    if (!options.clone_mode) {
+        for (size_t i = 0; i < 2; ++i) {
+            if (!open_file(output_directory, &output[i], options.uid, true)) goto done;
+        }
+    } else if (output[1].id.present) {
+        if (!open_file(output_directory, &output[1], options.uid, true)) goto done;
     }
     if (!no_journal(source_directory, journal_name)) goto done;
 
@@ -355,6 +448,54 @@ int main(int argc, char **argv) {
     }
     if (!no_journal(source_directory, journal_name) || source[0].size > options.byte_cap ||
         source[1].size > options.byte_cap - source[0].size) goto done;
+
+    if (options.clone_mode) {
+#ifdef __APPLE__
+        if (source[0].id.device != options.output_directory_id.device ||
+            (source[1].id.present && source[1].id.device != options.output_directory_id.device)) {
+            if (!write_clone_fallback()) goto done;
+            result = 0;
+            goto done;
+        }
+        if (!clone_output_file(output_directory, &source[0], &output[0], options.uid)) {
+            struct stat st;
+            if (fstatat(output_directory, output[0].name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+                errno == ENOENT && write_clone_fallback()) {
+                result = 0;
+            }
+            goto done;
+        }
+        if (source[1].id.present &&
+            !clone_output_file(output_directory, &source[1], &output[1], options.uid)) {
+            struct stat st;
+            if (fstatat(output_directory, output[0].name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                regular_status(&st, output[0].id, options.uid) &&
+                fstatat(output_directory, output[1].name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+                errno == ENOENT) {
+                (void)unlinkat(output_directory, output[0].name, 0);
+                if (write_clone_fallback()) result = 0;
+            }
+            goto done;
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            if (!check_file(source_directory, &source[i], options.uid, true)) goto done;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            if (!check_file(output_directory, &output[i], options.uid, true)) goto done;
+        }
+        if (!no_journal(source_directory, journal_name) ||
+            !final_directories(source_directory, output_directory, &options) ||
+            !write_clone_success(source[0].size, source[1].size, source[1].id.present,
+                                 output[0].id, output[1].id)) goto done;
+        result = 0;
+        goto done;
+#else
+        if (!write_clone_fallback()) goto done;
+        result = 0;
+        goto done;
+#endif
+    }
+
     if (!copy_file(&source[0], &output[0]) ||
         (source[1].id.present && !copy_file(&source[1], &output[1]))) goto done;
     if (!sync_file(output[0].fd) || !sync_file(output[1].fd)) goto done;

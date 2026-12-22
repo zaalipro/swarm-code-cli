@@ -66,7 +66,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   def init(opts) do
     with true <- valid_options?(opts),
          hello = envelope(:hello, uuid(), opts[:nonce], nil, ServiceHandshake.hello()),
-         {:ok, _} <- Frame.encode(hello) do
+         {:ok, hello_frame} <- Frame.encode(hello) do
       {:ok,
        %{
          phase: :unbound,
@@ -83,6 +83,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          owner_monitor: nil,
          binding: nil,
          hello: hello,
+         hello_frame: hello_frame,
          timer: nil,
          decoder: FrameDecoder.new(),
          partial_since: nil,
@@ -103,9 +104,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          used_requests: recent(),
          retired_requests: recent(),
          queue: :queue.new(),
-         # pass73 T11: messages read from the socket while the delivery queue
-         # was at its budget, in order; admitted as the owner makes room.
-         backlog: [],
+         # pass73 T11: `{message, frame_bytes}` pairs read from the socket while
+         # the delivery queue was at its budget, in order; admitted as the owner makes room.
+         backlog: :queue.new(),
          receipt: nil,
          delivery_count: 0,
          wire_bytes: 0,
@@ -144,7 +145,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
         {:ok, socket} ->
           state = %{state | socket: socket, phase: :binding}
 
-          case write(state, state.hello) do
+          case write_frame(state, state.hello_frame) do
             :ok ->
               :ok = :inet.setopts(socket, active: :once)
               token = make_ref()
@@ -193,8 +194,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          true <- :watch in state.capabilities,
          false <- recent?(state.used_watches, watch.watch_ref),
          true <- map_size(state.watches) < @max_watches,
-         {:ok, message} <- Codec.watch_request(watch, uuid(), state.nonce, state.timeout),
-         :ok <- write(state, message) do
+         {:ok, message, frame} <-
+           Codec.watch_request_frame(watch, uuid(), state.nonce, state.timeout),
+         :ok <- write_frame(state, frame) do
       entry = %{
         watch: watch,
         sequence: nil,
@@ -264,8 +266,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
            ),
          :ok <- admit_check(map_size(state.requests) < @max_requests, :capacity_exceeded),
          wall = state.clock.(:system),
-         {:ok, message} <-
-           Codec.request(request, wire_id(state.epoch, request.request_id), state.nonce, wall,
+         {:ok, message, frame} <-
+           Codec.request_frame(
+             request,
+             wire_id(state.epoch, request.request_id),
+             state.nonce,
+             wall,
              dispatch_queue: state.dispatch_queue
            ),
          :ok <- capability_check(request_capability(message.body), state.capabilities) do
@@ -285,7 +291,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
       # Once a socket write is attempted a mutation may have reached the daemon.
       # Reserve its correlation first and settle uncertain delivery on write error.
-      case write(next, message) do
+      case write_frame(next, frame) do
         :ok -> {:reply, :ok, next}
         _ -> {:reply, :ok, shutdown(next)}
       end
@@ -302,19 +308,21 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
   @impl true
   def handle_info({:tcp, socket, bytes}, %{socket: socket} = state) do
-    case FrameDecoder.push(state.decoder, bytes) do
-      {:ok, messages, decoder} ->
+    case FrameDecoder.push_with_bytes(state.decoder, bytes) do
+      {:ok, frames, decoder} ->
         partial =
           if decoder.phase == :header and decoder.buffered_bytes == 0,
             do: nil,
             else: state.partial_since || now(state)
+
+        backlog = Enum.reduce(frames, state.backlog, &:queue.in/2)
 
         next =
           admit_backlog(%{
             state
             | decoder: decoder,
               partial_since: partial,
-              backlog: state.backlog ++ messages
+              backlog: backlog
           })
 
         {:noreply, next |> dispatch_next() |> arm()}
@@ -333,7 +341,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   def handle_info({:tcp_closed, socket}, %{socket: socket} = state) do
     Logger.warning(
       "SwarmCode: the daemon closed the connection (#{state.delivery_count} deliveries queued, " <>
-        "#{length(state.backlog)} read and waiting, #{map_size(state.requests)} requests and " <>
+        "#{:queue.len(state.backlog)} read and waiting, #{map_size(state.requests)} requests and " <>
         "#{map_size(state.watches)} watches open)."
     )
 
@@ -382,7 +390,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   defp redact_message(status),
     do: status |> Map.replace(:message, :redacted) |> Map.replace(:log, :redacted)
 
-  defp receive_message(message, %{phase: :binding} = state) do
+  defp receive_message(message, frame_bytes, %{phase: :binding} = state) do
+    _ = frame_bytes
+
     with %Message{type: :hello_ok, sequence: nil, occurred_at: nil, scope: nil} <- message,
          true <- message.request_id == state.hello.request_id and message.nonce == state.nonce,
          {:ok, hello} <- ServiceHandshake.decode_hello_ok(message.body),
@@ -405,7 +415,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     end
   end
 
-  defp receive_message(%Message{type: type} = message, %{phase: :bound} = state)
+  defp receive_message(%Message{type: type} = message, frame_bytes, %{phase: :bound} = state)
        when type in [:response, :error] and is_map_key(state.requests, message.request_id) do
     %{request: request} = state.requests[message.request_id]
 
@@ -413,11 +423,15 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          message.sequence != nil or message.occurred_at != nil do
       {:ok, shutdown(state)}
     else
-      receive_reply(message, request, state)
+      receive_reply(message, frame_bytes, request, state)
     end
   end
 
-  defp receive_message(%Message{type: type, request_id: id} = message, %{phase: :bound} = state)
+  defp receive_message(
+         %Message{type: type, request_id: id} = message,
+         _frame_bytes,
+         %{phase: :bound} = state
+       )
        when type in [:response, :error] do
     if recent?(state.retired_requests, id) do
       if message.nonce == state.nonce, do: {:ok, state}, else: :error
@@ -431,6 +445,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   # under a fresh wire reference; the new snapshot arrives as `watch_ready`.
   defp receive_message(
          %Message{type: :snapshot_required, request_id: nil, occurred_at: at} = message,
+         _frame_bytes,
          %{phase: :bound} = state
        )
        when is_binary(at) do
@@ -462,7 +477,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     end
   end
 
-  defp receive_message(%Message{type: :event} = message, %{phase: :bound} = state) do
+  defp receive_message(%Message{type: :event} = message, frame_bytes, %{phase: :bound} = state) do
     wire = message.body["watch_ref"]
     ref = state.wire_refs[wire]
 
@@ -473,10 +488,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
       true ->
         with %{watch: watch} = entry <- state.watches[ref],
-             {:ok, delivery} <- Codec.event(message, %{watch | watch_ref: wire}, state.nonce),
+             {:ok, delivery} <-
+               Codec.event_decoded(message, %{watch | watch_ref: wire}, state.nonce),
              true <- admissible_sequence?(entry, delivery),
-             {:ok, frame} <- Frame.encode(message),
-             bytes = IO.iodata_length(frame),
              delivery = ui_delivery(delivery, ref, entry.offset),
              decoded = :erlang.external_size(delivery) do
           sequence = message.sequence
@@ -484,7 +498,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
           item = %{
             delivery: delivery,
-            wire_bytes: bytes,
+            wire_bytes: frame_bytes,
             decoded_bytes: decoded,
             wire_ref: wire,
             wire_sequence: sequence
@@ -496,7 +510,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
              | watches: Map.put(state.watches, ref, entry),
                queue: :queue.in(item, state.queue),
                delivery_count: state.delivery_count + 1,
-               wire_bytes: state.wire_bytes + bytes,
+               wire_bytes: state.wire_bytes + frame_bytes,
                decoded_bytes: state.decoded_bytes + decoded
            }}
         else
@@ -513,7 +527,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     end
   end
 
-  defp receive_message(_, _), do: :error
+  defp receive_message(_, _, _), do: :error
 
   defp receive_non_retired_reply(%Message{type: :response} = message, state) do
     case state.controls[message.request_id] do
@@ -537,15 +551,13 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
   defp receive_non_retired_reply(_, _), do: :error
 
-  defp receive_reply(message, request, state) do
-    case Codec.response(message, request, message.request_id, state.nonce) do
+  defp receive_reply(message, frame_bytes, request, state) do
+    case Codec.response_decoded(message, request, message.request_id, state.nonce) do
       {:ok, delivery} ->
-        {:ok, frame} = Frame.encode(message)
-
         queue_delivery(
           %{state | requests: Map.delete(state.requests, message.request_id)},
           delivery,
-          IO.iodata_length(frame)
+          frame_bytes
         )
 
       {:error, %AdmissionError{} = error} ->
@@ -673,9 +685,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     unwatch = %{"op" => "unwatch", "watch_ref" => old.wire_ref}
 
     with {:ok, state} <- control(state, old.watch.scope, unwatch),
-         {:ok, message} <-
-           Codec.watch_request(%{old.watch | watch_ref: wire}, uuid(), state.nonce, state.timeout),
-         :ok <- write(state, message) do
+         {:ok, message, frame} <-
+           Codec.watch_request_frame(
+             %{old.watch | watch_ref: wire},
+             uuid(),
+             state.nonce,
+             state.timeout
+           ),
+         :ok <- write_frame(state, frame) do
       entry = %{
         old
         | wire_ref: wire,
@@ -746,21 +763,33 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   # pass73 T11: read-side backpressure. One read can carry many frames; they
   # are admitted while the queue has room and the rest wait here, in order,
   # until the owner consumes a delivery. The overshoot is at most one frame.
-  defp admit_backlog(%{phase: :bound, backlog: [message | rest]} = state) do
+  defp admit_backlog(%{phase: :bound} = state) do
     if room?(state) do
-      case receive_message(message, %{state | backlog: rest}) do
-        {:ok, next} -> admit_backlog(next)
-        :error -> lost(state, "a daemon message broke the protocol")
+      case :queue.out(state.backlog) do
+        {{:value, {message, frame_bytes}}, rest} ->
+          case receive_message(message, frame_bytes, %{state | backlog: rest}) do
+            {:ok, next} -> admit_backlog(next)
+            :error -> lost(state, "a daemon message broke the protocol")
+          end
+
+        {:empty, _} ->
+          state
       end
     else
       state
     end
   end
 
-  defp admit_backlog(%{phase: :binding, backlog: [message | rest]} = state) do
-    case receive_message(message, %{state | backlog: rest}) do
-      {:ok, next} -> admit_backlog(next)
-      :error -> lost(state, "the daemon's hello broke the protocol")
+  defp admit_backlog(%{phase: :binding} = state) do
+    case :queue.out(state.backlog) do
+      {{:value, {message, frame_bytes}}, rest} ->
+        case receive_message(message, frame_bytes, %{state | backlog: rest}) do
+          {:ok, next} -> admit_backlog(next)
+          :error -> lost(state, "the daemon's hello broke the protocol")
+        end
+
+      {:empty, _} ->
+        state
     end
   end
 
@@ -772,7 +801,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
         state.decoded_bytes < @max_decoded_bytes
 
   defp arm(%{phase: :bound, socket: socket} = state) do
-    if state.backlog == [] and room?(state) do
+    if :queue.is_empty(state.backlog) and room?(state) do
       state = resume_partial_clock(state)
 
       case :inet.setopts(socket, active: :once) do
@@ -835,11 +864,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     # outcomes; they settle their requests before anything else. Waiting
     # deltas go, like queued ones: the next connection re-snapshots.
     {replies, state} =
-      {Enum.filter(state.backlog, &(&1.type in [:response, :error])), %{state | backlog: []}}
+      {state.backlog
+       |> :queue.to_list()
+       |> Enum.filter(fn {message, _bytes} -> message.type in [:response, :error] end),
+       %{state | backlog: :queue.new()}}
 
     state =
-      Enum.reduce(replies, state, fn message, acc ->
-        case receive_message(message, acc) do
+      Enum.reduce(replies, state, fn {message, frame_bytes}, acc ->
+        case receive_message(message, frame_bytes, acc) do
           {:ok, next} -> next
           :error -> acc
         end
@@ -942,11 +974,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   end
 
   defp write(state, message) do
-    with {:ok, frame} <- Frame.encode(message),
-         true <- IO.iodata_length(frame) - 4 <= state.frame_limit do
+    with {:ok, frame} <- Frame.encode(message), do: write_frame(state, frame)
+  end
+
+  defp write_frame(state, frame) do
+    if IO.iodata_length(frame) - 4 <= state.frame_limit do
       :gen_tcp.send(state.socket, frame)
     else
-      _ -> {:error, :invalid_frame}
+      {:error, :invalid_frame}
     end
   end
 

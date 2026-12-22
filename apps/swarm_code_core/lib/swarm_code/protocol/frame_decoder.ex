@@ -60,7 +60,23 @@ defmodule SwarmCode.Protocol.FrameDecoder do
 
   @doc "Push one received binary and decode all of its complete frames atomically."
   @spec push(t(), binary()) :: {:ok, [Message.t()], t()} | {:error, Error.t()}
-  def push(%__MODULE__{} = decoder, binary) when is_binary(binary) do
+  def push(%__MODULE__{} = decoder, binary) when is_binary(binary),
+    do: do_push(decoder, binary, false)
+
+  def push(_decoder, _binary), do: {:error, Error.new(:invalid_envelope)}
+
+  @doc """
+  Push one received binary and return `{message, frame_bytes}` pairs where
+  `frame_bytes` is the exact wire length (4-byte header + JSON payload).
+  """
+  @spec push_with_bytes(t(), binary()) ::
+          {:ok, [{Message.t(), pos_integer()}], t()} | {:error, Error.t()}
+  def push_with_bytes(%__MODULE__{} = decoder, binary) when is_binary(binary),
+    do: do_push(decoder, binary, true)
+
+  def push_with_bytes(_decoder, _binary), do: {:error, Error.new(:invalid_envelope)}
+
+  defp do_push(%__MODULE__{} = decoder, binary, include_bytes?) do
     with :ok <- validate_decoder(decoder),
          %ChunkBuffer{} = buffer <- ChunkBuffer.put(decoder.buffer, binary),
          buffered_bytes when is_integer(buffered_bytes) <- ChunkBuffer.byte_size(buffer) do
@@ -70,7 +86,7 @@ defmodule SwarmCode.Protocol.FrameDecoder do
           buffered_bytes: buffered_bytes
       }
 
-      decode_available(decoder, [], 0)
+      decode_available(decoder, [], 0, include_bytes?)
     else
       {:error, %Error{} = error} -> {:error, error}
       _other -> {:error, Error.new(:invalid_envelope)}
@@ -81,22 +97,21 @@ defmodule SwarmCode.Protocol.FrameDecoder do
     _kind, _reason -> {:error, Error.new(:invalid_envelope)}
   end
 
-  def push(_decoder, _binary), do: {:error, Error.new(:invalid_envelope)}
-
   defp decode_available(
          %__MODULE__{phase: :header, buffered_bytes: buffered_bytes} = decoder,
          out,
-         _count
+         _count,
+         _include_bytes?
        )
        when buffered_bytes < 4 do
     {:ok, Enum.reverse(out), decoder}
   end
 
-  defp decode_available(%__MODULE__{phase: :header} = decoder, out, count) do
+  defp decode_available(%__MODULE__{phase: :header} = decoder, out, count, include_bytes?) do
     with {:ok, header, decoder} <- take_bytes(decoder, 4),
          <<length::unsigned-big-32>> <- IO.iodata_to_binary(header),
          :ok <- validate_frame_length(length, decoder.max_frame_bytes) do
-      decode_available(%{decoder | phase: {:body, length}}, out, count)
+      decode_available(%{decoder | phase: {:body, length}}, out, count, include_bytes?)
     else
       {:error, %Error{} = error} -> {:error, error}
       _other -> {:error, Error.new(:invalid_envelope)}
@@ -106,7 +121,8 @@ defmodule SwarmCode.Protocol.FrameDecoder do
   defp decode_available(
          %__MODULE__{phase: {:body, length}, buffered_bytes: buffered_bytes} = decoder,
          out,
-         _count
+         _count,
+         _include_bytes?
        )
        when buffered_bytes < length do
     {:ok, Enum.reverse(out), decoder}
@@ -115,16 +131,23 @@ defmodule SwarmCode.Protocol.FrameDecoder do
   defp decode_available(
          %__MODULE__{phase: {:body, _length}, max_frames_per_push: limit},
          _out,
-         count
+         count,
+         _include_bytes?
        )
        when count >= limit do
     {:error, Error.new(:frame_count_limit)}
   end
 
-  defp decode_available(%__MODULE__{phase: {:body, length}} = decoder, out, count) do
+  defp decode_available(
+         %__MODULE__{phase: {:body, length}} = decoder,
+         out,
+         count,
+         include_bytes?
+       ) do
     with {:ok, body, decoder} <- take_bytes(decoder, length),
          {:ok, message} <- body |> IO.iodata_to_binary() |> Envelope.decode() do
-      decode_available(%{decoder | phase: :header}, [message | out], count + 1)
+      entry = if include_bytes?, do: {message, length + 4}, else: message
+      decode_available(%{decoder | phase: :header}, [entry | out], count + 1, include_bytes?)
     else
       {:error, %Error{} = error} -> {:error, error}
       _other -> {:error, Error.new(:invalid_json)}

@@ -348,18 +348,21 @@ impl Write for FdWriter {
     }
 }
 
+/// Fixed output batching capacity (64 KiB).
+pub const OUTPUT_BUFFER_BYTES: usize = 65_536;
+
 /// Fixed-capacity batching with an explicit commit. Deliberately has no Drop
 /// implementation: abandoning an errored/suspended paint must never write later.
 pub struct BufferedWriter<W: Write> {
     inner: W,
-    bytes: [u8; 8192],
+    bytes: Box<[u8]>,
     used: usize,
 }
 impl<W: Write> BufferedWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            bytes: [0; 8192],
+            bytes: vec![0; OUTPUT_BUFFER_BYTES].into_boxed_slice(),
             used: 0,
         }
     }

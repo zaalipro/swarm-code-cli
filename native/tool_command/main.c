@@ -6,6 +6,9 @@
  * Commands that deliberately create a separate session/group are unsupported.
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -18,7 +21,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #ifdef __linux__
+#include <dirent.h>
 #include <sys/prctl.h>
 #endif
 
@@ -49,6 +56,60 @@ static int nonblock(int fd) {
   return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 static void close_pair(int pair[2]) { close(pair[0]); close(pair[1]); }
+
+/* Detect live non-leader processes remaining in pgid while the exited leader is
+ * still held as a zombie (WNOWAIT), preventing PGID reuse during cleanup.
+ * Returns 0 if no other live process exists, 1 if one does, -1 on error (fail safe). */
+#ifdef __APPLE__
+static int pgrp_has_others(pid_t pgid) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid};
+  struct kinfo_proc procs[32];
+  size_t size = sizeof(procs);
+  if (sysctl(mib, 4, procs, &size, NULL, 0) != 0) {
+    if (errno == ESRCH) return 0;
+    return -1;
+  }
+  size_t count = size / sizeof(struct kinfo_proc);
+  for (size_t i = 0; i < count; i++) {
+    if (procs[i].kp_proc.p_pid != pgid && procs[i].kp_proc.p_stat != SZOMB) return 1;
+  }
+  return 0;
+}
+#elif defined(__linux__)
+static int pgrp_has_others(pid_t pgid) {
+  DIR *dir = opendir("/proc");
+  if (!dir) return -1;
+  struct dirent *ent;
+  int found = 0;
+  while ((ent = readdir(dir)) != NULL) {
+    if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
+    char *end = NULL;
+    long pid = strtol(ent->d_name, &end, 10);
+    if (!end || *end || pid <= 0 || (pid_t)pid == pgid) continue;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) continue;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *rparen = strrchr(buf, ')');
+    if (!rparen) { found = 1; break; }
+    char state = 0;
+    long ppid = 0, pgrp = 0;
+    if (sscanf(rparen + 2, "%c %ld %ld", &state, &ppid, &pgrp) == 3 &&
+        (pid_t)pgrp == pgid && state != 'Z') {
+      found = 1;
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+#else
+static int pgrp_has_others(pid_t pgid) { (void)pgid; return -1; }
+#endif
 
 int main(int argc, char **argv) {
   if (argc != 3) return 125;
@@ -114,14 +175,22 @@ int main(int argc, char **argv) {
         terminal = 1;
     }
     if ((terminal || cancelled || timed_out) && kill_at == 0) {
-      if (group_ready) kill(-child, SIGTERM);
-      else kill(child, SIGTERM);
-      kill_at = now + 100;
+      if (terminal && (!group_ready || pgrp_has_others(child) == 0)) {
+        killed = 1;
+      } else {
+        if (group_ready) kill(-child, SIGTERM);
+        else kill(child, SIGTERM);
+        kill_at = now + 100;
+      }
     }
-    if (kill_at && now >= kill_at && !killed) {
-      if (group_ready) kill(-child, SIGKILL);
-      else kill(child, SIGKILL);
-      killed = 1;
+    if (kill_at && !killed) {
+      if (terminal && (!group_ready || pgrp_has_others(child) == 0)) {
+        killed = 1;
+      } else if (now >= kill_at) {
+        if (group_ready) kill(-child, SIGKILL);
+        else kill(child, SIGKILL);
+        killed = 1;
+      }
     }
     if (killed && !reaped) {
       pid_t result = waitpid(child, &status, WNOHANG);

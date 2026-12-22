@@ -43,15 +43,29 @@ pub struct DrawMeta {
     pub rows: u16,
 }
 
-struct Painted {
-    buffer: Buffer,
+#[derive(Clone, Copy)]
+struct PaintedRef<'a> {
+    buffer: &'a Buffer,
     cursor: Option<Cursor>,
 }
 
-/// Retains one bounded previous cell buffer; never retains an input body or output stream.
-#[derive(Default)]
+/// Retains two bounded reusable cell buffers; never retains an input body or output stream.
 pub struct Painter {
-    previous: Option<Painted>,
+    previous: Buffer,
+    next: Buffer,
+    previous_cursor: Option<Cursor>,
+    has_previous: bool,
+}
+impl Default for Painter {
+    fn default() -> Self {
+        let empty = Rect::new(0, 0, 0, 0);
+        Self {
+            previous: Buffer::empty(empty),
+            next: Buffer::empty(empty),
+            previous_cursor: None,
+            has_previous: false,
+        }
+    }
 }
 impl Painter {
     pub fn new() -> Self {
@@ -60,22 +74,38 @@ impl Painter {
 
     /// Require a full repaint after external output, suspend/resume, or terminal replacement.
     pub fn invalidate(&mut self) {
-        self.previous = None;
+        self.has_previous = false;
+        self.previous_cursor = None;
     }
 
     pub fn draw(&mut self, body: &[u8], writer: &mut impl Write) -> Result<DrawMeta, Error> {
         // Decode the entire frame before projection or any write, including cursor commands.
         let frame = DrawFrame::decode(body).map_err(Error::Frame)?;
-        let next = Painted {
-            buffer: project(&frame),
+        self.draw_frame(&frame, writer)
+    }
+
+    pub fn draw_frame(
+        &mut self,
+        frame: &DrawFrame<'_>,
+        writer: &mut impl Write,
+    ) -> Result<DrawMeta, Error> {
+        project_into(frame, &mut self.next);
+        let previous = self.has_previous.then_some(PaintedRef {
+            buffer: &self.previous,
+            cursor: self.previous_cursor,
+        });
+        let next = PaintedRef {
+            buffer: &self.next,
             cursor: frame.cursor,
         };
-        let result = paint(self.previous.as_ref(), &next, writer).and_then(|()| writer.flush());
+        let result = paint(previous, next, writer).and_then(|()| writer.flush());
         if let Err(error) = result {
             self.invalidate();
             return Err(Error::Io(error));
         }
-        self.previous = Some(next);
+        std::mem::swap(&mut self.previous, &mut self.next);
+        self.previous_cursor = frame.cursor;
+        self.has_previous = true;
         Ok(DrawMeta {
             sequence: frame.sequence,
             revision: frame.revision,
@@ -83,10 +113,26 @@ impl Painter {
             rows: frame.rows,
         })
     }
+
+    /// Expose buffer backing pointers and capacities for reuse verification tests.
+    pub fn buffer_stats(&self) -> ((*const Cell, usize), (*const Cell, usize)) {
+        (
+            (
+                self.previous.content.as_ptr(),
+                self.previous.content.capacity(),
+            ),
+            (self.next.content.as_ptr(), self.next.content.capacity()),
+        )
+    }
 }
 
-fn project(frame: &DrawFrame<'_>) -> Buffer {
-    let mut buffer = Buffer::empty(Rect::new(0, 0, frame.columns, frame.rows));
+fn project_into(frame: &DrawFrame<'_>, buffer: &mut Buffer) {
+    let area = Rect::new(0, 0, frame.columns, frame.rows);
+    if buffer.area != area {
+        buffer.resize(area);
+    }
+    buffer.reset();
+    let columns = frame.columns as usize;
     for glyph in &frame.glyphs {
         let palette = frame.palette[glyph.palette as usize];
         let mut modifiers = Modifier::empty();
@@ -101,20 +147,23 @@ fn project(frame: &DrawFrame<'_>) -> Buffer {
                 modifiers.insert(modifier);
             }
         }
+        let fg = core_color(palette.foreground);
+        let bg = core_color(palette.background);
+        let row_start = glyph.y as usize * columns;
+        let x0 = glyph.x as usize;
         // Only the lead owns text. Continuations retain styles and explicit Skip metadata.
         // Width is projector-owned, never recomputed with a Unicode width policy here.
-        for x in glyph.x..glyph.x + glyph.width {
-            let cell = &mut buffer[(x, glyph.y)];
-            cell.fg = core_color(palette.foreground);
-            cell.bg = core_color(palette.background);
+        for x in x0..x0 + glyph.width as usize {
+            let cell = &mut buffer.content[row_start + x];
+            cell.fg = fg;
+            cell.bg = bg;
             cell.modifier = modifiers;
             cell.diff_option = CellDiffOption::Skip;
         }
-        let lead = &mut buffer[(glyph.x, glyph.y)];
+        let lead = &mut buffer.content[row_start + x0];
         lead.set_symbol(glyph.text);
         lead.diff_option = CellDiffOption::ForcedWidth(NonZeroU16::new(glyph.width).unwrap());
     }
-    buffer
 }
 
 const ANSI_COLORS: [Color; 16] = [
@@ -182,11 +231,15 @@ struct Pencil {
 // spaces first and re-anchors the cursor after itself. A span whose old
 // glyphs were such glyphs is erased (ECH) before the new ones land, so no
 // half of an old wide glyph survives; a full repaint erases each row (EL).
-fn paint(previous: Option<&Painted>, next: &Painted, writer: &mut impl Write) -> io::Result<()> {
-    let buffer = &next.buffer;
+fn paint(
+    previous: Option<PaintedRef<'_>>,
+    next: PaintedRef<'_>,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let buffer = next.buffer;
     let old = previous
         .filter(|p| p.buffer.area == buffer.area)
-        .map(|p| &p.buffer);
+        .map(|p| p.buffer);
     let columns = buffer.area.width as usize;
     let mut pencil = Pencil {
         pen: None,
@@ -435,21 +488,27 @@ fn command(writer: &mut impl Write, command: impl Command) -> io::Result<()> {
 mod sync_tests {
     use super::*;
 
-    fn painted(symbol: &str) -> Painted {
+    fn painted_buffer(symbol: &str) -> Buffer {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
         let cell = &mut buffer[(0, 0)];
         cell.set_symbol(symbol);
         cell.diff_option = CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap());
-        Painted {
-            buffer,
-            cursor: None,
-        }
+        buffer
     }
 
     #[test]
     fn a_painted_frame_is_bracketed_in_synchronized_update_mode() {
+        let next = painted_buffer("x");
         let mut out = Vec::new();
-        paint(None, &painted("x"), &mut out).unwrap();
+        paint(
+            None,
+            PaintedRef {
+                buffer: &next,
+                cursor: None,
+            },
+            &mut out,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.starts_with("\x1b[?2026h"),
@@ -460,9 +519,21 @@ mod sync_tests {
 
     #[test]
     fn an_unchanged_frame_writes_nothing() {
-        let first = painted("x");
+        let first = painted_buffer("x");
+        let second = painted_buffer("x");
         let mut out = Vec::new();
-        paint(Some(&first), &painted("x"), &mut out).unwrap();
+        paint(
+            Some(PaintedRef {
+                buffer: &first,
+                cursor: None,
+            }),
+            PaintedRef {
+                buffer: &second,
+                cursor: None,
+            },
+            &mut out,
+        )
+        .unwrap();
         assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
     }
 }

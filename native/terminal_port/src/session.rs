@@ -3,13 +3,18 @@ use crate::{
     guard,
     input::{Event, InputParser},
     output::Painter,
-    protocol::{self, Command, NotifyKind},
+    protocol::{self, Command, NotifyKind, ParsedCommand},
     tty::{self, BufferedWriter, FdWriter},
 };
 
 /// cli020 D2: how long the start-up keyboard probe waits for the terminal's
 /// answers before it treats the kitty protocol as unavailable.
 const PROBE_WAIT: Duration = Duration::from_millis(500);
+/// Standalone ESC disambiguation window.
+const ESCAPE_WAIT: Duration = Duration::from_millis(40);
+/// Retain `Framer`'s allocation across normal commands; release after rare huge frames.
+const FRAMER_MAX_RETAINED_BYTES: usize = 1_048_576;
+
 use std::{
     io::{self, Write},
     os::{fd::RawFd, unix::net::UnixStream},
@@ -21,17 +26,21 @@ struct Framer {
     header: [u8; 4],
     header_used: usize,
     body: Vec<u8>,
+    body_len: usize,
     body_used: usize,
 }
-enum ReadFrame {
+enum ReadFrame<'a> {
     Pending,
     Eof,
-    Body(Vec<u8>),
+    Body(&'a [u8]),
 }
 impl Framer {
-    fn read(&mut self) -> Result<ReadFrame, u8> {
+    fn read(&mut self) -> Result<ReadFrame<'_>, u8> {
+        self.read_from(0)
+    }
+    fn read_from(&mut self, fd: RawFd) -> Result<ReadFrame<'_>, u8> {
         if self.header_used < 4 {
-            match read_fd(0, &mut self.header[self.header_used..]).map_err(|_| 4)? {
+            match read_fd(fd, &mut self.header[self.header_used..]).map_err(|_| 4)? {
                 None => return Ok(ReadFrame::Pending),
                 Some(0) => return Ok(ReadFrame::Eof),
                 Some(n) => self.header_used += n,
@@ -43,22 +52,58 @@ impl Framer {
             if !(2..=protocol::MAX_COMMAND_BYTES).contains(&length) {
                 return Err(1);
             }
-            // Header admission precedes the only body allocation. No packet queue.
-            self.body = vec![0; length];
+            // Header admission precedes allocation; reuse retained capacity across commands.
+            self.body_len = length;
+            self.body_used = 0;
+            self.body.resize(length, 0);
         }
-        match read_fd(0, &mut self.body[self.body_used..]).map_err(|_| 4)? {
+        match read_fd(fd, &mut self.body[self.body_used..self.body_len]).map_err(|_| 4)? {
             None => return Ok(ReadFrame::Pending),
             Some(0) => return Ok(ReadFrame::Eof),
             Some(n) => self.body_used += n,
         }
-        if self.body_used == self.body.len() {
+        if self.body_used == self.body_len {
+            let len = self.body_len;
             self.header_used = 0;
             self.body_used = 0;
-            Ok(ReadFrame::Body(std::mem::take(&mut self.body)))
+            self.body_len = 0;
+            Ok(ReadFrame::Body(&self.body[..len]))
         } else {
             Ok(ReadFrame::Pending)
         }
     }
+    fn release(&mut self) {
+        if self.body.capacity() > FRAMER_MAX_RETAINED_BYTES {
+            self.body.clear();
+            self.body.shrink_to_fit();
+        }
+    }
+}
+
+fn poll_timeout_ms(
+    now: Instant,
+    buffered: bool,
+    probe: Option<Instant>,
+    escape_since: Option<Instant>,
+    watch_escape: bool,
+) -> libc::c_int {
+    if buffered {
+        return 0;
+    }
+    let mut timeout: Option<libc::c_int> = None;
+    let mut apply = |ms: libc::c_int| {
+        timeout = Some(match timeout {
+            Some(current) => current.min(ms),
+            None => ms,
+        });
+    };
+    if let Some(since) = probe {
+        apply(guard::remaining_ms_at(now, since, PROBE_WAIT));
+    }
+    if watch_escape && let Some(since) = escape_since {
+        apply(guard::remaining_ms_at(now, since, ESCAPE_WAIT));
+    }
+    timeout.unwrap_or(-1)
 }
 fn read_fd(fd: RawFd, bytes: &mut [u8]) -> io::Result<Option<usize>> {
     let n = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
@@ -252,7 +297,47 @@ impl Session<'_> {
         Ok(())
     }
     fn command(&mut self, bytes: &[u8]) -> Result<bool, u8> {
-        let command = protocol::decode_command(bytes).map_err(|_| 1)?;
+        let parsed = protocol::decode_command_parsed(bytes).map_err(|_| 1)?;
+        let command = match parsed {
+            ParsedCommand::Draw(frame) => {
+                if self.generation.is_none() {
+                    return Err(1);
+                }
+                let generation = self.generation.unwrap();
+                let sequence = frame.sequence;
+                if sequence <= self.sequence {
+                    return Err(1);
+                }
+                if self.awaiting_resume {
+                    self.sequence = sequence;
+                    return Ok(false);
+                }
+                if !self.active {
+                    return Err(1);
+                }
+                let dimensions = tty::size(self.tty).map_err(|_| 4)?;
+                if dimensions != self.dimensions {
+                    self.dimensions = dimensions;
+                    self.pending_resize = Some(dimensions);
+                }
+                if (frame.columns, frame.rows) != dimensions {
+                    self.sequence = sequence;
+                    self.dimensions = dimensions;
+                    self.pending_resize = Some(dimensions);
+                    self.painter.invalidate();
+                    self.send(protocol::skipped(generation, sequence, frame.revision))?;
+                    return Ok(false);
+                }
+                let meta = self
+                    .painter
+                    .draw_frame(&frame, &mut self.output)
+                    .map_err(|_| 3)?;
+                self.sequence = sequence;
+                self.send(protocol::painted(generation, sequence, meta.revision))?;
+                return Ok(false);
+            }
+            ParsedCommand::Control(command) => command,
+        };
         if self.generation.is_none() {
             if let Command::Init { generation, flags } = command {
                 self.generation = Some(generation);
@@ -276,7 +361,7 @@ impl Session<'_> {
         }
         let generation = self.generation.unwrap();
         match command {
-            Command::Init { .. } => return Err(1),
+            Command::Init { .. } | Command::Draw { .. } => return Err(1),
             Command::Credit { token, .. } => {
                 if self.awaiting_resume {
                     return Ok(false);
@@ -285,35 +370,6 @@ impl Session<'_> {
                     return Err(1);
                 }
                 self.credit = Some(token);
-            }
-            Command::Draw { sequence, body } => {
-                if sequence <= self.sequence {
-                    return Err(1);
-                }
-                if self.awaiting_resume {
-                    self.sequence = sequence;
-                    return Ok(false);
-                }
-                if !self.active {
-                    return Err(1);
-                }
-                let frame = crate::frame::DrawFrame::decode(body).map_err(|_| 1)?;
-                let dimensions = tty::size(self.tty).map_err(|_| 4)?;
-                if dimensions != self.dimensions {
-                    self.dimensions = dimensions;
-                    self.pending_resize = Some(dimensions);
-                }
-                if (frame.columns, frame.rows) != dimensions {
-                    self.sequence = sequence;
-                    self.dimensions = dimensions;
-                    self.pending_resize = Some(dimensions);
-                    self.painter.invalidate();
-                    self.send(protocol::skipped(generation, sequence, frame.revision))?;
-                    return Ok(false);
-                }
-                let meta = self.painter.draw(body, &mut self.output).map_err(|_| 3)?;
-                self.sequence = sequence;
-                self.send(protocol::painted(generation, sequence, meta.revision))?;
             }
             Command::Shutdown { token, .. } => {
                 self.suspend()?;
@@ -446,39 +502,48 @@ impl Session<'_> {
         }
         Ok(())
     }
-    fn run(&mut self) -> Result<(), u8> {
+    fn run(&mut self, sig_pipe: &guard::SignalPipe) -> Result<(), u8> {
         let mut framer = Framer::default();
-        let mut size_time = Instant::now();
         loop {
+            // Drain before inspecting signal atomics so a signal arriving after
+            // the checks still leaves a byte in the pipe to wake poll().
+            sig_pipe.drain();
             if guard::terminating() {
                 return Ok(());
             }
-            match guard::take_signal() {
-                libc::SIGTSTP if self.active => {
-                    self.suspend()?;
-                    self.externally_suspended = true;
-                    // The guard stays runnable to restore/reap us if killed while stopped.
-                    unsafe {
-                        libc::raise(libc::SIGSTOP);
+            let mut stopped = false;
+            loop {
+                match guard::take_signal() {
+                    libc::SIGTSTP if self.active => {
+                        self.suspend()?;
+                        self.externally_suspended = true;
+                        // The guard stays runnable to restore/reap us if killed while stopped.
+                        unsafe {
+                            libc::raise(libc::SIGSTOP);
+                        }
+                        // Handle CONT and establish its barrier before queued parent
+                        // commands can be interpreted against the suspended state.
+                        stopped = true;
+                        break;
                     }
-                    // Handle CONT and establish its barrier before queued parent
-                    // commands can be interpreted against the suspended state.
-                    continue;
+                    libc::SIGCONT if self.externally_suspended => {
+                        self.externally_suspended = false;
+                        self.awaiting_resume = true;
+                        self.send(protocol::resume_needed(self.generation.unwrap()))?;
+                    }
+                    0 => break,
+                    _ => (),
                 }
-                libc::SIGCONT if self.externally_suspended => {
-                    self.externally_suspended = false;
-                    self.awaiting_resume = true;
-                    self.send(protocol::resume_needed(self.generation.unwrap()))?;
-                }
-                _ => (),
             }
-            if self.active && size_time.elapsed() >= Duration::from_millis(100) {
+            if stopped {
+                continue;
+            }
+            if guard::take_winch() && self.active {
                 let dimensions = tty::size(self.tty).map_err(|_| 4)?;
                 if dimensions != self.dimensions {
                     self.dimensions = dimensions;
                     self.pending_resize = Some(dimensions);
                 }
-                size_time = Instant::now();
             }
             if let Some(since) = self.probe {
                 self.probe_step(since)?;
@@ -486,7 +551,16 @@ impl Session<'_> {
                 self.input()?;
             }
             let read_tty = self.active && self.credit.is_some() && self.start == self.end;
+            let read_probe = self.active && self.probe.is_some() && self.end < self.input.len();
+            let watch_tty = read_tty || read_probe;
             let buffered = self.active && self.credit.is_some() && self.start < self.end;
+            let timeout_ms = poll_timeout_ms(
+                Instant::now(),
+                buffered,
+                self.probe,
+                self.escape_since,
+                read_tty,
+            );
             let mut fds = [
                 libc::pollfd {
                     fd: 0,
@@ -494,12 +568,17 @@ impl Session<'_> {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if read_tty { self.tty } else { -1 },
+                    fd: if watch_tty { self.tty } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sig_pipe.read_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
             ];
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, if buffered { 0 } else { 10 }) };
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -511,7 +590,9 @@ impl Session<'_> {
                 match framer.read()? {
                     ReadFrame::Eof => return Ok(()),
                     ReadFrame::Body(body) => {
-                        if self.command(&body)? {
+                        let stop = self.command(body)?;
+                        framer.release();
+                        if stop {
                             return Ok(());
                         }
                     }
@@ -546,7 +627,7 @@ impl Session<'_> {
                 && self.start == self.end
                 && self
                     .escape_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(40))
+                    .is_some_and(|t| t.elapsed() >= ESCAPE_WAIT)
             {
                 match read_fd(self.tty, &mut self.input).map_err(|_| 4)? {
                     Some(0) => return Ok(()),
@@ -572,6 +653,10 @@ pub fn run(guard: &mut UnixStream, tty: RawFd) -> i32 {
     if tty::nonblocking(0).is_err() || tty::nonblocking(1).is_err() {
         return 1;
     }
+    let sig_pipe = match guard::SignalPipe::new() {
+        Ok(pipe) => pipe,
+        Err(_) => return 1,
+    };
     let mut session = Session {
         guard,
         tty,
@@ -605,7 +690,7 @@ pub fn run(guard: &mut UnixStream, tty: RawFd) -> i32 {
         pending_scroll: None,
         tmux: std::env::var_os("TMUX").is_some_and(|value| !value.is_empty()),
     };
-    let result = session.run();
+    let result = session.run(&sig_pipe);
     // This synchronous handshake also handles initialization failure. The guard
     // remains the emergency backstop for panic, abrupt writer death or bad pipes.
     session.output.discard();
@@ -810,5 +895,102 @@ mod tests {
         admit(&mut session, b"\na\n");
         assert_eq!(&session.input[..session.end], b"\ra\n");
         assert_eq!(session.cooked, 0);
+    }
+
+    #[test]
+    fn framer_reuses_body_buffer_and_shrinks_after_huge_frame() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        tty::nonblocking(reader.as_raw_fd()).unwrap();
+        let mut framer = Framer::default();
+
+        let send = |w: &mut UnixStream, body: &[u8]| {
+            w.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+            w.write_all(body).unwrap();
+        };
+
+        let first = vec![b'a'; 4096];
+        send(&mut writer, &first);
+        let ptr1 = match framer.read_from(reader.as_raw_fd()).unwrap() {
+            ReadFrame::Body(body) => {
+                assert_eq!(body, first.as_slice());
+                body.as_ptr()
+            }
+            _ => panic!("expected body"),
+        };
+        framer.release();
+
+        let second = vec![b'b'; 2048];
+        send(&mut writer, &second);
+        let ptr2 = match framer.read_from(reader.as_raw_fd()).unwrap() {
+            ReadFrame::Body(body) => {
+                assert_eq!(body, second.as_slice());
+                body.as_ptr()
+            }
+            _ => panic!("expected body"),
+        };
+        framer.release();
+        assert_eq!(ptr1, ptr2);
+        assert!(framer.body.capacity() >= 4096);
+
+        // A frame exceeding FRAMER_MAX_RETAINED_BYTES is released after handling.
+        let huge_len = FRAMER_MAX_RETAINED_BYTES + 1024;
+        let header = (huge_len as u32).to_be_bytes();
+        writer.write_all(&header).unwrap();
+        // Read in chunks using a background thread so the socket buffer never stalls.
+        let handle = std::thread::spawn(move || {
+            let chunk = vec![b'z'; 65_536];
+            let mut left = huge_len;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                writer.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+        });
+        loop {
+            match framer.read_from(reader.as_raw_fd()).unwrap() {
+                ReadFrame::Body(body) => {
+                    assert_eq!(body.len(), huge_len);
+                    break;
+                }
+                ReadFrame::Pending => {
+                    let mut pfd = libc::pollfd {
+                        fd: reader.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe { libc::poll(&mut pfd, 1, 50) };
+                }
+                ReadFrame::Eof => panic!("unexpected eof"),
+            }
+        }
+        handle.join().unwrap();
+        assert!(framer.body.capacity() > FRAMER_MAX_RETAINED_BYTES);
+        framer.release();
+        assert!(framer.body.capacity() <= FRAMER_MAX_RETAINED_BYTES);
+    }
+
+    #[test]
+    fn poll_timeout_is_deadline_driven_and_blocks_when_idle() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(now, false, None, None, false), -1);
+        assert_eq!(poll_timeout_ms(now, false, None, None, true), -1);
+        assert_eq!(poll_timeout_ms(now, true, None, None, true), 0);
+        // Waiting for credit does not wake for a pending escape.
+        assert_eq!(poll_timeout_ms(now, false, None, Some(now), false), -1);
+        // Active escape uses exact remaining window.
+        let esc = now.checked_sub(Duration::from_millis(15)).unwrap();
+        assert_eq!(poll_timeout_ms(now, false, None, Some(esc), true), 25);
+        // Active probe uses exact remaining window.
+        let probe = now.checked_sub(Duration::from_millis(120)).unwrap();
+        assert_eq!(poll_timeout_ms(now, false, Some(probe), None, false), 380);
+        // Both active picks the nearer deadline.
+        assert_eq!(
+            poll_timeout_ms(now, false, Some(probe), Some(esc), true),
+            25
+        );
+        // Already expired deadline returns 0 so caller processes it immediately.
+        let expired = now.checked_sub(Duration::from_millis(600)).unwrap();
+        assert_eq!(poll_timeout_ms(now, false, Some(expired), None, false), 0);
+        assert_eq!(poll_timeout_ms(now, false, None, Some(expired), true), 0);
     }
 }

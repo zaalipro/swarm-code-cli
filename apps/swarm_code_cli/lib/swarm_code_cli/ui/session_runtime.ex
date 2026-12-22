@@ -64,6 +64,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # auto`); any other gets the bell.
   @osc9_terminals ["iTerm.app", "ghostty", "WezTerm"]
 
+  # Minimum coalescing delay for incoming `:delta` deliveries (~30 fps).
+  @delta_coalesce_ms 33
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, hibernate_after: 15_000)
 
   def register_terminal(server, terminal, generation, capabilities),
@@ -156,6 +159,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        # (`lazy?`); the scene and table are behind the state (`dirty?`).
        lazy?: false,
        dirty?: false,
+       delta_coalesce?: false,
        close_ms: timeout,
        draw: :idle,
        frame_timer: nil,
@@ -194,7 +198,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        # failed screen updates in a row.
        # cli020 M2 (D21/E31): the default projector also reports the
        # Markdown rows it computed, for the cache.
-       projector: Keyword.get(opts, :projector, &Projector.project_reporting/1),
+       projector: Keyword.get(opts, :projector, &Projector.project_reporting_with_streaming/1),
        scene_failures: 0,
        # cli020 D9: the slot token of the image paste in flight; a job
        # result for another token is stale and deletes its file.
@@ -411,7 +415,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   def handle_info({:swarm_code_ui_data, _, receipt, _} = envelope, %{phase: :running} = state) do
     case DataBridge.normalize(envelope, state.ui.source_epoch) do
       {:ok, action} ->
-        next = update(state, action)
+        next = apply_data_action(state, action)
 
         case consume(state.data_source, receipt, :applied) do
           :ok -> {:noreply, next}
@@ -426,7 +430,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
 
   def handle_info({:swarm_code_ui_data, _, _} = envelope, %{phase: :running} = state) do
     case DataBridge.normalize(envelope, state.ui.source_epoch) do
-      {:ok, action} -> {:noreply, update(state, action)}
+      {:ok, action} -> {:noreply, apply_data_action(state, action)}
       _ -> {:noreply, state}
     end
   end
@@ -501,6 +505,18 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp exit_kind(reason) when is_atom(reason), do: reason
   defp exit_kind(_), do: :other
 
+  defp apply_data_action(
+         state,
+         {:data, %SwarmCodeCLI.UI.DataSource.Delivery{kind: :delta}} = action
+       ) do
+    was_lazy? = state.lazy?
+    was_coalesce? = state.delta_coalesce?
+    next = update(%{state | lazy?: true, delta_coalesce?: true}, action)
+    %{next | lazy?: was_lazy?, delta_coalesce?: was_coalesce?}
+  end
+
+  defp apply_data_action(state, action), do: update(state, action)
+
   defp update(%{ui: %{lifecycle: :closing}} = state, _), do: state
 
   defp update(state, action) do
@@ -510,7 +526,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     {ui, emitted} = Reducer.update(state.ui, action)
     next = %{state | ui: ui}
     effects(next, emitted)
-    next = if ui == state.ui, do: next, else: commit(next, state.ui)
+    # Reducer.update increments revision iff any field of %UI.State{} changed;
+    # avoid deep-comparing the whole state (including the 4 MiB MarkdownCache).
+    next = if ui.revision == state.ui.revision, do: next, else: commit(next, state.ui)
     start_editor(next)
   end
 
@@ -1389,13 +1407,13 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     state = %{state | dirty?: false}
 
     case safe_project(state) do
-      {:ok, scene, table, reported} ->
+      {:ok, scene, table, reported, streaming} ->
         {rows, table} = markdown_rows(table)
         rows = Map.merge(rows, reported)
 
         case SceneSlot.put(state.slot, scene) do
           :ok ->
-            %{state | table: table, scene_failures: 0} |> cache_markdown(rows)
+            %{state | table: table, scene_failures: 0} |> cache_markdown(rows, streaming)
 
           _ ->
             if state.scene_failures + 1 >= @max_scene_failures,
@@ -1421,23 +1439,29 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     end
   end
 
-  defp cache_markdown(%{ui: ui} = state, rows) do
+  defp cache_markdown(%{ui: ui} = state, rows, streaming) do
     scope = ui.destination
     cache = ui.markdown_cache
 
     cond do
-      rows == %{} and (cache == nil or cache.scope == scope) ->
+      rows == %{} and streaming == %{} and (cache == nil or cache.scope == scope) ->
         state
 
       true ->
-        %{state | ui: %{ui | markdown_cache: MarkdownCache.merge(cache, rows, scope)}}
+        %{state | ui: %{ui | markdown_cache: MarkdownCache.merge(cache, rows, scope, streaming)}}
     end
   end
 
   defp safe_project(state) do
     case state.projector.(state.ui) do
-      {scene, table, reported} when is_map(reported) -> {:ok, scene, table, reported}
-      {scene, table} -> {:ok, scene, table, %{}}
+      {scene, table, reported, streaming} when is_map(reported) and is_map(streaming) ->
+        {:ok, scene, table, reported, streaming}
+
+      {scene, table, reported} when is_map(reported) ->
+        {:ok, scene, table, reported, %{}}
+
+      {scene, table} ->
+        {:ok, scene, table, %{}, %{}}
     end
   rescue
     error -> {:raised, Exception.format(:error, error, __STACKTRACE__) |> String.slice(0, 4_000)}
@@ -1556,10 +1580,13 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp schedule(%{phase: :running, draw: :idle, ui: %{lifecycle: :running}} = state) do
     id = identity()
 
+    delay =
+      if state.delta_coalesce?, do: max(state.frame_ms, @delta_coalesce_ms), else: state.frame_ms
+
     %{
       state
       | draw: {:timer, id},
-        frame_timer: Process.send_after(self(), {:frame, id}, state.frame_ms)
+        frame_timer: Process.send_after(self(), {:frame, id}, delay)
     }
   end
 

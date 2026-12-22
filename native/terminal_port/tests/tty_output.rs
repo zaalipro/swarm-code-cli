@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     rc::Rc,
 };
-use swarm_terminal_port::tty::BufferedWriter;
+use swarm_terminal_port::tty::{BufferedWriter, OUTPUT_BUFFER_BYTES};
 #[derive(Clone)]
 struct Sink(Rc<RefCell<(Vec<u8>, usize, bool)>>);
 impl Write for Sink {
@@ -22,6 +22,7 @@ impl Write for Sink {
 }
 #[test]
 fn explicit_flush_batches_small_writes_and_drop_discards() {
+    assert_eq!(OUTPUT_BUFFER_BYTES, 65_536);
     let sink = Sink(Rc::new(RefCell::new((Vec::new(), 0, false))));
     let mut writer = BufferedWriter::new(sink.clone());
     for _ in 0..20_000 {
@@ -29,10 +30,16 @@ fn explicit_flush_batches_small_writes_and_drop_discards() {
     }
     writer.flush().unwrap();
     assert_eq!(sink.0.borrow().0.len(), 20_000);
-    assert_eq!(sink.0.borrow().1, 3);
+    assert_eq!(sink.0.borrow().1, 1);
+    for _ in 0..140_000 {
+        writer.write_all(b"y").unwrap();
+    }
+    writer.flush().unwrap();
+    assert_eq!(sink.0.borrow().0.len(), 160_000);
+    assert_eq!(sink.0.borrow().1, 4);
     writer.write_all(b"must not flush on drop").unwrap();
     drop(writer);
-    assert_eq!(sink.0.borrow().0.len(), 20_000);
+    assert_eq!(sink.0.borrow().0.len(), 160_000);
 }
 #[test]
 fn failed_flush_and_explicit_discard_never_replay_bytes() {

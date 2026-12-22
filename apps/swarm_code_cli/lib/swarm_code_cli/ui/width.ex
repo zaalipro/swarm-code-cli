@@ -57,6 +57,9 @@ defmodule SwarmCodeCLI.UI.Width do
   def printable_ascii?(<<>>), do: true
   def printable_ascii?(_binary), do: false
 
+  defp unicode_cells(<<cp::utf8>>, ambiguous),
+    do: elem(width_in_string(cp, @default, ambiguous), 0)
+
   defp unicode_cells(binary, ambiguous) do
     binary
     |> String.to_charlist()
@@ -66,6 +69,48 @@ defmodule SwarmCodeCLI.UI.Width do
       {sum + add, info}
     end)
     |> elem(0)
+  end
+
+  @doc false
+  @spec new_line_state() :: {non_neg_integer(), [binary()], non_neg_integer(), term()}
+  def new_line_state, do: {0, [], 0, :none}
+
+  @doc false
+  @spec append_grapheme(
+          {non_neg_integer(), [binary()], non_neg_integer(), term()},
+          binary(),
+          :narrow | :wide
+        ) ::
+          {non_neg_integer(), non_neg_integer(),
+           {non_neg_integer(), [binary()], non_neg_integer(), term()}}
+  def append_grapheme({cells, _ctx_rev, _ctx_width, :none}, <<c>>, _mode)
+      when c in 0x20..0x7E and c not in [?<, ?=, ?>, ?#, ?*] and c not in ?0..?9 do
+    occupied = cells + 1
+    {occupied, 1, {occupied, [], 0, :none}}
+  end
+
+  def append_grapheme({cells, ctx_rev, ctx_width, state}, grapheme, mode)
+      when is_binary(grapheme) and mode in [:narrow, :wide] do
+    <<cp::utf8, _::binary>> = grapheme
+
+    if continues?(state, cp, mode) do
+      new_ctx_rev = [grapheme | ctx_rev]
+      new_ctx_width = new_ctx_rev |> Enum.reverse() |> IO.iodata_to_binary() |> cells(mode)
+      occupied = cells - ctx_width + new_ctx_width
+      next_state = forward_state(grapheme, state, mode)
+      {occupied, cells(grapheme, mode), {occupied, new_ctx_rev, new_ctx_width, next_state}}
+    else
+      g_width = cells(grapheme, mode)
+      occupied = cells + g_width
+      next_state = forward_state(grapheme, :none, mode)
+
+      next =
+        if next_state == :none,
+          do: {occupied, [], 0, :none},
+          else: {occupied, [grapheme], g_width, next_state}
+
+      {occupied, g_width, next}
+    end
   end
 
   @doc "Lazy grapheme-aligned units whose contextual cell widths are additive."

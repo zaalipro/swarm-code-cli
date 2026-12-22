@@ -12,11 +12,13 @@ defmodule SwarmCodeCLI.UI.MarkdownCache do
   """
 
   @max_bytes 4 * 1024 * 1024
+  @max_streaming_slots 8
 
-  defstruct entries: %{}, order: :gb_trees.empty(), bytes: 0, tick: 0, scope: nil
+  defstruct entries: %{}, streaming: %{}, order: :gb_trees.empty(), bytes: 0, tick: 0, scope: nil
 
   @type t :: %__MODULE__{
           entries: %{term() => {term(), non_neg_integer(), non_neg_integer()}},
+          streaming: %{term() => {term(), term()}},
           order: :gb_trees.tree(),
           bytes: non_neg_integer(),
           tick: non_neg_integer(),
@@ -29,25 +31,75 @@ defmodule SwarmCodeCLI.UI.MarkdownCache do
   @doc "An empty cache for `scope` (the conversation in view)."
   def new(scope \\ nil), do: %__MODULE__{scope: scope}
 
-  @doc "The cached rows of `key`, or nil."
-  def get(%__MODULE__{entries: entries}, key) do
+  @doc "The cached rows of `key`, checking finished entries then the dedicated streaming slots."
+  def get(%__MODULE__{entries: entries, streaming: streaming}, key) do
     case Map.get(entries, key) do
-      {value, _bytes, _tick} -> value
-      nil -> nil
+      {value, _bytes, _tick} ->
+        value
+
+      nil ->
+        Enum.find_value(streaming, fn
+          {_slot, {^key, value}} -> value
+          _ -> nil
+        end)
     end
   end
 
   def get(_cache, _key), do: nil
 
   @doc """
-  Merges `rows` (`key => value`) for `scope`; a different scope starts over.
-  An entry larger than the whole bound is not kept.
+  Merges `rows` (`key => value`) into the bounded finished LRU and
+  `streaming_rows` (`slot => {key, value}`) into the dedicated streaming slots
+  for `scope`; a different scope starts over. Streaming updates replace their
+  own slot in place and never evict finished entries from the 4 MiB LRU.
   """
-  @spec merge(t() | nil, map(), term()) :: t()
-  def merge(cache, rows, scope)
-  def merge(%__MODULE__{scope: scope} = cache, rows, scope) when rows == %{}, do: cache
-  def merge(%__MODULE__{scope: scope} = cache, rows, scope), do: Enum.reduce(rows, cache, &put/2)
-  def merge(_cache, rows, scope), do: merge(new(scope), rows, scope)
+  @spec merge(t() | nil, map(), term(), map()) :: t()
+  def merge(cache, rows, scope, streaming_rows \\ %{})
+
+  def merge(%__MODULE__{scope: scope} = cache, rows, scope, streaming_rows)
+      when rows == %{} and streaming_rows == %{},
+      do: cache
+
+  def merge(%__MODULE__{scope: scope} = cache, rows, scope, streaming_rows) do
+    cache
+    |> then(&Enum.reduce(rows, &1, fn entry, acc -> put(entry, acc) end))
+    |> put_streaming(streaming_rows, rows)
+  end
+
+  def merge(_cache, rows, scope, streaming_rows),
+    do: merge(new(scope), rows, scope, streaming_rows)
+
+  defp put_streaming(cache, streaming_rows, finished_rows) when streaming_rows == %{} do
+    if finished_rows == %{} or cache.streaming == %{} do
+      cache
+    else
+      pruned =
+        Map.reject(cache.streaming, fn {_slot, {key, _value}} ->
+          Map.has_key?(finished_rows, key)
+        end)
+
+      %{cache | streaming: pruned}
+    end
+  end
+
+  defp put_streaming(cache, streaming_rows, finished_rows) do
+    merged =
+      cache.streaming
+      |> Map.reject(fn {_slot, {key, _value}} -> Map.has_key?(finished_rows, key) end)
+      |> Map.merge(streaming_rows)
+
+    bounded =
+      if map_size(merged) <= @max_streaming_slots do
+        merged
+      else
+        merged
+        |> Enum.filter(fn {slot, _} -> Map.has_key?(streaming_rows, slot) end)
+        |> Enum.take(@max_streaming_slots)
+        |> Map.new()
+      end
+
+    %{cache | streaming: bounded}
+  end
 
   defp put({key, value}, cache) do
     bytes = :erlang.external_size(key) + :erlang.external_size(value)

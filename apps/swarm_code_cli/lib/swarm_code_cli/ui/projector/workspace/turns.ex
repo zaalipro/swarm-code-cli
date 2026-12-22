@@ -1116,8 +1116,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
        when is_map_key(repeats, id),
        do: []
 
-  defp lead_rows(item, _ctx, state, width),
-    do: prose_rows(item.text, state, width, @body) ++ cut_rows(item, state)
+  defp lead_rows(item, _ctx, state, width) do
+    slot = if item.state in [:streaming, :running], do: {:lead, item.id}, else: nil
+    prose_rows(item.text, state, width, @body, slot) ++ cut_rows(item, state)
+  end
 
   # What a step said, where the answer started with it; else nothing unless
   # the step is selected or expanded, and then its time and its reasoning.
@@ -1818,16 +1820,17 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp answer_rows(ctx, state, width) do
     text = String.trim(ctx.residual)
     shown_before? = Enum.any?(ctx.items, &drawn_work?(&1, ctx))
+    slot = if ctx.answer.state in [:streaming, :running], do: {:answer, ctx.answer.id}, else: nil
 
     cond do
       text == "" ->
         []
 
       shown_before? ->
-        [blank() | prose_rows(text, state, width, @body)] ++ cut_rows(ctx.answer, state)
+        [blank() | prose_rows(text, state, width, @body, slot)] ++ cut_rows(ctx.answer, state)
 
       true ->
-        prose_rows(text, state, width, @body) ++ cut_rows(ctx.answer, state)
+        prose_rows(text, state, width, @body, slot) ++ cut_rows(ctx.answer, state)
     end
   end
 
@@ -2079,7 +2082,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     if tail, do: rows ++ [spec([{pad, :plain}, {tail, :faint}], nil)], else: rows
   end
 
-  defp prose_rows(text, state, width, indent) do
+  defp prose_rows(text, state, width, indent, stream_slot \\ nil) do
     case admitted(text, state) do
       "" ->
         []
@@ -2090,7 +2093,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
         # cli020 E31: from `state.markdown_cache` when it holds the text.
         source
-        |> SwarmCodeCLI.UI.Projector.MarkdownRows.rows(inner, state)
+        |> SwarmCodeCLI.UI.Projector.MarkdownRows.rows(inner, state, stream_slot)
         |> Enum.map(fn
           %{fill: :code_card, segments: segments, header: true} ->
             spec([pad | segments] ++ copy_hint(state), {indent, :code_card})

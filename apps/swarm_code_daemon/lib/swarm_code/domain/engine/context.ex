@@ -210,18 +210,8 @@ defmodule SwarmCode.Domain.Engine.Context do
 
     if total > budget do
       # spec 72 B4: compress first (idempotent, does not change the prefix).
-      compressed = compress(messages, budget)
-
-      # If compression alone got us under budget, no dropping needed.
-      # If still over, drop_oldest uses the low-water mark so it removes
-      # more on each trim, leaving headroom that keeps the prefix stable
-      # until the next trim event.
-      if estimate_tokens(compressed) > budget do
-        low = trunc(budget * @low_water)
-        drop_oldest(compressed, low)
-      else
-        compressed
-      end
+      {compressed, compressed_total} = compress_with_total(messages, budget, total)
+      trim_compressed(compressed, compressed_total, budget)
     else
       # Even under budget, drop orphan tool results with no matching call.
       drop_leading_orphans(messages)
@@ -238,10 +228,29 @@ defmodule SwarmCode.Domain.Engine.Context do
   """
   @spec fit([map()], pos_integer()) :: {[map()], boolean()}
   def fit(messages, budget \\ @budget) do
-    compressed = compress(messages, budget)
-    # `compress/2` hands back the very same terms for what it left alone, so
-    # this compare is a pointer walk.
-    {trim(compressed, budget), compressed != messages}
+    total = estimate_tokens(messages)
+
+    if total > budget do
+      {compressed, compressed_total} = compress_with_total(messages, budget, total)
+      # `compress_with_total/3` hands back the very same terms for what it left
+      # alone, so this compare is a pointer walk.
+      {trim_compressed(compressed, compressed_total, budget), compressed != messages}
+    else
+      {drop_leading_orphans(messages), false}
+    end
+  end
+
+  # If compression alone got us under budget, no dropping needed.
+  # If still over, drop_oldest uses the low-water mark so it removes
+  # more on each trim, leaving headroom that keeps the prefix stable
+  # until the next trim event.
+  defp trim_compressed(compressed, compressed_total, budget) do
+    if compressed_total > budget do
+      low = trunc(budget * @low_water)
+      drop_oldest(compressed, low)
+    else
+      compressed
+    end
   end
 
   @doc """
@@ -264,32 +273,39 @@ defmodule SwarmCode.Domain.Engine.Context do
     if total <= budget do
       messages
     else
-      cutoff = max(length(messages) - @keep_recent, 0)
-
-      {compressed, _total} =
-        messages
-        |> Enum.with_index()
-        |> Enum.map_reduce(total, fn {message, index}, total ->
-          if total > budget and index < cutoff do
-            # spec 74 EFFICIENCY-40: an old result's screenshots go first —
-            # the provider has already stopped sending them (OpenAI names
-            # them, Anthropic keeps the newest five), yet each was charged at
-            # its full token count and could only leave with its exchange.
-            {message, total} = reclaim_images(message, total)
-
-            if total > budget and compressible?(message) do
-              replaced = message |> Map.put(:content, placeholder(message[:content])) |> count()
-              {replaced, total - saving(message[:content], replaced[:content])}
-            else
-              {message, total}
-            end
-          else
-            {message, total}
-          end
-        end)
-
-      cut_recent(compressed, budget, cutoff)
+      {compressed, _total} = compress_with_total(messages, budget, total)
+      compressed
     end
+  end
+
+  defp compress_with_total(messages, budget, total) do
+    cutoff = max(length(messages) - @keep_recent, 0)
+
+    {compressed, {_loop_total, real_total}} =
+      messages
+      |> Enum.with_index()
+      |> Enum.map_reduce({total, total}, fn {message, index}, {loop_total, real_total} ->
+        if loop_total > budget and index < cutoff do
+          # spec 74 EFFICIENCY-40: an old result's screenshots go first —
+          # the provider has already stopped sending them (OpenAI names
+          # them, Anthropic keeps the newest five), yet each was charged at
+          # its full token count and could only leave with its exchange.
+          {message, loop_total, real_total} = reclaim_images(message, loop_total, real_total)
+
+          if loop_total > budget and compressible?(message) do
+            old_tokens = message[:tokens] || tokens_of(message)
+            replaced = message |> Map.put(:content, placeholder(message[:content])) |> count()
+            saved = saving(message[:content], replaced[:content])
+            {replaced, {loop_total - saved, real_total - (old_tokens - replaced[:tokens])}}
+          else
+            {message, {loop_total, real_total}}
+          end
+        else
+          {message, {loop_total, real_total}}
+        end
+      end)
+
+    cut_recent(compressed, budget, cutoff, real_total)
   end
 
   # Spec 51 §6.7: six `web_fetch`es at the 100 000-char tool cap in one turn put
@@ -301,36 +317,66 @@ defmodule SwarmCode.Domain.Engine.Context do
   # `tool_calls` is never touched — both providers reject a result whose call is
   # gone — and a content that already ends with the marker is skipped, so a
   # second `compress/2` is a no-op.
-  defp cut_recent(messages, budget, cutoff) do
-    if estimate_tokens(messages) <= budget do
-      messages
-    else
+  defp cut_recent(messages, budget, _cutoff, total) when total <= budget, do: {messages, total}
+
+  defp cut_recent(messages, budget, cutoff, total) do
+    candidates =
       messages
       |> Enum.with_index()
-      |> Enum.filter(fn {message, index} -> index >= cutoff and cuttable?(message) end)
-      |> Enum.sort_by(fn {message, _index} -> -byte_size(message[:content]) end)
-      |> Enum.reduce_while(messages, fn {_message, index}, acc ->
-        if estimate_tokens(acc) <= budget do
-          {:halt, acc}
+      |> Enum.reduce([], fn {message, index}, acc ->
+        if index >= cutoff do
+          case cuttable_len(message) do
+            nil -> acc
+            len -> [{message, index, len} | acc]
+          end
         else
-          {:cont, List.update_at(acc, index, &cut/1)}
+          acc
         end
       end)
+      |> Enum.reverse()
+      |> Enum.sort_by(fn {message, _index, _len} -> -byte_size(message[:content]) end)
+
+    {replacements, final_total} =
+      Enum.reduce_while(candidates, {%{}, total}, fn {message, index, len}, {repls, cur_total} ->
+        if cur_total <= budget do
+          {:halt, {repls, cur_total}}
+        else
+          old_tokens = message[:tokens] || tokens_of(message)
+          cut_msg = cut(message, len)
+          new_total = cur_total - (old_tokens - cut_msg[:tokens])
+          {:cont, {Map.put(repls, index, cut_msg), new_total}}
+        end
+      end)
+
+    if map_size(replacements) == 0 do
+      {messages, final_total}
+    else
+      updated =
+        messages
+        |> Enum.with_index()
+        |> Enum.map(fn {message, index} -> Map.get(replacements, index, message) end)
+
+      {updated, final_total}
     end
   end
 
-  defp cuttable?(message) do
-    message[:role] == "tool" and is_binary(message[:content]) and
-      String.length(message[:content]) > @cut_keep and
-      not String.ends_with?(message[:content], @cut_suffix)
+  defp cuttable_len(message) do
+    with "tool" <- message[:role],
+         content when is_binary(content) and byte_size(content) > @cut_keep <- message[:content],
+         false <- String.ends_with?(content, @cut_suffix),
+         len when len > @cut_keep <- String.length(content) do
+      len
+    else
+      _ -> nil
+    end
   end
 
-  defp cut(message) do
+  defp cut(message, len) do
     content = message[:content]
 
     cut =
       String.slice(content, 0, @cut_keep) <>
-        "…[tool output cut to fit the context (#{String.length(content)} " <> @cut_suffix
+        "…[tool output cut to fit the context (#{len} " <> @cut_suffix
 
     message |> Map.put(:content, cut) |> count()
   end
@@ -341,7 +387,7 @@ defmodule SwarmCode.Domain.Engine.Context do
       not String.starts_with?(message[:content], "[tool output omitted")
   end
 
-  defp reclaim_images(%{role: "tool", images: [_ | _] = images} = message, total) do
+  defp reclaim_images(%{role: "tool", images: [_ | _] = images} = message, loop_total, real_total) do
     n = length(images)
     marker = "[#{n} image(s) omitted — take a new screenshot if needed]"
 
@@ -351,11 +397,13 @@ defmodule SwarmCode.Domain.Engine.Context do
         text -> text <> "\n" <> marker
       end
 
+    old_tokens = message[:tokens] || tokens_of(message)
     replaced = message |> Map.delete(:images) |> Map.put(:content, content) |> count()
-    {replaced, total - ((message[:tokens] || tokens_of(message)) - replaced[:tokens])}
+    delta = old_tokens - replaced[:tokens]
+    {replaced, loop_total - delta, real_total - delta}
   end
 
-  defp reclaim_images(message, total), do: {message, total}
+  defp reclaim_images(message, loop_total, real_total), do: {message, loop_total, real_total}
 
   defp placeholder(content) do
     "[tool output omitted (#{String.length(content)} chars) — re-read the file if needed]"

@@ -19,6 +19,7 @@ defmodule SwarmCodeCLI.UI.Projector.MarkdownRows do
   alias SwarmCodeCLI.UI.Projector.Markdown
 
   @frame __MODULE__
+  @stream_frame {__MODULE__, :streaming}
 
   @doc "The cache key of `text` wrapped to `inner` cells under `state`'s capabilities."
   @spec key(String.t(), pos_integer(), map()) :: tuple()
@@ -29,10 +30,12 @@ defmodule SwarmCodeCLI.UI.Projector.MarkdownRows do
 
   @doc """
   `Markdown.rows/4` of `text` at `inner`, from the cache when it holds the
-  key, else computed and reported.
+  key, else computed and reported. When `stream_slot` is non-nil, misses are
+  reported to the dedicated streaming slot map so streaming deltas never evict
+  finished turns from the 4 MiB cache.
   """
-  @spec rows(String.t(), pos_integer(), map()) :: list()
-  def rows(text, inner, state) do
+  @spec rows(String.t(), pos_integer(), map(), term()) :: list()
+  def rows(text, inner, state, stream_slot \\ nil) do
     key = key(text, inner, state)
 
     case lookup(state, key) do
@@ -45,7 +48,7 @@ defmodule SwarmCodeCLI.UI.Projector.MarkdownRows do
             ascii?: state.capabilities.ascii?
           )
 
-        report(key, rows)
+        report(key, rows, stream_slot)
         rows
     end
   end
@@ -76,10 +79,17 @@ defmodule SwarmCodeCLI.UI.Projector.MarkdownRows do
   defp cached(%{entries: %{} = entries}, key), do: Map.fetch(entries, key)
   defp cached(_none, _key), do: :error
 
-  defp report(key, rows) do
+  defp report(key, rows, nil) do
     case Process.get(@frame) do
       %{} = computed -> Process.put(@frame, Map.put(computed, key, rows))
       _ -> :ok
+    end
+  end
+
+  defp report(key, rows, slot) do
+    case Process.get(@stream_frame) do
+      %{} = streaming -> Process.put(@stream_frame, Map.put(streaming, slot, {key, rows}))
+      _ -> report(key, rows, nil)
     end
   end
 
@@ -89,19 +99,32 @@ defmodule SwarmCodeCLI.UI.Projector.MarkdownRows do
   """
   @spec collect((-> result)) :: {result, map()} when result: term()
   def collect(fun) do
+    {result, computed, _streaming} = collect_with_streaming(fun)
+    {result, computed}
+  end
+
+  @doc """
+  Runs `fun` (one projection) collecting both finished (`%{key => rows}`) and
+  streaming-slot (`%{slot => {key, rows}}`) entries. Both collections are
+  removed on every exit path.
+  """
+  @spec collect_with_streaming((-> result)) :: {result, map(), map()} when result: term()
+  def collect_with_streaming(fun) do
     case Process.get(@frame) do
       # A projection inside a projection: the outer one collects.
       %{} ->
-        {fun.(), %{}}
+        {fun.(), %{}, %{}}
 
       _ ->
         Process.put(@frame, %{})
+        Process.put(@stream_frame, %{})
 
         try do
           result = fun.()
-          {result, Process.get(@frame) || %{}}
+          {result, Process.get(@frame) || %{}, Process.get(@stream_frame) || %{}}
         after
           Process.delete(@frame)
+          Process.delete(@stream_frame)
         end
     end
   end

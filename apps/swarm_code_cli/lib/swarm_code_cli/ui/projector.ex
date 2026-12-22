@@ -18,13 +18,26 @@ defmodule SwarmCodeCLI.UI.Projector do
   @spec project_reporting(State.t()) ::
           {Scene.t(), %{binary() => ActionTarget.t()}, %{tuple() => list()}}
   def project_reporting(state) do
+    {scene, table, computed, _streaming} = project_reporting_with_streaming(state)
+    {scene, table, computed}
+  end
+
+  @doc """
+  `project_reporting/1` plus streaming-slot Markdown entries (`%{slot => {key, rows}}`)
+  so the runtime keeps active streaming renders out of the 4 MiB finished LRU cache.
+  """
+  @spec project_reporting_with_streaming(State.t()) ::
+          {Scene.t(), %{binary() => ActionTarget.t()}, %{tuple() => list()}, map()}
+  def project_reporting_with_streaming(state) do
     # cli020 M2: C15's shell commands become E15's `:shell` rows.
     state = SwarmCodeCLI.UI.Projector.ShellItems.merge(state)
 
-    {{scene, table}, computed} =
-      SwarmCodeCLI.UI.Projector.MarkdownRows.collect(fn -> project_frame(state) end)
+    {{scene, table}, computed, streaming} =
+      SwarmCodeCLI.UI.Projector.MarkdownRows.collect_with_streaming(fn ->
+        project_frame(state)
+      end)
 
-    {scene, table, computed}
+    {scene, table, computed, streaming}
   end
 
   defp project_frame(state) do

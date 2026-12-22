@@ -38,13 +38,31 @@ defmodule SwarmCode.Daemon.Platform.MacOS do
   @doc "FoundationGate detector callback; does not open storage or signal any process."
   def desktop_detector do
     fn ->
-      with {:ok, identity} <- current_identity(),
-           {:ok, output} <- invoke(["desktop"]),
-           {:ok, result} <- parse_desktop(output, identity.uid) do
+      pid = System.pid()
+
+      with {:ok, output} <- invoke(["detect", pid]),
+           {:ok, result} <- parse_detect(output) do
         result
       else
         _ -> @unavailable
       end
+    end
+  end
+
+  @doc false
+  def parse_detect(output) do
+    with {:ok,
+          %{
+            "version" => 1,
+            "kind" => "detect",
+            "uid" => uid,
+            "desktop" => desktop
+          } = map}
+         when map_size(map) == 4 and is_integer(uid) and uid in 0..4_294_967_295 and
+                is_map(desktop) <- line(output) do
+      parse_desktop_fields(desktop, uid)
+    else
+      _ -> @unavailable
     end
   end
 
@@ -94,27 +112,31 @@ defmodule SwarmCode.Daemon.Platform.MacOS do
 
   @doc false
   def parse_desktop(output, expected_uid) do
-    with {:ok, map} <- line(output) do
-      case map do
-        %{"version" => 1, "kind" => "desktop", "active" => false} when map_size(map) == 3 ->
-          {:ok, :none}
+    with {:ok, %{"version" => 1, "kind" => "desktop"} = map} <- line(output) do
+      parse_desktop_fields(Map.drop(map, ["version", "kind"]), expected_uid)
+    else
+      _ -> @unavailable
+    end
+  end
 
-        %{
-          "version" => 1,
-          "kind" => "desktop",
-          "active" => true,
-          "pid" => pid,
-          "uid" => ^expected_uid,
-          "application" => @bundle
-        }
-        when map_size(map) == 6 and
-               is_integer(pid) and pid in 1..2_147_483_647 and is_integer(expected_uid) and
-               expected_uid >= 0 ->
-          {:ok, {:active, %{pid: pid, uid: expected_uid, application: @bundle}}}
+  defp parse_desktop_fields(map, expected_uid) do
+    case map do
+      %{"active" => false} when map_size(map) == 1 ->
+        {:ok, :none}
 
-        _ ->
-          @unavailable
-      end
+      %{
+        "active" => true,
+        "pid" => pid,
+        "uid" => ^expected_uid,
+        "application" => @bundle
+      }
+      when map_size(map) == 4 and
+             is_integer(pid) and pid in 1..2_147_483_647 and is_integer(expected_uid) and
+             expected_uid >= 0 ->
+        {:ok, {:active, %{pid: pid, uid: expected_uid, application: @bundle}}}
+
+      _ ->
+        @unavailable
     end
   end
 

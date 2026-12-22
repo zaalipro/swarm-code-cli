@@ -50,8 +50,51 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     page(query, cursor, direction, limit)
   end
 
-  def records(conversation, scope, cursor \\ nil, direction \\ "before", limit \\ 201),
-    do: page(records_query(conversation, scope), cursor, direction, limit)
+  def records(conversation, scope, cursor \\ nil, direction \\ "before", limit \\ 201) do
+    case page(records_keys_query(conversation, scope), cursor, direction, limit) do
+      {:ok, [], before_cursor, after_cursor} ->
+        {:ok, [], before_cursor, after_cursor}
+
+      {:ok, keys, before_cursor, after_cursor} ->
+        rows = records_by_ids(conversation, Enum.map(keys, & &1.id))
+        {:ok, rows, before_cursor, after_cursor}
+
+      error ->
+        error
+    end
+  end
+
+  defp records_keys_query(conversation, scope) do
+    m =
+      from(m in Message,
+        join: r in Run,
+        on: r.id == m.run_id,
+        where: m.conversation_id == ^conversation
+      )
+
+    represented_answer = represented_answer_query(conversation)
+
+    n =
+      from(n in Node,
+        as: :record_node,
+        join: r in Run,
+        as: :record_run,
+        on: r.id == n.run_id,
+        where: r.conversation_id == ^conversation,
+        where:
+          not ((n.id == r.root_node_id or
+                  (n.status == "done" and n.parent_id == r.root_node_id and n.kind == "op" and
+                     n.op_type == "llm")) and exists(subquery(represented_answer)))
+      )
+
+    m = if scope && scope.kind == :run, do: from([m, r] in m, where: r.id == ^scope.id), else: m
+    n = if scope && scope.kind == :run, do: from([n, r] in n, where: r.id == ^scope.id), else: n
+
+    m = from([m, r] in m, select: %{id: m.id, inserted_at: m.inserted_at})
+    n = from([n, r] in n, select: %{id: n.id, inserted_at: n.inserted_at})
+
+    from(x in subquery(union_all(m, ^n)))
+  end
 
   @doc """
   pass71 S6: the records of `ids` (node ids) exactly as `records/5` selects
@@ -67,7 +110,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     )
   end
 
-  defp records_query(conversation, scope, ids \\ nil) do
+  defp records_query(conversation, scope, ids) do
     m =
       from(m in Message,
         join: r in Run,
@@ -114,8 +157,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           status: r.status,
           inserted_at: m.inserted_at,
           updated_at: m.updated_at,
-          text_bytes: fragment("length(cast(coalesce(?, '') as blob))", m.content),
-          reasoning_bytes: fragment("length(cast(coalesce(?, '') as blob))", m.reasoning),
+          text_bytes: fragment("coalesce(octet_length(?), 0)", m.content),
+          reasoning_bytes: fragment("coalesce(octet_length(?), 0)", m.reasoning),
           source_kind: m.role,
           op_type: fragment("null"),
           title: fragment("null"),
@@ -169,7 +212,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           updated_at: n.updated_at,
           text_bytes:
             fragment(
-              "length(cast(trim(coalesce(?, case when ? like 'isolated in %' then null else ? end, '') || char(10) || coalesce(?, ''), char(10)) as blob))",
+              "coalesce(octet_length(trim(coalesce(?, case when ? like 'isolated in %' then null else ? end, '') || char(10) || coalesce(?, ''), char(10))), 0)",
               n.result,
               n.detail,
               n.detail,
@@ -187,7 +230,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           finished_at: n.finished_at,
           tokens_in: n.tokens_in,
           tokens_out: n.tokens_out,
-          result_bytes: fragment("length(cast(coalesce(?, '') as blob))", n.result),
+          result_bytes: fragment("coalesce(octet_length(?), 0)", n.result),
           steer: fragment("0")
         }
       )
@@ -400,7 +443,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
             error: fragment("substr(coalesce(?, ''), 1, 400)", n.error),
             prompt: fragment("substr(coalesce(?, ''), 1, 4096)", n.prompt),
             result: fragment("substr(coalesce(?, ''), 1, 8192)", n.result),
-            result_bytes: fragment("length(cast(coalesce(?, '') as blob))", n.result),
+            result_bytes: fragment("coalesce(octet_length(?), 0)", n.result),
             result_head:
               fragment(
                 "case when ? = 'done' then substr(?, 1, 4096) else null end",
@@ -565,32 +608,30 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   def plans(conversation, ids) do
     # cli020 qa: the lead is a node with role "lead" or the run's root agent
     # (a chat run's agent has role "assistant").
-    newest =
-      from(o2 in Node,
-        join: p2 in Node,
-        on: p2.id == o2.parent_id,
-        join: r2 in Run,
-        on: r2.id == o2.run_id,
-        where:
-          o2.run_id == parent_as(:plan).run_id and o2.kind == "op" and
-            o2.op_type == "update_plan" and (p2.role == "lead" or p2.id == r2.root_node_id),
-        order_by: [desc: o2.inserted_at, desc: o2.id],
-        limit: 1,
-        select: o2.id
-      )
-
-    Repo.all(
+    ranked =
       from(o in Node,
-        as: :plan,
         join: p in Node,
         on: p.id == o.parent_id,
         join: r in Run,
         on: r.id == o.run_id,
         where:
           r.conversation_id == ^conversation and o.run_id in ^ids and o.kind == "op" and
-            o.op_type == "update_plan" and (p.role == "lead" or p.id == r.root_node_id) and
-            o.id == subquery(newest),
-        select: {o.run_id, fragment("substr(coalesce(?, ''), 1, 8192)", o.input)}
+            o.op_type == "update_plan" and (p.role == "lead" or p.id == r.root_node_id),
+        select: %{
+          run_id: o.run_id,
+          input: fragment("substr(coalesce(?, ''), 1, 8192)", o.input),
+          rank:
+            over(row_number(),
+              partition_by: o.run_id,
+              order_by: [desc: o.inserted_at, desc: o.id]
+            )
+        }
+      )
+
+    Repo.all(
+      from(p in subquery(ranked),
+        where: p.rank == 1,
+        select: {p.run_id, p.input}
       )
     )
     |> Map.new()
@@ -614,7 +655,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           id: m.id,
           head: fragment("substr(?, 1, 8192)", m.content),
           tail: fragment("substr(?, -64)", m.content),
-          bytes: fragment("length(cast(? as blob))", m.content),
+          bytes: fragment("coalesce(octet_length(?), 0)", m.content),
           inserted_at: m.inserted_at,
           updated_at: m.updated_at
         }
@@ -926,7 +967,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
               ^(offset + 1),
               ^bytes
             ),
-          total: fragment("length(cast(coalesce(?, '') as blob))", field(m, ^field))
+          total: fragment("coalesce(octet_length(?), 0)", field(m, ^field))
         }
       )
 
@@ -954,7 +995,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
               ),
             total:
               fragment(
-                "length(cast(trim(coalesce(?, case when ? like 'isolated in %' then null else ? end, '') || char(10) || coalesce(?, ''), char(10)) as blob))",
+                "coalesce(octet_length(trim(coalesce(?, case when ? like 'isolated in %' then null else ? end, '') || char(10) || coalesce(?, ''), char(10))), 0)",
                 n.result,
                 n.detail,
                 n.detail,
