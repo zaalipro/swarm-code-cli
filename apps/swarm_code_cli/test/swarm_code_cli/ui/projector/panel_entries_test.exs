@@ -255,6 +255,70 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
     assert note.(quiet, "Swarm") =~ ~r/^✓ Oban report/
   end
 
+  test "a failed run with agents that did not fail says why, or how many did" do
+    note = fn state, name -> state |> frame(name) |> Enum.at(2) end
+    error = "The provider refused: no credits"
+    fail = &update_agent(&1, &2, state: :failed, panel_state: :failed, error: &3)
+
+    swarm = fn agent_error, run_error ->
+      %{example() | runs_cursor: :assistant}
+      |> fail.("oban", agent_error)
+      |> fail.("exq", agent_error)
+      |> update_run("s", state: :failed, error: run_error, finished_at: now())
+    end
+
+    workflow = fn agent_error, run_error ->
+      %{open_workflow() | main_view: :runs, runs_cursor: :assistant}
+      |> fail.("dev", agent_error)
+      |> update_run("f", state: :failed, error: run_error, finished_at: now())
+    end
+
+    for {failed, name, counts} <- [
+          {swarm, "Swarm", "2 of 3 agents failed"},
+          {workflow, "Workflow", "1 of 3 agents failed"}
+        ] do
+      # All runs leaves the run's error to its frame's body, a side frame has none.
+      assert note.(failed.(error, error), name) == "✗ " <> error
+      assert note.(failed.(error, nil), name) == "✗ " <> error
+      assert note.(failed.(nil, nil), name) == counts
+    end
+
+    # Two errors and none of the run's: neither is the reason.
+    two = nil |> swarm.(nil) |> fail.("oban", "one") |> fail.("exq", "two")
+    assert note.(two, "Swarm") == "2 of 3 agents failed"
+
+    styles = fn state ->
+      for {block, _, _} <- plan(state), span <- block.spans, do: {SafeText.value(span.text), span}
+    end
+
+    {_, span} = nil |> swarm.(nil) |> styles.() |> List.keyfind("2 of 3 agents failed", 0)
+    caps = rich(example()).capabilities
+    assert span.style.foreground == Theme.style(:error, caps).foreground
+  end
+
+  test "all agents failed is said also of agents the client does not hold" do
+    note = fn state -> state |> frame("Workflow") |> Enum.at(2) end
+    state = put_agents(example(), [])
+    assert note.(state) == "all 8 agents failed"
+    assert note.(update_run(state, "w", phases: [])) == "all agents failed"
+  end
+
+  test "the counts stand beside the lead's words only when both fit" do
+    state = update_agent(example(), "exq", panel_state: :waiting)
+    note = fn width -> Enum.find(rows(state, 43, width), &(&1 =~ "Lead waits")) end
+
+    for width <- [38, 46] do
+      assert note.(width) =~ "● Lead waits for 1 agent  "
+      refute note.(width) =~ "changed"
+    end
+
+    assert note.(56) =~ ~r/● Lead waits for 1 agent +1 changed no files │$/
+
+    # Of two counts the failed one stays longest.
+    state = update_agent(state, "broadway", state: :failed, panel_state: :failed)
+    assert Enum.any?(rows(state), &(&1 =~ ~r/● Lead waits for 1 agent +1 failed │$/))
+  end
+
   # -------------------------------------------------------------- folding
 
   # The forms of the list, as one letter per entry: Grown, Framed, Line.
@@ -303,6 +367,11 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
 
     assert for({block, _, _} <- Panel.plan(compact, 46, 43), do: row_text(block))
            |> Enum.count(&(&1 =~ ~r/[╭╰]/u)) == 0
+  end
+
+  test "a one-row entry keeps its numbers when the count beside the bar is cut" do
+    state = update_run(crowd(5), "goal", goal_iteration: 10, goal_iterations: 100)
+    assert Enum.any?(rows(state, 20), &(&1 =~ ~r/Goal .* 10\/100  1m 00s$/))
   end
 
   test "12 entries at 30 rows: whole rows above the tail, every entry there" do
@@ -370,27 +439,29 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
       Theme.tone(role, :tint, state.capabilities)
     end
 
-    selected = fn blocks ->
-      for %{spans: spans} = block <- blocks, reduce: MapSet.new() do
-        seen ->
-          case Enum.find(spans, &(SafeText.value(&1.text) |> String.trim() == "▌")) do
-            nil ->
-              seen
+    # Only the selected entry's rows have a background up to their last cell.
+    background = fn block -> List.last(block.spans).style.background end
 
-            _ ->
-              if row_text(block) =~ "All runs",
-                do: seen,
-                else: MapSet.put(seen, List.last(spans).style.background)
-          end
-      end
-    end
-
-    for count <- [2, 5, 12], state = rich(crowd(count)), %{key: key} <- MainView.entries(state) do
+    for count <- [2, 5, 12],
+        state = rich(crowd(count)),
+        entries = MainView.entries(state),
+        %{key: key} <- entries do
       state = %{state | runs_cursor: key}
-      panel = for {block, _, _} <- Panel.plan(state, 46, 43), do: block
-      main = Enum.flat_map(AllRuns.blocks(state, 123), fn {_key, _rows, draw} -> draw.() end)
-      assert selected.(panel) == MapSet.new([tint.(state, key)]), "#{count} #{inspect(key)}"
-      assert selected.(main) == selected.(panel)
+      keys = Map.new(entries, &{{:run, &1.run.id}, &1.key})
+
+      panel =
+        for {block, {:run, _} = target, _} <- Panel.plan(state, 46, 43),
+            tint = background.(block),
+            do: {keys[target], tint}
+
+      main =
+        for {drawn, _rows, draw} <- AllRuns.blocks(state, 123),
+            drawn != nil,
+            tint = Enum.find_value(draw.(), background),
+            do: {drawn, tint}
+
+      assert panel == [{key, tint.(state, key)}], "#{count} #{inspect(key)}"
+      assert main == panel
     end
   end
 

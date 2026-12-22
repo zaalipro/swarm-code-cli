@@ -56,7 +56,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
     entries =
       for entry <- ctx.entries do
         people = AllRuns.people(Map.get(ctx.views, entry.run && entry.run.id, []))
-        note = note(entry, people, ctx.state)
+        note = note(entry, people, ctx.width - 4, ctx.state)
         growth = if current?(ctx, entry), do: growth(ctx, entry, people), else: []
         {entry, note, growth}
       end
@@ -170,8 +170,8 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
   defp right(%{state: :working} = entry, state) do
     time = entry |> AllRuns.right(state) |> tl()
 
-    case Regex.run(~r/(\d+) of (\d+)/, MainView.count(state, entry)) do
-      [_, n, total] -> [{"#{n}/#{total}", :text_primary} | time]
+    case MainView.progress(state, entry) do
+      {n, total} -> [{"#{n}/#{total}", :text_primary} | time]
       nil -> time
     end
   end
@@ -195,12 +195,20 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
 
   # ------------------------------------------------------------ its note
 
-  defp note(entry, people, state) do
+  # The counts, or the first of them, stand beside the words only when both
+  # fit: the bar has them too.
+  defp note(entry, people, inner, state) do
     case words(entry, people, state) do
       {[], []} -> []
       {[], counts} -> [{counts, []}]
-      row -> [row]
+      {left, right} -> [{left, beside(left, right, inner, state)}]
     end
+  end
+
+  defp beside(left, counts, inner, state) do
+    Enum.find([counts, Enum.take(counts, 1)], [], fn right ->
+      Enum.sum_by(left ++ right, &Draw.cells(elem(&1, 0), state)) < inner
+    end)
   end
 
   defp words(%{state: :needs_you, run: run}, _people, state) do
@@ -213,7 +221,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
 
     cond do
       not by_agent?(entry) -> {now, []}
-      entry.state == :failed -> {failed_words(people.agents) || now, []}
+      entry.state == :failed -> {failed_words(entry, people.agents, state), []}
       entry.kind == :swarm -> swarm_words(entry, people.agents, now, state)
       true -> {now, []}
     end
@@ -241,19 +249,40 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
     end
   end
 
-  # Every one of them, or the run says itself why it failed.
-  defp failed_words([_ | _] = agents) do
-    if Enum.all?(agents, &failed?/1) do
-      words =
-        if match?([_], agents),
-          do: "its agent failed",
-          else: "all #{length(agents)} agents failed"
+  # Every agent, or why: what the run says itself, the one error its agents
+  # stopped on, or how many failed. The frame has no body that would say it.
+  defp failed_words(%{run: run} = entry, agents, state) do
+    failed = Enum.count(agents, &failed?/1)
 
-      [{words, :error}]
+    cond do
+      agents == [] and run.all_failed ->
+        [{all_failed(Enum.sum_by(run.phases, & &1.agent_count)), :error}]
+
+      failed > 0 and failed == length(agents) ->
+        [{all_failed(failed), :error}]
+
+      why = AllRuns.failure(run) || shared_error(entry, agents) ->
+        [{Draw.g(:failed, state) <> " " <> why, :error}]
+
+      failed > 0 ->
+        [{"#{failed} of #{length(agents)} agents failed", :error}]
+
+      true ->
+        []
     end
   end
 
-  defp failed_words([]), do: nil
+  # The client may not hold an older run's agents: then its phases count them.
+  defp all_failed(0), do: "all agents failed"
+  defp all_failed(1), do: "its agent failed"
+  defp all_failed(count), do: "all #{count} agents failed"
+
+  defp shared_error(entry, agents) do
+    case AllRuns.errors(entry, agents) do
+      [error] -> error
+      _ -> nil
+    end
+  end
 
   # A stopped agent has a failed piece of the bar, but it did not fail.
   defp failed?(agent), do: agent.state in [:failed, :turn_limit]

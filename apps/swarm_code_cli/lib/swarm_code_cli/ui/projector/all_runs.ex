@@ -320,17 +320,25 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   # An ended run has a row only for why it ended, once: its agents' own
   # errors stand in the body.
   def now(%{state: :failed, run: %{} = run} = entry, %{agents: agents}, _phases?, state) do
-    error = if error = Model.present(run.error), do: error |> Turns.humane_error() |> Model.flat()
+    why = failure(run)
 
-    cond do
-      error && Enum.any?(errors(entry, agents), &String.contains?(error, &1)) -> []
-      why = error || Turns.stop_label(run) -> [{Draw.g(:failed, state) <> " " <> why, :error}]
-      true -> []
-    end
+    said? =
+      Model.present(run.error) != nil and
+        Enum.any?(errors(entry, agents), &String.contains?(why, &1))
+
+    if why && not said?, do: [{Draw.g(:failed, state) <> " " <> why, :error}], else: []
   end
 
   def now(%{run: run}, _people, _phases?, _state),
     do: if(label = run && Turns.stop_label(run), do: [{label, :warning}], else: [])
+
+  @doc "Why a failed run failed, in its own words on one line, or nil when it does not say."
+  @spec failure(map()) :: binary() | nil
+  def failure(run) do
+    if error = Model.present(run.error),
+      do: error |> Turns.humane_error() |> Model.flat(),
+      else: Turns.stop_label(run)
+  end
 
   @doc "What the run waits for: the answer to a question or an approval."
   @spec asks(map(), State.t()) :: :question | :approval
