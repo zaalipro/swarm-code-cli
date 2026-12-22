@@ -282,9 +282,10 @@ With a draft: `Enter send to <name>` instead of `Enter send` (stage 5).
 ## 3.7 `Support.run/1`
 
 It means "the run on screen" for 14 callers (title, status line, panel, companion). For a
-conversation destination with many entries it returns the run of `current(state)`; when that is nil (a
-research) and with one entry it stays the newest run. Check each caller once and say in the commit
-message what each now shows.
+conversation destination with many entries it returns the run of `current(state)`, and nil for a
+research, so Stop, Pause and Retry never act on a run that is not selected; the strip, the panel and
+the palette fall back to the conversation's newest run (`Panel.Model.in_chat/1`). With one entry it
+stays the newest run. Check each caller once and say in the commit message what each now shows.
 
 ## 3.8 Tests
 

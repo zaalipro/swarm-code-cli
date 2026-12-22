@@ -1,8 +1,8 @@
 # Runs in frames: build spec
 
 Status: design picked by the owner on 2026-12-22 ("Frames"). Checked against the code in two
-rounds; the findings are worked in. Waiting for the owner's OK of this spec. No product code has
-changed. Written against commit `46b009d5`.
+rounds; the findings are worked in. Approved and built the same day on the branch
+`feature/runs-in-frames`. Written against commit `46b009d5`.
 
 ## The problem
 
@@ -47,7 +47,7 @@ Main area, 122 cells wide (made-up data; `▒` yellow, `x` red, `░` half brigh
 ▌                          Two of the four benchmarks are too old to use.                                                │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────── Enter open ─╯
 
-╭─ ⊞ Workflow  find outdated packages ──────────────────────────────────────────────────────────────── ✗ failed  2m 05s ─╮
+╭─ ⧉ Workflow  find outdated packages ──────────────────────────────────────────────────────────────── ✗ failed  2m 05s ─╮
 │ xxxxxxxxxxxxxxxxx xxxxxxxxxxxxxxxxx ················ xxxxxxxxxxxxxxxx  3 of 4 phases          ▃▂▁▃▅▆▄▃                 │
 │ ✗ Baseline        ✗ Hunt           · Verify         ✗ Report                                                           │
 │ All 8 agents stopped on the same error: unknown provider for model x/y                                                 │
@@ -74,7 +74,7 @@ Side panel, 46 cells wide:
 ▌ ✓ Broadway report             ▅▂▃▂  3m 02s │
 ▌ ● Exq report                 ▅▂▂▃▂  3m 38s │
 ╰────────────────────────────────────────────╯
-╭─ ⊞ Workflow ──────────── ✗ failed  2m 05s ─╮
+╭─ ⧉ Workflow ──────────── ✗ failed  2m 05s ─╮
 │ find outdated packages               ▃▂▂   │
 │ xxxxxx xxxxxx ······ xxxxxx  3 of 4 phases │
 │ all 8 agents failed                        │
