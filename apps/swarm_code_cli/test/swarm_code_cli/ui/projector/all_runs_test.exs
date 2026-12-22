@@ -573,6 +573,39 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     refute Enum.any?(list(put_model(example(), shells: %{"x" => shell})), &(&1 =~ "mix test"))
   end
 
+  test "without an assistant the messages on their way stand under the frames" do
+    sending = %{
+      id: "d1",
+      conversation_id: "c",
+      run_id: nil,
+      text: "and the licences?",
+      status: :sending,
+      at: 0,
+      reason: nil
+    }
+
+    waiting = fn state ->
+      queued = Map.put(state.read_model.snapshots.workspace, :queued_texts, ["then tidy up"])
+      state = put_in(state.read_model.snapshots.workspace, queued)
+      Map.put(state, :deliveries, [sending])
+    end
+
+    runs = [run("s1", :swarm, 1), run("w1", :workflow, 2)]
+    state = waiting.(%{open(runs) | main_view: :runs})
+    rows = state |> list() |> Enum.take(-5) |> Enum.map(&String.trim_trailing/1)
+
+    assert ["", "  ▐ then tidy up", queued, "  ▐ and the licences?", sent] = rows
+    assert queued =~ ~r/^ +queued · sends after the running turn/
+    assert sent =~ ~r/^ +sending/
+
+    # Nothing of it is a frame: the arrows and Enter never stop there.
+    %{spans: spans} = layout(state, width(state))
+    assert spans |> Enum.map(& &1.key) |> Enum.reject(&is_nil/1) |> length() == 2
+
+    # The assistant's transcript has them, so nothing is said twice.
+    refute Enum.any?(list(waiting.(example())), &(&1 =~ ~r/then tidy up|and the licences/))
+  end
+
   # ---------------------------------------------------------- the scrolling
 
   test "the frame under the cursor is on screen, whole or from its title on" do

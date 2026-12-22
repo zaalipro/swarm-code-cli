@@ -53,7 +53,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     frames = if frames?, do: Enum.intersperse(frames, blank), else: frames
 
     [row(fn -> scale(width, state) end)] ++
-      frames ++ earlier(earlier, blank, width, state) ++ shell(entries, width + 1, state)
+      frames ++ earlier(earlier, blank, width, state) ++ unanswered(entries, width + 1, state)
   end
 
   @doc "Whether a frame of `width` cells says anything; below that a run or an agent is one row."
@@ -78,16 +78,18 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     [blank, row(fn -> Draw.row([{text <> key, :text_faint}], [], width, state) end)]
   end
 
-  # A `!` command stands in the assistant's transcript; without one its last
-  # is drawn here.
-  defp shell(entries, width, state) do
+  # A `!` command and the messages still on their way stand in the assistant's
+  # transcript; without one the last command and all messages are drawn here.
+  defp unanswered(entries, width, state) do
     if Enum.any?(entries, &(&1.key == :assistant)) do
       []
     else
-      for item <- List.wrap(ShellItems.newest(state)) do
-        rows = Turns.shell_blocks(item, 3, state, width)
-        {nil, length(rows), fn -> rows end}
-      end
+      shell =
+        for item <- List.wrap(ShellItems.newest(state)),
+            do: Turns.shell_blocks(item, 3, state, width)
+
+      for [_ | _] = rows <- shell ++ [Turns.pending_blocks(state, width)],
+          do: {nil, length(rows), fn -> rows end}
     end
   end
 

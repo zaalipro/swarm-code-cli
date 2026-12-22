@@ -1043,8 +1043,12 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   # after the live turn: S's `queued_texts` (the daemon's queue, oldest
   # first), else K's deliveries still `:queued`; and a send still on its way.
   defp pending_rows(ctx, state, width) do
+    live? = is_map(ctx.run) and ctx.run.state in @live
+    pending_rows(ctx.run && ctx.run.conversation_id, live?, state, width)
+  end
+
+  defp pending_rows(conversation, live?, state, width) do
     deliveries = Map.get(state, :deliveries, []) |> Enum.reverse()
-    conversation = ctx.run && ctx.run.conversation_id
     queued = queued_texts(state, conversation)
     mine = Enum.filter(deliveries, &(Map.get(&1, :conversation_id) == conversation))
 
@@ -1055,7 +1059,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     # under a run that ended they were drained or dropped long ago.
     queued =
       case queued do
-        nil when not (is_map(ctx.run) and ctx.run.state in @live) ->
+        nil when not live? ->
           []
 
         nil ->
@@ -1086,6 +1090,16 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
     if rows == [], do: [], else: [blank() | rows]
   end
+
+  @doc """
+  The same rows for a conversation that has no transcript to close with them
+  yet ("runs in frames"), one block a row.
+  """
+  def pending_blocks(%{destination: {:conversation, id}} = state, width),
+    do:
+      id
+      |> pending_rows(false, state, width)
+      |> Enum.map(&%Block.RichText{spans: render(&1, width, state, false)})
 
   # fix round U8: the snapshot's queue is the queue of ITS conversation; in a
   # view of a run of another conversation it says nothing (the sends of this
