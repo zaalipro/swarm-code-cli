@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.UI.ScrollMetrics do
   @moduledoc "Pure, lazy logical text-line measurements using the same escaping and width policy as projection."
-  alias SwarmCodeCLI.UI.Layout
+  alias SwarmCodeCLI.UI.{Layout, MainView}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   def viewport(state, region) do
@@ -18,11 +18,15 @@ defmodule SwarmCodeCLI.UI.ScrollMetrics do
   # The ids a region scrolls over, in drawn order. The main transcript is
   # painted in Workspace.Turns' view order (runs grouped, superseded runs left
   # out), which differs from the daemon's order when runs interleave, so line
-  # scrolling walks that order (pass70 F, D's request).
+  # scrolling walks that order (pass70 F, D's request). An opened entry without
+  # rows has none to scroll: the others' are not on screen.
   def order(state, :main, :workspace) do
     case Turns.view_order(state) do
-      [] -> Map.get(state.read_model.order, :workspace, [])
-      ids -> ids
+      [] ->
+        if MainView.opened(state), do: [], else: Map.get(state.read_model.order, :workspace, [])
+
+      ids ->
+        ids
     end
   end
 

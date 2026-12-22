@@ -50,6 +50,15 @@ defmodule SwarmCodeCLI.UI.Projector.ShellItems do
 
   def merge(state), do: state
 
+  @doc "The newest shell command of the conversation on screen as a transcript entry, or nil."
+  def newest(%{destination: {:conversation, id}, read_model: %{shells: shells}}) do
+    shells
+    |> Map.values()
+    |> Enum.filter(&match?(%ShellItem{conversation_id: ^id}, &1))
+    |> Enum.max_by(&{&1.at, &1.id}, fn -> nil end)
+    |> then(&(&1 && item(&1)))
+  end
+
   defp item(%ShellItem{} = shell) do
     id = @prefix <> shell.id
 

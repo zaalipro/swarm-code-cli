@@ -36,11 +36,11 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   segments plus an optional fill) until they are visible; only the visible
   window becomes spans.
   """
-  alias SwarmCodeCLI.UI.{ReadModel, SafeText, Theme, Width}
+  alias SwarmCodeCLI.UI.{MainView, ReadModel, SafeText, Theme, Width}
   alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
-  alias SwarmCodeCLI.UI.Projector.{Density, Markdown, RunRow, Support}
-  alias SwarmCodeCLI.UI.Projector.Panel.{Model, Name}
+  alias SwarmCodeCLI.UI.Projector.{Density, Markdown, RunFrame, RunRow, Support}
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model, Name}
   alias SwarmCodeCLI.UI.Projector.Panel.Glyph, as: PanelGlyph
 
   @margin 2
@@ -94,7 +94,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   @doc """
   The runs the main view shows, in reading order: one run for a run
   destination, every run of the conversation that has not been replaced by a
-  newer turn for a conversation destination.
+  newer turn for a conversation destination, and an opened entry's own runs
+  when it is not the assistant ("runs in frames").
   """
   def view_runs(state), do: view_runs(state, order(state))
 
@@ -104,26 +105,33 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         [id]
 
       {:conversation, conversation} ->
-        transcript = state.read_model.transcript
-        runs = state.read_model.runs
-
-        ordered
-        |> Enum.map(&Map.get(transcript, &1))
-        |> Enum.filter(&(&1 && &1.conversation_id == conversation))
-        |> Enum.map(& &1.run_id)
-        |> Enum.concat(
-          runs
-          |> Map.values()
-          |> Enum.filter(&(&1.conversation_id == conversation))
-          |> Enum.sort_by(&{&1.created_sequence, &1.id})
-          |> Enum.map(& &1.id)
-        )
-        |> Enum.uniq()
-        |> Enum.reject(&match?(%{state: :superseded}, Map.get(runs, &1)))
+        case MainView.opened(state) do
+          %{key: key, runs: runs} when key != :assistant -> Enum.map(runs, & &1.id)
+          _ -> conversation_runs(state, conversation, ordered)
+        end
 
       _ ->
         []
     end
+  end
+
+  defp conversation_runs(state, conversation, ordered) do
+    transcript = state.read_model.transcript
+    runs = state.read_model.runs
+
+    ordered
+    |> Enum.map(&Map.get(transcript, &1))
+    |> Enum.filter(&(&1 && &1.conversation_id == conversation))
+    |> Enum.map(& &1.run_id)
+    |> Enum.concat(
+      runs
+      |> Map.values()
+      |> Enum.filter(&(&1.conversation_id == conversation))
+      |> Enum.sort_by(&{&1.created_sequence, &1.id})
+      |> Enum.map(& &1.id)
+    )
+    |> Enum.uniq()
+    |> Enum.reject(&match?(%{state: :superseded}, Map.get(runs, &1)))
   end
 
   @doc "The ids the main view shows, in reading order."
@@ -158,6 +166,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   and how workers group.
   """
   def context(state, run_id) do
+    marker = marker(state, fn -> view_order(state) end)
+
     items =
       state
       |> order()
@@ -168,10 +178,44 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         end
       end)
 
-    context_for_items(state, run_id, items)
+    context_for_items(state, run_id, items, marker)
   end
 
-  defp context_for_items(state, run_id, items) do
+  # Runs in frames: in the opened assistant each other entry is one marker, on
+  # the first of its items in view order: `items` says which item draws which
+  # entry, `runs` whose items draw nothing else.
+  defp marker(state, view_order) do
+    runs = marker_runs(state)
+
+    items =
+      if runs == %{} do
+        %{}
+      else
+        for(
+          id <- view_order.(),
+          entry = runs[Map.fetch!(state.read_model.transcript, id).run_id],
+          do: {id, entry}
+        )
+        |> Enum.uniq_by(fn {_id, entry} -> entry.key end)
+        |> Map.new()
+      end
+
+    %{runs: runs, items: items}
+  end
+
+  defp marker_runs(state) do
+    if match?(%{key: :assistant}, MainView.opened(state)) do
+      for entry <- MainView.entries(state),
+          entry.key != :assistant,
+          run <- entry.runs,
+          into: %{},
+          do: {run.id, entry}
+    else
+      %{}
+    end
+  end
+
+  defp context_for_items(state, run_id, items, marker) do
     run = Map.get(state.read_model.runs, run_id)
     agents = state.read_model.agents
     worker? = &worker?(&1, agents)
@@ -243,12 +287,45 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       worker_ids: Map.new(first_by_worker, fn {agent, id} -> {id, agent} end),
       # pass 75 (8.1): the panel's views of the run's agents, once per card.
       views: views_for_run(state, run),
+      marker: marker,
       lead_tools: Enum.filter(lead_work, &(&1.kind == :tool)),
       notices: notices(state, run, items),
       view_first?: false,
       pending?: false
     }
   end
+
+  @doc """
+  What the run's own agent has said, oldest first, as `%{at, text}`: the
+  words the transcript shows, without the tool calls between them.
+  """
+  def messages(state, run_id) do
+    ctx = context(state, run_id)
+    lead = Enum.reject(ctx.items, &(&1.role == :user or worker_item?(&1, ctx)))
+
+    said =
+      for item <- lead,
+          text = spoken(item, ctx),
+          String.trim(text) != "",
+          do: %{at: said_at(item), text: text}
+
+    # The answer's own words follow the work, though its item is older.
+    case ctx.answer && String.trim(ctx.residual) do
+      text when text in [nil, ""] -> said
+      text -> said ++ [%{at: lead |> List.last() |> said_at(), text: text}]
+    end
+  end
+
+  defp spoken(%{id: id}, %{answer: %{id: id}}), do: nil
+  defp spoken(%{kind: :thinking, id: id}, ctx), do: Map.get(ctx.step_texts, id)
+
+  defp spoken(%{kind: :text, role: :assistant} = item, ctx),
+    do: if(not Map.has_key?(ctx.repeats, item.id), do: item.text)
+
+  defp spoken(_item, _ctx), do: nil
+
+  defp said_at(%{at: at}) when is_integer(at) and at > 0, do: at
+  defp said_at(_item), do: nil
 
   # pass73 T7: every change of the approval policy prints a notice in the
   # transcript ("Approvals: auto → full access", K's `policy_notices`), after
@@ -292,16 +369,25 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   @doc """
   The run whose block the pending sends close (pass73 T3/T8): the live chat
-  turn of the conversation in view, else the last run shown.
+  turn of the conversation in view, else the last run shown. A run that is
+  only a marker has no block, and nor has another entry than the assistant.
   """
   def pending_run(state, runs) do
-    live =
-      runs
-      |> Enum.map(&Map.get(state.read_model.runs, &1))
-      |> Enum.filter(&match?(%{kind: :chat, state: s} when s in @live, &1))
-      |> List.last()
+    case MainView.opened(state) do
+      %{key: key} when key != :assistant ->
+        nil
 
-    (live && live.id) || List.last(runs)
+      _ ->
+        runs = Enum.reject(runs, &is_map_key(marker_runs(state), &1))
+
+        live =
+          runs
+          |> Enum.map(&Map.get(state.read_model.runs, &1))
+          |> Enum.filter(&match?(%{kind: :chat, state: s} when s in @live, &1))
+          |> List.last()
+
+        (live && live.id) || List.last(runs)
+    end
   end
 
   defp late_workers(items, first_by_worker) do
@@ -413,6 +499,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     first_run = List.first(runs)
     pending = pending_run(state, runs)
     items_by_run = group_items_by_run(ordered, transcript)
+    marker = marker(state, fn -> view_order(state, ordered, runs) end)
 
     allowed_runs =
       if runs == [],
@@ -424,7 +511,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         items = Map.get(items_by_run, run_id, [])
 
         ctx = %{
-          context_for_items(state, run_id, items)
+          context_for_items(state, run_id, items, marker)
           | view_first?: first_run == run_id,
             pending?: run_id == pending
         }
@@ -455,6 +542,14 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       end
     end)
     |> Map.new(fn {run_id, rev} -> {run_id, Enum.reverse(rev)} end)
+  end
+
+  # Runs in frames: a run of another entry is that entry's marker and nothing
+  # else, but for what happened to the conversation meanwhile.
+  defp item_rows(%{id: id, run_id: run}, %{marker: %{runs: runs} = marker} = ctx, state, width)
+       when is_map_key(runs, run) do
+    rows = if entry = marker.items[id], do: marker_rows(entry, state, width), else: []
+    rows ++ notice_rows(Map.get(ctx.notices, id, []), state)
   end
 
   # cli020 E15 (decision 4c, C15): a `!command` the user ran stands alone:
@@ -502,6 +597,31 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     if item.role == :user,
       do: own ++ header ++ tail ++ notices,
       else: header ++ own ++ tail ++ notices
+  end
+
+  #   ⋔ Swarm 2  compare three queue libraries  ✓ done  4m 40s
+  defp marker_rows(entry, state, width) do
+    policy = state.capabilities.ambiguous_width
+    {word, role} = MainView.word(entry, state)
+    ms = MainView.elapsed(entry, state)
+
+    name = [
+      {"  ", :plain},
+      {entry.mark <> " " <> entry.name, {:role, {:tone, entry.role, :full}, [:bold]}}
+    ]
+
+    ending = [
+      {"  " <> word, {:role, role, []}},
+      {if(ms, do: "  " <> String.trim(RunFrame.time_text(ms)), else: ""), :faint}
+    ]
+
+    # The request gives way to how it ended; one cell of it says nothing.
+    room = width - 3 - Markdown.segments_cells(name ++ ending, policy)
+
+    request =
+      if room > 1, do: [{"  " <> Draw.elide(entry.request, room, state), :muted}], else: []
+
+    [blank(), spec(name ++ request ++ ending, nil)]
   end
 
   defp repeats?(summary, target) when is_binary(summary) and is_binary(target) do
@@ -560,6 +680,13 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       )
 
     [head | preview(output, :muted, state, width, @body + 2, item.detail_ref)]
+  end
+
+  @doc "A `!` command and the first `output` rows of what it printed, one block a row."
+  def shell_blocks(item, output, state, width) do
+    [blank() | shell_rows(item, state, width)]
+    |> Enum.take(output + 2)
+    |> Enum.map(&%Block.RichText{spans: render(&1, width, state, false)})
   end
 
   defp shell_parts(text) do
@@ -1039,7 +1166,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     end
   end
 
-  defp retry_words(run) do
+  @doc "`retrying 2/5 · HTTP 500` while the run retries, or nil."
+  def retry_words(run) do
     case Map.get(run, :retry_detail) do
       "retrying" <> _ = detail -> detail
       detail when is_binary(detail) and detail != "" -> "retrying " <> detail
@@ -1052,12 +1180,19 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   @quiet_stops ["", "done", "completed", "complete", "finished", "end turn", "end_turn", "stop"]
 
   defp stop_chip(run) do
+    case stop_label(run) do
+      nil -> []
+      label -> [{"  " <> label, {:role, :warning, []}}]
+    end
+  end
+
+  @doc "Why the run ended, when that is news, or nil."
+  def stop_label(run) do
     label = Map.get(run, :stop_label)
 
     if is_binary(label) and String.downcase(String.trim(label)) not in @quiet_stops and
          String.downcase(label) != Atom.to_string(run.state),
-       do: [{"  " <> label, {:role, :warning, []}}],
-       else: []
+       do: label
   end
 
   defp tl_space([{"  " <> text, style} | rest]), do: [{text, style} | rest]
@@ -2248,6 +2383,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     items_by_run = group_items_by_run(ordered, transcript)
     first_run = List.first(runs)
     pending_run = pending_run(state, runs)
+    marker = marker(state, fn -> ids end)
     scroll = Map.get(state.scrolls, :main)
     anchor = scroll && scroll.anchor
 
@@ -2275,7 +2411,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
               :error ->
                 ctx = %{
-                  context_for_items(state, run_id, Map.get(items_by_run, run_id, []))
+                  context_for_items(state, run_id, Map.get(items_by_run, run_id, []), marker)
                   | view_first?: run_id == first_run,
                     pending?: run_id == pending_run
                 }
@@ -2542,6 +2678,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp key_style(:code_text, state), do: tint(:text_primary, state)
   defp key_style(:user_rail, state), do: tint(:accent, state)
   defp key_style({:syntax, kind}, state), do: tint(Map.get(@syntax, kind, :text_primary), state)
+
+  defp key_style({:role, {:tone, _kind, _tone} = role, modifiers}, state),
+    do: Draw.style(role, state, modifiers)
+
   defp key_style({:role, role, modifiers}, state), do: tint(role, state, modifiers)
   defp key_style(_other, state), do: tint(:text_primary, state)
 
