@@ -719,12 +719,29 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
       # On the composer, with its one blank row.
       assert bottom == length(drawn) - 2
 
-      titles =
-        for {row, y} <- Enum.with_index(drawn),
-            row =~ ~r/^╭─ \S+ (Assistant|Swarm|Workflow) /,
-            do: y
+      # The list has the rows above the card and its blank one: each title that
+      # belongs there is on screen, and the rows that do not fit are counted
+      # below, not covered.
+      %{total: total, spans: spans} = layout(state, width(state))
+      height = card - 1
+      cut = total - state.runs_offset - height
+      drawn_rows = if cut > 0, do: height - 1, else: height
 
-      assert titles != [] and Enum.all?(titles, &(&1 < card))
+      titles =
+        for %{key: key, first: first} <- spans, first - state.runs_offset < drawn_rows do
+          name = Enum.find(MainView.entries(state), &(&1.key == key)).name
+          title = Enum.at(drawn, first - state.runs_offset)
+          assert title =~ ~r/^╭─ \S+ #{name}  /u, Enum.join(drawn, "\n")
+          key
+        end
+
+      if rows == 30 do
+        assert titles == [:assistant, {:run, "s"}]
+        assert Enum.at(drawn, drawn_rows) == " ↓ #{cut + 1} more rows  PgDn"
+      else
+        assert titles == [:assistant, {:run, "s"}, {:run, "w"}] and cut <= 0
+      end
+
       assert Enum.any?(drawn, &(&1 =~ ~r/^╭─ ⋔ Swarm .* ! needs you/))
     end
   end
