@@ -493,53 +493,67 @@ defmodule SwarmCodeCLI.UI.MainView do
   def agent_part(%{changes_stat: ""}), do: :warn
   def agent_part(_agent), do: :ended
 
-  defp count_text(_state, %{kind: :assistant, run: %{plan: [_ | _] = plan}}) do
-    total = length(plan)
+  @doc "How far the entry is as `{n, total}`, or nil while there is no total to count to."
+  @spec progress(State.t(), entry()) :: {non_neg_integer(), pos_integer()} | nil
+  def progress(_state, %{kind: :assistant, run: %{plan: [_ | _] = plan}}) do
     done = Enum.count(plan, &(&1.status == :done))
     current = Enum.find_index(plan, &(&1.status == :in_progress)) || done
-
-    if done == total,
-      do: "#{done} of #{total} done",
-      else: "step #{min(current + 1, total)} of #{total}"
+    {min(current + 1, length(plan)), length(plan)}
   end
 
-  defp count_text(_state, %{kind: :assistant, run: %{consensus: true, rounds: rounds} = run})
-       when is_integer(rounds) and rounds > 1,
-       do: "round #{run.round || 1} of #{rounds}"
+  def progress(_state, %{kind: :assistant, run: %{consensus: true, rounds: rounds} = run})
+      when is_integer(rounds) and rounds > 1,
+      do: {run.round || 1, rounds}
 
-  defp count_text(_state, %{kind: :assistant, state: state}) when state in @open, do: "no plan"
+  def progress(_state, %{kind: :goal, run: %{goal_iteration: turn, goal_iterations: limit}})
+      when is_integer(turn) and is_integer(limit) and limit > 0,
+      do: {turn, limit}
 
-  defp count_text(_state, %{kind: :goal, run: %{goal_iteration: turn} = run})
-       when is_integer(turn) do
-    if (run.goal_iterations || 0) > 0,
-      do: "turn #{turn} of #{run.goal_iterations}",
-      else: "turn #{turn}"
-  end
+  # As in `part_states/2`: its helpers are not the workflow's agents.
+  def progress(_state, %{kind: :workflow, run: %{kind: :chat}}), do: nil
 
-  # As in `part_states/2`: nothing to count once that turn has ended.
-  defp count_text(_state, %{kind: :workflow, run: %{kind: :chat}, state: state}),
-    do: if(state in @open, do: "being written", else: "")
+  def progress(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}),
+    do: {Enum.count(phases, &(phase_part(&1) in [:ended, :fail])), length(phases)}
 
-  defp count_text(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}) do
-    ended = Enum.count(phases, &(phase_part(&1) in [:ended, :fail]))
-    "#{ended} of #{length(phases)} phases"
-  end
-
-  defp count_text(state, %{kind: kind} = entry) when kind in [:swarm, :workflow] do
-    agents = agents(state, entry)
-
-    cond do
-      agents != [] ->
-        ended = Enum.count(agents, &(agent_part(&1) in [:ended, :warn, :fail]))
-        "#{ended} of #{length(agents)} ended"
-
-      kind == :swarm and entry.state in @open ->
-        "splitting"
-
-      true ->
-        ""
+  def progress(state, %{kind: kind} = entry) when kind in [:swarm, :workflow] do
+    case agents(state, entry) do
+      [] -> nil
+      agents -> {Enum.count(agents, &(agent_part(&1) in [:ended, :warn, :fail])), length(agents)}
     end
   end
 
-  defp count_text(_state, _entry), do: ""
+  def progress(_state, _entry), do: nil
+
+  defp count_text(state, entry) do
+    case progress(state, entry) do
+      {n, total} -> counted(entry, n, total)
+      nil -> uncounted(entry)
+    end
+  end
+
+  defp counted(%{kind: :assistant, run: %{plan: [_ | _] = plan}}, n, total) do
+    if Enum.all?(plan, &(&1.status == :done)),
+      do: "#{total} of #{total} done",
+      else: "step #{n} of #{total}"
+  end
+
+  defp counted(%{kind: :assistant}, n, total), do: "round #{n} of #{total}"
+  defp counted(%{kind: :goal}, n, total), do: "turn #{n} of #{total}"
+
+  defp counted(%{kind: :workflow, run: %{phases: [_ | _]}}, n, total),
+    do: "#{n} of #{total} phases"
+
+  defp counted(_entry, n, total), do: "#{n} of #{total} ended"
+
+  defp uncounted(%{kind: :assistant, state: state}) when state in @open, do: "no plan"
+
+  defp uncounted(%{kind: :goal, run: %{goal_iteration: turn}}) when is_integer(turn),
+    do: "turn #{turn}"
+
+  # Nothing to count once the turn that writes it has ended.
+  defp uncounted(%{kind: :workflow, run: %{kind: :chat}, state: state}) when state in @open,
+    do: "being written"
+
+  defp uncounted(%{kind: :swarm, state: state}) when state in @open, do: "splitting"
+  defp uncounted(_entry), do: ""
 end

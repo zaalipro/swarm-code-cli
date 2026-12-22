@@ -439,6 +439,11 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
       # At most 13 cells: the last word goes first.
       state = beside(run("flow", :workflow, 2, phases: List.duplicate(phase.(:done, 1), 12)))
       assert count(state, {:run, "flow"}) == "12 of 12"
+
+      # What is cut from the words is not cut from the numbers.
+      state = beside(run("goal", :goal, 2, goal_iteration: 10, goal_iterations: 100))
+      assert count(state, {:run, "goal"}) == "turn 10"
+      assert MainView.progress(state, entry(state, {:run, "goal"})) == {10, 100}
     end
 
     test "a workflow being written" do
