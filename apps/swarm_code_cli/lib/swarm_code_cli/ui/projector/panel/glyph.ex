@@ -80,7 +80,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Glyph do
     frame_tr: {"╮", "⎤", "+"},
     frame_bl: {"╰", "⎣", "+"},
     frame_br: {"╯", "⎦", "+"},
-    frame_sel: {"▌", "▐", ">"}
+    frame_sel: {"▌", "▐", ">"},
+    # and the rows above and below what is on screen
+    above: {"↑", "▴", "^"},
+    below: {"↓", "▾", "v"}
   }
 
   @doc "Every token with its three forms, for the width tests and the gallery."

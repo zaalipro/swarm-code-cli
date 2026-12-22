@@ -180,10 +180,16 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   # stands still.
   defp tick(_state), do: 0
 
-  defp shares(parts, n, cells) do
-    Enum.with_index(parts, fn part, i ->
-      {part, div(cells, n) + if(i < rem(cells, n), do: 1, else: 0)}
-    end)
+  defp shares(parts, n, cells), do: Enum.zip(parts, widths(n, cells))
+
+  defp widths(n, cells),
+    do: for(i <- 0..(n - 1), do: div(cells, n) + if(i < rem(cells, n), do: 1, else: 0))
+
+  @doc "The cells of each of `n` pieces of a bar with a blank between them, or nil when they touch."
+  @spec piece_widths(pos_integer(), pos_integer()) :: [pos_integer()] | nil
+  def piece_widths(n, cells) do
+    free = cells - (n - 1)
+    if free >= n, do: widths(n, free)
   end
 
   # One bar without pieces: every state present keeps a cell, and the most
