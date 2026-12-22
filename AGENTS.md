@@ -291,6 +291,9 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   `Release.PersistedSession.start_preferences/3`); `/theme` switches it live
   (`{:terminal_preferences, …}` to the port owner, which also sends the port's tag-8 wheel
   command for `/mouse`). `/diff off` draws every tool row on one line.
+  `/logs minimal|medium|verbose` (cli.json `tool_calls`, `State.tool_calls`) says how much of the
+  tool calls the transcript and an opened run show; verbose is the default. `Turns.tool_shown?/2`
+  is the one rule, and heights follow because they are `length(rows(...))`.
 - To drive the real TUI end to end, do not sleep inside the Python pty harness: it stops draining
   the pty and the port dies with fake `:draw`/`:restoration` errors. Use GNU screen
   (`screen -dmS name …`, then `screen -S name -p 0 -X width -w 170 45`, `-X stuff`,
@@ -350,7 +353,7 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   snapshot that would not fit its byte limit falls back to 2 KB items (pass 71).
 - The plain launcher closes at stdin EOF, so hold stdin open to see a model reply.
 - Settings (pass 74, `docs/research/2026-09-25-cli74-settings-outcome.md`): the catalogue is
-  `SwarmCode.Settings.Registry` in core (181 entries: key, section, home layer
+  `SwarmCode.Settings.Registry` in core (182 entries: key, section, home layer
   `global|project|conversation|cli`, type, default, synonyms); a new setting is a registry entry
   plus its section's row, and `c74_acceptance_test.exs` (A3) fails until it is on its page once.
   The daemon side is `SwarmCode.Daemon.Service.Settings.*` (`Router`, one handler per area,
@@ -585,8 +588,8 @@ Projector, theme, settings (lane E):
   the bounded cache. Measure with `scripts/dev/bench_markdown.exs` on
   `UI.Fixtures.long_conversation/3`; `cli020/e31_markdown_cache_test.exs` is the golden
   equivalence test (empty, warm, half-evicted).
-- Settings registry counts (`c74_registry_test`): 181 entries, 141 scalar keys, 27 cli entries
-  after cli020 E and the desktop pass 90 re-sync (`desktop.keys.voice`); a new entry updates the counts, its section's key list and `docs/settings.md`
+- Settings registry counts (`c74_registry_test`): 182 entries, 142 scalar keys, 28 cli entries
+  after cli020 E, the desktop pass 90 re-sync (`desktop.keys.voice`) and `terminal.tool_calls`; a new entry updates the counts, its section's key list and `docs/settings.md`
   (`mix swarm_code.settings --write` from `apps/swarm_code_cli`).
 - Lane-E test helpers: `test/support/cli020_e_helpers.ex` (`fixture/3`, `screen/1`,
   `put_workspace/2` which `Map.merge`s fields other lanes add, `cell_style/3`, `item/2`).
@@ -1003,7 +1006,7 @@ The first 1.0.0 Linux release has no such fence and must be stopped manually bef
   names and a bare F-key; before this re-sync a CLI keybindings change or a settings import that
   held the desktop's `voice` binding was refused ("unknown action: voice"). The registry's
   desktop keys (`Registry.Desktop`) gained `desktop.keys.voice` ("Key · Voice: talk"), which
-  `c74_registry_parity_test` compares with the domain's defaults, so the registry holds 181
+  `c74_registry_parity_test` compares with the domain's defaults, so the registry then held 181
   entries and 141 scalar keys and `docs/settings.md` has its row. The settings TUI's key capture
   (`UI.Settings.Editors.KeyCapture`, `:desktop` mode) follows the same grammar: a captured Space
   is `space`, F1-F12 are `f1`-`f12`, and an F-key needs no modifier; the no-break space a macOS

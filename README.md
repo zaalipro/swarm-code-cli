@@ -143,9 +143,10 @@ answers some slash commands itself: `/new`
 (bare: a picker of the three, the current one checked; every change of the mode,
 from here or anywhere, is said in the chat as "Approvals: auto → full access"),
 `/panel full|compact|hidden`, `/diff [on|off]` (tool rows with or without their
-diffs and previews), `/theme [dark|light]` (switches at once; `NCODE_THEME` or `SWARM_THEME`
+diffs and previews), `/logs [minimal|medium|verbose]` (how much of the agents' tool
+calls the conversation shows; bare: the next level), `/theme [dark|light]` (switches at once; `NCODE_THEME` or `SWARM_THEME`
 still wins at the next launch), `/mouse [on|off]`, `/trust`, `/queue <text>`, `/help`
-and `/quit`; `/panel`, `/diff`, `/theme` and `/mouse` are kept in `cli.json`.
+and `/quit`; `/panel`, `/diff`, `/logs`, `/theme` and `/mouse` are kept in `cli.json`.
 Typing `/` lists every command above the composer. The project's approval mode is the desktop's and is always on
 the status line: a new project is read-only until `/trust`; in `auto`, edits and
 safe commands (`ls`, `git status`) run by themselves and other commands ask (an
@@ -389,8 +390,8 @@ Saved slash commands are parsed and dispatched through the typed service boundar
 `/consensus`, `/deep_research`, `/compact`, `/model`, `/cost`, `/search <words>`
 (this project's conversations), `/export [file]`, `/agents`, `/resume <id or title>`
 and `/resume-run` have daemon execution mappings; `/new` (`/clear`), `/resume`
-(the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/theme`,
-`/mouse`, `/help` and `/quit` are answered by the client.
+(the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/logs`,
+`/theme`, `/mouse`, `/help` and `/quit` are answered by the client.
 `/attach <image-path>` stages a confined project image for the next saved
 message; the attachment is consumed when that message starts. `ncode -p` refuses
 `/attach` as its prompt (also written `/ attach`, with blanks after the slash)
