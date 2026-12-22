@@ -439,7 +439,8 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
       {state, effects} = press(state, @esc)
       assert [{:shell_stop, _}] = Cli020State.commands(effects)
-      assert state.main_view == {:entry, @swarm}
+      # The command opened the assistant, whose transcript has it.
+      assert state.main_view == {:entry, :assistant}
     end
   end
 
@@ -789,11 +790,11 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       assert state.hint == nil and state.main_view == {:entry, @swarm}
     end
 
-    test "a message typed in an opened run is still sent" do
+    test "a message typed in an opened run goes to that run" do
       state = many() |> view(:runs) |> press!(alt("2")) |> type("hello")
       send = {:intent, {:dispatch, :send, "hello", :main, []}}
 
-      assert {:ok, {:invoke, {:dispatch, :send, "hello", :main, []}, _}} =
+      assert {:ok, {:invoke, {:steer, "swarm", "lead", "hello", []}, _}} =
                Keymap.resolve(@enter, state, %{"send" => send})
     end
 
@@ -841,6 +842,13 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
     for op <- [{:move, :next}, {:open, :all}, {:open, {:run, ""}}, {:open, {:goal, "r"}}, :close],
         do: assert(Action.validate({:main_view, op}) == {:error, :invalid_action})
+  end
+
+  test "says only why a message cannot go to a run yet" do
+    for why <- [:loading, :starting, :images, :too_long],
+        do: assert(Action.validate({:send_held, why}) == {:ok, {:send_held, why}})
+
+    assert Action.validate({:send_held, "loading"}) == {:error, :invalid_action}
   end
 
   describe "the footer" do

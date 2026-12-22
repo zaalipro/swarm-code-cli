@@ -318,7 +318,9 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
         ok({:run_argument, text})
 
       nil ->
-        if chooses?(state), do: ok({:main_view, :open}), else: send_draft(state, table)
+        if chooses?(state),
+          do: ok({:main_view, :open}),
+          else: Keymap.composer_send(state, fn -> send_draft(state, table) end)
     end
   end
 
@@ -728,6 +730,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
       match?({:run, _}, state.destination) and String.trim(Keymap.draft_text(state)) != "" ->
         ok(:send_unavailable)
+
+      # Runs in frames: a draft on its way has no Send target; the reducer says
+      # that it waits for the answer.
+      MainView.many?(state) and
+          Map.has_key?(state.drafts.pending, State.current_draft_key(state)) ->
+        Keymap.draft_send(state)
 
       true ->
         :ignore

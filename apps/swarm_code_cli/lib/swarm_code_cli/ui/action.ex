@@ -79,6 +79,7 @@ defmodule SwarmCodeCLI.UI.Action do
           | :open_companion
           | :nothing_waiting
           | :send_unavailable
+          | {:send_held, :loading | :starting | :images | :too_long}
           | {:open_interaction, binary()}
           | {:interrupt, :escape | :ctrl_c}
           | :select_mode
@@ -244,6 +245,10 @@ defmodule SwarmCodeCLI.UI.Action do
              :send_unavailable
            ],
       do: {:ok, action}
+
+  # Runs in frames: a message for a run's lead that cannot go now.
+  def validate({:send_held, reason} = action),
+    do: valid_action(action, reason in [:loading, :starting, :images, :too_long])
 
   def validate({:open_interaction, id} = action),
     do: valid_action(action, SwarmCodeCLI.UI.Intent.valid_id?(id))

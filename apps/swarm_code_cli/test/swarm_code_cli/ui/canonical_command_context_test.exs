@@ -67,7 +67,10 @@ defmodule SwarmCodeCLI.UI.CanonicalCommandContextTest do
              item.text == "focus tests" and item.target_kind == :steer
            end)
 
-    assert Reducer.update(pending, {:invoke, intent, "duplicate"}) == {pending, []}
+    # A second Enter sends nothing and says so ("runs in frames").
+    {again, []} = Reducer.update(pending, {:invoke, intent, "duplicate"})
+    assert again.notice == {:command_feedback, "Still sending the last message; one moment."}
+    assert again.requests == pending.requests and again.mutations == pending.mutations
     {_, table} = Projector.project(pending)
     refute {:intent, intent} in Map.values(table)
   end
@@ -81,7 +84,7 @@ defmodule SwarmCodeCLI.UI.CanonicalCommandContextTest do
 
     variants = [
       put_in(state.read_model.runs[run.id].allowed_actions, []),
-      put_in(state.read_model.runs[run.id].state, :paused),
+      put_in(state.read_model.runs[run.id].state, :done),
       put_in(state.read_model.transcript[node.id].state, :superseded),
       put_in(state.read_model.transcript[node.id].run_id, Script.id(:b1))
     ]

@@ -897,10 +897,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
     trail = if item.id in [ctx.first_id, ctx.last_id], do: [], else: [blank()]
 
-    lead ++
-      rows ++
-      steer_rows(item, state) ++
-      steered_rows(item, ctx, state) ++ trail ++ continued_rows(item, ctx, state)
+    lead ++ rows ++ steer_rows(item, ctx, state) ++ trail ++ continued_rows(item, ctx, state)
   end
 
   # pass73 G2 (QA Q2-10): the rows a run adds after a message it took in (a
@@ -993,21 +990,14 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   # pass73 T3/T8: a message the running turn took in (S's `target_kind:
   # :steer`, or K's delivery marked `:steered` until that arrives) says so
   # under itself. In an opened swarm it names the swarm: its lead reads it.
-  defp steered_rows(%{text: text} = item, ctx, state) when is_binary(text) do
+  defp steered_rows(item, ctx, state) do
     if steered?(item, state),
-      do: [
-        spec(
-          [
-            {String.duplicate(" ", @body + 2), :plain},
-            {arrow(state) <> " " <> (ctx[:frames] || "to the running turn"), :faint}
-          ],
-          nil
-        )
-      ],
+      do: [under(arrow(state) <> " " <> (ctx[:frames] || "to the running turn"))],
       else: []
   end
 
-  defp steered_rows(_item, _ctx, _state), do: []
+  # A line under a message that says where it went.
+  defp under(words), do: spec([{String.duplicate(" ", @body + 2), :plain}, {words, :faint}], nil)
 
   defp steered?(%{run_id: run, text: text} = item, state) when is_binary(text) do
     trimmed = String.trim(text)
@@ -1175,22 +1165,36 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp mode_words(_), do: "unknown"
 
   # pass72 G11 (QA Q12): a steer sent from the agent overlay says whom it
-  # went to, under the message.
-  defp steer_rows(%{run_id: run, text: text}, state) when is_binary(text) do
+  # went to, under the message. Runs in frames: one to the run's lead names the
+  # run, and nothing more: the lead reads it later, not in the running turn.
+  defp steer_rows(%{run_id: run, text: text} = item, ctx, state) when is_binary(text) do
     trimmed = String.trim(text)
 
     case Enum.find(Map.get(state, :steers, []), &match?({^run, ^trimmed, _, _}, &1)) do
       {_, _, node, name} ->
-        # pass73 T10: by the agent's one name, as the panel says it.
-        name = Name.for_node(state, run, node, name) || name
-        [spec([{String.duplicate(" ", @body + 2), :plain}, {"steered to " <> name, :faint}], nil)]
+        case led_entry(state, run, node) do
+          nil ->
+            # pass73 T10: by the agent's one name, as the panel says it.
+            name = Name.for_node(state, run, node, name) || name
+            [under("steered to " <> name) | steered_rows(item, ctx, state)]
+
+          %{name: name} ->
+            [under(arrow(state) <> " " <> name)]
+        end
 
       nil ->
-        []
+        steered_rows(item, ctx, state)
     end
   end
 
-  defp steer_rows(_item, _state), do: []
+  defp steer_rows(_item, _ctx, _state), do: []
+
+  # With many entries: the entry whose lead `node` is.
+  defp led_entry(state, run, node) do
+    if MainView.many?(state) and
+         match?([%{id: ^node} | _], SwarmCodeCLI.UI.Reducer.Hint.agents(state, run)),
+       do: MainView.entry_of(state, run)
+  end
 
   # A blank line in the prompt stays a blank row, and a wrapped continuation
   # starts at the card's left edge rather than on the space it broke at.

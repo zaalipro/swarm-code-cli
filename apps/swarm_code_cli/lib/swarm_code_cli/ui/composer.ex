@@ -14,8 +14,9 @@ defmodule SwarmCodeCLI.UI.Composer do
       message that names "workflow" and goes as `/create-workflow` (T5).
     * `:steer`: a plain message goes to this conversation's live chat turn
       (T3), paused or not started yet included (the daemon hands it to the
-      turn's root agent, which reads it when it goes on), or the agent
-      overlay's composer steers its agent.
+      turn's root agent, which reads it when it goes on), to the lead of the
+      run on screen (`MainView.target/1`), or the agent overlay's composer
+      steers its agent.
     * `:queue`: `/compact` waits for the running chat turn to end.
     * `:send`: a plain message starts a turn.
     * `:show_all`: the approval card is on top and the draft is blank: Enter
@@ -175,6 +176,20 @@ defmodule SwarmCodeCLI.UI.Composer do
   @spec shell?(map()) :: boolean()
   def shell?(state), do: String.starts_with?(draft_text(state), "!")
 
+  @doc """
+  Runs in frames: whether the draft is a message, which goes to
+  `MainView.target/1`. A `!` command, a `/` command and a message that goes as
+  `/create-workflow` go to the conversation, whichever run is on screen.
+  """
+  @spec message?(map()) :: boolean()
+  def message?(state) do
+    text = draft_text(state)
+    trimmed = String.trim_leading(text)
+
+    trimmed != "" and not shell?(state) and not String.starts_with?(trimmed, "/") and
+      not WorkflowKeyword.routes?(text)
+  end
+
   @doc "The shell command of a `!` draft without its `!` (trimmed), or nil."
   @spec shell_command(map()) :: binary() | nil
   def shell_command(state) do
@@ -235,10 +250,9 @@ defmodule SwarmCodeCLI.UI.Composer do
   end
 
   defp message_action(state) do
-    case chat_turn(state) do
-      nil -> :send
-      _live -> :steer
-    end
+    if match?({:lead, _, _}, MainView.target(state).to) or chat_turn(state) != nil,
+      do: :steer,
+      else: :send
   end
 
   defp draft_text(state) do

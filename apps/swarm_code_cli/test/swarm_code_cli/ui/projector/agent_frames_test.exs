@@ -155,7 +155,7 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
     blocks = AgentFrames.blocks(state, 39)
 
     assert [{"oban", 1, _}, {"broadway", 1, _}, {"exq", 1, row}] =
-             Enum.filter(blocks, &elem(&1, 0))
+             Enum.filter(blocks, &is_binary(elem(&1, 0)))
 
     assert [row] = row.()
     assert Width.cells(row_text(row), :narrow) == 38

@@ -644,7 +644,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
         case Remote.send(state, {:shell_run, conversation, command}, :shell) do
           {next, [_ | _] = sent} ->
             {next, cleared} = clear_draft(remember_text(next, conversation, typed), key)
-            {next, sent ++ cleared}
+            {Reducer.MainView.sent(next, sent), sent ++ cleared}
 
           refused ->
             refused
@@ -1487,6 +1487,21 @@ defmodule SwarmCodeCLI.UI.Reducer do
       )
 
     {%{state | notice: {:command_feedback, SafeText.value(text)}}, [{:announce, text}]}
+  end
+
+  # Runs in frames: a message for a run's lead that cannot go now stays in the
+  # composer. It is never kept for later: a kept one goes to the assistant.
+  defp transition(state, {:send_held, reason}) do
+    words =
+      case reason do
+        :loading -> "Still loading. Press Enter again."
+        :starting -> "#{MainView.target(state).name} is still starting. Press Enter again."
+        :images -> "Images go to the assistant only. Choose Assistant to send them."
+        :too_long -> "This message is too long for a running swarm."
+      end
+
+    {:ok, text} = SafeText.external(words, SafeText.Limits.content())
+    {%{state | notice: {:command_feedback, words}}, [{:announce, text}]}
   end
 
   defp transition(state, :nothing_waiting) do
@@ -2405,7 +2420,15 @@ defmodule SwarmCodeCLI.UI.Reducer do
   defp invoke_intent(state, intent, id) do
     if Layout.for_state(state).mutations_visible? do
       {next, effects} = Commands.invoke(state, intent, id)
-      {next |> Deliveries.sent(effects) |> still_sending(state, intent, effects), effects}
+
+      next =
+        next
+        |> Deliveries.sent(effects)
+        |> still_sending(state, intent, effects)
+        |> steered(effects)
+        |> Reducer.MainView.sent(effects)
+
+      {next, effects}
     else
       {state, []}
     end
@@ -2416,13 +2439,12 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # `Reducer.Deliveries`. pass73 finisher: so does every other refused
   # request (a stop, a retry, an approval answer), instead of the notice it
   # set while it was on its way ("Stopping the turn.").
-  defp steer_refusal(state, %{kind: kind}, %{status: status} = outcome)
+  defp steer_refusal(state, %{kind: kind} = request, %{status: status} = outcome)
        when status != :accepted and elem(kind, 0) != :dispatch do
     case outcome.reason do
       %{text: text} when is_binary(text) ->
-        if String.trim(text) == "",
-          do: state,
-          else: %{state | notice: {:command_feedback, String.trim(text)}}
+        words = ended_words(state, request, outcome.reason) || String.trim(text)
+        if words == "", do: state, else: %{state | notice: {:command_feedback, words}}
 
       _ ->
         state
@@ -2431,21 +2453,48 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp steer_refusal(state, _request, _outcome), do: state
 
-  # pass73 T3/T8: Enter again while the last send has not been answered is
-  # never silent: the draft waits for that answer, and the status says so.
-  defp still_sending(next, state, {:dispatch, _, _, _, _}, []) do
-    case State.current_draft_key(state) do
-      nil ->
-        next
+  # Runs in frames: the run on screen ended between typing and Enter.
+  defp ended_words(
+         state,
+         %{kind: {:steer, run_id, _, _, _}, origin: {:draft, {_, :main}}},
+         %{code: code}
+       )
+       when code in ["steer_finished", "not_running"] do
+    with true <- MainView.many?(state),
+         %{name: name} <- MainView.entry_of(state, run_id) do
+      "#{name} has ended. Send again to reach the assistant."
+    else
+      _ -> nil
+    end
+  end
 
-      key ->
-        if sending?(state, key),
-          do: %{next | notice: {:command_feedback, "Still sending the last message; one moment."}},
-          else: next
+  defp ended_words(_state, _request, _reason), do: nil
+
+  # pass73 T3/T8: Enter again while the last send has not been answered is
+  # never silent: the draft waits for that answer, whether it was a message or
+  # a steer, and the status says so.
+  defp still_sending(next, state, {kind, _, _, _, _}, []) when kind in [:dispatch, :steer] do
+    case Map.get(state.mutations, {:draft, State.current_draft_key(state)}) do
+      {:pending, _, _} ->
+        %{next | notice: {:command_feedback, "Still sending the last message; one moment."}}
+
+      _ ->
+        next
     end
   end
 
   defp still_sending(next, _state, _intent, _effects), do: next
+
+  # Runs in frames: a message to a run's lead names it under itself, as one
+  # from the agent overlay does, which records its own.
+  defp steered(%{overlay: nil} = state, [{:command, %{kind: {:steer, run, node, text, _}}}]) do
+    name =
+      with(%{name: name} <- Map.get(state.read_model.agents, node), do: name) || "the agent"
+
+    %{state | steers: Enum.take([{run, String.trim(text), node, name} | state.steers], 50)}
+  end
+
+  defp steered(state, _effects), do: state
 
   # The draft takes the picked command when it is empty or already holds it;
   # anything else is unsent work the pick must not replace.

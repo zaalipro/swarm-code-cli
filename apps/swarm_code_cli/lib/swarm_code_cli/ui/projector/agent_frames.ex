@@ -29,7 +29,10 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
     [%Block.VirtualList{total_count: length(rows), first_index: 0, items: rows}]
   end
 
-  @doc "The opened entry on a screen of `width` cells: a block per agent and what stands around them."
+  @doc """
+  The opened entry on a screen of `width` cells: a block per agent and what
+  stands around them. The last message of a run is `{:message, run_id}`.
+  """
   @spec blocks(State.t(), pos_integer()) :: [FrameList.block()]
   def blocks(state, width) do
     # The last column stays free, as in the transcript.
@@ -62,12 +65,23 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
       for {run, {items, _theirs}} <- runs do
         ctx = Turns.own_context(state, run.id, items, entry.name)
         ending = if run.id == entry.run.id, do: [], else: Turns.footer_rows(ctx, state, width + 1)
-        transcript(Turns.own_rows(ctx, state, width + 1) ++ ending, width, state)
+        {before, message, rest} = around_message(ctx.items)
+        rows = &Turns.own_rows(%{ctx | items: &1}, state, width + 1)
+
+        transcript(
+          [
+            {nil, rows.(before)},
+            {{:message, run.id}, rows.(message)},
+            {nil, rows.(rest) ++ ending}
+          ],
+          width,
+          state
+        )
       end
 
     nothing? = Enum.all?(runs, fn {_run, loaded} -> loaded == {[], %{}} end)
 
-    [older(entry, state, width), transcript(request, width, state)] ++
+    [older(entry, state, width), transcript([{nil, request}], width, state)] ++
       own ++ [if(nothing? and MainView.loading?(state), do: loading(width, state), else: [])]
   end
 
@@ -84,14 +98,30 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
   defp loading(width, state),
     do: [line([{" " <> Turns.loading_text(state), :text_muted}], width, state)]
 
-  # Rows of the transcript. Which ones start with a blank row is its matter,
-  # not this list's.
-  defp transcript(rows, width, state) do
-    case Enum.drop_while(rows, &(&1.segs == [])) do
-      [] -> []
-      rows -> [{nil, length(rows), fn -> Enum.map(rows, &whole(&1, width, state)) end}]
+  # The last message of a run's own items, and what stands before and after it.
+  defp around_message(items) do
+    case items |> Enum.reverse() |> Enum.split_while(&(&1.role != :user)) do
+      {_, []} -> {items, [], []}
+      {rest, [message | before]} -> {Enum.reverse(before), [message], Enum.reverse(rest)}
     end
   end
+
+  # Rows of the transcript, in blocks. Which ones start with a blank row is its
+  # matter, not this list's.
+  defp transcript([], _width, _state), do: []
+
+  defp transcript([{key, rows} | others], width, state) do
+    case Enum.drop_while(rows, &(&1.segs == [])) do
+      [] ->
+        transcript(others, width, state)
+
+      rows ->
+        for {key, [_ | _] = rows} <- [{key, rows} | others], do: block(key, rows, width, state)
+    end
+  end
+
+  defp block(key, rows, width, state),
+    do: {key, length(rows), fn -> Enum.map(rows, &whole(&1, width, state)) end}
 
   defp whole(row, width, state) do
     spans = Turns.render_spans(row, width + 1, state)
@@ -261,6 +291,6 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
         do: %{ctx | run: %{entry.run | error: nil}},
         else: ctx
 
-    ctx |> Turns.footer_rows(state, width + 1) |> transcript(width, state)
+    transcript([{nil, Turns.footer_rows(ctx, state, width + 1)}], width, state)
   end
 end
