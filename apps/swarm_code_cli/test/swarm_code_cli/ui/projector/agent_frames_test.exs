@@ -552,6 +552,16 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
       assert sent < at(rows, ~r/^╭─/u)
     end
 
+    test "a blank row between the user's last message and the report after it" do
+      late = item("s-6", "s", 2, role: :user, text: "and the prices", target_kind: :steer)
+
+      rows =
+        open_swarm() |> rich() |> add_items([late]) |> lead_done("Use Broadway.", []) |> list()
+
+      assert ["      → Swarm", "", "    Use Broadway.", "" | _] =
+               Enum.drop(rows, at(rows, "▏ and the prices") + 1)
+    end
+
     test "the request, also when its message is not loaded" do
       state = rich(open_swarm())
       items = Enum.reject(state.read_model.transcript, &match?({"s-0", _}, &1))

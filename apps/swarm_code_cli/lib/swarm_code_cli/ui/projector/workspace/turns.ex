@@ -363,7 +363,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   end
 
   @doc """
-  The context of a run's `own` items (`split_items/2`) for `own_rows/3`: its
+  The context of a run's `own` items (`split_items/2`) for `own_rows/4`: its
   sub-agents are drawn elsewhere, and a message it got later went to `name`.
   """
   def own_context(state, run_id, own, name) do
@@ -400,10 +400,11 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   end
 
   @doc """
-  The rows of a run's own items as the transcript has them, but for its end:
-  that is `footer_rows/3`, for after its agents.
+  The rows of `items`, some of the run's own, as the transcript has them, but
+  for its end: that is `footer_rows/3`, for after its agents.
   """
-  def own_rows(ctx, state, width), do: Enum.flat_map(ctx.items, &item_rows(&1, ctx, state, width))
+  def own_rows(items, ctx, state, width),
+    do: Enum.flat_map(items, &item_rows(&1, ctx, state, width))
 
   @doc "What was asked, as a message row, when the message itself is not loaded."
   def request_rows(text, at, state, width) do

@@ -66,7 +66,7 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
         ctx = Turns.own_context(state, run.id, items, entry.name)
         ending = if run.id == entry.run.id, do: [], else: Turns.footer_rows(ctx, state, width + 1)
         {before, message, rest} = around_message(ctx.items)
-        rows = &Turns.own_rows(%{ctx | items: &1}, state, width + 1)
+        rows = &Turns.own_rows(&1, ctx, state, width + 1)
 
         transcript(
           [
