@@ -166,6 +166,48 @@ defmodule SwarmCodeCLI.Cli020.RunsFramesTonesTest do
     assert chip.() == {:rgb, 0xE0, 0xF1, 0xFA}
   end
 
+  test "a custom accent keeps its own indices in 256 colours, whatever the palette" do
+    for palette <- @palettes -- [:carbon], theme <- [:dark, :light] do
+      swapped = &entry(&1, palette, theme, :ansi256)
+      where = "#{palette} #{theme}"
+
+      # B45309 and 5F5FAF have the twins 130 and 61, the `:half` indices of
+      # Carbon's orange and blue.
+      for {accent, index} <- [{{0xB4, 0x53, 0x09}, 130}, {{0x5F, 0x5F, 0xAF}, 61}] do
+        Theme.put_accent(accent)
+        focus = Theme.style(:focus, caps(:ansi256)).foreground
+        assert focus.value == {:indexed, index}
+        assert swapped.(focus.value) == {:indexed, index}, where
+      end
+
+      # Here it is the accent's own `:half` that has the index.
+      for {accent, index} <- [{{0xF9, 0x73, 0x16}, 130}, {{0x8F, 0x8F, 0xFF}, 61}] do
+        Theme.put_accent(accent)
+        half = value(:run_assistant, :half, :ansi256)
+        assert half == {:indexed, index}
+        assert swapped.(half) == half, where
+      end
+
+      # An accent that has nothing to do with 61 leaves it to the workflow.
+      Theme.put_accent(nil)
+      blue = swapped.({:indexed, 61})
+      Theme.put_accent({0xF9, 0x73, 0x16})
+      assert swapped.({:indexed, 61}) == blue, where
+    end
+  end
+
+  test "the chip tint of an accent that is a kind's colour stays the accent's" do
+    for {accent, light} <- [
+          {{0xFF, 0x6A, 0x1A}, {:rgb, 0xFF, 0xE9, 0xDD}},
+          {{0x4D, 0xA3, 0xFF}, {:rgb, 0xE4, 0xF1, 0xFF}}
+        ] do
+      Theme.put_accent(accent)
+      chip = Theme.style(:chip_accent, caps(:truecolor)).background.value
+      assert Theme.light(chip, :page, :truecolor) == light
+      assert entry(chip, :dusk, :dark, :truecolor) == chip
+    end
+  end
+
   test "an accent that equals one of its own tones, or another kind's, stays itself" do
     for accent <- [{0x12, 0x12, 0x11}, {0x24, 0x87, 0x79}] do
       Theme.put_accent(accent)

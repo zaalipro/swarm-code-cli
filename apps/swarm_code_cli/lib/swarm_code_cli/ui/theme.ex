@@ -468,12 +468,14 @@ defmodule SwarmCodeCLI.UI.Theme do
 
   # The value of the dark tone `hex` in `palette` and `mode`, or nil when it is
   # no tone. A custom accent's tones are known only at run time; its `:quiet`
-  # is also its chip tint, whose twin `light_accent_tint/2` decides.
+  # is also its chip tint, whose twin `light_accent_tint/2` decides, also when
+  # the accent is a kind's own colour.
   defp toned(palette, mode, hex) do
-    case accent() do
-      ^hex -> nil
-      accent -> hex |> tone_source(accent) |> toned_value(palette, mode)
-    end
+    accent = accent()
+
+    if accent && hex in [accent, tint(accent, 0x111111, 0.2)],
+      do: nil,
+      else: hex |> tone_source(accent) |> toned_value(palette, mode)
   end
 
   defp tone_source(hex, accent) do
@@ -483,7 +485,7 @@ defmodule SwarmCodeCLI.UI.Theme do
 
       :error when is_integer(accent) ->
         Enum.find_value(@tones, fn {tone, {amount, _light, _index, _ansi}} ->
-          if tone != :quiet and hex == tint(accent, 0x111111, amount), do: {accent, tone}
+          if hex == tint(accent, 0x111111, amount), do: {accent, tone}
         end)
 
       :error ->
@@ -823,7 +825,7 @@ defmodule SwarmCodeCLI.UI.Theme do
   }
 
   # The `:half` tones of the two kinds whose colour a palette exchanges.
-  @tone_indexed %{130 => {0xFF6A1A, 0.62}, 61 => {0x4DA3FF, 0.62}}
+  @tone_indexed %{130 => {@carbon_accent, 0.62}, 61 => {0x4DA3FF, 0.62}}
 
   @doc "The palette names, Carbon first."
   @spec palettes() :: [atom()]
@@ -894,11 +896,31 @@ defmodule SwarmCodeCLI.UI.Theme do
   defp swap({:indexed, index} = value, palette, theme, :ansi256, slot) do
     case Map.fetch(@palette_indexed, index) do
       {:ok, carbon} -> {:indexed, nearest_index(palette_value(palette, theme, carbon))}
-      :error -> swap_tone(value, Map.get(@tone_indexed, index), palette, theme, slot)
+      :error -> swap_tone(value, indexed_tone(index), palette, theme, slot)
     end
   end
 
   defp swap(value, _palette, _theme, _mode, _slot), do: value
+
+  # The tone behind an index, nil when it is a custom accent's: with one,
+  # Carbon's orange is not drawn, and the accent or its own `:half` can have
+  # the blue's index.
+  defp indexed_tone(index) do
+    case {Map.get(@tone_indexed, index), accent()} do
+      {nil, _accent} ->
+        nil
+
+      {tone, nil} ->
+        tone
+
+      {{@carbon_accent, _amount}, _accent} ->
+        nil
+
+      {{_kind, amount} = tone, accent} ->
+        own = [accent, tint(accent, 0x111111, amount)]
+        if index in Enum.map(own, &nearest_index/1), do: nil, else: tone
+    end
+  end
 
   defp swap_tone(_value, {kind, amount}, palette, theme, _slot) do
     blend = tint(palette_value(palette, theme, kind), page(palette, theme), amount)
