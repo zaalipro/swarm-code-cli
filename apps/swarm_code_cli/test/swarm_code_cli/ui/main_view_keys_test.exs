@@ -16,8 +16,10 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
   alias SwarmCodeCLI.UI.{
     Action,
     Composer,
+    FeatureForm,
     Input,
     Keymap,
+    Library,
     MainView,
     Reducer,
     Scroll,
@@ -889,6 +891,54 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       state = many() |> view({:entry, @swarm}) |> update!({:main_view, {:open, {:research, "r"}}})
       assert [{:library, :research}] = state.layers
       assert state.main_view == {:entry, @swarm}
+    end
+
+    # The pages share one `state.library`: a second one under or over the first
+    # is a page without a body once one of them closes.
+    test "one page is open at a time, whatever asks for another" do
+      state = many() |> view(:runs) |> put_researches([research("r")])
+      assert Enum.at(MainView.entries(state), 2).key == {:research, "r"}
+      research = {:library, :research}
+      drawn = fn state -> assert {%{}, %{}} = Projector.project(state) end
+
+      page = press!(state, alt("3"))
+      assert page.layers == [research]
+      drawn.(page)
+
+      # Asked for again it stays as it is.
+      assert press(page, alt("3")) == {page, []}
+
+      workflows = update!(state, {:open_layer, {:library, :workflows}})
+      other = press!(workflows, alt("3"))
+      assert other.layers == [research] and other.library.feature == :research
+      drawn.(other)
+
+      # From the palette over a page, as from its rows.
+      for {feature, layers} <- [research: [research], workflows: [{:library, :workflows}]] do
+        palette = update!(page, {:open_layer, {:switcher, "palette"}})
+        picked = update!(palette, {:open_layer, {:library, feature}})
+        assert picked.layers == layers and picked.library.feature == feature
+        drawn.(picked)
+      end
+
+      for state <- [page, press!(page, alt("3")), other] do
+        shell = press!(state, @esc)
+        assert %{layers: [], library: nil, focus: "composer"} = shell
+        drawn.(shell)
+      end
+    end
+
+    test "a form over a page keeps what is typed into it" do
+      state = many() |> view(:runs) |> put_researches([research("r")])
+      {page, [{:query, query}]} = update(state, {:open_layer, {:library, :schedules}})
+      body = %DTO.LibrarySnapshot{feature: :schedules, request_id: query.request_id}
+      {page, []} = Library.response(page, query, body)
+      form = page |> update!({:open_layer, {:feature_form, :schedules, "new"}}) |> type("nightly")
+      assert FeatureForm.value(form, "name") == "nightly"
+
+      over = press!(form, alt("3"))
+      assert over.layers == form.layers and FeatureForm.value(over, "name") == "nightly"
+      assert {%{}, %{}} = Projector.project(over)
     end
   end
 

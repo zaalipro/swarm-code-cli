@@ -1515,13 +1515,28 @@ defmodule SwarmCodeCLI.UI.Reducer do
   defp transition(state, {:open_layer, {:detail, run_id, ref_id}}),
     do: Details.open(state, run_id, ref_id)
 
+  # One page at a time: the pages share `state.library`. What stands over the
+  # open one closes first, and then that page too, unless it is the one asked
+  # for. A form over it keeps what is typed into it, and nothing opens.
   defp transition(state, {:open_layer, {:library, feature} = layer}) do
-    state = push_layer_context(state)
+    cond do
+      not Enum.any?(state.layers, &match?({:library, _}, &1)) ->
+        state = push_layer_context(state)
 
-    SwarmCodeCLI.UI.Library.open(
-      %{state | layers: [layer | state.layers], focus: "cancel"},
-      feature
-    )
+        SwarmCodeCLI.UI.Library.open(
+          %{state | layers: [layer | state.layers], focus: "cancel"},
+          feature
+        )
+
+      hd(state.layers) == layer or match?({:research_form, _}, hd(state.layers)) or
+          match?({:feature_form, _, _}, hd(state.layers)) ->
+        {state, []}
+
+      true ->
+        {state, closed} = transition(state, :close_top_layer)
+        {state, opened} = transition(state, {:open_layer, layer})
+        {state, closed ++ opened}
+    end
   end
 
   defp transition(
