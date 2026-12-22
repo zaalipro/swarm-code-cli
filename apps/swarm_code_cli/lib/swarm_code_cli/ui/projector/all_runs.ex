@@ -46,7 +46,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     {entries, earlier} = MainView.listed(state)
     selected = MainView.selected(state)
     frames? = frames?(width)
-    draw = if frames?, do: &frame/4, else: &line/4
+    draw = if frames?, do: &frame/4, else: &single/4
     blank = row(fn -> Draw.blank(width, state) end)
 
     frames = Enum.map(entries, &draw.(&1, &1.key == selected.key, width, state))
@@ -91,18 +91,33 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     end
   end
 
-  defp line(entry, selected?, width, state) do
+  defp single(entry, selected?, width, state) do
+    right = [MainView.word(entry, state)]
+    {entry.key, 1, fn -> [line(entry, selected?, [], right, width, state)] end}
+  end
+
+  @doc "An entry on one row: its edge when selected, a hint's badge, its chip, its request."
+  @spec line(
+          MainView.entry(),
+          boolean(),
+          [RunFrame.segment()],
+          [RunFrame.segment()],
+          pos_integer(),
+          State.t()
+        ) :: Block.RichText.t()
+  def line(entry, selected?, badge, right, width, state) do
     edge = if selected?, do: Draw.g(:frame_sel, state), else: " "
 
-    left = [
-      {edge <> " ", {:tone, entry.role, :full}},
-      {entry.mark <> " " <> entry.name, {:tone, entry.role, :full}, [:bold]},
-      {"  " <> entry.request, :text_primary}
-    ]
+    left =
+      [{edge <> " ", {:tone, entry.role, :full}}] ++
+        badge ++
+        [
+          {entry.mark <> " " <> entry.name, {:tone, entry.role, :full}, [:bold]},
+          {"  " <> entry.request, :text_primary}
+        ]
 
-    opts = [margin: 0, background: if(selected?, do: {:tone, entry.role, :tint})]
-    draw = fn -> [Draw.row(left, [MainView.word(entry, state)], width, state, opts)] end
-    {entry.key, 1, draw}
+    background = if selected?, do: {:tone, entry.role, :tint}
+    Draw.row(left, right, width, state, margin: 0, background: background)
   end
 
   # ---------------------------------------------------------------- a frame
@@ -122,7 +137,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
           kind_role: entry.role,
           chip: entry.mark <> " " <> entry.name,
           head: [{entry.request, :text_primary, [:bold]}],
-          right: [MainView.word(entry, state) | time(entry, state)],
+          right: right(entry, state),
           body: [bar_row(entry, inner, state) | below],
           selected?: selected?,
           hint?: true
@@ -135,11 +150,16 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     {entry.key, length(below) + 3, draw}
   end
 
-  defp time(entry, state) do
-    case MainView.elapsed(entry, state) do
-      nil -> []
-      ms -> [{"  " <> RunFrame.time_text(ms), :text_muted}]
-    end
+  @doc "The right side of an entry's title: the word of its state, then its time."
+  @spec right(MainView.entry(), State.t()) :: [RunFrame.segment()]
+  def right(entry, state) do
+    time =
+      case MainView.elapsed(entry, state) do
+        nil -> []
+        ms -> [{"  " <> RunFrame.time_text(ms), :text_muted}]
+      end
+
+    [MainView.word(entry, state) | time]
   end
 
   @doc """
@@ -159,12 +179,16 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     end) ++ [Draw.rule(width - 1, state, {:tone, entry.role, :dim})]
   end
 
-  # The one who speaks for the run and the agents it started, as the bar has them.
-  defp people(%{run: nil}, _state), do: %{lead: nil, agents: []}
+  defp people(%{run: nil}, _state), do: people([])
+  defp people(%{run: run}, state), do: state |> Model.agents(run) |> people()
 
-  defp people(%{run: run}, state) do
-    {leads, agents} =
-      state |> Model.agents(run) |> Enum.split_with(&(&1.role in [:lead, :assistant]))
+  @doc """
+  The one who speaks for a run and the agents it started, as the bar has
+  them, from the run's `Panel.Model.agents/2`.
+  """
+  @spec people([map()]) :: %{lead: map() | nil, agents: [map()]}
+  def people(views) do
+    {leads, agents} = Enum.split_with(views, &(&1.role in [:lead, :assistant]))
 
     %{lead: List.first(leads), agents: Enum.sort_by(agents, &{&1.started_at, &1.id})}
   end
@@ -208,9 +232,12 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     {left ++ if(calls == [], do: [], else: [{"  ", :plain} | calls]), []}
   end
 
-  defp calls(_item, nil, _role, _state), do: []
+  @doc "An entry's run's or an agent's tool calls: so many columns of so many five-second slots."
+  @spec calls(map(), {pos_integer(), pos_integer()} | nil, atom(), State.t()) ::
+          [RunFrame.segment()]
+  def calls(_item, nil, _role, _state), do: []
 
-  defp calls(item, {cells, slots}, role, state) do
+  def calls(item, {cells, slots}, role, state) do
     item
     |> Lane.calls_window(state.now, cells, slots)
     |> RunFrame.columns(slots * div(Lane.cell_ms(), 1000), role, state)
@@ -267,25 +294,24 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   # ------------------------------------------------------- what happens now
 
   defp now_row(entry, people, inner, state) do
-    case now(entry, people, inner, state) do
+    case now(entry, people, phase_row(entry, inner, state) != [], state) do
       [] -> []
       left -> [{left, facts(entry, people.lead, left, inner, state)}]
     end
   end
 
-  defp now(%{state: :needs_you, run: run}, _people, _inner, state) do
-    question? =
-      case Model.pending(state, run) do
-        [%{kind: kind} | _] -> kind != :approval
-        [] -> run.state != :waiting_approval
-      end
-
-    what = if question?, do: "answer", else: "approval"
+  @doc """
+  What happens in the entry now or why it ended, `[]` when there is nothing
+  to say; `phases?` when its phases have a row of their own beside it.
+  """
+  @spec now(MainView.entry(), map(), boolean(), State.t()) :: [RunFrame.segment()]
+  def now(%{state: :needs_you, run: run}, _people, _phases?, state) do
+    what = if asks(run, state) == :question, do: "answer", else: "approval"
     [{Draw.g(:bang, state) <> " waits for your " <> what, :warning}]
   end
 
-  defp now(%{state: :working, role: role} = entry, people, inner, state) do
-    case doing(entry, people, inner, state) do
+  def now(%{state: :working, role: role} = entry, people, phases?, state) do
+    case doing(entry, people, phases?, state) do
       nil -> []
       words -> [{Draw.g(:working, state) <> " ", {:tone, role, :full}}, {words, :text_primary}]
     end
@@ -293,7 +319,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # An ended run has a row only for why it ended, once: its agents' own
   # errors stand in the body.
-  defp now(%{state: :failed, run: run} = entry, %{agents: agents}, _inner, state) do
+  def now(%{state: :failed, run: %{} = run} = entry, %{agents: agents}, _phases?, state) do
     error = if error = Model.present(run.error), do: error |> Turns.humane_error() |> Model.flat()
 
     cond do
@@ -303,26 +329,47 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     end
   end
 
-  defp now(%{run: run}, _people, _inner, _state),
+  def now(%{run: run}, _people, _phases?, _state),
     do: if(label = run && Turns.stop_label(run), do: [{label, :warning}], else: [])
 
-  defp doing(%{run: nil}, _people, _inner, _state), do: nil
+  @doc "What the run waits for: the answer to a question or an approval."
+  @spec asks(map(), State.t()) :: :question | :approval
+  def asks(run, state) do
+    question? =
+      case Model.pending(state, run) do
+        [%{kind: kind} | _] -> kind != :approval
+        [] -> run.state != :waiting_approval
+      end
 
-  defp doing(%{run: %{state: :retrying} = run}, _people, _inner, _state),
+    if question?, do: :question, else: :approval
+  end
+
+  @doc "The key that answers what waits for the user, or `[]` when nothing is bound to it."
+  @spec answer_key(State.t()) :: [RunFrame.segment()]
+  def answer_key(state) do
+    case key(:next_need_chord, state) do
+      "" -> []
+      key -> [{key, :key, [:bold]}, {" answer", :text_muted}]
+    end
+  end
+
+  defp doing(%{run: nil}, _people, _phases?, _state), do: nil
+
+  defp doing(%{run: %{state: :retrying} = run}, _people, _phases?, _state),
     do: Turns.retry_words(run) || "retrying"
 
   # A workflow has no lead, but a stand-in until its first agent starts: its
   # phase says it where the phases have no row.
-  defp doing(%{kind: :workflow, run: %{kind: kind}} = entry, _people, inner, state)
+  defp doing(%{kind: :workflow, run: %{kind: kind, phases: phases}}, _people, phases?, _state)
        when kind != :chat do
-    live = Enum.find(entry.run.phases, &(&1.state == :running))
-    if live && phase_row(entry, inner, state) == [], do: live.name
+    live = Enum.find(phases, &(&1.state == :running))
+    if live && not phases?, do: live.name
   end
 
   # Nobody speaks for the run yet: its helpers can be loaded first.
-  defp doing(_entry, %{lead: nil}, _inner, _state), do: nil
+  defp doing(_entry, %{lead: nil}, _phases?, _state), do: nil
 
-  defp doing(entry, %{lead: lead, agents: agents}, _inner, state) do
+  defp doing(entry, %{lead: lead, agents: agents}, _phases?, state) do
     live = Enum.count(agents, &(MainView.agent_part(&1) in [:live, :waiting, :none]))
 
     if entry.kind == :swarm and live > 0 and (lead.state == :waiting or lead.now == nil) do
@@ -428,12 +475,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
         [] -> []
       end
 
-    answer =
-      case key(:next_need_chord, state) do
-        "" -> []
-        key -> [{[{key, :key, [:bold]}, {" answer", :text_muted}], []}]
-      end
-
+    answer = with [_ | _] = key <- answer_key(state), do: [{key, []}]
     Enum.map(question, &{[{&1, :warning, [:bold]}], []}) ++ answer
   end
 
