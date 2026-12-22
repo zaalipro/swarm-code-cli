@@ -4579,9 +4579,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {id, %{detail: text}}, held
         when is_binary(id) and is_binary(text) and byte_size(text) <= @live_text_bytes and
                (is_map_key(held, id) or map_size(held) < @live_texts) ->
-          case PanelFacts.live_text(text, held[id]) do
-            nil -> held
-            kept -> Map.put(held, id, kept)
+          # A provider can cut a character in two; the regex would raise on it.
+          case String.valid?(text) && PanelFacts.live_text(text, held[id]) do
+            kept when is_binary(kept) -> Map.put(held, id, kept)
+            _ -> held
           end
 
         _, held ->
@@ -7235,7 +7236,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # The agents' panel facts (merged into their wire bodies) and the run's.
   # Only they read the live text: `panel.ops`, which AgentStatus decides by, is
-  # what the rows say.
+  # what the rows say. A chat turn's agents do not: a conversation that has
+  # nothing beside its assistant looks as it did before there were frames.
   defp panel_run(run, row, ns, interactions, panel, state, complete?) do
     {_, calls} = panel.calls[row.id]
 
@@ -7246,12 +7248,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     waiting = Enum.group_by(interactions, owner)
     # Any agent's result may cite a sibling's worktree: strip them all.
     roots = Enum.map(ns, & &1.workspace_path) ++ state.roots
+    live_text = if row.kind == "chat", do: %{}, else: state.live_text
 
     agents =
       Enum.zip_with(ns, run.agents, fn n, body ->
         Map.merge(
           body,
-          PanelFacts.agent(n, panel.ops |> Map.get(n.id, []) |> put_live_text(state.live_text),
+          PanelFacts.agent(n, panel.ops |> Map.get(n.id, []) |> put_live_text(live_text),
             interactions: Map.get(waiting, n.id, []),
             files_changed: Map.get(panel.files, n.id, 0),
             roots: roots

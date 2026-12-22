@@ -313,6 +313,9 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   # The engine sends this many characters of what an open model call wrote, its last.
   @live_chars 160
 
+  @doc false
+  def live_chars, do: @live_chars
+
   @doc """
   What to keep of an open model call's live `text`, the end of what it wrote so
   far, for `now/6`: its whole sentences, or `held`, what was kept before, while

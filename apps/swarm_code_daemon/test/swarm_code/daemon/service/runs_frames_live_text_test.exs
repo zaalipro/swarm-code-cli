@@ -8,7 +8,8 @@ defmodule SwarmCode.Daemon.Service.RunsFramesLiveTextTest do
   use ExUnit.Case, async: false
   alias SwarmCode.Daemon.Service.PanelFacts
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
-  alias SwarmCode.Domain.Conversations
+  alias SwarmCode.Domain.{Conversations, Engine}
+  alias SwarmCode.Domain.Engine.{Events, RunServer}
   alias SwarmCode.Protocol.ServiceRequest
   alias SwarmCode.Test.C020Backend, as: World
 
@@ -105,6 +106,40 @@ defmodule SwarmCode.Daemon.Service.RunsFramesLiveTextTest do
     assert held(c) == %{}
   end
 
+  test "the agents of a chat turn say what they said before", c do
+    lead = %{id: c.run.root_node_id}
+    calls = [c.call.id, call!(c.run, lead).id]
+    {:ok, _} = Conversations.update_run(c.run, %{kind: "chat"})
+    full!(c.backend)
+    before = :sys.get_state(c.backend).runs[c.run.id].agents
+    assert Enum.map(before, & &1["now"]) == ["thinking", "thinking"]
+
+    patch!(c, "The first driver is slow. The se", calls)
+    assert :sys.get_state(c.backend).runs[c.run.id].agents == before
+  end
+
+  test "a text with half a character in it is left alone", c do
+    patch!(c, "The first driver is slow. \xE2\x82 The se")
+    assert held(c) == %{}
+    assert now(c) == "thinking"
+    patch!(c, "Both drivers are fine. I")
+    assert now(c) == "Both drivers are fine."
+  end
+
+  # `PanelFacts` takes a text of this length for one that has lost its beginning.
+  test "the engine sends as many characters as the sentences are cut by", c do
+    {:ok, conversation} = Conversations.create(c.project.id)
+    {conversation, _provider, _server} = World.provider!(c, conversation, fn _ -> :hang end)
+    :ok = Events.subscribe(conversation.id)
+    {:ok, _} = Engine.start_chat_turn(conversation, "Compare two drivers")
+    [run] = Engine.running_runs(conversation.id)
+    on_exit(fn -> Engine.stop_run(run) end)
+    call = open_call(run)
+    RunServer.text_delta(run, call, String.duplicate("The first driver is slow. ", 40))
+    assert_receive {:nodes_patch, ^run, [{^call, %{detail: text}}]}, 5_000
+    assert String.length(text) == PanelFacts.live_chars()
+  end
+
   test "only open model calls are held, at most 512 of them and of 1,280 bytes each", c do
     # An agent and a call nobody knows are gone with the next projection.
     patch!(c, "The first driver is slow. The se", [c.writer.id, Ecto.UUID.generate()])
@@ -133,6 +168,13 @@ defmodule SwarmCode.Daemon.Service.RunsFramesLiveTextTest do
 
   defp call!(run, agent),
     do: node!(run, %{kind: "op", op_type: "llm", title: "thinking", parent_id: agent.id})
+
+  # The first event of a call is its whole row; its text follows in patches.
+  defp open_call(run) do
+    assert_receive {:nodes_upsert, ^run, nodes}, 5_000
+    call = Enum.find(nodes, &(&1.op_type == "llm"))
+    if call, do: call.id, else: open_call(run)
+  end
 
   defp patch!(c, text, ids \\ nil) do
     patches = for id <- ids || [c.call.id], do: {id, %{detail: text}}
