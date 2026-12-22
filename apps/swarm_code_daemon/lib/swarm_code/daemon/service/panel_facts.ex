@@ -310,9 +310,28 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
     thoughts || recent_tool(newest, roots) || "thinking"
   end
 
+  # The engine sends this many characters of what an open model call wrote, its last.
+  @live_chars 160
+
+  @doc """
+  What to keep of an open model call's live `text`, the end of what it wrote so
+  far, for `now/6`: its whole sentences, or `held`, what was kept before, while
+  none of them says something. A sentence is whole once another word follows it,
+  and the first one of a full `text` has lost its beginning. So what the agent
+  does now changes when it ends a sentence, not with every word.
+  """
+  @spec live_text(String.t(), String.t() | nil) :: String.t() | nil
+  def live_text(text, held) do
+    from = if String.length(text) >= @live_chars, do: 1, else: 0
+    whole = text |> sentences() |> Enum.slice(from..-2//1) |> Enum.join(" ")
+    if open_thought(whole, []), do: whole, else: held
+  end
+
+  defp sentences(text), do: String.split(text, ~r/(?<=[.!?])\s+/u)
+
   defp open_thought(text, roots) when is_binary(text) do
     text
-    |> String.split(~r/(?<=[.!?])\s+/u)
+    |> sentences()
     |> Enum.map(&plain_line/1)
     |> Enum.filter(&(String.length(&1) >= 8 and String.match?(&1, ~r/[.!?]$/u)))
     |> Enum.reverse()

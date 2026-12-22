@@ -107,6 +107,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :mcp_failed,
     :agent_models,
     :agent_status,
+    :live_text,
     :background,
     :background_tick,
     :background_exits,
@@ -1011,6 +1012,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         agent_models: %{},
         # pass75: the Summarizer's per-agent status lines (AgentStatus).
         agent_status: %AgentStatus{},
+        # Runs in frames: `%{op_id => text}`, the whole sentences an open model
+        # call wrote last (`hold_live_text/2`); its row has them once it ended.
+        live_text: %{},
         background: %{},
         background_tick: nil,
         # cli020 C10: the last exit seen per backgrounded run_command item
@@ -1871,7 +1875,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           acc
       end)
 
-    {:noreply, schedule_partial(state, [run_id], ids, op_dirty)}
+    {:noreply, state |> hold_live_text(patches) |> schedule_partial([run_id], ids, op_dirty)}
   end
 
   # A token-only flush or a late label usage. The payload is cumulative, so
@@ -4563,6 +4567,44 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     })
   end
 
+  @live_texts 512
+  @live_text_bytes 1_280
+
+  # Runs in frames: the engine stores what a model call wrote when the call ends,
+  # and until then only sends it. Which ids are open model calls is known at the
+  # next projection, which forgets the others (`open_live_text/2`).
+  defp hold_live_text(state, patches) do
+    held =
+      Enum.reduce(patches, state.live_text, fn
+        {id, %{detail: text}}, held
+        when is_binary(id) and is_binary(text) and byte_size(text) <= @live_text_bytes and
+               (is_map_key(held, id) or map_size(held) < @live_texts) ->
+          case PanelFacts.live_text(text, held[id]) do
+            nil -> held
+            kept -> Map.put(held, id, kept)
+          end
+
+        _, held ->
+          held
+      end)
+
+    %{state | live_text: held}
+  end
+
+  defp open_live_text(held, panel) do
+    open = for {_agent, ops} <- panel.ops, op <- ops, writes?(op), do: op.id
+    Map.take(held, open)
+  end
+
+  # Its column may still say what it waited for when it was asked again.
+  defp put_live_text(ops, held) do
+    Enum.map(ops, fn op ->
+      if writes?(op) and is_map_key(held, op.id), do: %{op | detail: held[op.id]}, else: op
+    end)
+  end
+
+  defp writes?(op), do: op.op_type == "llm" and op.status == "running"
+
   # pass75: a status timer fired: the decision runs again for its agent when
   # the last projection still holds it and its run.
   defp summarize_due(%{inputs: nil} = state, _agent_id), do: state
@@ -6365,6 +6407,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           panel_inputs(state, rows)
       end
 
+    state =
+      if reload?,
+        do: %{state | live_text: open_live_text(state.live_text, panel)},
+        else: state
+
     whole_since = whole_since(agents)
 
     runs =
@@ -7187,6 +7234,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # The agents' panel facts (merged into their wire bodies) and the run's.
+  # Only they read the live text: `panel.ops`, which AgentStatus decides by, is
+  # what the rows say.
   defp panel_run(run, row, ns, interactions, panel, state, complete?) do
     {_, calls} = panel.calls[row.id]
 
@@ -7202,7 +7251,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       Enum.zip_with(ns, run.agents, fn n, body ->
         Map.merge(
           body,
-          PanelFacts.agent(n, Map.get(panel.ops, n.id, []),
+          PanelFacts.agent(n, panel.ops |> Map.get(n.id, []) |> put_live_text(state.live_text),
             interactions: Map.get(waiting, n.id, []),
             files_changed: Map.get(panel.files, n.id, 0),
             roots: roots

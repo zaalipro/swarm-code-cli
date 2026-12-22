@@ -134,6 +134,47 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelFactsTest do
       refute facts(agent(), [open, done])["now"] =~ ": 1."
     end
 
+    test "of the text of an open call its whole sentences are kept, once one says something" do
+      assert Facts.live_text("I read the stop pa", nil) == nil
+      # Whole only once a word follows it: "lib/app." can go on as "lib/app.ex".
+      assert Facts.live_text("I read the stop path in lib/app.", nil) == nil
+
+      kept = Facts.live_text("I read the stop path. Now I tra", nil)
+      assert kept == "I read the stop path."
+      assert Facts.live_text("I read the stop path. Ok. Now I tra", "x") =~ kept
+
+      # A new text, the answer after the reasoning, says nothing yet.
+      assert Facts.live_text("", kept) == kept
+      assert Facts.live_text("Good. I have enough information. The", kept) == kept
+    end
+
+    test "a text that slides past gives each of its sentences once, whole" do
+      sentences = [
+        "The first driver keeps one connection per process.",
+        "The second one shares a pool, and a caller waits in a queue until a connection is free, " <>
+          "which is the reason for the long tail in the numbers.",
+        "Both retry a lost connection.",
+        "Neither says so in its log."
+      ]
+
+      text = Enum.join(sentences, " ") <> " So"
+
+      kept =
+        for n <- 1..String.length(text), reduce: [nil] do
+          # What the engine sends: the last 160 characters.
+          [held | _] = kept ->
+            [Facts.live_text(String.slice(text, max(n - 160, 0), min(n, 160)), held) | kept]
+        end
+
+      think = &op("llm", "thinking", 40, nil, %{detail: &1 || ""})
+
+      assert kept
+             |> Enum.reverse()
+             |> Enum.map(&facts(agent(), [think.(&1)])["now"])
+             |> Enum.dedup() ==
+               ["thinking" | Enum.map(sentences, &Facts.clip(&1, 80))]
+    end
+
     test "a lead blocked on spawned agents waits, and counts them" do
       spawns =
         for {n, i} <- Enum.with_index(~w(data llm web)),
