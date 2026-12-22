@@ -378,7 +378,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         nil
 
       _ ->
-        runs = Enum.reject(runs, &is_map_key(marker_runs(state), &1))
+        markers = marker_runs(state)
+        runs = Enum.reject(runs, &is_map_key(markers, &1))
 
         live =
           runs

@@ -878,6 +878,34 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     end
   end
 
+  # Every wheel line measures the transcript. Asking for the markers again for
+  # each run made that quadratic in the runs, with one entry too.
+  test "scrolling works out once which runs are markers" do
+    for swarms? <- [false, true] do
+      [short, long] =
+        for count <- [100, 200] do
+          runs =
+            for n <- 1..count,
+                do:
+                  ended(run("r#{n}", if(swarms? and rem(n, 2) == 0, do: :swarm, else: :chat), n))
+
+          items = for n <- 1..count, do: item("i#{n}", "r#{n}", count - n, text: "words")
+          state = runs |> open() |> put_items(items) |> opened(:assistant)
+          reductions(fn -> Reducer.update(state, {:scroll, "main", {:line, -1}}) end)
+        end
+
+      assert long < 3 * short
+    end
+  end
+
+  defp reductions(fun) do
+    fun.()
+    {:reductions, before} = Process.info(self(), :reductions)
+    fun.()
+    {:reductions, ending} = Process.info(self(), :reductions)
+    ending - before
+  end
+
   # --------------------------------------------------------------- the keys
 
   test "select mode starts on the last row the opened run draws" do
