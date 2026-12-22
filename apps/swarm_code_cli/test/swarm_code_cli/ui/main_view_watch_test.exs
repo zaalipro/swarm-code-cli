@@ -673,8 +673,49 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       assert own.watch_ref == world.ui.watches.inspector.watch_ref
     end
 
-    # `wait/4` puts words of the one row in the queue of one of the watches, and
-    # `say/4` delivers them, too.
+    test "words the run's snapshot brought first stand once" do
+      world = world(runs(), s: 1) |> write(4, " one two") |> say(:workspace, 4, " one two")
+      asked = world.asked
+
+      # They wait in the conversation's queue, joined with a later one.
+      world =
+        world
+        |> write(6, " three four")
+        |> open_entry(@swarm)
+        |> write(7, " five")
+        |> wait(:workspace, 7, " three four five")
+
+      world = step(world, world.ui.watches.inspector.watch_ref)
+      assert text(world) == "r00001 one two three four"
+      assert %{workspace: :resyncing, inspector: :ready} = status(world)
+
+      world = world |> settle() |> assert_settled()
+      assert text(world) == "r00001 one two three four five" and world.asked == asked + 2
+
+      # From then on they go on as they come.
+      world = world |> write(8, " six") |> say(:workspace, 8, " six")
+      assert text(world) == "r00001 one two three four five six" and world.asked == asked + 2
+    end
+
+    test "a node's row that the run's snapshot brought further is no reason to ask again" do
+      world = world(runs(), s: 1)
+      node = &%{&1 | node_id: &1.id}
+      world = %{world | rows: Enum.map(world.rows, node)} |> write(4, " done")
+      asked = world.asked
+
+      world = world |> open_entry(@swarm) |> settle() |> assert_settled()
+      assert text(world) == "r00001 done" and world.asked == asked + 1
+    end
+
+    # The service's one row goes on; `wait/4` puts the words in the queue of one
+    # of the watches, and `say/4` delivers them, too.
+    defp write(world, revision, text),
+      do: %{
+        world
+        | n: revision,
+          rows: for(row <- world.rows, do: %{row | text: row.text <> text, revision: revision})
+      }
+
     defp say(world, slot, revision, text),
       do: world |> wait(slot, revision, text) |> step(world.ui.watches[slot].watch_ref)
 

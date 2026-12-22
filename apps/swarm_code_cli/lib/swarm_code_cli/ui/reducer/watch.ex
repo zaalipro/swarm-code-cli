@@ -169,6 +169,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
       }
 
       old = state.watches[slot]
+      old_model = state.read_model
       candidate = install_snapshot(state, slot, delivery.body)
 
       if ReadModel.bounded?(candidate.read_model) do
@@ -193,7 +194,12 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
             slot
           )
 
-        {state, effects ++ asked}
+        {state, caught_up} =
+          if slot == :inspector and ahead?(old_model, delivery.body),
+            do: refresh(state, :snapshot_required),
+            else: {state, []}
+
+        {state, effects ++ asked ++ caught_up}
       else
         crowded(state, slot, delivery)
       end
@@ -297,6 +303,22 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
   end
 
   defp delta(state, slot, body), do: ReadModel.delta(state.read_model, slot, body)
+
+  # Whether a run's snapshot has brought a message further than the
+  # conversation's watch is, which writes its words (`delta/3`). The next chunk
+  # there may be joined from words the message has now and words it has not:
+  # only a fresh snapshot tells them apart. Nothing streams into a node's row.
+  defp ahead?(model, %{transcript: %{items: rows}}) do
+    covered = get_in(model.coverage, [Access.key(:workspace, %{}), Access.key(:transcript, [])])
+
+    Enum.any?(rows, fn %{id: id, revision: revision} = row ->
+      id != row.node_id and
+        match?(%{^id => %{revision: held}} when held < revision, model.transcript) and
+        id in covered
+    end)
+  end
+
+  defp ahead?(_model, _body), do: false
 
   # Runs in frames: an opened run is watched beside its conversation. Each
   # snapshot keeps the rows the other slot covers, so a full table would never
