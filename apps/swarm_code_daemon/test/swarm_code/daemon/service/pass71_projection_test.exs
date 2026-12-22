@@ -141,6 +141,34 @@ defmodule SwarmCode.Daemon.Service.Pass71ProjectionTest do
     assert_equivalent(incremental, full)
   end
 
+  test "a tick keeps the tool calls and the last words a full reload reads", c do
+    {:ok, _} =
+      Conversations.insert_node(%{
+        run_id: c.run.id,
+        kind: "op",
+        op_type: "llm",
+        parent_id: c.worker.id,
+        status: "done",
+        result: "I run the tests next.",
+        started_at: DateTime.add(DateTime.utc_now(), -2, :second),
+        finished_at: DateTime.utc_now()
+      })
+
+    before = full!(c.backend)
+    {:ok, _} = Conversations.update_node(c.op, %{detail: "running 5 tests"})
+    send(c.backend, {:nodes_patch, c.run.id, [{c.op.id, %{detail: "running 5 tests"}}]})
+    incremental = settled!(c.backend)
+    assert incremental.projections.partial == before.projections.partial + 1
+
+    run = incremental.runs[c.run.id]
+
+    assert %{"calls" => "1", "calls_at" => at, "said" => "I run the tests next."} =
+             Enum.find(run.agents, &(&1["id"] == c.worker.id))
+
+    assert %{"calls" => "1", "calls_at" => ^at} = run.panel
+    assert_equivalent(incremental, full!(c.backend))
+  end
+
   test "a tick for a row that changed more than a tick carries reloads everything", c do
     # A finish arrives as a full upsert; a patch naming the row after it
     # (the row now has a result) is not trusted to be a tick.

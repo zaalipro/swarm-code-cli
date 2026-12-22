@@ -10,13 +10,17 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   is omitted, never estimated (plan P5).
 
   Operations are maps with `:parent_id`, `:op_type`, `:status`, `:title`,
-  `:detail`, `:started_at` and `:finished_at` (`DateTime` or nil).
+  `:detail`, `:started_at` and `:finished_at` (`DateTime` or nil), and `:said`,
+  the head of a finished model call's answer.
   """
 
   @cell_ms 5_000
   @cells 12
   @now_bytes 80
   @finding_bytes 160
+  @said_bytes 200
+  # Runs in frames: 64 five-second slots, 320 s of tool calls.
+  @call_slots 64
   @max_refs 5
 
   @open ~w(running retrying awaiting_approval awaiting_answer paused)
@@ -79,6 +83,44 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
       "elapsed_ms" => elapsed_ms(n),
       "tokens" => (n.tokens_in || 0) + (n.tokens_out || 0)
     }
+    |> put_said(said(n, ops, finding, roots))
+  end
+
+  defp put_said(facts, ""), do: facts
+  defp put_said(facts, said), do: Map.put(facts, "said", said)
+
+  # The last thing the agent said, on one line. The operations of an ended run
+  # are not read: its agents' findings stand for them.
+  defp said(n, [], finding, roots),
+    do: (finding || last_words(n)) |> scrub(roots) |> clip(@said_bytes)
+
+  defp said(_n, ops, _finding, roots) do
+    ops
+    |> newest_first()
+    |> Enum.find_value("", fn op ->
+      text = scrub(Map.get(op, :said), roots)
+      if text != "", do: clip(text, @said_bytes)
+    end)
+  end
+
+  @doc """
+  Tool calls per five seconds as wire keys. `slots` is `%{slot => count}`, a slot
+  being unix seconds divided by 5. `calls` holds one base-36 digit per slot,
+  oldest first, at most 64, each at most 35 (`z`); its last digit is the slot
+  that ends at `calls_at` (unix ms). Both keys are absent without a call.
+  """
+  @spec calls(%{integer() => pos_integer()}) :: map()
+  def calls(slots) when map_size(slots) == 0, do: %{}
+
+  def calls(slots) do
+    last = slots |> Map.keys() |> Enum.max()
+
+    text =
+      Enum.map_join((last - @call_slots + 1)..last, "", fn slot ->
+        slots |> Map.get(slot, 0) |> min(35) |> Integer.to_string(36) |> String.downcase()
+      end)
+
+    %{"calls" => String.trim_leading(text, "0"), "calls_at" => (last + 1) * @cell_ms}
   end
 
   @doc """
@@ -871,9 +913,13 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
 
   @doc """
   A workflow's phases as it records them (`phases`, the current `phase`) with
-  the agents that ran in each (their `phase` column), for a run `status`.
+  the agents that ran in each (their `phase` column), for a run `status`. A
+  finished phase whose agents all failed is failed, which only a `complete?`
+  list of the run's agents can say.
   """
-  def phases(%{phases: [_ | _] = names, phase: current}, agents, run_status) do
+  def phases(workflow, agents, run_status, complete? \\ true)
+
+  def phases(%{phases: [_ | _] = names, phase: current}, agents, run_status, complete?) do
     index = Enum.find_index(names, &(&1 == current))
 
     names
@@ -881,10 +927,11 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
     |> Enum.with_index()
     |> Enum.map(fn {name, i} ->
       mine = Enum.filter(agents, &(Map.get(&1, :phase) == name))
+      state = phase_state(i, index, run_status)
 
       %{
         "name" => clip(name, 120),
-        "state" => phase_state(i, index, run_status),
+        "state" => if(complete?, do: agents_state(state, mine), else: state),
         "agent_count" => length(mine),
         "live" => Enum.count(mine, &(&1.status in @open)),
         "done" => Enum.count(mine, &(&1.status == "done"))
@@ -892,7 +939,13 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
     end)
   end
 
-  def phases(_wf, _agents, _status), do: []
+  def phases(_wf, _agents, _status, _complete?), do: []
+
+  # A phase that still runs keeps `running`: it may start more agents.
+  defp agents_state("done", [_ | _] = mine),
+    do: if(Enum.all?(mine, &(&1.status == "failed")), do: "failed", else: "done")
+
+  defp agents_state(state, _mine), do: state
 
   defp phase_state(_i, nil, "done"), do: "done"
   defp phase_state(_i, nil, _), do: "queued"

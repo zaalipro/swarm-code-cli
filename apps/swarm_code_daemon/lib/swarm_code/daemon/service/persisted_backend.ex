@@ -6226,6 +6226,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           panel_inputs(state, rows)
       end
 
+    whole_since = whole_since(agents)
+
     runs =
       Map.new(rows, fn row ->
         rs = Map.get(grouped_records, row.id, [])
@@ -6247,6 +6249,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           # one until it is known)
           chained: row.kind == "compact" and MapSet.member?(chained, row.id),
           prompt: row.label || row.prompt || "",
+          # A label is a short name; the client needs what was asked, too.
+          request: if(present?(row.label), do: clip(row.prompt, 512)),
           status: runtime_status(row.status),
           created: stamp(row.inserted_at),
           revision: revision,
@@ -6328,7 +6332,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             true -> run.status
           end
 
-        run = panel_run(run, row, ns, interactions, panel, state)
+        # `agents/2` reads the newest agents only: were all of this run's read?
+        complete? = is_nil(whole_since) or DateTime.after?(row.inserted_at, whole_since)
+        run = panel_run(run, row, ns, interactions, panel, state, complete?)
         {row.id, %{run | interactions: interactions, approval: approval, status: status}}
       end)
 
@@ -6393,6 +6399,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           )
     }
     |> background_tick()
+  end
+
+  # When as many agents were read as `agents/2` reads at most, only a run that
+  # started after the oldest of them surely has them all; nil: every run has.
+  defp whole_since(agents) do
+    if length(agents) >= PersistedProjection.agents_limit(),
+      do: List.last(agents).inserted_at
   end
 
   # pass70 C6: what the projected runs left running (`Tools.BackgroundProcs`,
@@ -6988,12 +7001,53 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       parents: Map.new(ops, &{&1.id, &1.parent_id}),
       files: PersistedProjection.files_changed(conv, ids),
       workflows: PersistedProjection.workflow_phases(workflows),
-      goals: PersistedProjection.goal_facts(rows)
+      goals: PersistedProjection.goal_facts(rows),
+      calls: panel_calls(state, conv, rows)
     }
   end
 
+  # The encoded tool calls of each run and its agents,
+  # `%{run_id => {finished_at, %{run: calls, agents: %{agent_id => calls}}}}`.
+  # An ended run's never change, so a reload keeps the ones it read.
+  defp panel_calls(state, conv, rows) do
+    cached = if state.inputs, do: state.inputs.panel.calls, else: %{}
+
+    {kept, unread} =
+      Enum.split_with(rows, fn %{id: id, finished_at: at} ->
+        at != nil and match?(%{^id => {^at, _}}, cached)
+      end)
+
+    counts =
+      conv
+      |> PersistedProjection.tool_calls(Enum.map(unread, & &1.id))
+      |> Enum.group_by(& &1.run_id)
+
+    Map.new(unread, &{&1.id, {&1.finished_at, run_calls(Map.get(counts, &1.id, []))}})
+    |> Map.merge(Map.take(cached, Enum.map(kept, & &1.id)))
+  end
+
+  defp run_calls(counts) do
+    %{
+      run: encoded_calls(counts),
+      agents:
+        counts
+        |> Enum.group_by(& &1.agent_id)
+        |> Map.new(fn {id, own} -> {id, encoded_calls(own)} end)
+    }
+  end
+
+  defp encoded_calls(counts) do
+    counts
+    |> Enum.reduce(%{}, fn %{slot: slot, count: n}, slots ->
+      Map.update(slots, slot, n, &(&1 + n))
+    end)
+    |> PanelFacts.calls()
+  end
+
   # The agents' panel facts (merged into their wire bodies) and the run's.
-  defp panel_run(run, row, ns, interactions, panel, state) do
+  defp panel_run(run, row, ns, interactions, panel, state, complete?) do
+    {_, calls} = panel.calls[row.id]
+
     owner = fn i ->
       get_in(i, ["approval", "agent_id"]) || panel.parents[i["node_id"]] || i["node_id"]
     end
@@ -7012,6 +7066,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             roots: roots
           )
         )
+        |> Map.merge(Map.get(calls.agents, n.id, %{}))
       end)
 
     subs = Enum.filter(ns, &(is_binary(&1.parent_id) and &1.id != row.root_node_id))
@@ -7029,7 +7084,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # Reported = came back with a result; a stopped or failed agent did not.
       "reported" => Enum.count(subs, &PanelFacts.reported?/1),
       "total" => length(subs),
-      "phases" => PanelFacts.phases(panel.workflows[row.id] || %{}, ns, row.status),
+      "phases" => PanelFacts.phases(panel.workflows[row.id] || %{}, ns, row.status, complete?),
       "phase" => panel.workflows[row.id] && clip(panel.workflows[row.id].phase, 120),
       "goal_iteration" => goal && goal.iteration,
       "goal_iterations" => goal && goal.iterations,
@@ -7039,7 +7094,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "verdict" => verdict && blank_nil(verdict["summary"])
     }
 
-    facts = put_pause_reason(facts, row, panel.workflows[row.id])
+    facts =
+      facts
+      |> put_pause_reason(row, panel.workflows[row.id])
+      |> put_all_failed(row, ns, complete?)
+      |> Map.merge(calls.run)
+
     %{run | agents: agents, panel: facts}
   end
 
@@ -7050,6 +7110,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
        do: Map.put(facts, "error", clip(message, 200))
 
   defp put_pause_reason(facts, _row, _workflow), do: facts
+
+  # An ended run none of whose agents worked. Its `state` and `error` stay as
+  # recorded: they drive retry and the exit codes.
+  defp put_all_failed(facts, %{status: status} = row, ns, true)
+       when status in ["done", "failed", "stopped", "interrupted"] do
+    others = Enum.reject(ns, &(&1.id == row.root_node_id))
+
+    if others != [] and Enum.all?(others, &(&1.status == "failed")),
+      do: Map.put(facts, "all_failed", true),
+      else: facts
+  end
+
+  defp put_all_failed(facts, _row, _ns, _complete?), do: facts
 
   # cli020 C5: the newest open op of an agent of this run that the provider
   # is being asked again for (`Operation` writes `retrying n/N · reason`).
@@ -7101,6 +7174,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       |> Map.merge(run.stop)
       |> Map.merge(Map.get(run, :panel, %{}))
       |> Map.merge(chain_facts(run))
+      |> put_request(run.request)
+
+  defp put_request(body, request) when is_binary(request) and request != "",
+    do: Map.put(body, "request", request)
+
+  defp put_request(body, _none), do: body
 
   # pass 89a (E36): sent only when set, so every other summary keeps its keys.
   defp chain_facts(run) do

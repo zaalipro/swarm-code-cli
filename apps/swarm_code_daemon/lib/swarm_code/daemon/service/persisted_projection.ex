@@ -280,12 +280,16 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     )
   end
 
+  # The most agents `agents/2` reads, the newest of all the runs asked for.
+  @agents_limit 200
+  def agents_limit, do: @agents_limit
+
   def agents(conversation, ids) do
     Repo.all(
       from(n in agents_query(conversation),
         where: n.run_id in ^ids,
         order_by: [desc: n.inserted_at, desc: n.id],
-        limit: 200
+        limit: @agents_limit
       )
     )
   end
@@ -306,6 +310,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         run_id: n.run_id,
         kind: n.kind,
         status: n.status,
+        inserted_at: n.inserted_at,
         updated_at: n.updated_at,
         name: n.name,
         role: n.role,
@@ -354,7 +359,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   @doc """
   pass72 S: the operations the side panel reads for the agents of the live runs
   `ids`: each agent's newest 64 and every open one, newest first. The
-  detail (an llm op's reasoning) is cut to 1 280 bytes. Clock-free, so a
+  detail (an llm op's reasoning) is cut to 1 280 bytes, and `said` is the head
+  of what a finished llm op answered. Clock-free, so a
   projection is a function of the database alone.
   """
   @panel_ops_per_agent 64
@@ -375,6 +381,13 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           status: n.status,
           title: fragment("substr(coalesce(?, ''), 1, 200)", n.title),
           detail: fragment("substr(coalesce(?, ''), 1, 1280)", n.detail),
+          said:
+            fragment(
+              "case when ? = 'llm' and ? = 'done' then substr(coalesce(?, ''), 1, 400) end",
+              n.op_type,
+              n.status,
+              n.result
+            ),
           started_at: n.started_at,
           finished_at: n.finished_at,
           inserted_at: n.inserted_at,
@@ -399,8 +412,39 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           status: o.status,
           title: o.title,
           detail: o.detail,
+          said: o.said,
           started_at: o.started_at,
           finished_at: o.finished_at
+        }
+      )
+    )
+  end
+
+  @doc """
+  Runs in frames: how many tool calls each agent of the runs `ids` started in
+  each five-second slot (unix seconds divided by 5). A model call and a
+  compaction are no tool calls.
+  """
+  def tool_calls(_conversation, []), do: []
+
+  def tool_calls(conversation, ids) do
+    Repo.all(
+      from(n in Node,
+        join: r in Run,
+        on: r.id == n.run_id,
+        where:
+          r.conversation_id == ^conversation and n.run_id in ^ids and n.kind == "op" and
+            n.op_type not in ["llm", "compact"] and not is_nil(n.started_at),
+        group_by: [
+          n.run_id,
+          n.parent_id,
+          fragment("CAST(strftime('%s', ?) AS INTEGER) / 5", n.started_at)
+        ],
+        select: %{
+          run_id: n.run_id,
+          agent_id: n.parent_id,
+          slot: fragment("CAST(strftime('%s', ?) AS INTEGER) / 5", n.started_at),
+          count: count(n.id)
         }
       )
     )

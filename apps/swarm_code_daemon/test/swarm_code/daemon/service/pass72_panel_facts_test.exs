@@ -533,6 +533,90 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelFactsTest do
       assert [_, _, %{"state" => "waiting"} | _] = Facts.phases(wf, agents, "waiting_user")
       assert Facts.phases(%{phases: [], phase: nil}, agents, "running") == []
     end
+
+    test "a finished phase whose agents all failed is failed; a mixed or running one is not" do
+      wf = %{phases: ~w(scan plan implement), phase: "implement"}
+
+      agents = [
+        %{phase: "scan", status: "failed"},
+        %{phase: "scan", status: "failed"},
+        %{phase: "plan", status: "failed"},
+        %{phase: "plan", status: "done"},
+        %{phase: "implement", status: "failed"}
+      ]
+
+      states = fn phases -> Enum.map(phases, & &1["state"]) end
+
+      assert states.(Facts.phases(wf, agents, "running")) == ~w(failed done running)
+      assert states.(Facts.phases(wf, agents, "done")) == ~w(failed done failed)
+      # Agents that were not read may have worked: nothing is concluded.
+      assert states.(Facts.phases(wf, agents, "done", false)) == ~w(done done done)
+      # A phase without agents did not fail.
+      assert states.(Facts.phases(wf, [], "done")) == ~w(done done done)
+    end
+  end
+
+  describe "tool calls" do
+    @slot 200_000_000
+
+    test "one slot is one digit that ends at calls_at" do
+      assert Facts.calls(%{}) == %{}
+      assert Facts.calls(%{@slot => 3}) == %{"calls" => "3", "calls_at" => (@slot + 1) * 5_000}
+    end
+
+    test "a gap is zeros, and a slot holds at most 35 calls" do
+      assert %{"calls" => "302"} = Facts.calls(%{@slot => 3, (@slot + 2) => 2})
+      assert %{"calls" => "az"} = Facts.calls(%{@slot => 10, (@slot + 1) => 40})
+    end
+
+    test "only the last 64 slots are sent, the newest last" do
+      facts = Facts.calls(Map.new(0..69, &{@slot + &1, if(&1 == 6, do: 2, else: 1)}))
+      assert facts["calls"] == "2" <> String.duplicate("1", 63)
+      assert facts["calls_at"] == (@slot + 70) * 5_000
+
+      assert %{"calls" => "1"} = Facts.calls(%{@slot => 9, (@slot + 64) => 1})
+    end
+  end
+
+  describe "said" do
+    test "the newest thing the agent said, on one line and without paths of its worktree" do
+      ops = [
+        op("llm", "thinking", 50, nil, %{said: nil}),
+        op("llm", "thinking", 40, 41, %{said: " \n "}),
+        op("llm", "thinking", 30, 31, %{
+          said: "I read\n\n  #{@worktree}/lib/app.ex,\tnow the tests."
+        }),
+        op("llm", "thinking", 10, 11, %{said: "I start with the domain."})
+      ]
+
+      assert facts(agent(), ops)["said"] == "I read lib/app.ex, now the tests."
+      assert facts(agent(), Enum.reverse(ops))["said"] == "I read lib/app.ex, now the tests."
+    end
+
+    test "it is cut to 200 bytes on a character boundary" do
+      said = facts(agent(), [op("llm", "", 1, 2, %{said: String.duplicate("é", 300)})])["said"]
+      assert byte_size(said) <= 200 and String.valid?(said)
+      assert String.starts_with?(said, String.duplicate("é", 90))
+    end
+
+    test "without operations it is the finding, else the last words, else absent" do
+      done = agent(%{status: "done", result_head: "The queue drops a job. More text."})
+      assert facts(done, [])["said"] == "The queue drops a job."
+
+      limited =
+        agent(%{
+          status: "done",
+          error_kind: "turn_budget",
+          max_turns: 30,
+          result_head: "Two of four are read. More text."
+        })
+
+      assert facts(limited, [])["finding"] == nil
+      assert facts(limited, [])["said"] == "Two of four are read."
+
+      refute Map.has_key?(facts(agent(%{status: "failed"}), []), "said")
+      refute Map.has_key?(facts(done, [op("grep", "grep a", 1, 2)]), "said")
+    end
   end
 
   describe "detail life" do
