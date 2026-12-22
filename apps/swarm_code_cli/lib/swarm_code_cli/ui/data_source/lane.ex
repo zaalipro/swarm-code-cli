@@ -40,6 +40,54 @@ defmodule SwarmCodeCLI.UI.DataSource.Lane do
     end
   end
 
+  @doc """
+  The tool calls of `item` (an agent or a run) at `now_ms` in `cells` columns of
+  `slots_per_cell` five-second slots, oldest first. The last column holds
+  `now_ms` and columns start at whole multiples of their length, so a column
+  keeps its height until it moves one place left. A column wholly before the
+  item started or wholly after it finished is nil (drawn blank).
+  """
+  @spec calls_window(map(), integer(), pos_integer(), pos_integer()) :: [
+          non_neg_integer() | nil
+        ]
+  def calls_window(item, now_ms, cells, slots_per_cell) do
+    column_ms = slots_per_cell * @cell_ms
+    edge = (div(now_ms, column_ms) + 1) * column_ms
+    first = edge - cells * column_ms
+
+    item
+    |> call_slots(edge, cells * slots_per_cell)
+    |> Enum.chunk_every(slots_per_cell)
+    |> Enum.with_index(fn counts, i ->
+      from = first + i * column_ms
+      if alive?(item, from, from + column_ms), do: Enum.sum(counts)
+    end)
+  end
+
+  # The newest `size` slots, the last one ending at `edge`.
+  defp call_slots(%{calls: calls, calls_at: at}, edge, size) when is_integer(at) do
+    later = (edge - at) |> div(@cell_ms) |> max(0) |> min(size)
+    counts = calls |> String.graphemes() |> Enum.map(&call_count/1)
+    Enum.take(zeros(size) ++ counts ++ zeros(later), -size)
+  end
+
+  defp call_slots(_item, _edge, size), do: zeros(size)
+
+  # The DTO bounds the text's length, not its characters.
+  defp call_count(digit) do
+    case Integer.parse(digit, 36) do
+      {count, ""} -> count
+      _ -> 0
+    end
+  end
+
+  defp zeros(count), do: List.duplicate(0, count)
+
+  defp alive?(%{started_at: started, finished_at: finished}, from, to) when is_integer(started),
+    do: to > started and (is_nil(finished) or from <= finished)
+
+  defp alive?(_item, _from, _to), do: false
+
   @doc "How long the agent has run at `now_ms`: its recorded span once finished, else the clock's."
   @spec elapsed_ms(map(), integer() | nil) :: non_neg_integer() | nil
   def elapsed_ms(agent, now_ms) do

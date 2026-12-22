@@ -36,7 +36,10 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.AgentSummary do
       max_turns: nil,
       summary: nil,
       summary_rev: nil,
-      last_words: nil
+      last_words: nil,
+      calls: "",
+      calls_at: nil,
+      said: nil
     ],
     fields: [
       name: {:text, 200},
@@ -89,6 +92,12 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.AgentSummary do
       summary: {:optional, {:text, 80}},
       summary_rev: {:optional, :count},
       last_words: {:optional, {:text, 160}},
+      # Runs in frames: the tool calls it started per 5 seconds, one base-36
+      # digit per slot, oldest first, the last slot ending at `calls_at` (unix
+      # ms); and the last thing it said, on one line.
+      calls: {:text, 64},
+      calls_at: {:optional, :count},
+      said: {:optional, {:text, 200}},
       id: :id,
       run_id: :id,
       revision: :revision,
@@ -147,6 +156,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.AgentSummary do
       summary: nil,
       summary_rev: nil,
       last_words: nil,
+      calls: "",
+      calls_at: nil,
+      said: nil,
       id: nil,
       run_id: nil,
       revision: 0,

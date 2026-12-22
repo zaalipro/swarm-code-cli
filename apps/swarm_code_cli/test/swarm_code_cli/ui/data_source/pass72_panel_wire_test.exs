@@ -178,6 +178,22 @@ defmodule SwarmCodeCLI.UI.DataSource.Pass72PanelWireTest do
       assert [%DTO.RunSummary{needs_you: [], phases: [], total: 0, round: nil}] = page.runs
     end
 
+    test "the keys sent only when set cross the codec: calls, last words, request" do
+      calls = %{"calls" => "302", "calls_at" => 1_788_436_800_000}
+      agent = Wire.agent_summary() |> Map.merge(calls) |> Map.put("said", "I read the queue.")
+
+      run =
+        Wire.run_summary()
+        |> Map.merge(calls)
+        |> Map.merge(%{"request" => "Compare the queues.", "all_failed" => true})
+
+      assert {:ok, %Delivery{kind: :watch_ready, body: page}} = snapshot(agent, run)
+      assert [%DTO.AgentSummary{calls: "302", said: "I read the queue."}] = page.agents
+
+      assert [%DTO.RunSummary{calls: "302", request: "Compare the queues.", all_failed: true}] =
+               page.runs
+    end
+
     test "the byte bounds and closed enums hold" do
       too_long =
         Map.merge(Wire.agent_summary(), %{@panel_agent | "now" => String.duplicate("x", 81)})

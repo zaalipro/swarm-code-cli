@@ -180,7 +180,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :max_turns,
       :summary,
       :summary_rev,
-      :last_words
+      :last_words,
+      # Runs in frames: sent only when set.
+      :calls,
+      :calls_at,
+      :said
     ],
     DTO.RunSummary => [
       :tokens_in,
@@ -217,7 +221,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       # pass 89a (E36): sent only when set (an automatic compaction a send's
       # turn was chained onto, and that turn).
       :continues_run_id,
-      :chained
+      :chained,
+      # Runs in frames: sent only when set.
+      :calls,
+      :calls_at,
+      :request,
+      :all_failed
     ],
     DTO.ToolCall => [
       :title,
