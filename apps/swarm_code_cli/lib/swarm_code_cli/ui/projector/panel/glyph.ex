@@ -67,7 +67,20 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Glyph do
     spark_5: {"▅", "⣦", "="},
     spark_6: {"▆", "⣶", "+"},
     spark_7: {"▇", "⣷", "*"},
-    spark_8: {"█", "⣿", "#"}
+    spark_8: {"█", "⣿", "#"},
+    # runs in frames: the progress bar's pieces (U+1FB0B fills the middle third
+    # of its cell, so they join into one line; at the rich tier only the
+    # colour tells them apart) and the frame's corners and selected edge
+    bar_on: {"\u{1FB0B}", "▰", "#"},
+    bar_off: {"\u{1FB0B}", "▱", "-"},
+    bar_warn: {"\u{1FB0B}", "▰", "!"},
+    bar_fail: {"\u{1FB0B}", "▰", "x"},
+    bar_wait: {"\u{1FB0B}", "▱", "?"},
+    frame_tl: {"╭", "⎡", "+"},
+    frame_tr: {"╮", "⎤", "+"},
+    frame_bl: {"╰", "⎣", "+"},
+    frame_br: {"╯", "⎦", "+"},
+    frame_sel: {"▌", "▐", ">"}
   }
 
   @doc "Every token with its three forms, for the width tests and the gallery."

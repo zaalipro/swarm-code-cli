@@ -6,7 +6,13 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Draw do
   state's ambiguous-width policy, elides the left side where it would meet
   the right one, and pads the row to exactly `width` cells, so no row can
   wrap or reach past the pane's edge (the owner's pass-70 bug). The optional
-  background role (`:card` for the needs-you band) fills the whole row.
+  background role (`:card` for the needs-you band) fills the whole row, except
+  under a segment that is a chip.
+
+  Besides a theme role a segment takes a run kind's tones (`Theme.tone/3`):
+  `{:tone, kind_role, tone}` colours the text, `{:chip, kind_role, :solid}` is
+  ink on the kind's colour and `{:chip, kind_role, :quiet}` the kind's colour
+  on its quiet tone, both bold. A `{:tone, _, _}` is also a background.
   """
   alias SwarmCodeCLI.UI.{SafeText, Theme, Width}
   alias SwarmCodeCLI.UI.SafeText.Limits
@@ -14,25 +20,56 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Draw do
   alias SwarmCodeCLI.UI.Projector.Density
   alias SwarmCodeCLI.UI.Projector.Panel.Glyph
 
-  @doc "A style for `role` with `modifiers`, on `background` (a role) when given."
+  @doc """
+  A style for `role` with `modifiers`, on `background` (a role) when given; a
+  chip keeps its own background.
+  """
   def style(role, state, modifiers \\ [], background \\ nil) do
     caps = state.capabilities
-    themed = Theme.style(role, caps)
-    plain = Theme.style(:plain, caps)
+    {foreground, own} = colors(role, caps)
 
-    bg =
-      cond do
-        background -> Theme.style(background, caps).background
-        true -> themed.background
+    bg = if background && !chip?(role), do: background(background, caps), else: own
+
+    modifiers =
+      case role do
+        {:chip, _kind, _weight} -> Enum.uniq([:bold | modifiers])
+        _ -> modifiers
       end
 
     modifiers =
-      if caps.color_mode == :monochrome and role in [:on_accent, :on_warn],
+      if caps.color_mode == :monochrome and reversed?(role),
         do: Enum.uniq([:reversed | modifiers]),
         else: modifiers
 
-    %{plain | foreground: themed.foreground, background: bg, modifiers: modifiers}
+    %{
+      Theme.style(:plain, caps)
+      | foreground: foreground,
+        background: bg,
+        modifiers: modifiers
+    }
   end
+
+  defp colors({:tone, kind, tone}, caps), do: {Theme.tone(kind, tone, caps), nil}
+
+  defp colors({:chip, kind, :solid}, caps),
+    do: {Theme.tone(kind, :ink, caps), Theme.tone(kind, :full, caps)}
+
+  defp colors({:chip, kind, :quiet}, caps),
+    do: {Theme.tone(kind, :full, caps), Theme.tone(kind, :quiet, caps)}
+
+  defp colors(role, caps) do
+    themed = Theme.style(role, caps)
+    {themed.foreground, themed.background}
+  end
+
+  defp background({:tone, kind, tone}, caps), do: Theme.tone(kind, tone, caps)
+  defp background(role, caps), do: Theme.style(role, caps).background
+
+  defp chip?({:chip, _kind, _weight}), do: true
+  defp chip?(role), do: role in [:on_accent, :on_warn]
+
+  defp reversed?({:chip, _kind, weight}), do: weight == :solid
+  defp reversed?(role), do: role in [:on_accent, :on_warn]
 
   @doc "Cells of `text` under the state's policy."
   def cells(text, state), do: Width.cells(text, state.capabilities.ambiguous_width)
@@ -84,7 +121,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Draw do
     row([{String.duplicate(g(:rule, state), inner), role}], [], width, state)
   end
 
-  @doc "Takes segments while they fit `room` cells, eliding the one that does not."
+  @doc """
+  Takes segments of `normalize/2` while they fit `room` cells, eliding the one
+  that does not; answers them with the cells they take.
+  """
   def fit(segments, room, state) do
     Enum.reduce_while(segments, {[], 0}, fn {text, role, mods, safe}, {acc, used} ->
       c = cells(text, state)
@@ -154,23 +194,30 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Draw do
     |> Enum.reverse()
   end
 
-  # Every segment is made safe once, before it is measured (a control byte
-  # shown as an escape is wider than the byte), and that safe text is the
-  # span's: sanitising costs microseconds per grapheme, and a panel draws
-  # hundreds of segments a frame.
-  defp normalize(segments, state) do
+  @doc """
+  The segments as `{text, role, modifiers, safe}`, without the empty ones.
+  Every segment is made safe once, before it is measured (a control byte
+  shown as an escape is wider than the byte), and that safe text is the
+  span's: sanitising costs microseconds per grapheme, and a panel draws
+  hundreds of segments a frame. A normalized segment passes unchanged, so a
+  caller that measures first (`RunFrame`) hands `row/5` what it measured.
+  """
+  def normalize(segments, state) do
     segments
-    |> Enum.reject(&is_nil/1)
     |> Enum.map(fn
-      {text, role} -> {text, role, []}
-      {text, role, mods} -> {text, role, mods}
+      nil -> nil
+      {_text, _role, _mods, _safe} = normalized -> normalized
+      {text, role} -> normalized(text, role, [], state)
+      {text, role, mods} -> normalized(text, role, mods, state)
     end)
-    |> Enum.reject(fn {text, _, _} -> text == "" end)
-    |> Enum.map(fn {text, role, mods} ->
-      safe = safe(text, state)
-      {SafeText.value(safe), role, mods, safe}
-    end)
-    |> Enum.reject(fn {text, _, _, _} -> text == "" end)
+    |> Enum.reject(&(is_nil(&1) or elem(&1, 0) == ""))
+  end
+
+  defp normalized("", _role, _mods, _state), do: nil
+
+  defp normalized(text, role, mods, state) do
+    safe = safe(text, state)
+    {SafeText.value(safe), role, mods, safe}
   end
 
   defp safe(text, state) do
