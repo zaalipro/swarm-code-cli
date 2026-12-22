@@ -7,6 +7,7 @@ defmodule SwarmCodeCLI.Wave2CliPerfTest do
     Capabilities,
     Init,
     MarkdownCache,
+    SafeText,
     SceneSlot,
     SessionRuntime,
     Size,
@@ -87,6 +88,38 @@ defmodule SwarmCodeCLI.Wave2CliPerfTest do
 
           assert final_cells == Width.cells(full, mode), inspect({full, mode})
         end
+      end
+    end
+  end
+
+  test "the symbols of frames and bars take the short way to the same answer" do
+    require Width
+
+    symbols =
+      for cp <- [0x23A1..0x23AF, 0x2500..0x259F, 0x25B0..0x25B1, 0x2800..0x28FF, 0x1FB00..0x1FB3B],
+          cp <- cp,
+          do: <<cp::utf8>>
+
+    for symbol <- symbols do
+      <<cp::utf8>> = symbol
+      assert Width.is_drawing(cp)
+      assert Width.cells(symbol, :narrow) == 1
+
+      # A letter beside them sends the whole text the long way.
+      for text <- [symbol <> symbol, "a" <> symbol <> "a"], tail <- ["", "é"] do
+        assert {:ok, safe} = SafeText.external(text <> tail, SafeText.Limits.content())
+        assert SafeText.value(safe) == text <> tail
+      end
+
+      # What follows starts afresh, as after any other single cell.
+      for next <- ["a", "\u0338", symbol, "\uFE0F", "\u200D"] do
+        {_state, cells} =
+          Enum.reduce([symbol, next], {Width.new_line_state(), 0}, fn part, {state, _} ->
+            {cells, _width, state} = Width.append_grapheme(state, part, :narrow)
+            {state, cells}
+          end)
+
+        assert cells == Width.cells(symbol <> next, :narrow), inspect(symbol <> next)
       end
     end
   end

@@ -43,6 +43,17 @@ defmodule SwarmCodeCLI.UI.Width do
   @khmer_coeng_eligible_letter 0x3C07
   @ellipsis "…"
 
+  @doc """
+  The symbols that frames, bars and columns are drawn with: brackets and their
+  rule, box drawing, block elements, the two parallelograms, braille and the
+  block sextants. They never join with each other nor with ASCII, and each is
+  one cell under the narrow policy. A screen of runs has thousands of them.
+  """
+  defguard is_drawing(codepoint)
+           when codepoint in 0x23A1..0x23AF or codepoint in 0x2500..0x259F or
+                  codepoint in 0x25B0..0x25B1 or codepoint in 0x2800..0x28FF or
+                  codepoint in 0x1FB00..0x1FB3B
+
   @spec graphemes(binary()) :: [binary()]
   def graphemes(binary) when is_binary(binary), do: String.graphemes(binary)
 
@@ -85,6 +96,12 @@ defmodule SwarmCodeCLI.UI.Width do
            {non_neg_integer(), [binary()], non_neg_integer(), term()}}
   def append_grapheme({cells, _ctx_rev, _ctx_width, :none}, <<c>>, _mode)
       when c in 0x20..0x7E and c not in [?<, ?=, ?>, ?#, ?*] and c not in ?0..?9 do
+    occupied = cells + 1
+    {occupied, 1, {occupied, [], 0, :none}}
+  end
+
+  def append_grapheme({cells, _ctx_rev, _ctx_width, :none}, <<c::utf8>>, :narrow)
+      when is_drawing(c) do
     occupied = cells + 1
     {occupied, 1, {occupied, [], 0, :none}}
   end
