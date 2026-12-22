@@ -387,6 +387,29 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
     assert agents[c.lead.id].said == nil
   end
 
+  test "a model step that only called tools has its thinking as its text and says so", c do
+    step = fn attrs ->
+      node!(
+        Map.merge(
+          %{run_id: c.run.id, parent_id: c.web.id, kind: "op", op_type: "llm", status: "done"},
+          attrs
+        )
+      )
+    end
+
+    # The engine stores an empty answer beside the thinking.
+    thought = step.(%{result: "", detail: "I should look at the timer first."})
+    said = step.(%{result: "The timer leaks.", detail: "I should say it."})
+
+    {body, snapshot} = workspace!(c.backend, c.scope)
+    items = Map.new(snapshot.transcript.items, &{&1.id, &1})
+    assert %{thought: true, text: "I should look at the timer first."} = items[thought.id]
+    assert %{thought: false, text: "The timer leaks."} = items[said.id]
+
+    wire = Enum.find(body["transcript"]["items"], &(&1["id"] == said.id))
+    refute Map.has_key?(wire, "thought")
+  end
+
   test "the request arrives for a run with a label and is absent for a chat turn", c do
     {:ok, _} = Conversations.update_run_row(c.run, %{label: "Engine review"})
 

@@ -18,6 +18,9 @@ defmodule SwarmCodeCLI.UI.DataSource.RunsFramesWireTest do
 
       assert {:ok, %DTO.RunSummary{calls: "", calls_at: nil, request: nil, all_failed: false}} =
                DTO.RunSummary.decode(HiveWire.run_summary())
+
+      assert {:ok, %DTO.TranscriptItem{thought: false}} =
+               DTO.TranscriptItem.decode(HiveWire.transcript_item())
     end
 
     test "a body with them carries them" do
@@ -38,6 +41,11 @@ defmodule SwarmCodeCLI.UI.DataSource.RunsFramesWireTest do
                DTO.RunSummary.decode(run)
 
       assert byte_size(run.request) == 512
+
+      assert {:ok, %DTO.TranscriptItem{thought: true}} =
+               HiveWire.transcript_item()
+               |> Map.put("thought", true)
+               |> DTO.TranscriptItem.decode()
     end
 
     test "the bounds hold" do

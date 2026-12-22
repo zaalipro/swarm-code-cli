@@ -6300,7 +6300,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               tokens_in: r.tokens_in || 0,
               tokens_out: r.tokens_out || 0,
               at: ms(r.started_at) || ms(r.inserted_at) || 0,
-              steer: Map.get(r, :steer) in [1, true]
+              steer: Map.get(r, :steer) in [1, true],
+              thought: Map.get(r, :thought) in [1, true]
             }
 
             case state.streams[r.id] do
@@ -6969,6 +6970,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           "tokens_out" => row.tokens_out,
           "at" => row.at
         })
+        # Runs in frames: sent only when set, a text the model did not say.
+        |> then(&if(row.thought, do: Map.put(&1, "thought", true), else: &1))
         |> Map.put(
           "detail_ref",
           if(row.text_bytes > byte_size(preview(row.text, text_bound)),

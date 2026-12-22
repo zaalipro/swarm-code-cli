@@ -143,7 +143,16 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :approval_mode
     ],
     DTO.LibraryItem => [:matches],
-    DTO.TranscriptItem => [:kind, :tool, :agent_id, :tokens_in, :tokens_out, :at],
+    DTO.TranscriptItem => [
+      :kind,
+      :tool,
+      :agent_id,
+      :tokens_in,
+      :tokens_out,
+      :at,
+      # Runs in frames: sent only when set.
+      :thought
+    ],
     DTO.AgentSummary => [
       :name,
       :role,

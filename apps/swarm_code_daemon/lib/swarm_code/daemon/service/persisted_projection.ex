@@ -179,7 +179,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
               m.reply_to_run_id,
               m.reply_to_run_id,
               m.run_id
-            )
+            ),
+          thought: fragment("0")
         }
       )
 
@@ -231,7 +232,15 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           tokens_in: n.tokens_in,
           tokens_out: n.tokens_out,
           result_bytes: fragment("coalesce(octet_length(?), 0)", n.result),
-          steer: fragment("0")
+          steer: fragment("0"),
+          # Runs in frames: a model step that said nothing has its thinking as
+          # its text.
+          thought:
+            fragment(
+              "case when ? = 'llm' and coalesce(?, '') = '' then 1 else 0 end",
+              n.op_type,
+              n.result
+            )
         }
       )
 
