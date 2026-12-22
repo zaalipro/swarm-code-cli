@@ -868,6 +868,28 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
                [{"↑↓", "choose run"}, {"Enter", "open"}, {"Esc", "close list"}]
     end
 
+    # In NORMAL the arrows do nothing there: `j` and `k` choose.
+    test "says the keys of vim's NORMAL in NORMAL" do
+      state = %{view(many(), :runs) | runs_cursor: @swarm, keymap: :vim}
+      normal = %{state | vim: %Vim{mode: :normal}}
+      opened = view(normal, {:entry, @swarm})
+
+      assert Status.composer_hints(normal) ==
+               [{"j/k", "choose run"}, {"Enter", "open"}, {"Ctrl-C", "stop Swarm"}]
+
+      assert drawn(normal, 170) == ["j/k", "Enter", "Ctrl-C"]
+      assert drawn(opened, 170) == ["j/k", "Enter", "Esc", "Ctrl-G", "Ctrl-C"]
+      assert drawn(opened, 60) == ["j/k", "Enter", "Esc"]
+      assert drawn(view(normal, {:entry, :assistant}), 170) == ["Esc", "Ctrl-G"]
+      assert drawn(%{state | vim: %Vim{mode: :insert}}, 170) == ["↑↓", "Enter", "Ctrl-C"]
+
+      # Each does what the row says.
+      for key <- [@up, @down], do: assert(Keymap.resolve(key, normal, %{}) == :ignore)
+      assert Keymap.resolve(letter("j"), normal, %{}) == {:ok, {:main_view, {:move, :down}}}
+      assert press!(normal, @enter).main_view == {:entry, @swarm}
+      assert press!(opened, @esc).main_view == :runs
+    end
+
     test "over a draft Esc still says what it does" do
       state = many() |> view({:entry, @swarm}) |> type("hello")
       assert Composer.esc_action(state) == :back

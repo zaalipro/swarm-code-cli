@@ -50,7 +50,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           select_mode?(state) ->
             select_hints(state)
 
-          context == :composer and MainView.keys?(state) ->
+          context in [:composer, :composer_normal] and MainView.keys?(state) ->
             run_hint_spans(state, budget, width - lead_cells, parts)
 
           true ->
@@ -1032,7 +1032,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     take = fn count ->
       hints
       |> Enum.with_index()
-      |> Enum.filter(fn {{ids, _, _}, i} -> i < count or ids == [:interrupt_turn] end)
+      |> Enum.filter(fn {{ids, _, _}, i} ->
+        i < count or ids in [[:interrupt_turn], [:escape]]
+      end)
       |> Enum.map(fn {{_ids, key, words}, _i} -> {key, words} end)
       |> hint_spans(state)
     end
@@ -1050,9 +1052,18 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # Runs in frames: over an empty draft of a conversation with many entries,
   # what the keys do to the runs, as true at this moment as the others.
   defp run_hints(state) do
-    ascii? = state.capabilities.ascii?
     overrides = SwarmCodeCLI.UI.Keymap.overrides(state)
-    key = fn ids -> home_key_words(ids, :composer, overrides, ascii?) end
+
+    # Vim's NORMAL has its own keys to choose and to go back; its letters read
+    # `j/k`, as in select mode.
+    {context, choose, back, apart?} =
+      if Context.of(state) == :composer_normal,
+        do: {:composer_normal, [:vim_down, :vim_up], [:escape], true},
+        else:
+          {:composer, [:composer_up, :composer_down], [:interrupt_turn],
+           state.capabilities.ascii?}
+
+    key = fn ids -> home_key_words(ids, context, overrides, apart?) end
     stops = MainView.stoppable(state)
     stop = if stops, do: "stop"
     back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
@@ -1063,30 +1074,30 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       cond do
         MainView.of(state) == :runs ->
           [
-            {[:composer_up, :composer_down], "choose run"},
+            {choose, "choose run"},
             {[:send], "open"},
             {[:interrupt], stops && "stop " <> stops.name}
           ]
 
         MainView.side?(state) ->
           [
-            {[:composer_up, :composer_down], "choose run"},
+            {choose, "choose run"},
             {[:send], "open"},
-            {[:interrupt_turn], back? && "close list"}
+            {back, back? && "close list"}
           ]
 
         MainView.agents_body?(state) ->
           [
-            {[:composer_up, :composer_down], "choose agent"},
+            {choose, "choose agent"},
             {[:send], "open"},
-            {[:interrupt_turn], back? && "back"},
+            {back, back? && "back"},
             {[:runs_dashboard], "runs"},
             {[:interrupt], stop}
           ]
 
         true ->
           [
-            {[:interrupt_turn], back? && "back"},
+            {back, back? && "back"},
             {[:runs_dashboard], "runs"},
             {[:interrupt], stop}
           ]
