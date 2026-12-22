@@ -48,6 +48,25 @@ defmodule SwarmCodeCLI.UI.DataSource.RunsFramesWireTest do
                |> DTO.TranscriptItem.decode()
     end
 
+    # Stage 6: how many images wait for the next message to the assistant.
+    test "the workspace carries the staged images, none by default" do
+      wire = %{
+        "conversation_id" => "22222222-2222-4222-8222-222222222222",
+        "mode" => "build",
+        "chat_model" => nil,
+        "swarm_model" => nil,
+        "effort" => nil,
+        "swarm_effort" => nil
+      }
+
+      assert {:ok, %{staged_images: 0}} = DTO.WorkspaceMetadata.decode(wire)
+
+      assert {:ok, %{staged_images: 2}} =
+               DTO.WorkspaceMetadata.decode(Map.put(wire, "staged_images", 2))
+
+      assert {:error, _} = DTO.WorkspaceMetadata.decode(Map.put(wire, "staged_images", -1))
+    end
+
     test "the bounds hold" do
       agent = HiveWire.agent_summary()
       run = HiveWire.run_summary()

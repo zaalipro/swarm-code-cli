@@ -2711,7 +2711,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {accepted_result(id, [attachment_id], %{
                "kind" => "attachment",
                "attachment" => attachment
-             }), %{state | attachment_ids: Enum.uniq([attachment_id | state.attachment_ids])}}
+             }), staged(state, Enum.uniq([attachment_id | state.attachment_ids]))}
 
           {:error, _reason} ->
             {refuse(id, clipboard_refusal(:invalid_argument), "", "attachment.attach_slot"),
@@ -2938,7 +2938,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {^shown, ids}, acc ->
         left = Enum.filter(ids, &(&1 in acc.attachment_ids))
         consume_staged(acc, shown, left)
-        %{acc | attachment_ids: acc.attachment_ids -- left}
+        staged(acc, acc.attachment_ids -- left)
 
       {left_behind, ids}, acc ->
         consume_staged(acc, left_behind, ids)
@@ -3508,7 +3508,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {accepted_result(id, [attachment_id], %{
            "kind" => "attachment",
            "attachment" => staged_body(attachment)
-         }), %{state | attachment_ids: Enum.uniq([attachment_id | state.attachment_ids])}}
+         }), staged(state, Enum.uniq([attachment_id | state.attachment_ids]))}
 
       # cli020 C16: /undo rewinds the newest turn here (the backend stages
       # the prompt's images again).
@@ -4910,7 +4910,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       Enum.split_with(state.attachment_ids, &match?({:ok, _, _}, Attachments.path(&1)))
 
     if gone != [], do: consume_staged(state, gone)
-    %{state | attachment_ids: present, staged_removed: gone != []}
+    %{staged(state, present) | staged_removed: gone != []}
   end
 
   defp removed_notice(%{staged_removed: true}),
@@ -5192,6 +5192,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         state
     end
   end
+
+  # Runs in frames: a message with images goes to the assistant only, so the
+  # terminal has to know how many wait for the next one.
+  defp staged(%{metadata: %{} = meta} = state, ids) do
+    state = %{state | attachment_ids: ids}
+
+    case staged_images(meta, ids) do
+      ^meta -> state
+      meta -> broadcast_metadata(%{state | metadata: meta, revision: state.revision + 1})
+    end
+  end
+
+  defp staged(state, ids), do: %{state | attachment_ids: ids}
+
+  # Sent only while there are any.
+  defp staged_images(metadata, []), do: Map.delete(metadata, "staged_images")
+  defp staged_images(metadata, ids), do: Map.put(metadata, "staged_images", length(ids))
 
   defp clipboard_refusal(:invalid_argument),
     do: {:invalid_argument, "That is not a PNG image pasted here; paste it again."}
@@ -7756,6 +7773,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # descriptions only) for the `/` popup and /help.
       "slash_extras" => slash_extras_items(state)
     }
+    |> staged_images(state.attachment_ids)
     |> managed_metadata(state.opts[:managed])
   end
 
