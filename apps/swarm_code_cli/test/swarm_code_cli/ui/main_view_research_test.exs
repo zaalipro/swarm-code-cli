@@ -160,9 +160,17 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
       state = put_researches(open([], rows: 45), facts, ["7", "8"])
       assert MainView.of(state) == :runs
       assert Support.run(state) == nil
-      # The panel stands though there is no run to look at.
-      assert Enum.count(screen(%{state | now: now(), panel_mode: :full}), &(&1 =~ "⌕ Research 1")) >
-               0
+    end
+
+    test "the panel stands also while there is no run to look at" do
+      alone = put_researches(open([], rows: 45), [research("8"), research("7")], ["7", "8"])
+
+      for state <- [%{alone | now: now(), panel_mode: :full}, chosen(mine())] do
+        assert MainView.current(state).run == nil
+        assert {:inspector, %{x: x}} = List.keyfind(regions(state), :inspector, 0)
+        side = Enum.map(screen(state), &String.slice(&1, x..-1//1))
+        assert Enum.any?(side, &(&1 =~ "⌕ Research"))
+      end
     end
 
     test "opening the conversation again shows its chat" do
