@@ -652,6 +652,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `]` | The next agent in panel order, wrapping (types while the composer has text) |
 | `[` | The previous agent in panel order, wrapping |
+| `→` | The next agent, in a conversation with several runs (moves the caret over text) |
+| `←` | The previous agent, in a conversation with several runs |
 | `↓` | Next group of the activity |
 | `↑` | Previous group of the activity |
 | `PgDn` | Scroll the activity a page down |

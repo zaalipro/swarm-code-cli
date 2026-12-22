@@ -18,6 +18,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     FieldEditors,
     Keymap,
     Layout,
+    MainView,
     Question,
     SlashPalette,
     State,
@@ -59,8 +60,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   def run(:help, _key, %{layers: [:help | _]}, _table), do: ok(:close_top_layer)
   def run(:help, _key, _state, _table), do: ok({:open_layer, :help})
 
-  def run(:runs_dashboard, _key, state, _table),
-    do: toggle_layer(state, :runs_dashboard)
+  # Runs in frames: inside an opened run the same chord moves to the side
+  # list, or to All runs where no side panel is drawn.
+  def run(:runs_dashboard, _key, state, _table) do
+    if State.surface(state) == :shell and match?({:entry, _}, MainView.of(state)),
+      do: ok({:main_view, if(MainView.side_drawn?(state), do: :side, else: :back)}),
+      else: toggle_layer(state, :runs_dashboard)
+  end
 
   def run(:run_palette, _key, state, _table),
     do: toggle_layer(state, :run_palette)
@@ -312,14 +318,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
         ok({:run_argument, text})
 
       nil ->
-        case Keymap.find_target(
-               state,
-               table,
-               &match?({:intent, {:dispatch, :send, _, _, _}}, &1)
-             ) do
-          :ignore -> unsent(state)
-          resolved -> resolved
-        end
+        if chooses?(state), do: ok({:main_view, :open}), else: send_draft(state, table)
     end
   end
 
@@ -489,6 +488,17 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   end
 
   def run(:overlay_letter, _key, _state, _table), do: :ignore
+
+  # Runs in frames: Left and Right step to the neighbours of the agent on
+  # screen, until its own input has text to move in. With one entry they stay
+  # the caret's.
+  def run(:overlay_step, {code, _mods}, %{overlay: %{}} = state, _table) do
+    if Keymap.draft_text(state) == "" and MainView.many?(state),
+      do: ok({:overlay, {:step, if(code == :right, do: :next, else: :previous)}}),
+      else: :ignore
+  end
+
+  def run(:overlay_step, _key, _state, _table), do: :ignore
 
   # ---------------------------------------------------------------- fields
 
@@ -668,10 +678,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   # Up on an empty draft (and Up or Down while walking the history) reads
   # the prompts already sent in this conversation; otherwise the arrows move
-  # the caret, or the selection of an open slash list.
+  # the caret, or the selection of an open slash list. Where there are runs or
+  # agents to choose from (`MainView`), an empty draft's arrows choose.
   defp composer_line(state, direction, movement) do
     cond do
       SlashPalette.open?(state) or PathCompletion.open?(state) -> ok({:move, direction})
+      chooses?(state) -> ok({:main_view, {:move, movement}})
       history?(state, direction) -> ok({:history, direction})
       true -> Keymap.edit(state, {:move, movement})
     end
@@ -687,6 +699,8 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   defp history?(_state, _direction), do: false
 
+  defp chooses?(state), do: MainView.keys?(state) and MainView.choosing?(state)
+
   defp ok(action), do: Keymap.result(action)
 
   @doc false
@@ -695,6 +709,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     case Enum.find(Bindings.jump_rows(), fn {id, _, _} -> id == focus end) do
       {_, _, action} -> action
       nil -> nil
+    end
+  end
+
+  defp send_draft(state, table) do
+    case Keymap.find_target(state, table, &match?({:intent, {:dispatch, :send, _, _, _}}, &1)) do
+      :ignore -> unsent(state)
+      resolved -> resolved
     end
   end
 

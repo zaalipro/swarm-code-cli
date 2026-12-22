@@ -334,6 +334,30 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       hint: [overlay: 7],
       repeat: true
     },
+    # Runs in frames: the same two steps without a modifier, over an empty
+    # input. They decline in a conversation with one entry.
+    %Binding{
+      id: :agent_next,
+      keys: [{:right, []}],
+      action: {:special, :overlay_step},
+      contexts: [:overlay],
+      group: :navigate,
+      label: "Next agent",
+      help: "The next agent, in a conversation with several runs (moves the caret over text)",
+      hint: 0,
+      repeat: true
+    },
+    %Binding{
+      id: :agent_previous,
+      keys: [{:left, []}],
+      action: {:special, :overlay_step},
+      contexts: [:overlay],
+      group: :navigate,
+      label: "Prev agent",
+      help: "The previous agent, in a conversation with several runs",
+      hint: 0,
+      repeat: true
+    },
     %Binding{
       id: :overlay_raw_ops,
       keys: [{"o", []}],

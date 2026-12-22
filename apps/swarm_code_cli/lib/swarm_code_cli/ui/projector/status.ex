@@ -14,7 +14,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   so a rebind can never leave the row advertising a key that does something
   else. Nothing on this row is an id, a focus name or a cue prefix.
   """
-  alias SwarmCodeCLI.UI.{SafeText, SlashPalette, Width}
+  alias SwarmCodeCLI.UI.{MainView, SafeText, SlashPalette, Width}
   alias SwarmCodeCLI.UI.Keymap.{Bindings, Context}
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.Projector.{Composer, Density, KeyLabel, RunRow, Support}
@@ -1009,6 +1009,52 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   state. Pure; the status row takes as many as fit.
   """
   def composer_hints(state) do
+    if MainView.keys?(state), do: run_hints(state), else: draft_hints(state)
+  end
+
+  # Runs in frames: over an empty draft of a conversation with many entries,
+  # what the keys do to the runs, as true at this moment as the others.
+  defp run_hints(state) do
+    ascii? = state.capabilities.ascii?
+    overrides = SwarmCodeCLI.UI.Keymap.overrides(state)
+    key = fn ids -> home_key_words(ids, :composer, overrides, ascii?) end
+    stops = MainView.stoppable(state)
+    stop = if stops, do: "stop"
+
+    # The binding ids of each hint and its words, nil where the key does nothing.
+    hints =
+      cond do
+        MainView.of(state) == :runs ->
+          [
+            {[:composer_up, :composer_down], "choose run"},
+            {[:send], "open"},
+            {[:interrupt], stops && "stop " <> stops.name}
+          ]
+
+        MainView.side?(state) ->
+          [
+            {[:composer_up, :composer_down], "choose run"},
+            {[:send], "open"},
+            {[:interrupt_turn], "close list"}
+          ]
+
+        MainView.agents_body?(state) ->
+          [
+            {[:composer_up, :composer_down], "choose agent"},
+            {[:send], "open"},
+            {[:interrupt_turn], "back"},
+            {[:runs_dashboard], "runs"},
+            {[:interrupt], stop}
+          ]
+
+        true ->
+          [{[:interrupt_turn], "back"}, {[:runs_dashboard], "runs"}, {[:interrupt], stop}]
+      end
+
+    for {ids, words} <- hints, words != nil, label = key.(ids), do: {label, words}
+  end
+
+  defp draft_hints(state) do
     ascii? = state.capabilities.ascii?
     text = SwarmCodeCLI.UI.Keymap.draft_text(state)
     key = fn id -> composer_key(id, ascii?, SwarmCodeCLI.UI.Keymap.overrides(state)) end
@@ -1089,6 +1135,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       :dismiss_completion -> "close"
       :close_layer -> "close"
       :close_overlay -> "back"
+      :back -> "back"
       :none -> nil
     end
   end
