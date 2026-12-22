@@ -120,9 +120,15 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
       assert other.own_researches == %{"7" => "c"}
     end
 
-    test "one that is refused is nobody's" do
+    test "one that is refused is nobody's, the new one of a Retry is" do
       {state, request} = start(open([run("a", :chat, 1)]))
       assert elem(outcome(state, request, :rejected, []), 0).own_researches == %{}
+
+      for {action, own} <- [retry: %{"8" => "c"}, pin: %{}, stop: %{}] do
+        request = %{request | kind: {:feature_command, :research, action, "7", %{}}}
+        asked = %{state | requests: %{request.request_id => request}}
+        assert elem(outcome(asked, request, :accepted, ["8"]), 0).own_researches == own
+      end
     end
 
     test "the chat stays on screen and the panel lists both" do

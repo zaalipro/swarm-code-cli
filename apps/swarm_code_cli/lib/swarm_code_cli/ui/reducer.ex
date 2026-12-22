@@ -3015,16 +3015,17 @@ defmodule SwarmCodeCLI.UI.Reducer do
        when action in [:start, :resume],
        do: started_run(state, conv, run_id)
 
-  # A deep research belongs to the conversation it was started from; its own id
-  # is the last one. It moves no view.
+  # A deep research belongs to the conversation it was started from, and Retry
+  # starts a new one; its own id is the last one. It moves no view.
   defp note_feature_run(
          state,
          %{
-           kind: {:feature_command, :research, :start, nil, _},
+           kind: {:feature_command, :research, action, _, _},
            scope: %{kind: :conversation, id: conv}
          },
          %Outcome{status: :accepted, identifiers: [_ | _] = ids}
-       ),
+       )
+       when action in [:start, :retry],
        do: %{state | own_researches: Map.put(state.own_researches, List.last(ids), conv)}
 
   defp note_feature_run(state, _request, _outcome), do: state

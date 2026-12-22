@@ -5,9 +5,9 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   An entry is one piece of work: all chat turns together (the assistant), a
   workflow with the turn that wrote it, the turns of one goal, a run of its
-  own, or a deep research, which runs in a hidden conversation and so has no run
-  here, only what the service says of it. A conversation with one entry has no view to choose: `of/1` answers
-  `:stream` and no key and no row changes.
+  own, or a deep research, which has no run here (it runs in a hidden
+  conversation), only what the service says of it. A conversation with one entry
+  has no view to choose: `of/1` answers `:stream` and no key and no row changes.
 
   `Support.run/1` and the side panel's `:auto` mode ask this module, so
   `entries/1`, `many?/1` and `of/1` never ask `Support.run/1`, the panel or
@@ -125,9 +125,9 @@ defmodule SwarmCodeCLI.UI.MainView do
     end)
   end
 
-  # The runs each entry holds, by start, then the researches; `created_sequence` is when the run was
-  # created, so the order and the names' numbers never move. An entry has its
-  # group's key and runs, so held entries answer for them.
+  # The runs each entry holds, by start, then the researches. `created_sequence`
+  # is when the run was created, so the order and the names' numbers never move.
+  # An entry has its group's key and runs, so held entries answer for them.
   defp groups(%{entries: entries, destination: {:conversation, _}}) when is_list(entries),
     do: entries
 
