@@ -278,11 +278,11 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # An ended run has a row only for why it ended, once: its agents' own
   # errors stand in the body.
-  defp now(%{state: :failed, run: run}, %{agents: agents}, _inner, state) do
+  defp now(%{state: :failed, run: run} = entry, %{agents: agents}, _inner, state) do
     error = if error = Model.present(run.error), do: error |> Turns.humane_error() |> Model.flat()
 
     cond do
-      error && Enum.any?(errors(agents), &String.contains?(error, &1)) -> []
+      error && Enum.any?(errors(entry, agents), &String.contains?(error, &1)) -> []
       why = error || Turns.stop_label(run) -> [{Draw.g(:failed, state) <> " " <> why, :error}]
       true -> []
     end
@@ -296,11 +296,16 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp doing(%{run: %{state: :retrying} = run}, _people, _inner, _state),
     do: Turns.retry_words(run) || "retrying"
 
-  # A workflow has no lead: its phase says it where the phases have no row.
-  defp doing(entry, %{lead: nil}, inner, state) do
+  # A workflow has no lead, but a stand-in until its first agent starts: its
+  # phase says it where the phases have no row.
+  defp doing(%{kind: :workflow, run: %{kind: kind}} = entry, _people, inner, state)
+       when kind != :chat do
     live = Enum.find(entry.run.phases, &(&1.state == :running))
     if live && phase_row(entry, inner, state) == [], do: live.name
   end
+
+  # Nobody speaks for the run yet: its helpers can be loaded first.
+  defp doing(_entry, %{lead: nil}, _inner, _state), do: nil
 
   defp doing(entry, %{lead: lead, agents: agents}, _inner, state) do
     live = Enum.count(agents, &(MainView.agent_part(&1) in [:live, :waiting, :none]))
@@ -570,15 +575,20 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # --------------------------------------------------------------- failures
 
-  defp errors(agents) do
+  # Why the agents of a failed swarm or workflow stopped. A turn's helpers do
+  # not say why it failed: it has its own error and its last words.
+  defp errors(%{kind: kind, run: %{kind: run}}, agents)
+       when kind in [:swarm, :workflow] and run != :chat do
     for %{state: :failed, error: error} <- agents,
         text = Model.present(error) && error |> Turns.humane_error() |> Model.flat(),
         uniq: true,
         do: text
   end
 
+  defp errors(_entry, _agents), do: []
+
   defp failure_rows(entry, agents, inner, state) do
-    case errors(agents) do
+    case errors(entry, agents) do
       [] ->
         []
 

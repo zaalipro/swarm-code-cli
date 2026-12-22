@@ -325,6 +325,30 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
       assert now_row.(state) =~ ~r/running a command +a long step .*…$/
     end
 
+    test "a workflow has its live phase there, once: where the phases have no row" do
+      names = ["Prepare", "Read", "Check", "Compare", "Decide", "Write", "Test", "Report"]
+
+      workflow = fn state, names ->
+        phases =
+          for name <- names,
+              do: %DTO.Phase{
+                name: name,
+                state: if(name == "Prepare", do: :running, else: :queued)
+              }
+
+        flow = run("flow", :workflow, 4, title: "/check", phases: phases)
+        put_model(state, runs: Map.put(state.read_model.runs, "flow", flow))
+      end
+
+      # None of its agents has started yet.
+      state = example() |> rich() |> workflow.(["Prepare", "Report"])
+      assert [_bar, phases] = frame(state, {:run, "flow"})
+      assert phases =~ ~r/^● Prepare +· Report$/
+
+      state = [columns: 80] |> example() |> rich() |> workflow.(names)
+      assert [_bar, "● Prepare"] = frame(state, {:run, "flow"})
+    end
+
     test "a lead that works itself says what it does" do
       state = update_agent(example(), "lead-s", panel_state: :working, now: "reading mix.exs")
       assert Enum.at(frame(state, {:run, "s"}), 1) == "⦁ reading mix.exs"
@@ -476,6 +500,31 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
                "All 3 agents stopped on the same error: unknown provider for model x/y",
                "Check Worker model in Settings (F2), then run /swarm again."
              ] = tl(frame(state, {:run, "s"}))
+    end
+
+    test "a failed turn says its own error, whatever its helpers failed on" do
+      error = "unknown provider for model x/y"
+
+      helpers =
+        for id <- ["h1", "h2"], run <- ["a", "author"] do
+          agent(id <> run, run, 2, state: :failed, panel_state: :failed, error: error)
+        end
+
+      author = run("author", :chat, 4, title: "/create-workflow a nightly check")
+      state = example()
+      agents = Map.merge(state.read_model.agents, Map.new(helpers, &{&1.id, &1}))
+      runs = Map.put(state.read_model.runs, "author", author)
+
+      state =
+        for id <- ["a", "author"], reduce: put_model(state, runs: runs, agents: agents) do
+          state -> update_run(state, id, state: :failed, finished_at: now(), error: error)
+        end
+
+      assert [_bar, "✗ unknown provider for model x/y", said] = frame(state, :assistant)
+      assert said == "The retry path looks wrong, I am checking it."
+
+      # The turn that writes a workflow is one too: its helpers are not the workflow's agents.
+      assert [_bar, "✗ unknown provider for model x/y"] = frame(state, {:run, "author"})
     end
 
     test "no frame ever lists a tool call" do
