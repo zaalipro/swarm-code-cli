@@ -111,11 +111,13 @@ defmodule SwarmCodeCLI.UI.Pass73FinisherTest do
       assert state.quit_armed != nil
     end
 
+    # Two turns of the chat, one entry: with several, Ctrl-C stops the run on
+    # screen only (main_view_keys_test.exs).
     test "with two live turns, the second press stops the other one" do
       state =
         ready([
           run("old", :running, started_at: 1),
-          run("new", :running, started_at: 2, kind: :swarm)
+          run("new", :running, started_at: 2)
         ])
 
       {state, effects} = press(state, Input.text_fragment(:press, "c", [:control]))

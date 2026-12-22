@@ -167,6 +167,13 @@ defmodule SwarmCodeCLI.UI.Action do
              | {:count, nil | pos_integer()}
              | {:edit_then, [Operation.t(), ...], Vim.mode()}}
           | {:run_tab, :next | :previous | 1 | 2 | 3 | 4}
+          # Runs in frames: All runs, its side list and an opened run.
+          | {:main_view,
+             {:move, :up | :down}
+             | :open
+             | {:open, SwarmCodeCLI.UI.MainView.key()}
+             | :back
+             | :side}
           | {:inspector_tab, :next | :previous}
           | {:resize, Size.t()}
           | {:terminal_capabilities, non_neg_integer(), Capabilities.t()}
@@ -534,6 +541,17 @@ defmodule SwarmCodeCLI.UI.Action do
   # that position, which is the only thing an Alt-digit accelerator can mean.
   def validate({:run_tab, target} = action),
     do: valid_action(action, target in [:next, :previous] or target in 1..4)
+
+  def validate({:main_view, operation} = action) when operation in [:open, :back, :side],
+    do: {:ok, action}
+
+  def validate({:main_view, {:move, direction}} = action),
+    do: valid_action(action, direction in [:up, :down])
+
+  def validate({:main_view, {:open, :assistant}} = action), do: {:ok, action}
+
+  def validate({:main_view, {:open, {kind, id}}} = action) when kind in [:run, :research],
+    do: valid_action(action, Intent.valid_id?(id))
 
   def validate({:inspector_tab, direction} = action),
     do: valid_action(action, direction in [:next, :previous])

@@ -1,0 +1,242 @@
+defmodule SwarmCodeCLI.UI.Reducer.MainView do
+  @moduledoc """
+  Runs in frames: what moves the main area between All runs and an opened
+  entry (`UI.MainView`), and the two times it moves by itself: when a
+  conversation opens with another run live, and when a run the user started
+  appears. Nothing here does anything in a conversation with one entry.
+  """
+  alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll}
+  alias SwarmCodeCLI.UI.Reducer.{Overlay, Rewind}
+
+  @doc "The view's fields and their defaults: another conversation starts afresh."
+  def fields do
+    %{
+      main_view: :stream,
+      main_view_for: nil,
+      runs_cursor: nil,
+      runs_offset: 0,
+      agent_cursor: nil,
+      runs_side?: false
+    }
+  end
+
+  # ------------------------------------------------------------- the keys
+
+  @doc """
+  One `{:main_view, op}`: the next state, or `{state, action}` when the step
+  is another action's (an agent's overlay, the Deep Research page).
+  """
+  def handle(state, op) do
+    if MainView.many?(state), do: step(state, op), else: state
+  end
+
+  defp step(state, {:move, direction}) do
+    cond do
+      MainView.of(state) == :runs ->
+        %{state | runs_cursor: move(entry_keys(state), MainView.selected(state).key, direction)}
+
+      MainView.side?(state) ->
+        rows = [:all | entry_keys(state)]
+
+        at =
+          if state.runs_cursor in rows, do: state.runs_cursor, else: MainView.current(state).key
+
+        %{state | runs_cursor: move(rows, at, direction)}
+
+      MainView.agents_body?(state) ->
+        ids = Enum.map(MainView.agents(state, MainView.opened(state)), & &1.id)
+        %{state | agent_cursor: move(ids, MainView.selected_agent(state).id, direction)}
+
+      true ->
+        state
+    end
+  end
+
+  defp step(state, :open) do
+    case MainView.of(state) do
+      :runs ->
+        open(state, MainView.selected(state).key)
+
+      {:entry, key} ->
+        cond do
+          MainView.side?(state) and state.runs_cursor == :all -> to_runs(state, key)
+          MainView.side?(state) -> open(state, MainView.current(state).key)
+          MainView.agents_body?(state) -> open_agent(state)
+          true -> state
+        end
+    end
+  end
+
+  defp step(state, {:open, key}), do: open(state, key)
+
+  defp step(state, :back) do
+    case MainView.of(state) do
+      {:entry, key} ->
+        if MainView.side?(state),
+          do: %{state | runs_side?: false, last_escape_at: nil},
+          else: to_runs(state, key)
+
+      _ ->
+        state
+    end
+  end
+
+  defp step(state, :side) do
+    case MainView.opened(state) do
+      nil ->
+        state
+
+      %{key: key} ->
+        if MainView.side?(state),
+          do: %{state | runs_side?: false},
+          else: typing(%{state | runs_side?: true, runs_cursor: key}, ["main", "inspector"])
+    end
+  end
+
+  # A research runs in a conversation of its own, so its page opens instead.
+  defp open(state, {:research, _}), do: {state, {:open_layer, {:library, :research}}}
+
+  defp open(state, key) do
+    if key in entry_keys(state) do
+      # Under the agent overlay the opened run would not show.
+      state = Overlay.close(state)
+
+      typing(
+        %{
+          state
+          | main_view: {:entry, key},
+            scrolls: Map.put(state.scrolls, :main, Scroll.new()),
+            runs_offset: 0,
+            agent_cursor: nil,
+            runs_side?: false,
+            last_escape_at: nil
+        },
+        ["main"]
+      )
+    else
+      state
+    end
+  end
+
+  defp open_agent(state) do
+    agent = MainView.selected_agent(state)
+    {%{state | agent_cursor: agent.id}, {:overlay_open, agent.run_id, agent.id}}
+  end
+
+  defp to_runs(state, key) do
+    typing(
+      %{
+        state
+        | main_view: :runs,
+          runs_cursor: key,
+          runs_offset: 0,
+          runs_side?: false,
+          last_escape_at: nil
+      },
+      ["main", "inspector"]
+    )
+  end
+
+  defp entry_keys(state), do: Enum.map(MainView.entries(state), & &1.key)
+
+  defp move(rows, at, direction) do
+    index = Enum.find_index(rows, &(&1 == at)) || 0
+    index = if direction == :down, do: index + 1, else: index - 1
+    Enum.at(rows, index |> max(0) |> min(length(rows) - 1))
+  end
+
+  # The arrows choose from the composer: select mode's transcript is gone.
+  defp typing(state, from) do
+    if state.focus in from and "composer" in Reducer.focus_graph(state),
+      do: %{state | focus: "composer", hidden_focus: nil},
+      else: state
+  end
+
+  @doc """
+  Esc with many entries, once no `!` command is left to stop: it goes back one
+  level and stops nothing. In All runs it says which key stops the selected
+  run, and with no live run it is the first press of the rewind list's two.
+  """
+  def escape(state) do
+    cond do
+      MainView.of(state) != :runs ->
+        {step(state, :back), []}
+
+      stoppable = MainView.stoppable(state) ->
+        {%{state | notice: {:command_feedback, "Ctrl-C stops #{stoppable.name}."}}, []}
+
+      Enum.any?(MainView.entries(state), &MainView.live?/1) ->
+        {state, []}
+
+      true ->
+        case Rewind.escape(state) do
+          {:open, next} -> Rewind.request(next, :pick)
+          {:armed, next} -> {next, []}
+        end
+    end
+  end
+
+  # ------------------------------------------------- what moves by itself
+
+  @doc """
+  After every action: a conversation that has just opened shows All runs when
+  another run than the assistant's is live, and a run the assistant started
+  is announced. Neither moves a view the user is reading.
+  """
+  def after_update(before, next, action, effects) do
+    next = next |> opened_conversation() |> announce(before, action)
+    {next, effects}
+  end
+
+  defp opened_conversation(%{destination: {:conversation, id}, main_view_for: seen} = state)
+       when seen != id do
+    with %{status: :ready} <- Map.get(state.watches, :workspace),
+         %{conversation_id: ^id} <- Map.get(state.read_model.snapshots, :workspace) do
+      # `navigate/3` has reset the cursor; the focus is not this rule's.
+      runs? = MainView.many?(state) and Enum.any?(MainView.entries(state), &draws_the_eye?/1)
+      %{state | main_view_for: id, main_view: if(runs?, do: :runs, else: :stream)}
+    else
+      _ -> state
+    end
+  end
+
+  defp opened_conversation(state), do: state
+
+  defp draws_the_eye?(%{kind: kind} = entry),
+    do: kind not in [:assistant, :research] and MainView.live?(entry)
+
+  @doc "A run the user started is on screen now: All runs, with the cursor on it."
+  def started(state, run_id) do
+    key = MainView.key_of(state, run_id)
+
+    if MainView.many?(state) and key not in [nil, :assistant] and
+         MainView.of(state) != {:entry, key},
+       do: to_runs(state, key),
+       else: state
+  end
+
+  # The service sends a run to the shell and to the workspace watch, in either
+  # order: only the first of the two finds it missing in `before`.
+  defp announce(
+         state,
+         before,
+         {:data, %{kind: :delta, body: %{kind: :run_update, entity_id: id}}}
+       )
+       when is_binary(id) do
+    with false <- Map.has_key?(before.read_model.runs, id),
+         %{parent_run_id: parent} = run when parent != nil <- Map.get(state.read_model.runs, id),
+         true <- MainView.many?(state),
+         key when key != nil <- MainView.key_of(state, id),
+         # An author's own workflow is the entry the user already knows.
+         false <- run.kind == :workflow and key != {:run, id},
+         false <- MainView.of(state) == {:entry, key} do
+      %{name: name} = Enum.find(MainView.entries(state), &(&1.key == key))
+      hint = if MainView.of(state) == :runs, do: "", else: " Esc shows all runs."
+      %{state | notice: {:command_feedback, "#{name} started.#{hint}"}}
+    else
+      _ -> state
+    end
+  end
+
+  defp announce(state, _before, _action), do: state
+end

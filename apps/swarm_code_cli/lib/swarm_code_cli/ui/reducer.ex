@@ -10,6 +10,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     Editor,
     FieldEditors,
     Layout,
+    MainView,
     ModelPicker,
     SafeText,
     FeatureForm,
@@ -162,6 +163,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
         {next, effects} = boot_resume_picker(next, effects)
         {next, effects} = home_after_update(state, next, effects)
         {next, effects} = home_closed_interactions(state, next, effects)
+        {next, effects} = Reducer.MainView.after_update(state, next, action, effects)
         # orbit int (SMOKE-F2): last, so a notice Home's own step set (the send
         # it deferred, a command it refused) is stamped too; stamped nowhere,
         # `notice_at` stayed nil and the notice never faded.
@@ -365,8 +367,13 @@ defmodule SwarmCodeCLI.UI.Reducer do
       {:target, {:run, run}} ->
         # P10: a run picked in the panel is shown in the chat. pass72 G1 (QA
         # Q1): the chat stays the destination (a run view has no composer
-        # target) and the transcript scrolls to the run's first item.
-        reveal_run(Overlay.close(%{state | hint: nil}), run)
+        # target) and the transcript scrolls to the run's first item. With
+        # many entries the run's own view opens instead.
+        state = Overlay.close(%{state | hint: nil})
+
+        if key = entry_of(state, run),
+          do: transition(state, {:main_view, {:open, key}}),
+          else: reveal_run(state, run)
 
       :prefix ->
         {%{state | hint: %{hint | typed: typed}}, []}
@@ -644,11 +651,15 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
-  # cli020 D7: Esc while a `!` command runs stops it before any turn.
+  # cli020 D7: Esc while a `!` command runs stops it before any turn. With
+  # many entries it goes back instead of stopping a run.
   defp transition(state, {:interrupt, :escape}) do
     cond do
       shell_running?(state) ->
         Remote.send(state, {:shell_stop, Remote.conversation(state)}, :shell)
+
+      MainView.many?(state) ->
+        Reducer.MainView.escape(state)
 
       true ->
         case stop_on_escape(state) do
@@ -678,7 +689,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
        do: finish_exit(disarm_quit(state), kind)
 
   defp transition(state, {:interrupt, :ctrl_c}) do
-    turn = Keymap.live_turn(state, @live_states)
+    turn = MainView.stop_target(state)
     key = State.current_draft_key(state)
 
     acted =
@@ -698,7 +709,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
           clear_draft(state, key)
 
         turn != nil and :stop in turn.allowed_actions ->
-          case stop_turn(state, turn.id) do
+          case stop_turn(state, turn.id, stopping_words(state)) do
             {_, []} -> :idle
             stopped -> stopped
           end
@@ -775,7 +786,10 @@ defmodule SwarmCodeCLI.UI.Reducer do
     do: transition(state, {:focus_region, "composer"})
 
   defp transition(%{layers: []} = state, :select_mode) do
-    {next, effects} = transition(state, {:focus_region, "main"})
+    {next, effects} =
+      if words = no_rows(state),
+        do: feedback(state, words),
+        else: transition(state, {:focus_region, "main"})
 
     if next.focus == "main" do
       ids =
@@ -920,31 +934,17 @@ defmodule SwarmCodeCLI.UI.Reducer do
     {state, effects ++ moved}
   end
 
-  # Alt-1..4 pick the tab at that position *as drawn*, which is the active-first
-  # order the tab row paints.
-  defp transition(state, {:run_tab, position}) when is_integer(position) do
-    case Enum.at(SwarmCodeCLI.UI.Projector.Shell.tabline_runs(state), position - 1) do
-      %{id: id} -> transition(state, {:navigate, {:run, id}})
-      _ -> {state, []}
-    end
+  # Runs in frames: with many entries the tabs are the side list's rows.
+  defp transition(state, {:run_tab, target}) do
+    if MainView.many?(state), do: entry_tab(state, target), else: run_tab(state, target)
   end
 
-  # g-t cycles the *stable* order instead. The drawn order puts the active run
-  # first, so stepping through it would ping-pong between two tabs forever.
-  defp transition(state, {:run_tab, direction}) do
-    runs = RunRow.visible(state.read_model.runs, "", RunRow.shell_order(state))
-    current = current_run_id(state)
-    index = Enum.find_index(runs, &(&1.id == current))
-    step = if direction == :next, do: 1, else: -1
-
-    target =
-      case {runs, index} do
-        {[], _} -> nil
-        {_, nil} -> if direction == :next, do: List.first(runs), else: List.last(runs)
-        {_, index} -> Enum.at(runs, Integer.mod(index + step, length(runs)))
-      end
-
-    if target, do: transition(state, {:navigate, {:run, target.id}}), else: {state, []}
+  # Runs in frames: a step that is another action's comes back with it.
+  defp transition(state, {:main_view, operation}) do
+    case Reducer.MainView.handle(state, operation) do
+      {state, action} -> transition(state, action)
+      state -> {state, []}
+    end
   end
 
   defp transition(state, {:set_keymap, keymap}),
@@ -1061,7 +1061,20 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp transition(state, {:navigate, destination}) do
     {state, closed} = close_switcher(state)
-    {next, effects} = navigate(state, destination, true)
+
+    # Runs in frames: a run of the conversation on screen opens in it, where a
+    # message can still be sent.
+    {next, effects} =
+      case destination do
+        {:run, id} ->
+          if key = entry_of(state, id),
+            do: transition(state, {:main_view, {:open, key}}),
+            else: navigate(state, destination, true)
+
+        _ ->
+          navigate(state, destination, true)
+      end
+
     {next, closed ++ effects}
   end
 
@@ -1082,12 +1095,15 @@ defmodule SwarmCodeCLI.UI.Reducer do
           :layers,
           :layer_contexts,
           :expansions
-        ],
+        ] ++ Map.keys(Reducer.MainView.fields()),
         next,
         fn key, acc -> Map.put(acc, key, Map.fetch!(context, key)) end
       )
 
-    {next, effects}
+    # The restored view is the one this conversation has: its snapshot, once it
+    # arrives, chooses no other.
+    shown = with {:conversation, id} <- next.destination, do: id, else: (_ -> nil)
+    {%{next | main_view_for: shown}, effects}
   end
 
   defp transition(state, {:focus_region, region}) do
@@ -1748,6 +1764,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
               else: SwarmCodeCLI.UI.Library.response(state, request, body)
 
           {:outcome, %Outcome{request_id: id} = outcome} when id == delivery.request_id ->
+            state = note_feature_run(state, request, outcome)
+
             cond do
               match?({:feature_form, _}, request.origin) ->
                 FeatureForm.command_response(state, request, outcome)
@@ -2118,6 +2136,68 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
+  # Alt-1..4 pick the tab at that position *as drawn*, which is the active-first
+  # order the tab row paints.
+  defp run_tab(state, position) when is_integer(position) do
+    case Enum.at(SwarmCodeCLI.UI.Projector.Shell.tabline_runs(state), position - 1) do
+      %{id: id} -> transition(state, {:navigate, {:run, id}})
+      _ -> {state, []}
+    end
+  end
+
+  # g-t cycles the *stable* order instead. The drawn order puts the active run
+  # first, so stepping through it would ping-pong between two tabs forever.
+  defp run_tab(state, direction) do
+    runs = RunRow.visible(state.read_model.runs, "", RunRow.shell_order(state))
+    target = neighbour(runs, current_run_id(state), & &1.id, direction)
+    if target, do: transition(state, {:navigate, {:run, target.id}}), else: {state, []}
+  end
+
+  # Runs in frames: the same two over the entries of the conversation, in the
+  # side list's order. A research opens a page and leaves the view where it
+  # is, so stepping passes it over or would stop there for good.
+  defp entry_tab(state, position) when is_integer(position) do
+    case Enum.at(MainView.entries(state), position - 1) do
+      %{key: key} -> open_entry(state, key)
+      nil -> {state, []}
+    end
+  end
+
+  defp entry_tab(state, direction) do
+    entries = Enum.reject(MainView.entries(state), &match?({:research, _}, &1.key))
+    open_entry(state, neighbour(entries, MainView.current(state).key, & &1.key, direction).key)
+  end
+
+  defp neighbour(items, current, id, direction) do
+    index = Enum.find_index(items, &(id.(&1) == current))
+    step = if direction == :next, do: 1, else: -1
+
+    case {items, index} do
+      {[], _} -> nil
+      {_, nil} -> if direction == :next, do: List.first(items), else: List.last(items)
+      {_, index} -> Enum.at(items, Integer.mod(index + step, length(items)))
+    end
+  end
+
+  # The key of the entry a run belongs to, while there is a view to open it in.
+  defp entry_of(state, run_id),
+    do: if(MainView.many?(state), do: MainView.key_of(state, run_id))
+
+  defp open_entry(state, key) do
+    {state, closed} = close_switcher(state)
+    {state, effects} = transition(state, {:main_view, {:open, key}})
+    {state, closed ++ effects}
+  end
+
+  # Why there is nothing to select: a view of frames draws no transcript.
+  defp no_rows(state) do
+    cond do
+      MainView.of(state) == :runs -> "Open a run to select its rows."
+      MainView.agents_body?(state) -> "Enter on an agent shows its rows."
+      true -> nil
+    end
+  end
+
   # The run the shell considers current: the tab row and g-t have to agree on it.
   defp current_run_id(state) do
     case SwarmCodeCLI.UI.Projector.Support.run(state) do
@@ -2145,18 +2225,21 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp navigate(state, destination, save?) do
     context =
-      Map.take(state, [
-        :destination,
-        :focus,
-        :hidden_focus,
-        :selection,
-        :scrolls,
-        :tabs,
-        :filters,
-        :layers,
-        :layer_contexts,
-        :expansions
-      ])
+      Map.take(
+        state,
+        [
+          :destination,
+          :focus,
+          :hidden_focus,
+          :selection,
+          :scrolls,
+          :tabs,
+          :filters,
+          :layers,
+          :layer_contexts,
+          :expansions
+        ] ++ Map.keys(Reducer.MainView.fields())
+      )
 
     # pass71 F10 (review R8): a conversation opened forward follows its tail;
     # the old one's anchor named items the new one does not have, so it opened
@@ -2171,6 +2254,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
             scrolls: Map.put(state.scrolls, :main, SwarmCodeCLI.UI.Scroll.new())
         },
         else: state
+
+    state = if save?, do: Map.merge(state, Reducer.MainView.fields()), else: state
 
     {state, effects} =
       if state.destination == :activity != (destination == :activity),
@@ -2688,7 +2773,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   # ------------------------------------------------- interrupt and quit
 
-  defp stop_turn(state, run_id) do
+  defp stop_turn(state, run_id, words \\ "Stopping the turn.") do
     {id, _} = State.next_id(state, :request)
     {next, effects} = invoke_intent(state, {:run_control, :stop, run_id}, id)
 
@@ -2697,9 +2782,15 @@ defmodule SwarmCodeCLI.UI.Reducer do
       else:
         {%{
            next
-           | notice: {:command_feedback, "Stopping the turn."},
+           | notice: {:command_feedback, words},
              stops_asked: Enum.take([run_id | List.delete(next.stops_asked, run_id)], 32)
          }, effects}
+  end
+
+  defp stopping_words(state) do
+    if MainView.many?(state),
+      do: "Stopping #{MainView.current(state).name}.",
+      else: "Stopping the turn."
   end
 
   # The draft is on its way: its send is pending with the service.
@@ -2754,7 +2845,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
       case state.sent_turn do
         {^conversation, run_id} ->
           if Map.has_key?(state.read_model.runs, run_id),
-            do: %{state | sent_turn: nil},
+            do: Reducer.MainView.started(%{state | sent_turn: nil}, run_id),
             else: state
 
         nil ->
@@ -2811,10 +2902,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
          }
        )
        when disposition in [nil, :started] do
-    state =
-      if Map.has_key?(state.read_model.runs, run_id),
-        do: state,
-        else: %{state | sent_turn: {conv, run_id}}
+    state = started_run(state, conv, run_id)
 
     case state.stop_on_arrival do
       {^conv, {:request, id}} when id == request.request_id ->
@@ -2825,7 +2913,42 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
+  # Runs in frames: a retry starts a run too. A chat turn's stays the
+  # assistant's, so there is no view to move for it.
+  defp note_sent_turn(
+         state,
+         %{kind: {:retry_run, retried, _}, scope: %{kind: :conversation, id: conv}},
+         %Outcome{status: :accepted, identifiers: [run_id | _], disposition: disposition}
+       )
+       when disposition in [nil, :started] do
+    if MainView.key_of(state, retried) in [nil, :assistant],
+      do: state,
+      else: started_run(state, conv, run_id)
+  end
+
   defp note_sent_turn(state, _request, _outcome), do: state
+
+  # The same for a workflow started or resumed from the Workflows page.
+  defp note_feature_run(
+         state,
+         %{
+           kind: {:feature_command, :workflows, action, _, _},
+           scope: %{kind: :conversation, id: conv}
+         },
+         %Outcome{status: :accepted, identifiers: [run_id | _]}
+       )
+       when action in [:start, :resume],
+       do: started_run(state, conv, run_id)
+
+  defp note_feature_run(state, _request, _outcome), do: state
+
+  # The run a request of the user's started: on screen already, or remembered
+  # until it is (`track_sent_turn/2`).
+  defp started_run(state, conversation, run_id) do
+    if Map.has_key?(state.read_model.runs, run_id),
+      do: Reducer.MainView.started(state, run_id),
+      else: %{state | sent_turn: {conversation, run_id}}
+  end
 
   # R2: the Enter kept while the workspace loaded is sent once its watch is
   # ready, exactly as Send would have sent it then. It is dropped, and says
