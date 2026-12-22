@@ -194,7 +194,8 @@ defmodule SchemaFixture do
               20_261_017_000_004,
               20_261_018_000_001,
               20_261_124_143_329,
-              20_261_125_051_910
+              20_261_125_051_910,
+              20_261_222_000_000
             ],
        do: Path.join(fixtures_directory(), "desktop-#{version}.sql")
 

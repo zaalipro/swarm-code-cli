@@ -24,6 +24,7 @@ CREATE TABLE "workflow_runs" ("run_id" TEXT PRIMARY KEY CONSTRAINT "workflow_run
 CREATE INDEX "checkpoints_conversation_id_index" ON "checkpoints" ("conversation_id");
 CREATE INDEX "checkpoints_inserted_at_index" ON "checkpoints" ("inserted_at");
 CREATE INDEX "checkpoints_run_id_index" ON "checkpoints" ("run_id");
+CREATE INDEX checkpoints_unrestorable_node_id_index ON checkpoints (node_id) WHERE restorable = 0;
 CREATE INDEX "conversations_pinned_at_index" ON "conversations" ("pinned_at");
 CREATE INDEX "conversations_project_id_index" ON "conversations" ("project_id");
 CREATE INDEX "conversations_research_id_index" ON "conversations" ("research_id");
@@ -32,7 +33,10 @@ CREATE INDEX "conversations_updated_at_index" ON "conversations" ("updated_at");
 CREATE INDEX "goals_conversation_id_index" ON "goals" ("conversation_id");
 CREATE UNIQUE INDEX "mcp_servers_name_index" ON "mcp_servers" ("name");
 CREATE INDEX "mcp_servers_project_id_index" ON "mcp_servers" ("project_id");
+CREATE INDEX messages_attachments_conversation_id_index ON messages (conversation_id) WHERE attachments IS NOT NULL AND attachments != '[]';
 CREATE UNIQUE INDEX "messages_conversation_id_position_index" ON "messages" ("conversation_id", "position");
+CREATE INDEX messages_user_recent_index ON messages (inserted_at DESC, position DESC) WHERE role = 'user';
+CREATE INDEX nodes_live_status_index ON nodes (status) WHERE status NOT IN ('done', 'failed', 'stopped');
 CREATE INDEX "nodes_run_id_position_index" ON "nodes" ("run_id", "position");
 CREATE UNIQUE INDEX "projects_root_path_index" ON "projects" ("root_path");
 CREATE INDEX "projects_scratch_index" ON "projects" ("scratch");
@@ -41,11 +45,12 @@ CREATE UNIQUE INDEX "research_steps_research_id_index_index" ON "research_steps"
 CREATE INDEX "researches_inserted_at_desc_index" ON "researches" (inserted_at DESC);
 CREATE INDEX "researches_pinned_at_index" ON "researches" ("pinned_at");
 CREATE INDEX "researches_status_index" ON "researches" ("status");
-CREATE INDEX "runs_conversation_id_index" ON "runs" ("conversation_id");
-CREATE INDEX "runs_conversation_id_started_at_desc_index" ON "runs" (conversation_id ASC, started_at DESC);
+CREATE INDEX runs_conversation_id_started_at_desc_index ON runs (conversation_id ASC, started_at DESC, id DESC);
 CREATE INDEX "runs_finished_at_index" ON "runs" ("finished_at");
 CREATE INDEX "runs_implements_run_id_index" ON "runs" ("implements_run_id");
+CREATE INDEX runs_interrupted_conversation_id_index ON runs (conversation_id) WHERE interrupted = 1 AND status IN ('stopped', 'interrupted');
 CREATE INDEX "runs_resumed_from_run_id_index" ON "runs" ("resumed_from_run_id");
+CREATE INDEX runs_started_at_desc_id_desc_index ON runs (started_at DESC, id DESC);
 CREATE INDEX "scheduled_runs_scheduled_for_index" ON "scheduled_runs" ("scheduled_for");
 CREATE INDEX "scheduled_runs_task_id_index" ON "scheduled_runs" ("task_id");
 CREATE UNIQUE INDEX "scheduled_runs_task_id_scheduled_for_index" ON "scheduled_runs" ("task_id", "scheduled_for");
@@ -127,3 +132,4 @@ INSERT INTO schema_migrations(version, inserted_at) VALUES (20261017000004, '197
 INSERT INTO schema_migrations(version, inserted_at) VALUES (20261018000001, '1970-01-01T00:00:00.000000');
 INSERT INTO schema_migrations(version, inserted_at) VALUES (20261124143329, '1970-01-01T00:00:00.000000');
 INSERT INTO schema_migrations(version, inserted_at) VALUES (20261125051910, '1970-01-01T00:00:00.000000');
+INSERT INTO schema_migrations(version, inserted_at) VALUES (20261222000000, '1970-01-01T00:00:00.000000');

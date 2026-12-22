@@ -16,13 +16,19 @@ defmodule SwarmCode.Daemon.Service.CommandLedger do
           :absent ->
             SQL.query!(Repo, CliMetadata.table_sql(), [])
             SQL.query!(Repo, CliMetadata.index_sql(), [])
+            SQL.query!(Repo, updated_only_index_if_not_exists_sql(), [])
             SQL.query!(Repo, CliMetadata.attachments_table_sql(), [])
             SQL.query!(Repo, CliMetadata.attachments_index_sql(), [])
             :ok
 
           :legacy ->
+            SQL.query!(Repo, updated_only_index_if_not_exists_sql(), [])
             SQL.query!(Repo, CliMetadata.attachments_table_sql(), [])
             SQL.query!(Repo, CliMetadata.attachments_index_sql(), [])
+            :ok
+
+          :present_without_updated_only_idx ->
+            SQL.query!(Repo, updated_only_index_if_not_exists_sql(), [])
             :ok
 
           :present ->
@@ -31,6 +37,10 @@ defmodule SwarmCode.Daemon.Service.CommandLedger do
       end)
 
     :ok
+  end
+
+  defp updated_only_index_if_not_exists_sql do
+    "CREATE INDEX IF NOT EXISTS cli_command_ledger_updated_only_idx ON cli_command_ledger(updated_at)"
   end
 
   @doc "Persist an attachment staged for the next message in this conversation."

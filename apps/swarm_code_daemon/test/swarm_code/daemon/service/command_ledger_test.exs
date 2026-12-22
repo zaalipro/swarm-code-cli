@@ -1,7 +1,7 @@
 defmodule SwarmCode.Daemon.Service.CommandLedgerTest do
   use ExUnit.Case, async: false
   alias SwarmCode.Domain.Repo
-  alias SwarmCode.Daemon.Schema.{Gate, MigrationManifest}
+  alias SwarmCode.Daemon.Schema.{CliMetadata, Gate, MigrationManifest, Probe}
   alias SwarmCode.Daemon.Service.CommandLedger
   alias SwarmCode.Protocol.Scope
 
@@ -19,6 +19,48 @@ defmodule SwarmCode.Daemon.Service.CommandLedgerTest do
     :ok = CommandLedger.ensure!()
     assert {:ok, %{status: :ready}} = Gate.check_bound(c.path, c.manifest, "0.1.0", [])
     :ok = CommandLedger.ensure!()
+    assert {:ok, %{status: :ready}} = Gate.check_bound(c.path, c.manifest, "0.1.0", [])
+  end
+
+  test "CliMetadata accepts legacy, pre-index, and post-index states and preserves Probe hash",
+       c do
+    assert :absent =
+             Ecto.Adapters.SQL.query!(Repo, CliMetadata.query(), []).rows
+             |> CliMetadata.validate_rows!()
+
+    {:ok, absent_probe} = Probe.inspect(c.path)
+
+    # Legacy (table + composite index only)
+    Ecto.Adapters.SQL.query!(Repo, CliMetadata.table_sql(), [])
+    Ecto.Adapters.SQL.query!(Repo, CliMetadata.index_sql(), [])
+
+    assert :legacy =
+             Ecto.Adapters.SQL.query!(Repo, CliMetadata.query(), []).rows
+             |> CliMetadata.validate_rows!()
+
+    {:ok, legacy_probe} = Probe.inspect(c.path)
+    assert legacy_probe.schema_sha256 == absent_probe.schema_sha256
+
+    # Pre-index (both tables + composite and staging indexes, missing updated_only_idx)
+    Ecto.Adapters.SQL.query!(Repo, CliMetadata.attachments_table_sql(), [])
+    Ecto.Adapters.SQL.query!(Repo, CliMetadata.attachments_index_sql(), [])
+
+    assert :present_without_updated_only_idx =
+             Ecto.Adapters.SQL.query!(Repo, CliMetadata.query(), []).rows
+             |> CliMetadata.validate_rows!()
+
+    {:ok, pre_index_probe} = Probe.inspect(c.path)
+    assert pre_index_probe.schema_sha256 == absent_probe.schema_sha256
+
+    # ensure!/0 upgrades pre-index DB cleanly in place
+    :ok = CommandLedger.ensure!()
+
+    assert :present =
+             Ecto.Adapters.SQL.query!(Repo, CliMetadata.query(), []).rows
+             |> CliMetadata.validate_rows!()
+
+    {:ok, post_index_probe} = Probe.inspect(c.path)
+    assert post_index_probe.schema_sha256 == absent_probe.schema_sha256
     assert {:ok, %{status: :ready}} = Gate.check_bound(c.path, c.manifest, "0.1.0", [])
   end
 

@@ -103,8 +103,8 @@ defmodule SwarmCode.Domain.Engine.Pass70SavedTurnTest do
     %{project_root: project_root}
   end
 
-  test "a 53-migration database is moved to 60 and a tool turn completes on it", c do
-    assert [[60]] = Repo.query!("SELECT count(*) FROM schema_migrations").rows
+  test "a 53-migration database is moved to 61 and a tool turn completes on it", c do
+    assert [[61]] = Repo.query!("SELECT count(*) FROM schema_migrations").rows
 
     {:ok, project} =
       Projects.create(%{

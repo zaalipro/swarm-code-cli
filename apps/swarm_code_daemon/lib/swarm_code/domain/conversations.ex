@@ -519,7 +519,7 @@ defmodule SwarmCode.Domain.Conversations do
     from(r in Run,
       as: :run,
       where:
-        r.status in ["stopped", "interrupted"] and
+        (r.status == "stopped" or r.status == "interrupted") and
           r.interrupted == true and
           not exists(from(c in Run, where: c.resumed_from_run_id == parent_as(:run).id)) and
           not exists(
@@ -3622,7 +3622,9 @@ defmodule SwarmCode.Domain.Conversations do
 
     Repo.update_all(
       from(n in Node,
-        where: n.status in ^live_statuses
+        where:
+          n.status in ^live_statuses and
+            fragment("? NOT IN ('done', 'failed', 'stopped')", n.status)
       ),
       set: [status: "stopped", detail: "interrupted by restart", finished_at: now]
     )

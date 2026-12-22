@@ -102,6 +102,25 @@ defmodule SwarmCode.Daemon.Service.Pass76LedgerPruneTest do
     end
   end
 
+  test "prune query plan uses cli_command_ledger_updated_only_idx" do
+    %{rows: plan_rows} =
+      SQL.query!(
+        Repo,
+        """
+        EXPLAIN QUERY PLAN
+        DELETE FROM cli_command_ledger WHERE rowid IN (
+          SELECT rowid FROM cli_command_ledger
+          WHERE updated_at < ?1 OR (status = 'processing' AND updated_at < ?2)
+          LIMIT ?3)
+        """,
+        ["2026-01-01T00:00:00.000000Z", "2026-01-01T00:00:00.000000Z", 5_000]
+      )
+
+    details = Enum.map(plan_rows, &List.last/1)
+    assert Enum.any?(details, &(&1 =~ "cli_command_ledger_updated_only_idx"))
+    refute Enum.any?(details, &(&1 =~ "SCAN cli_command_ledger"))
+  end
+
   test "stopping the backend cancels its timer", c do
     backend = start_backend(c, c.conversation, ledger_prune_ms: 600_000)
     %{ledger_timer: timer} = :sys.get_state(backend)

@@ -448,6 +448,94 @@ defmodule SwarmCode.Daemon.Runtime.RunTest do
     assert full == prefix <> "tail"
   end
 
+  test "context_bytes tracks exact external_size across steer, tool, and assistant messages", %{
+    root: root
+  } do
+    owner = self()
+
+    server =
+      HTTP.start(fn socket, _request, turn ->
+        case turn do
+          1 ->
+            send(owner, {:step_waiting, 1})
+
+            receive do
+              :go_1 -> :ok
+            end
+
+            tool(socket, "read-1", "read_file", %{"path" => "answer.txt"})
+
+          2 ->
+            send(owner, {:step_waiting, 2})
+
+            receive do
+              :go_2 -> :ok
+            end
+
+            answer(socket, "All done.")
+        end
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+    {:ok, provider} = Provider.new(name: "fixture", base_url: server.url, api_key: "fixture-key")
+    run = start_run!(provider, root, approval: :auto)
+
+    assert_receive {:step_waiting, 1}, 5_000
+    state1 = :sys.get_state(run)
+    assert :queue.is_queue(state1.controls)
+    assert state1.context_bytes == :erlang.external_size(state1.messages)
+
+    assert :ok = Run.steer(run, "Also check formatting")
+    send(server.pid, :go_1)
+
+    assert_receive {:step_waiting, 2}, 5_000
+    state2 = :sys.get_state(run)
+    assert length(state2.messages) == 4
+    assert state2.context_bytes == :erlang.external_size(state2.messages)
+
+    send(server.pid, :go_2)
+    assert {:ok, %{status: :completed, text: "All done."}} = Run.await(run, 5_000)
+
+    final_state = :sys.get_state(run)
+    assert length(final_state.messages) == 5
+    assert final_state.context_bytes == :erlang.external_size(final_state.messages)
+    assert :queue.is_empty(final_state.controls)
+  end
+
+  test "incremental context_bytes enforces the 8 MiB context_limit", %{root: root} do
+    owner = self()
+
+    server =
+      HTTP.start(fn socket, _request, _turn ->
+        send(owner, :first_model_waiting)
+
+        receive do
+          :finish_first -> :ok
+        end
+
+        tool(socket, "read-1", "read_file", %{"path" => "answer.txt"})
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+    {:ok, provider} = Provider.new(name: "fixture", base_url: server.url, api_key: "fixture-key")
+    run = start_run!(provider, root, approval: :auto)
+
+    assert_receive :first_model_waiting, 5_000
+
+    large_msg = %{role: "user", content: String.duplicate("a", 8 * 1_024 * 1_024 - 1_024)}
+
+    :sys.replace_state(run, fn state ->
+      messages = [large_msg | state.messages]
+      %{state | messages: messages, context_bytes: :erlang.external_size(messages)}
+    end)
+
+    assert :ok = Run.steer(run, String.duplicate("b", 2_048))
+    send(server.pid, :finish_first)
+
+    assert {:ok, %{status: :failed, error: :context_limit}} = Run.await(run, 5_000)
+    refute_receive {:http_request, 2, _}
+  end
+
   defp wait_for_sequence(run, sequence, deadline) do
     snapshot = Run.snapshot(run)
 

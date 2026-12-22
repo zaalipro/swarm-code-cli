@@ -4,9 +4,9 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
   alias SwarmCode.Daemon.Schema.{Gate, MigrationManifest, Probe}
 
   # The four desktop pass-69 migrations after ccb1973, desktop 0.2.0's
-  # nullable-columns migration and the one-column migrations of desktop passes
-  # 79 and 80: the only ones the CLI may run ahead of the desktop (the
-  # contract's `forward_compatible` allowlist).
+  # nullable-columns migration, the one-column migrations of desktop passes
+  # 79 and 80, and Wave 3's perf indexes migration: the only ones the CLI may
+  # run ahead of the desktop (the contract's `forward_compatible` allowlist).
   @forward_compatible [
     20_261_015_000_004,
     20_261_016_000_001,
@@ -14,7 +14,8 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     20_261_017_000_004,
     20_261_018_000_001,
     20_261_124_143_329,
-    20_261_125_051_910
+    20_261_125_051_910,
+    20_261_222_000_000
   ]
 
   # Migrations the pinned contract appends after the former desktop-fb1b4ff tail.
@@ -41,7 +42,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
 
     assert {:ok, decision} = Gate.check(database, manifest, "0.1.0")
     assert decision.status == :ready
-    assert List.last(decision.applied) == 20_261_125_051_910
+    assert List.last(decision.applied) == 20_261_222_000_000
     assert decision.pending == []
     assert sha256_file(database) == before
   end
@@ -84,22 +85,22 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     end
   end
 
-  # Desktop passes 79 and 80 (main 1be615c9): its 60 migrations are ready as they are.
+  # Desktop Wave 3 perf indexes (main d243360c): its 61 migrations are ready as they are.
   test "the explicit final prefix is the current schema", %{manifest: manifest} do
-    database = SchemaFixture.database!({:prefix, 20_261_125_051_910})
+    database = SchemaFixture.database!({:prefix, 20_261_222_000_000})
     before = source_bytes(database)
 
     assert {:ok, %{status: :ready, applied: applied, pending: []} = decision} =
              Gate.check(database, manifest, "0.1.0")
 
-    assert length(applied) == 60
+    assert length(applied) == 61
     assert Gate.admit_migration(decision, manifest) == :ok
     assert source_bytes(database) == before
   end
 
-  # A database desktop 0.3.0 or pass 78 left at 58 is moved to 60 by the CLI
-  # itself (after the verified backup): both new migrations add one nullable column.
-  test "a 58-migration database may take the two new migrations itself", %{manifest: manifest} do
+  # A database desktop 0.3.0 or pass 78 left at 58 is moved to 61 by the CLI
+  # itself (after the verified backup): all three new migrations are additive.
+  test "a 58-migration database may take the three new migrations itself", %{manifest: manifest} do
     database = SchemaFixture.database!({:prefix, 20_261_018_000_001})
     before = source_bytes(database)
 
@@ -107,13 +108,19 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
              Gate.check(database, manifest, "0.1.0")
 
     assert length(applied) == 58
-    assert Enum.map(pending, & &1.version) == [20_261_124_143_329, 20_261_125_051_910]
+
+    assert Enum.map(pending, & &1.version) == [
+             20_261_124_143_329,
+             20_261_125_051_910,
+             20_261_222_000_000
+           ]
+
     assert Gate.admit_migration(decision, manifest) == :ok
     assert source_bytes(database) == before
   end
 
-  # Desktop pass 79 without pass 80 (59 rows): the CLI runs the last migration itself.
-  test "a 59-migration database may take 20261125051910 itself", %{manifest: manifest} do
+  # Desktop pass 79 without pass 80 (59 rows): the CLI runs the last two migrations itself.
+  test "a 59-migration database may take the last two migrations itself", %{manifest: manifest} do
     database = SchemaFixture.database!({:prefix, 20_261_124_143_329})
     before = source_bytes(database)
 
@@ -121,15 +128,29 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
              Gate.check(database, manifest, "0.1.0")
 
     assert length(applied) == 59
-    assert Enum.map(pending, & &1.version) == [20_261_125_051_910]
+    assert Enum.map(pending, & &1.version) == [20_261_125_051_910, 20_261_222_000_000]
     assert Gate.admit_migration(decision, manifest) == :ok
     assert source_bytes(database) == before
   end
 
-  # One migration past desktop main 1be615c9 (61 rows) is a newer desktop's
+  # Desktop pass 80 (60 rows): the CLI runs the Wave 3 index migration itself.
+  test "a 60-migration database may take 20261222000000 itself", %{manifest: manifest} do
+    database = SchemaFixture.database!({:prefix, 20_261_125_051_910})
+    before = source_bytes(database)
+
+    assert {:ok, %{status: :migration_required, applied: applied, pending: pending} = decision} =
+             Gate.check(database, manifest, "0.1.0")
+
+    assert length(applied) == 60
+    assert Enum.map(pending, & &1.version) == [20_261_222_000_000]
+    assert Gate.admit_migration(decision, manifest) == :ok
+    assert source_bytes(database) == before
+  end
+
+  # One migration past desktop main d243360c (62 rows) is a newer desktop's
   # database: refused, unchanged, with the sentence that names this version.
-  test "a 61-migration database is refused as ahead", %{manifest: manifest, current: database} do
-    SchemaFixture.insert_migration!(database, 20_261_201_000_000)
+  test "a 62-migration database is refused as ahead", %{manifest: manifest, current: database} do
+    SchemaFixture.insert_migration!(database, 20_261_223_000_000)
     before = source_bytes(database)
 
     assert {:error, error} = Gate.check(database, manifest, "0.1.0")
@@ -211,7 +232,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     # 53 known migrations plus one the manifest has never seen: 54 rows, within
     # the probe's row ceiling, so the prefix check is what refuses it.
     database = SchemaFixture.database!({:prefix, 20_261_015_000_003})
-    SchemaFixture.insert_migration!(database, 20_261_201_000_000)
+    SchemaFixture.insert_migration!(database, 20_261_223_000_000)
     before = source_bytes(database)
 
     assert {:error, error} = Gate.check(database, manifest, "0.1.0")
@@ -249,7 +270,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     assert {:error, %{code: :schema_incompatible} = error} =
              Gate.check(database, manifest, "0.1.0")
 
-    # 61 rows: the probe's ceiling says so before any prefix comparison.
+    # 62 rows: the probe's ceiling says so before any prefix comparison.
     assert error.message =~ "newer ncode app"
     assert source_bytes(database) == before
   end
@@ -283,7 +304,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     assert {:ok, %{status: :new_database, applied: [], pending: pending}} =
              Gate.check(database, manifest, "0.1.0")
 
-    assert length(pending) == 60
+    assert length(pending) == 61
     refute File.exists?(database)
   end
 
@@ -353,10 +374,10 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     assert {:ok, probe} = Probe.inspect(database)
     assert probe.application_id == 0
     assert hd(probe.migration_versions) == 20_260_820_000_001
-    assert List.last(probe.migration_versions) == 20_261_125_051_910
+    assert List.last(probe.migration_versions) == 20_261_222_000_000
 
     assert probe.schema_sha256 ==
-             "4b327263f43109b3cee24a27d22848565a697d2878db44f4bf5b4c2eb04e68fa"
+             "c0fabe090108ad9b2542149d39dce92a5be940323f96b56fc6dc3f8a4239b193"
 
     assert probe.quick_check == [["ok"]]
     assert probe.foreign_key_violations == []
@@ -365,7 +386,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     assert sha256_file(database) == before
   end
 
-  test "the probe rejects on the 61st migration row without mutation", %{current: database} do
+  test "the probe rejects on the 62nd migration row without mutation", %{current: database} do
     SchemaFixture.insert_migration!(database, 20_990_101_000_000)
     _writer = SchemaFixture.open_uncheckpointed_wal!(database)
     before = source_bytes(database)
@@ -385,7 +406,7 @@ defmodule SwarmCode.Daemon.Schema.GateTest do
     wal = File.lstat!(database <> "-wal")
 
     assert {:ok, %{probe: probe, binding: binding}} = Probe.inspect_bound(database)
-    assert length(probe.migration_versions) == 60
+    assert length(probe.migration_versions) == 61
     assert binding.path == database
     assert elem(binding.identity, 3) == main.inode
     assert elem(binding.sidecars["-wal"], 3) == wal.inode

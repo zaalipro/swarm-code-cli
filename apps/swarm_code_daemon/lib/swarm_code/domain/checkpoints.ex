@@ -764,12 +764,14 @@ defmodule SwarmCode.Domain.Checkpoints do
 
   defp not_only_copy(root, %Checkpoint{previous_content: nil, node_id: node_id} = checkpoint)
        when is_binary(node_id) do
-    if Repo.exists?(from(c in Checkpoint, where: c.node_id == ^node_id and not c.restorable)),
-      do:
-        {:error,
-         "#{relative(root, checkpoint.path)} is the moved copy of a file whose snapshot is " <>
-           "binary or over 2 MB — restoring it would delete the only copy"},
-      else: :ok
+    if Repo.exists?(
+         from(c in Checkpoint, where: c.node_id == ^node_id and c.restorable == false)
+       ),
+       do:
+         {:error,
+          "#{relative(root, checkpoint.path)} is the moved copy of a file whose snapshot is " <>
+            "binary or over 2 MB — restoring it would delete the only copy"},
+       else: :ok
   end
 
   defp not_only_copy(_root, _checkpoint), do: :ok

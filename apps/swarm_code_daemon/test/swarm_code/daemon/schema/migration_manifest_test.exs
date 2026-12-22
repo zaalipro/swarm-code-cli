@@ -39,19 +39,19 @@ defmodule SwarmCode.Daemon.Schema.MigrationManifestTest do
            } = List.last(manifest.migrations)
   end
 
-  test "the default contract covers the current 60-migration desktop (passes 79 and 80)" do
+  test "the default contract covers the current 61-migration desktop (Wave 3 perf indexes)" do
     manifest = MigrationManifest.load!()
-    assert manifest.contract == "desktop-1be615c"
-    assert manifest.upstream_commit == "1be615c94b26b011b80fb1702c39799226eaf4c8"
-    assert length(manifest.migrations) == 60
+    assert manifest.contract == "desktop-d243360"
+    assert manifest.upstream_commit == "d243360c760c136c705010209603d3590ee249e6"
+    assert length(manifest.migrations) == 61
 
     assert manifest.migration_set_sha256 ==
-             "26c865d4c000ea169083c5b4ad7ef3c4e409b15b29644f3e851796d1e7e8a00b"
+             "533f76a37b457b7d833b56993739b67b0ebf3a70370860f8bf162c0ebd9d311a"
 
     assert %MigrationManifest.Entry{
-             version: 20_261_125_051_910,
-             filename: "20261125051910_node_effort.exs",
-             source_sha256: "cb23f9e416b15395942bd96535523999132957b5b16fc8ef6fb393be70d84691"
+             version: 20_261_222_000_000,
+             filename: "20261222000000_wave3_perf_indexes.exs",
+             source_sha256: "b6e29280ef8fd2cf65b352e2152bf0bd1b4f4b79979e445fa614004625a08d4a"
            } = List.last(manifest.migrations)
 
     legacy = MigrationManifest.load!(default_manifest_path())
@@ -61,7 +61,8 @@ defmodule SwarmCode.Daemon.Schema.MigrationManifestTest do
           {"desktop-fb1b4ff.json", 46},
           {"desktop-ccb1973.json", 53},
           {"desktop-6dd8d82.json", 57},
-          {"desktop-4c7c577.json", 58}
+          {"desktop-4c7c577.json", 58},
+          {"desktop-1be615c.json", 60}
         ] do
       previous =
         MigrationManifest.load!(default_manifest_path() |> Path.dirname() |> Path.join(name))

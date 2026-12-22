@@ -384,6 +384,7 @@ defmodule SwarmCode.Daemon.Schema.Probe do
        when name in [
               "cli_command_ledger",
               "cli_command_ledger_updated_idx",
+              "cli_command_ledger_updated_only_idx",
               "cli_attachment_staging",
               "cli_attachment_staging_lookup_idx"
             ],

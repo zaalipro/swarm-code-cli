@@ -52,13 +52,16 @@ defmodule SwarmCode.Daemon.Runtime.Run do
     Process.flag(:trap_exit, true)
 
     with {:ok, operations} <- Task.Supervisor.start_link() do
+      initial_message = user_message(config.prompt, config.attachments)
+
       state =
         Map.merge(config, %{
           operations: operations,
           op: nil,
           model_operation_id: nil,
           calls: [],
-          messages: [user_message(config.prompt, config.attachments)],
+          messages: [initial_message],
+          context_bytes: :erlang.external_size([initial_message]),
           steer: [],
           pending_approval: nil,
           status: :running,
@@ -75,7 +78,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
           error: nil,
           waiters: [],
           pending: nil,
-          controls: [],
+          controls: :queue.new(),
           resume: nil,
           usage: %{input: 0, output: 0, cache_read: 0, cache_write: 0},
           sink_monitor: if(config.canonical_sink, do: Process.monitor(config.canonical_sink))
@@ -138,7 +141,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
     # Its durable request/settlement remains serialized after that append.
     state = cancel_operation(%{state | stopping?: true})
     control = fn s -> publish(s, %{type: :stop_requested}, operation_id(s), &advance/1) end
-    {:reply, :ok, drive(%{state | controls: [control | state.controls]})}
+    {:reply, :ok, drive(%{state | controls: :queue.in_r(control, state.controls)})}
   end
 
   def handle_call(command, _, %{status: status} = state)
@@ -182,7 +185,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
       when is_binary(text) and byte_size(text) in 1..65_000 and state.status not in @terminal and
              not state.finishing? and not state.stopping? do
     if String.valid?(text) and valid_attachments?(attachments) and
-         length(state.steer) + length(state.controls) < 32 do
+         length(state.steer) + :queue.len(state.controls) < 32 do
       id = uuid()
 
       enqueue_control(
@@ -226,7 +229,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
         %{pending_approval: %{id: id, resolving?: false} = approval} = state
       )
       when decision in [:allow, :deny] and not state.stopping? do
-    if length(state.controls) >= 32 do
+    if :queue.len(state.controls) >= 32 do
       {:reply, {:error, :capacity_exceeded}, state}
     else
       state = %{state | pending_approval: %{approval | resolving?: true}}
@@ -293,7 +296,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
       end)
     end
 
-    {:noreply, drive(%{state | controls: state.controls ++ [action]})}
+    {:noreply, drive(%{state | controls: :queue.in(action, state.controls)})}
   end
 
   def handle_info({:operation_event, _, _, worker, ref}, state) do
@@ -341,7 +344,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
   def handle_info({:operation_timeout, token}, %{op: %{token: token, down: nil}} = state) do
     state = cancel_operation(%{state | error: :operation_timeout, stopping?: true})
     control = fn s -> publish(s, %{type: :operation_timeout}, operation_id(s), &advance/1) end
-    {:noreply, drive(%{state | controls: [control | state.controls]})}
+    {:noreply, drive(%{state | controls: :queue.in_r(control, state.controls)})}
   end
 
   def handle_info({:EXIT, supervisor, _}, %{operations: supervisor} = state),
@@ -363,23 +366,24 @@ defmodule SwarmCode.Daemon.Runtime.Run do
       |> Map.put(:reason, :redacted)
       |> Map.put(:log, [])
 
-  defp enqueue_control(%{controls: controls} = state, _, _, _) when length(controls) >= 32,
-    do: {:reply, {:error, :capacity_exceeded}, state}
-
   defp enqueue_control(state, control, from, rejection) do
-    guarded = fn current ->
-      # Arrival-time validation can expire while a model-result commit is held.
-      # A terminal continuation may already have submitted/committed its final
-      # record before this saved control gets its turn. Never reopen that state.
-      if current.finishing? or current.stopping? or current.status in @terminal do
-        GenServer.reply(from, {:error, rejection})
-        current
-      else
-        control.(current)
+    if :queue.len(state.controls) >= 32 do
+      {:reply, {:error, :capacity_exceeded}, state}
+    else
+      guarded = fn current ->
+        # Arrival-time validation can expire while a model-result commit is held.
+        # A terminal continuation may already have submitted/committed its final
+        # record before this saved control gets its turn. Never reopen that state.
+        if current.finishing? or current.stopping? or current.status in @terminal do
+          GenServer.reply(from, {:error, rejection})
+          current
+        else
+          control.(current)
+        end
       end
-    end
 
-    {:noreply, drive(%{state | controls: state.controls ++ [guarded]})}
+      {:noreply, drive(%{state | controls: :queue.in(guarded, state.controls)})}
+    end
   end
 
   defp drive(%{pending: pending} = state) when not is_nil(pending), do: state
@@ -387,51 +391,67 @@ defmodule SwarmCode.Daemon.Runtime.Run do
   defp drive(%{resume: resume} = state) when not is_nil(resume),
     do: drive(resume.(%{state | resume: nil}))
 
-  defp drive(%{controls: [control | rest]} = state),
-    do: drive(control.(%{state | controls: rest}))
+  defp drive(%{controls: controls} = state) do
+    case :queue.out(controls) do
+      {{:value, control}, rest} -> drive(control.(%{state | controls: rest}))
+      {:empty, _} -> advance(state)
+    end
+  end
 
-  defp drive(state), do: advance(state)
   defp advance(%{pending: pending} = state) when not is_nil(pending), do: state
-  defp advance(%{controls: [_ | _]} = state), do: drive(state)
-  defp advance(%{status: status} = state) when status in @terminal, do: state
-  defp advance(%{finishing?: true} = state), do: state
-  defp advance(%{op: %{down: down}} = state) when not is_nil(down), do: settle_operation(state)
 
-  defp advance(%{op: %{effect: effect, task: nil} = op, stopping?: true} = state)
+  defp advance(state) do
+    if :queue.is_empty(state.controls), do: do_advance(state), else: drive(state)
+  end
+
+  defp do_advance(%{status: status} = state) when status in @terminal, do: state
+  defp do_advance(%{finishing?: true} = state), do: state
+  defp do_advance(%{op: %{down: down}} = state) when not is_nil(down), do: settle_operation(state)
+
+  defp do_advance(%{op: %{effect: effect, task: nil} = op, stopping?: true} = state)
        when not is_nil(effect),
        do: advance(%{state | op: %{op | effect: nil, down: {:down, :not_started}}})
 
-  defp advance(%{op: %{effect: effect}, stopping?: true} = state) when not is_nil(effect),
+  defp do_advance(%{op: %{effect: effect}, stopping?: true} = state) when not is_nil(effect),
     do: cancel_operation(state)
 
-  defp advance(%{op: %{effect: effect}, paused?: true} = state) when not is_nil(effect),
+  defp do_advance(%{op: %{effect: effect}, paused?: true} = state) when not is_nil(effect),
     do: hold(state)
 
-  defp advance(%{op: %{effect: effect} = op} = state) when not is_nil(effect),
+  defp do_advance(%{op: %{effect: effect} = op} = state) when not is_nil(effect),
     do: effect.(%{state | op: %{op | effect: nil}})
 
-  defp advance(%{op: op} = state) when not is_nil(op), do: state
-  defp advance(%{stopping?: true} = state), do: finish(state, :cancelled)
-  defp advance(%{paused?: true} = state), do: hold(state)
-  defp advance(%{pending_approval: pending} = state) when not is_nil(pending), do: state
-  defp advance(%{calls: [call | rest]} = state), do: admit_tool(%{state | calls: rest}, call)
+  defp do_advance(%{op: op} = state) when not is_nil(op), do: state
+  defp do_advance(%{stopping?: true} = state), do: finish(state, :cancelled)
+  defp do_advance(%{paused?: true} = state), do: hold(state)
+  defp do_advance(%{pending_approval: pending} = state) when not is_nil(pending), do: state
+  defp do_advance(%{calls: [call | rest]} = state), do: admit_tool(%{state | calls: rest}, call)
 
-  defp advance(state) do
-    messages = state.messages ++ Enum.map(state.steer, &user_message(&1.text, &1.attachments))
+  defp do_advance(state) do
+    {messages, context_bytes} =
+      case state.steer do
+        [] ->
+          {state.messages, state.context_bytes}
+
+        steer ->
+          added = Enum.map(steer, &user_message(&1.text, &1.attachments))
+          delta = Enum.reduce(added, 0, &(&2 + message_bytes(&1)))
+          {state.messages ++ added, state.context_bytes + delta}
+      end
 
     cond do
       state.steps >= state.max_steps ->
         finish(state, :failed, :step_limit)
 
-      length(messages) > 1_024 or :erlang.external_size(messages) > @maximum_context ->
+      length(messages) > 1_024 or context_bytes > @maximum_context ->
         finish(state, :failed, :context_limit)
 
       true ->
-        launch_model(state, messages)
+        launch_model(state, messages, context_bytes)
     end
   end
 
-  defp launch_model(state, messages) do
+  defp launch_model(state, messages, context_bytes) do
     op = new_operation(:model, nil)
 
     event = %{
@@ -462,6 +482,7 @@ defmodule SwarmCode.Daemon.Runtime.Run do
             next = %{
               next
               | messages: messages,
+                context_bytes: context_bytes,
                 steer: Enum.reject(next.steer, &(&1.id in event.steer_ids)),
                 steps: next.steps + 1,
                 model_operation_id: op.id,
@@ -761,11 +782,12 @@ defmodule SwarmCode.Daemon.Runtime.Run do
             next = %{
               next
               | messages: next.messages ++ [assistant],
+                context_bytes: next.context_bytes + message_bytes(assistant),
                 calls:
                   Enum.map(result.tool_calls, &Map.put(&1, :parent_model_operation_id, op.id))
             }
 
-            if result.tool_calls == [] and next.steer == [] and next.controls == [],
+            if result.tool_calls == [] and next.steer == [] and :queue.is_empty(next.controls),
               do: finish(next, :completed),
               else: advance(next)
         end
@@ -833,7 +855,11 @@ defmodule SwarmCode.Daemon.Runtime.Run do
           is_error: error?
         }
 
-        advance(%{next | messages: next.messages ++ [message]})
+        advance(%{
+          next
+          | messages: next.messages ++ [message],
+            context_bytes: next.context_bytes + message_bytes(message)
+        })
       end,
       presentation
     )
@@ -1111,6 +1137,10 @@ defmodule SwarmCode.Daemon.Runtime.Run do
       fallbacks: p.fallbacks
     }
   end
+
+  # Exact :erlang.external_size/1 delta for appending one message to a non-empty list
+  # (each top-level call includes the 1-byte ETF version header).
+  defp message_bytes(message), do: :erlang.external_size(message) - 1
 
   defp user_message(text, attachments) do
     images = Attachments.images(attachments)

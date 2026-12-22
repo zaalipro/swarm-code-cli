@@ -238,7 +238,7 @@ defmodule SwarmCode.Daemon.Runtime.RunSinkTest do
     assert_receive {:canonical, %{event: %{type: :tool_admitted}}}, 5_000
     owner = self()
     spawn(fn -> send(owner, {:paused_reply, Run.pause(run)}) end)
-    wait_until(fn -> :sys.get_state(run).controls != [] end)
+    wait_until(fn -> not :queue.is_empty(:sys.get_state(run).controls) end)
     assert :ok = GenServer.call(sink, :release)
     assert_receive {:paused_reply, :ok}, 5_000
     assert_receive {:run_event, _, _, %{type: :paused}}, 5_000
@@ -398,7 +398,7 @@ defmodule SwarmCode.Daemon.Runtime.RunSinkTest do
     assert_receive {:canonical, %{event: %{type: :model_admitted}}}, 5_000
     owner = self()
     spawn(fn -> send(owner, {:steer_reply, Run.steer(run, "also explain")}) end)
-    wait_until(fn -> :sys.get_state(run).controls != [] end)
+    wait_until(fn -> not :queue.is_empty(:sys.get_state(run).controls) end)
     assert :ok = GenServer.call(sink, :release)
     assert_receive {:steer_reply, :ok}, 5_000
     assert {:ok, %{status: :completed, text: "explained"}} = Run.await(run, 5_000)
@@ -624,11 +624,11 @@ defmodule SwarmCode.Daemon.Runtime.RunSinkTest do
     assert_receive {:canonical, %{event: %{type: ^held}}}, 5_000
     owner = self()
     spawn(fn -> send(owner, {:continue_reply, Run.continue(run)}) end)
-    wait_until(fn -> length(:sys.get_state(run).controls) == 1 end)
+    wait_until(fn -> :queue.len(:sys.get_state(run).controls) == 1 end)
     spawn(fn -> send(owner, {:pause_reply, Run.pause(run)}) end)
-    wait_until(fn -> length(:sys.get_state(run).controls) == 2 end)
+    wait_until(fn -> :queue.len(:sys.get_state(run).controls) == 2 end)
     spawn(fn -> send(owner, {:steer_reply, Run.steer(run, "too late")}) end)
-    wait_until(fn -> length(:sys.get_state(run).controls) == 3 end)
+    wait_until(fn -> :queue.len(:sys.get_state(run).controls) == 3 end)
     assert :ok = GenServer.call(sink, :release)
     assert_receive {:continue_reply, {:error, :terminal}}, 5_000
     assert_receive {:pause_reply, {:error, :terminal}}, 5_000
