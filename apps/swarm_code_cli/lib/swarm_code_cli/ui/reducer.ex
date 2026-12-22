@@ -644,7 +644,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
         case Remote.send(state, {:shell_run, conversation, command}, :shell) do
           {next, [_ | _] = sent} ->
             {next, cleared} = clear_draft(remember_text(next, conversation, typed), key)
-            {Reducer.MainView.sent(next, sent), sent ++ cleared}
+            {next, closed} = close_switcher(next)
+            {Reducer.MainView.sent(next, sent), sent ++ cleared ++ closed}
 
           refused ->
             refused

@@ -127,11 +127,19 @@ defmodule SwarmCodeCLI.UI.Keymap do
   @doc """
   Runs in frames: what Enter does with the draft, decided here alone: a
   message for the lead of the run on screen (`MainView.target/1`) steers it, or
-  says why it cannot go yet; everything else is the send of `otherwise`, which
-  goes to the conversation.
+  says why it cannot go yet; a `!` command runs, under an approval card too, as
+  the input line says; everything else is the send of `otherwise`, which goes to
+  the conversation.
   """
   @spec composer_send(map(), (-> {:ok, Action.t()} | :ignore)) :: {:ok, Action.t()} | :ignore
   def composer_send(state, otherwise) do
+    if state.overlay == nil and MainView.many?(state) and
+         SwarmCodeCLI.UI.Composer.shell?(state),
+       do: result(:shell_send),
+       else: message_send(state, otherwise)
+  end
+
+  defp message_send(state, otherwise) do
     with true <- state.overlay == nil and SwarmCodeCLI.UI.Composer.message?(state),
          %{to: {:lead, run_id, agent_id}} <- MainView.target(state) do
       draft = Drafts.fetch(state.drafts, State.current_draft_key(state))

@@ -404,11 +404,11 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
     end
 
     # The service takes a command only for a conversation with a UUID.
-    defp with_uuid(runs) do
-      id = Cli020State.conversation()
-      runs = for run <- runs, do: %{run | conversation_id: id}
-      %{Cli020State.ready(runs: runs) | main_view: {:entry, @swarm}}
-    end
+    defp in_conversation(runs),
+      do: for(run <- runs, do: %{run | conversation_id: Cli020State.conversation()})
+
+    defp with_uuid(runs),
+      do: view(Cli020State.ready(runs: in_conversation(runs)), {:entry, @swarm})
 
     test "a `!` command opens the assistant, whose transcript has it" do
       swarms = [run("s", :swarm, 2), ended(run("old", :swarm, 3))]
@@ -425,6 +425,36 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
       {next, effects} = swarms |> with_uuid() |> type("!ls") |> enter()
       assert kinds(effects) == [ls]
       assert next.main_view == {:entry, :assistant} and MainView.of(next) == :runs
+    end
+
+    test "a `!` command typed under an approval card is one too" do
+      ls = {:shell_run, Cli020State.conversation(), "ls"}
+      runs = [ended(run("chat", :chat, 1)), run("g", :goal, 2)]
+      state = runs |> with_uuid() |> view(:runs) |> card("g") |> type("!")
+
+      # Alone it is nothing yet.
+      assert input_line(state) == "Assistant  !"
+      {next, effects} = enter(state)
+      assert effects == [] and notice(next) == "Type a command after !"
+
+      state = type(state, "ls")
+      assert input_line(state) == "Assistant  !ls"
+      {next, effects} = enter(state)
+      assert kinds(effects) == [ls]
+      assert %{main_view: {:entry, :assistant}, layers: [{:approval, "ask"}]} = next
+
+      # The palette's Send goes where Enter does.
+      state = %{state | layers: []} |> press!(ctrl("p")) |> type("send")
+      assert [{:switcher, _} | _] = state.layers
+      {next, effects} = enter(state)
+      assert kinds(effects) == [ls]
+      assert %{main_view: {:entry, :assistant}, layers: []} = next
+
+      # With one entry it goes as a message, as before.
+      {_next, effects} =
+        [run("g", :goal, 2)] |> with_uuid() |> card("g") |> type("!ls") |> enter()
+
+      assert kinds(effects) == [{:dispatch, :send, "!ls", :main, []}]
     end
 
     test "Tab, Alt-Enter and Ctrl-S stay with the conversation" do
@@ -592,6 +622,8 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
 
       assert Composer.enter_action(state) == :steer
       assert {"Enter", "run"} in Status.composer_hints(type(many(), "fix the workflow"))
+      # The first key of every `!` command, which goes to the assistant.
+      assert [{"Enter", "send"} | _] = Status.composer_hints(type(many(), "!"))
     end
 
     test "says it beside the way back at 80 columns too" do
@@ -727,7 +759,7 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
 
     request = %{
       request
-      | scope: Map.update!(request.scope, :id, &Map.fetch!(uuids, &1)),
+      | scope: Map.update!(request.scope, :id, &Map.get(uuids, &1, &1)),
         kind: swap.(swap, request.kind),
         origin: swap.(swap, request.origin)
     }
@@ -743,6 +775,7 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
   # to its run, a message to the newest live run it keeps as a chat, else it
   # starts a turn or waits for the compaction. `held` is what it keeps each as.
   defp delivered_to(%{"op" => "run.steer"} = body, _runs, _held), do: body["run_id"]
+  defp delivered_to(%{"op" => "shell.run"}, _runs, _held), do: :assistant
 
   defp delivered_to(%{"op" => "dispatch", "action" => "send"}, runs, held) do
     chats =
@@ -762,8 +795,9 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
     spans |> Enum.map_join(&SafeText.value(&1.text)) |> String.slice(3..-1//1) |> String.trim()
   end
 
-  # Every pair of entries, in every state: the name on the input line is the
-  # run the request reaches, and the one that opens.
+  # Every pair of entries, in every state, also under an approval card and for a
+  # `!` command: the name on the input line is the run the request reaches, and
+  # the one that opens.
   test "the name on the input line is where the message goes" do
     states = [:queued, :running, :waiting_approval, :paused, :done, :failed]
 
@@ -785,26 +819,29 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
           b <- states,
           {[one], ones, held_one} = first.("first", 2),
           {[two], twos, held_two} = second.("second", 3),
-          runs = [ended(run("chat", :chat, 1)), as(one, a), as(two, b)],
-          state = open(runs, agents: ones ++ twos),
+          runs = in_conversation([ended(run("chat", :chat, 1)), as(one, a), as(two, b)]),
+          state = put_agents(Cli020State.ready(runs: runs), ones ++ twos),
           MainView.many?(state),
+          card <- if(b in [:done, :failed], do: [nil], else: [nil, "second"]),
+          draft <- ["hello", "!ls"],
           key <- Enum.map(MainView.entries(state), & &1.key) do
         held = %{"chat" => :chat, "first" => held_one, "second" => held_two}
-        state = type(%{state | main_view: :runs, runs_cursor: key}, "hello")
+        state = if card, do: card(state, card), else: state
+        state = type(%{state | main_view: :runs, runs_cursor: key}, draft)
 
-        send = {:intent, {:dispatch, :send, "hello", :main, []}}
+        send = {:intent, {:dispatch, :send, draft, :main, []}}
         {:ok, action} = Keymap.resolve(@enter, state, %{"send" => send})
         {next, effects} = Reducer.update(state, action)
         assert [request] = requests(effects)
 
-        ids = ["c" | Enum.map(runs ++ ones ++ twos, & &1.id)]
+        ids = Enum.map(runs ++ ones ++ twos, & &1.id)
         landed = request |> wire(ids) |> delivered_to(runs, held)
         landed = if landed == :assistant, do: landed, else: MainView.key_of(state, landed)
         name = Enum.find(MainView.entries(state), &(&1.key == landed)).name
 
-        assert quick_line(state) == name <> "  hello"
+        assert quick_line(state) == name <> "  " <> draft
         assert next.main_view == {:entry, landed}
-        assert MainView.target(state).key == landed
+        assert Composer.addressee(state).key == landed
         landed
       end
 

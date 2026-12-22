@@ -533,7 +533,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
 
   defp name(state, width) do
     with true <- MainView.many?(state),
-         %{name: name, role: role} = addressee(state),
+         %{name: name, role: role} = SwarmCodeCLI.UI.Composer.addressee(state),
          name = [{name, tint(role, state, [:bold])}, {"  ", tint(role, state)}],
          cells = Enum.sum_by(name, &Width.cells(elem(&1, 0), state.capabilities.ambiguous_width)),
          true <- width - cells >= @least_editor do
@@ -541,14 +541,6 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
     else
       _ -> []
     end
-  end
-
-  # A command and a `!` command go to the conversation, whichever run gets the
-  # messages.
-  defp addressee(state) do
-    if String.trim(draft_text(state)) == "" or SwarmCodeCLI.UI.Composer.message?(state),
-      do: MainView.target(state),
-      else: MainView.assistant(state)
   end
 
   # pass73 T5: the word "workflow" (K's `WorkflowKeyword`: whole word, outside

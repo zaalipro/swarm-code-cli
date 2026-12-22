@@ -177,9 +177,20 @@ defmodule SwarmCodeCLI.UI.Composer do
   def shell?(state), do: String.starts_with?(draft_text(state), "!")
 
   @doc """
-  Runs in frames: whether the draft is a message, which goes to
-  `MainView.target/1`. A `!` command, a `/` command and a message that goes as
-  `/create-workflow` go to the conversation, whichever run is on screen.
+  Runs in frames: who gets what Enter sends, as the input line and the footer
+  name it: `MainView.target/1` for a message, also before one is typed. All else
+  goes to the conversation, whichever run gets the messages.
+  """
+  @spec addressee(map()) :: MainView.target()
+  def addressee(state) do
+    if String.trim(draft_text(state)) == "" or message?(state),
+      do: MainView.target(state),
+      else: MainView.assistant(state)
+  end
+
+  @doc """
+  Whether the draft is a message: no `!` command, no `/` command and nothing
+  that goes as `/create-workflow`.
   """
   @spec message?(map()) :: boolean()
   def message?(state) do
@@ -250,7 +261,7 @@ defmodule SwarmCodeCLI.UI.Composer do
   end
 
   defp message_action(state) do
-    if match?({:lead, _, _}, MainView.target(state).to) or chat_turn(state) != nil,
+    if match?({:lead, _, _}, addressee(state).to) or chat_turn(state) != nil,
       do: :steer,
       else: :send
   end

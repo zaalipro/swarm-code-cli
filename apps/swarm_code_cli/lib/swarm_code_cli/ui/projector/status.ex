@@ -1170,14 +1170,12 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
 
   # Runs in frames: a message another run than the assistant gets names it.
   defp enter_words(action, state) do
-    name = if action in [:send, :steer], do: addressee(state)
-    if name, do: "send to " <> name, else: enter_words(action)
-  end
-
-  defp addressee(state) do
-    case MainView.target(state) do
-      %{key: key, name: name} when key not in [nil, :assistant] -> name
-      _ -> nil
+    with true <- action in [:send, :steer],
+         %{key: key, name: name} when key not in [nil, :assistant] <-
+           SwarmCodeCLI.UI.Composer.addressee(state) do
+      "send to " <> name
+    else
+      _ -> enter_words(action)
     end
   end
 
