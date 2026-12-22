@@ -918,6 +918,25 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
       assert at(rows, ~r/^  ⋔ Swarm  compare the .*…  working  4m 06s$/)
     end
 
+    test "has a blank row after it, also before a turn without a prompt" do
+      state = example() |> rich() |> opened(:assistant)
+      # The engine starts a turn when a run it launched has ended.
+      follow = ended(run("b", :chat, 4, parent_run_id: "s"))
+      state = put_model(state, runs: Map.put(state.read_model.runs, "b", follow))
+      answer = item("b-1", "b", 9, text: "Both are done.")
+      rows = state |> put_items(example_items() ++ [answer]) |> transcript()
+
+      marker = at(rows, ~r/^  ⧉ Workflow  find outdated packages/)
+      assert ["", "  ✳ Assistant" <> _, "    Both are done."] = Enum.drop(rows, marker + 1)
+
+      # With one entry nothing stands between two turns, as before.
+      state = put_model(state, runs: Map.take(state.read_model.runs, ["a", "b"]))
+      rows = state |> put_items(Enum.take(example_items(), 5) ++ [answer]) |> transcript()
+      header = length(rows) - 2
+      assert Enum.at(rows, header) =~ "✳ Assistant"
+      assert Enum.at(rows, header - 1) =~ "The retry path looks wrong"
+    end
+
     test "of a workflow whose author turn is not loaded is on the workflow's first row" do
       state = example()
       author = run("author", :chat, 4, title: "/create-workflow a nightly check", state: :done)

@@ -1243,7 +1243,11 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         if(model, do: [{"  " <> model, :faint}], else: [])
 
     right = header_state(ctx, state)
-    blank_before = if ctx.header_id != ctx.first_id, do: [blank()], else: []
+
+    # Runs in frames: among the markers of other runs a turn without a prompt
+    # starts with a blank row too, as one with a prompt does.
+    apart? = ctx.marker.runs != %{} and not ctx.view_first?
+    blank_before = if ctx.header_id != ctx.first_id or apart?, do: [blank()], else: []
     blank_before ++ [spec(left ++ [{:right, right}], nil)]
   end
 
