@@ -145,8 +145,31 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   # The arrows choose from the composer: select mode's transcript is gone.
   defp typing(state, from) do
-    if state.focus in from and "composer" in Reducer.focus_graph(state),
-      do: %{state | focus: "composer", hidden_focus: nil},
+    if "composer" in Reducer.focus_graph(%{state | layers: []}) do
+      shell_focus(state, fn kept ->
+        if kept.focus in from,
+          do: kept |> Map.put(:focus, "composer") |> Map.replace(:hidden_focus, nil),
+          else: kept
+      end)
+    else
+      state
+    end
+  end
+
+  # What covers the shell (a page or a card, an agent, Settings) gives back the
+  # focus it found, so a run that arrives meanwhile has to change that one.
+  defp shell_focus(state, move) do
+    state =
+      case state.layer_contexts do
+        [] -> move.(state)
+        contexts -> %{state | layer_contexts: List.update_at(contexts, -1, move)}
+      end
+
+    state =
+      if state.overlay, do: update_in(state.overlay.restore, move), else: state
+
+    if match?(%{restore: %{focus: _}}, state.settings),
+      do: update_in(state.settings.restore, move),
       else: state
   end
 
@@ -182,7 +205,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   is announced. Neither moves a view the user is reading.
   """
   def after_update(before, next, action, effects) do
-    next = next |> opened_conversation() |> announce(before, action)
+    next = next |> opened_conversation() |> first_agent(before) |> announce(before, action)
     {next, effects}
   end
 
@@ -190,9 +213,12 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
        when seen != id do
     with %{status: :ready} <- Map.get(state.watches, :workspace),
          %{conversation_id: ^id} <- Map.get(state.read_model.snapshots, :workspace) do
-      # `navigate/3` has reset the cursor; the focus is not this rule's.
+      # `navigate/3` has reset the cursor.
       runs? = MainView.many?(state) and Enum.any?(MainView.entries(state), &draws_the_eye?/1)
-      %{state | main_view_for: id, main_view: if(runs?, do: :runs, else: :stream)}
+      state = %{state | main_view_for: id, main_view: if(runs?, do: :runs, else: :stream)}
+
+      # The launch, which has no history, keeps the focus it was given.
+      if runs? and state.history != [], do: typing(state, ["main"]), else: state
     else
       _ -> state
     end
@@ -202,6 +228,16 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   defp draws_the_eye?(%{kind: kind} = entry),
     do: kind not in [:assistant, :research] and MainView.live?(entry)
+
+  # An opened run is drawn agent by agent from its first agent on: select mode
+  # ends with the rows it selected.
+  defp first_agent(%{focus: "main"} = state, before) do
+    if MainView.agents_body?(state) and not MainView.agents_body?(before),
+      do: typing(state, ["main"]),
+      else: state
+  end
+
+  defp first_agent(state, _before), do: state
 
   @doc "A run the user started is on screen now: All runs, with the cursor on it."
   def started(state, run_id) do

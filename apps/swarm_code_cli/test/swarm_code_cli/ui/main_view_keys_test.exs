@@ -50,7 +50,13 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
   defp notice(state), do: with({:command_feedback, text} <- state.notice, do: text)
 
   # A run's update on one of the two watches the service sends it to.
-  defp deliver(state, slot, run) do
+  defp deliver(state, slot, run),
+    do: delta(state, slot, :run_update, run, run.id, run.conversation_id)
+
+  defp deliver_agent(state, agent),
+    do: delta(state, :workspace, :agent_update, agent, agent.run_id, "c")
+
+  defp delta(state, slot, kind, body, run_id, conversation_id) do
     watch = Map.fetch!(state.watches, slot)
 
     update!(
@@ -65,11 +71,11 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
          revision: watch.sequence + 1,
          sequence: watch.sequence + 1,
          body: %Delta{
-           kind: :run_update,
-           entity_id: run.id,
-           run_id: run.id,
-           conversation_id: run.conversation_id,
-           body: run,
+           kind: kind,
+           entity_id: body.id,
+           run_id: run_id,
+           conversation_id: conversation_id,
+           body: body,
            revision: watch.sequence + 1,
            sequence: watch.sequence + 1
          }
@@ -450,6 +456,24 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       assert state.notice == nil
     end
 
+    test "with a live swarm shows All runs, gone to from Activity's list too" do
+      state = many() |> view({:entry, :assistant}) |> update!({:navigate, :activity})
+      runs = Map.values(state.read_model.runs)
+
+      state = update!(%{state | focus: "main"}, {:navigate, {:conversation, "c"}})
+      assert %{main_view: :stream, main_view_for: nil} = state
+
+      {state, _} = watch_ready(state, runs)
+      assert %{main_view: :runs, main_view_for: "c"} = state
+      # Its arrows choose a run at once.
+      assert press!(state, @down).runs_cursor == @swarm
+    end
+
+    test "at launch keeps the focus the launch asked for" do
+      runs = [ended(run("chat", :chat, 1)), run("swarm", :swarm, 2)]
+      assert %{main_view: :runs, focus: "main"} = open(runs, init: [focus: "main"])
+    end
+
     test "shows the chat when nothing beside it is live" do
       chat = open([run("chat", :chat, 1), ended(run("swarm", :swarm, 2))])
       assert MainView.of(chat) == {:entry, :assistant}
@@ -588,6 +612,58 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
       state = state |> deliver(:workspace, again) |> accept(request, "again")
       assert %{main_view: :runs, runs_cursor: {:run, "again"}, focus: "composer"} = state
+    end
+
+    test "under a page too: the arrows choose once it has closed" do
+      reading = put_agents(reading(), [agent("helper", "chat", 1)])
+      {state, effects} = reading |> type("/swarm compare three queue libraries") |> send()
+      [request] = requests(effects)
+      state = press!(state, ctrl("t"))
+      assert state.focus == "main"
+
+      # A page, a page over a page, Settings, an agent, and a page over an agent.
+      page = {:open_layer, {:library, :workflows}}
+      agent = {:overlay_open, "chat", "helper"}
+
+      for covers <- [
+            [page],
+            [page, {:open_layer, :help}],
+            [{:settings_open, nil}],
+            [agent],
+            [agent, {:open_layer, :help}]
+          ] do
+        covered = Enum.reduce(covers, state, &update!(&2, &1))
+        refute State.surface(covered) == :shell
+
+        # Closed at once it gives select mode back, as before.
+        assert uncover(covered).focus == "main"
+
+        arrived =
+          covered |> accept(request, "mine") |> deliver(:workspace, run("mine", :swarm, 3))
+
+        assert arrived.main_view == :runs
+        assert State.surface(arrived) == State.surface(covered)
+
+        shell = uncover(arrived)
+        assert shell.focus == "composer" and shell.main_view == :runs
+        assert press!(shell, @enter).main_view == {:entry, {:run, "mine"}}
+      end
+    end
+
+    defp uncover(state) do
+      if State.surface(state) == :shell, do: state, else: uncover(press!(state, @esc))
+    end
+
+    test "an opened swarm's first agent ends select mode, whose rows are gone" do
+      state = open([run("chat", :chat, 1), run("swarm", :swarm, 2)])
+      state = state |> view({:entry, @swarm}) |> press!(ctrl("t"))
+      assert state.focus == "main"
+
+      state = deliver_agent(state, agent("lead", "swarm", 2, role: :lead, depth: 0))
+      assert Map.has_key?(state.read_model.agents, "lead") and state.focus == "main"
+
+      state = deliver_agent(state, agent("reader", "swarm", 3))
+      assert MainView.agents_body?(state) and state.focus == "composer"
     end
 
     test "a retried chat turn is not kept as an unseen one" do
