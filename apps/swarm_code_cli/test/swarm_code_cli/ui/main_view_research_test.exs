@@ -13,7 +13,7 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
   import SwarmCodeCLI.UI.Pass73Helpers, except: [run: 2, run: 3]
 
   alias SwarmCodeCLI.UI.{Composer, Input, Keymap, Library, MainView, Motion, Reducer}
-  alias SwarmCodeCLI.UI.{SafeText, SessionRuntime, Size, Width}
+  alias SwarmCodeCLI.UI.{Projector, SafeText, SessionRuntime, Size, Switcher, Width}
   alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Projector.{AllRuns, Panel, PanelOrder, Status, Support}
 
@@ -40,6 +40,12 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
 
   # The research under the cursor of All runs.
   defp chosen(state), do: %{state | main_view: :runs, runs_cursor: @mine}
+
+  # What the frame is made of, and where.
+  defp regions(state) do
+    {scene, _targets} = Projector.project(state)
+    Enum.map(scene.regions, &{&1.role, &1.rect})
+  end
 
   describe "a conversation lists" do
     test "the researches it started, and those of other chats beside two entries" do
@@ -308,6 +314,47 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
       for key <- ["p", "f"], do: assert([_ | _] = state |> press!(ctrl(key)) |> screen())
       assert [_ | _] = state |> update!({:resize, %Size{columns: 100, rows: 30}}) |> screen()
       assert %{run: %{id: nil}} = SwarmCodeCLI.Companion.View.build(state, state.now)
+    end
+
+    test "the one-row strip and the rows under it stay as they were" do
+      other = run("other", :swarm, 9, conversation_id: "d", title: "work of another chat")
+
+      for columns <- [80, 100, 119, 120], others <- [[], [other]] do
+        state = mine([], columns: columns)
+        # The assistant has ended, and the user goes to the research below it.
+        runs = [ended(state.read_model.runs["a"]) | others]
+        before = state |> put_runs(runs) |> press!(@esc)
+        assert MainView.current(before).key == :assistant
+        later = press!(before, Input.key(:down))
+        assert MainView.current(later).key == @mine
+
+        assert regions(later) == regions(before)
+        # The strip has the run of this conversation, marked as such.
+        strip = &Enum.at(screen(&1), 1)
+        assert strip.(later) == strip.(before)
+        if columns < 120, do: assert(strip.(later) =~ "▌✳ review the checkout")
+      end
+    end
+
+    test "the palette still lists the agents of its ended runs" do
+      agents = [
+        agent("a", "a", 1, role: :assistant, depth: 0),
+        agent("one", "s", 2),
+        agent("two", "s", 3)
+      ]
+
+      state =
+        [ended(run("a", :chat, 1)), ended(run("s", :swarm, 2))]
+        |> open(agents: agents)
+        |> put_researches([research("7")], ["7"])
+
+      listed = fn cursor ->
+        entries = Switcher.catalogue(%{state | main_view: :runs, runs_cursor: cursor})
+        Enum.sort(for %{id: "agent:" <> id} <- entries, do: id)
+      end
+
+      assert listed.(:assistant) == ["a:a", "s:one", "s:two"]
+      assert listed.(@mine) == listed.(:assistant)
     end
 
     test "Enter opens the Deep Research page and leaves the view" do

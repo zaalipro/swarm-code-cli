@@ -10,6 +10,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
   after they arrive; what is not known is left out, never invented (R5).
   """
   alias SwarmCodeCLI.UI.DataSource.Lane
+  alias SwarmCodeCLI.UI.MainView
   alias SwarmCodeCLI.UI.Projector.Support
   alias SwarmCodeCLI.UI.Projector.Panel.{Glyph, Name}
   alias SwarmCodeCLI.UI.Projector.Inspector.{Hive, Words}
@@ -33,8 +34,19 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
 
   # ------------------------------------------------------------------ runs
 
-  @doc "The run the transcript shows (R4), or `nil`."
-  def in_chat(state), do: Support.run(state)
+  @doc """
+  The run the transcript shows (R4), or `nil`. While a deep research is selected
+  there is no run to act on (`Support.run/1`), but what only shows one, the strip
+  and the palette's agents, stays on the conversation's newest.
+  """
+  def in_chat(state), do: Support.run(state) || newest(state)
+
+  defp newest(state) do
+    state
+    |> MainView.entries()
+    |> Enum.flat_map(& &1.runs)
+    |> Enum.max_by(&{&1.created_sequence, &1.id}, fn -> nil end)
+  end
 
   @doc """
   The runs the panel draws, in display order: the run in chat first, then the
