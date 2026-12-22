@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.UI.Projector.Support do
   @moduledoc false
-  alias SwarmCodeCLI.UI.{ActionTarget, SafeText, Theme}
+  alias SwarmCodeCLI.UI.{ActionTarget, MainView, SafeText, Theme}
   alias SwarmCodeCLI.UI.Scene.{Block, Span, Style}
   alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Projector.Density
@@ -223,6 +223,10 @@ defmodule SwarmCodeCLI.UI.Projector.Support do
 
   defp pending_subject?(_, _), do: false
 
+  @doc """
+  The run on screen: the one a run view shows, and in a conversation with many
+  entries (`UI.MainView`) the run of the entry every key refers to.
+  """
   def run(state) do
     case state.destination do
       {:run, id} ->
@@ -234,10 +238,15 @@ defmodule SwarmCodeCLI.UI.Projector.Support do
       # ever and put every reply into a tab the user was not looking at. Both
       # data sources fill `created_sequence`; the id breaks ties.
       {:conversation, id} ->
-        state.read_model.runs
-        |> Map.values()
-        |> Enum.filter(&(&1.conversation_id == id))
-        |> Enum.max_by(&{&1.created_sequence, &1.id}, fn -> nil end)
+        with true <- MainView.many?(state), %{run: %{} = run} <- MainView.current(state) do
+          run
+        else
+          _ ->
+            state.read_model.runs
+            |> Map.values()
+            |> Enum.filter(&(&1.conversation_id == id))
+            |> Enum.max_by(&{&1.created_sequence, &1.id}, fn -> nil end)
+        end
 
       :activity ->
         nil

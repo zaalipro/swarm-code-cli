@@ -26,6 +26,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   `plan/3` returns the rows with the target each one stands for, which
   `PanelOrder.entries/1` reads, so the hint keys and the rows never disagree.
   """
+  alias SwarmCodeCLI.UI.MainView
   alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model, Shapes}
   alias SwarmCodeCLI.UI.Projector.Inspector.Changes
   alias SwarmCodeCLI.UI.Projector.Vitals
@@ -48,9 +49,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   end
 
   @doc """
-  cli020 E5 (Q8, §7.11): what `:auto` means now — `:full` once the visible
-  runs have two or more agents, something needs the user or the selected run
-  has a plan (E29), else `:hidden`. Every other mode is itself.
+  cli020 E5 (Q8, §7.11): what `:auto` means now — `:full` once the
+  conversation has two or more entries (`MainView`), the visible runs have two
+  or more agents, something needs the user or the selected run has a plan
+  (E29), else `:hidden`. Every other mode is itself.
   """
   @spec effective_mode(map()) :: :full | :compact | :hidden
   def effective_mode(state) do
@@ -65,9 +67,15 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   @spec cycle_order() :: [:auto | :full | :compact | :hidden]
   def cycle_order, do: [:auto, :full, :compact, :hidden]
 
-  @doc "Whether `:auto` shows the panel: ≥ 2 agents in visible runs, a needs-you item, a plan."
+  @doc """
+  Whether `:auto` shows the panel: many entries, ≥ 2 agents in visible runs, a
+  needs-you item, a plan. The entries come first, before `Model.runs/1`: that
+  asks which run is on screen, and with many entries the answer asks here.
+  """
   @spec auto_shown?(map()) :: boolean()
-  def auto_shown?(state) do
+  def auto_shown?(state), do: MainView.many?(state) or busy?(state)
+
+  defp busy?(state) do
     runs = Model.runs(state)
     ids = MapSet.new(runs, & &1.id)
 

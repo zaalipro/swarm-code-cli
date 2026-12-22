@@ -233,7 +233,22 @@ defmodule SwarmCodeCLI.UI.State do
     deadline_ms: 30_000,
     timers: %{},
     # pass 89a: a client of `ncode serve`; a quit stops nothing there.
-    attached?: false
+    attached?: false,
+    # Runs in frames (`UI.MainView`): what the main area shows while the
+    # conversation has two or more entries. None of these is saved.
+    # :stream | :runs | {:entry, entry_key}
+    main_view: :stream,
+    # The conversation `Reducer.MainView` last chose a view for as it opened.
+    main_view_for: nil,
+    # The selected entry: its key, :all (the side list's first row), or nil
+    # for the first one.
+    runs_cursor: nil,
+    # The first drawn row of All runs or of an opened swarm.
+    runs_offset: 0,
+    # The selected agent of an opened entry that is drawn agent by agent.
+    agent_cursor: nil,
+    # The side list has the arrows (Ctrl-G); read it through `MainView.side?/1`.
+    runs_side?: false
   ]
 
   @type t :: %__MODULE__{}

@@ -233,6 +233,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       error: present(agent.error),
       retry_at: Map.get(agent, :retry_at),
       elapsed: Lane.elapsed_ms(agent, state.now) || elapsed(agent, state),
+      started_at: Map.get(agent, :started_at),
       finished_at: Map.get(agent, :finished_at),
       tokens: tokens_of(agent),
       cost: Map.get(agent, :cost_usd),
@@ -245,6 +246,12 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       summary_rev: Map.get(agent, :summary_rev),
       revision: Map.get(agent, :revision),
       lane_at: Map.get(agent, :lane_at),
+      # Runs in frames: whether its own copy of the project has changes, its
+      # tool calls (`Lane.calls_window/4`) and what it last said.
+      changes_stat: Map.get(agent, :changes_stat),
+      calls: Map.get(agent, :calls, ""),
+      calls_at: Map.get(agent, :calls_at),
+      said: Map.get(agent, :said),
       title?: Name.ai_title?(agent),
       figure: figure(agent, p3, state.now, state),
       attention: attention(p3, p3 in [:working, :thinking] and quiet?(agent, state.now))

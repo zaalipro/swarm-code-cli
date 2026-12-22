@@ -1,0 +1,464 @@
+defmodule SwarmCodeCLI.UI.MainView do
+  @moduledoc """
+  Runs in frames: the runs of the conversation on screen as entries, and which
+  entry the main area, the side list, the title and every key refer to. Pure.
+
+  An entry is one piece of work: all chat turns together (the assistant), a
+  workflow with the turn that wrote it, the turns of one goal, or a run of its
+  own. A conversation with one entry has no view to choose: `of/1` answers
+  `:stream` and no key and no row changes.
+
+  `Support.run/1` and the side panel's `:auto` mode ask this module, so
+  `entries/1`, `many?/1` and `of/1` never ask `Support.run/1`, the panel or
+  the layout.
+  """
+  alias SwarmCodeCLI.UI.{Keymap, Layout, State}
+  alias SwarmCodeCLI.UI.Projector.Inspector
+  alias SwarmCodeCLI.UI.Projector.Inspector.Hive
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model}
+
+  @type key :: :assistant | {:run, binary()} | {:research, binary()}
+  @type entry :: %{
+          key: key(),
+          kind: :assistant | :swarm | :workflow | :goal | :research,
+          role: atom(),
+          mark: binary(),
+          name: binary(),
+          run: map() | nil,
+          runs: [map()],
+          state: :needs_you | :working | :paused | :failed | :stopped | :done,
+          request: binary(),
+          started_at: non_neg_integer() | nil,
+          finished_at: non_neg_integer() | nil
+        }
+
+  @live [:queued, :running, :streaming, :waiting_question, :waiting_approval, :paused, :retrying]
+  @open [:needs_you, :working, :paused]
+
+  # A run's theme kind to its entry's kind, role and name.
+  @looks %{
+    assistant: {:assistant, :run_assistant, "Assistant"},
+    swarm: {:swarm, :run_swarm, "Swarm"},
+    ultra: {:swarm, :run_ultra, "Ultra"},
+    workflow: {:workflow, :run_workflow, "Workflow"},
+    goal: {:goal, :run_goal, "Goal"},
+    research: {:research, :run_research_frame, "Research"}
+  }
+
+  @count_cells 13
+
+  # -------------------------------------------------------------- entries
+
+  @doc """
+  The entries of the conversation on screen, in display order: the assistant,
+  what works or waits by start, then what ended, newest end first. `[]` for
+  any other destination.
+  """
+  @spec entries(State.t()) :: [entry()]
+  def entries(state) do
+    {assistant, rest} =
+      state
+      |> groups()
+      |> Enum.map(&entry(&1, state))
+      |> numbered()
+      |> Enum.split_with(&(&1.key == :assistant))
+
+    {open, ended} = Enum.split_with(rest, &(&1.state in @open))
+
+    # `rest` is in start order.
+    assistant ++ open ++ (ended |> Enum.reverse() |> Enum.sort_by(&(-(&1.finished_at || 0))))
+  end
+
+  @doc "Whether the conversation on screen has two or more entries."
+  @spec many?(State.t()) :: boolean()
+  def many?(state), do: match?([_, _ | _], groups(state))
+
+  @doc "The key of the entry `run_id` belongs to, or nil."
+  @spec key_of(State.t(), binary()) :: key() | nil
+  def key_of(state, run_id) do
+    Enum.find_value(groups(state), fn %{key: key, runs: runs} ->
+      if Enum.any?(runs, &(&1.id == run_id)), do: key
+    end)
+  end
+
+  # The runs each entry holds, by start; `created_sequence` is when the run was
+  # created, so the order and the names' numbers never move.
+  defp groups(%{destination: {:conversation, id}} = state) do
+    runs =
+      state.read_model.runs
+      |> Map.values()
+      |> Enum.filter(&(&1.conversation_id == id and &1.state != :superseded))
+      |> Enum.sort_by(&{&1.created_sequence, &1.id})
+
+    {authors, runs} = Enum.split_with(runs, &author?/1)
+    author_ids = Enum.map(authors, & &1.id)
+
+    {written, runs} =
+      Enum.split_with(runs, &(&1.kind == :workflow and &1.parent_run_id in author_ids))
+
+    {chat, runs} = Enum.split_with(runs, &(&1.kind in [:chat, :consensus]))
+    {goals, runs} = Enum.split_with(runs, &(&1.kind == :goal))
+
+    groups =
+      Enum.map(authors, fn author ->
+        group(:workflow, [author | Enum.filter(written, &(&1.parent_run_id == author.id))])
+      end) ++
+        (goals |> Enum.chunk_by(&(&1.request || &1.title)) |> Enum.map(&group(:goal, &1))) ++
+        Enum.map(runs, &group(&1.kind, [&1]))
+
+    groups =
+      if chat == [], do: groups, else: [%{group(:assistant, chat) | key: :assistant} | groups]
+
+    Enum.sort_by(groups, fn %{runs: [first | _]} -> {first.created_sequence, first.id} end)
+  end
+
+  defp groups(_state), do: []
+
+  defp group(look, [first | _] = runs), do: %{key: {:run, first.id}, look: look, runs: runs}
+
+  # The turn that writes a workflow; the workflow it starts is its child.
+  defp author?(run),
+    do: run.kind == :chat and String.starts_with?(run.title, "/create-workflow")
+
+  defp entry(%{key: key, look: look, runs: [first | _] = runs}, state) do
+    {kind, role, name} = Map.fetch!(@looks, look)
+    newest = List.last(runs)
+
+    # The assistant is its newest live turn, else the newest one.
+    {asked, run} =
+      if key == :assistant do
+        run = List.last(Enum.filter(runs, &(&1.state in @live))) || newest
+        {run, run}
+      else
+        {first, newest}
+      end
+
+    %{
+      key: key,
+      kind: kind,
+      role: role,
+      mark: Draw.mark(look, state),
+      name: name,
+      run: run,
+      runs: runs,
+      state: entry_state(run),
+      request: request(asked),
+      started_at: asked.started_at,
+      finished_at: run.finished_at
+    }
+  end
+
+  defp entry_state(%{state: state, needs_you: needs} = run) do
+    cond do
+      state in [:waiting_question, :waiting_approval] or needs != [] -> :needs_you
+      state == :paused -> :paused
+      state in @live -> :working
+      state == :failed or (run.kind == :workflow and run.all_failed) -> :failed
+      state == :done -> :done
+      true -> :stopped
+    end
+  end
+
+  # What was asked, on one line and without its command.
+  defp request(run) do
+    (run.request || run.title)
+    |> Model.flat()
+    |> String.replace(~r/^\/(swarm|goal|create-workflow)( |$)/, "")
+  end
+
+  # Two entries of one name get their place among them (D5).
+  defp numbered(entries) do
+    names = Enum.frequencies_by(entries, & &1.name)
+
+    {entries, _seen} =
+      Enum.map_reduce(entries, %{}, fn %{name: name} = entry, seen ->
+        n = Map.get(seen, name, 0) + 1
+        entry = if names[name] > 1, do: %{entry | name: "#{name} #{n}"}, else: entry
+        {entry, Map.put(seen, name, n)}
+      end)
+
+    entries
+  end
+
+  # ------------------------------------------------------------- the view
+
+  @doc """
+  What the main area shows. With many entries the chat is always the opened
+  assistant; an entry that is gone falls back to All runs.
+  """
+  @spec of(State.t()) :: :stream | :runs | {:entry, key()}
+  def of(state), do: view(state, groups(state))
+
+  defp view(state, [_, _ | _] = entries) do
+    key =
+      case state.main_view do
+        {:entry, key} -> key
+        :stream -> :assistant
+        :runs -> nil
+      end
+
+    if Enum.any?(entries, &(&1.key == key)), do: {:entry, key}, else: :runs
+  end
+
+  defp view(_state, _entries), do: :stream
+
+  @doc "Whether the side list has the arrows; only where the side panel draws it."
+  @spec side?(State.t()) :: boolean()
+  def side?(state), do: state.runs_side? and match?({:entry, _}, of(state)) and side_drawn?(state)
+
+  @doc "Whether the side panel, and so the side list, is on screen."
+  @spec side_drawn?(State.t()) :: boolean()
+  def side_drawn?(state),
+    do:
+      Inspector.tab(state) == :agents and Map.has_key?(Layout.for_state(state).rects, :inspector)
+
+  @doc "The entry under the cursor; the first one for none, All runs or a gone key."
+  @spec selected(State.t()) :: entry() | nil
+  def selected(state) do
+    entries = entries(state)
+    find(entries, state.runs_cursor) || List.first(entries)
+  end
+
+  @doc "The opened entry, or nil."
+  @spec opened(State.t()) :: entry() | nil
+  def opened(state) do
+    case of(state) do
+      {:entry, key} -> find(entries(state), key)
+      _ -> nil
+    end
+  end
+
+  @doc """
+  The entry every key, the side panel, the title and a message refer to: the
+  cursor's one in All runs and in the side list, else the opened one.
+  """
+  @spec current(State.t()) :: entry() | nil
+  def current(state) do
+    entries = entries(state)
+
+    case view(state, entries) do
+      :stream ->
+        List.first(entries)
+
+      :runs ->
+        find(entries, state.runs_cursor) || List.first(entries)
+
+      {:entry, key} ->
+        cursor = if side?(state), do: find(entries, state.runs_cursor)
+        cursor || find(entries, key)
+    end
+  end
+
+  defp find(entries, key), do: Enum.find(entries, &(&1.key == key))
+
+  @doc "The sub-agents of the entry's run as `Panel.Model.agents/2` rows, without the lead."
+  @spec agents(State.t(), entry()) :: [map()]
+  def agents(_state, %{run: nil}), do: []
+
+  def agents(state, %{run: run}),
+    do: state |> Model.agents(run) |> Enum.reject(&(&1.role in [:lead, :assistant]))
+
+  @doc "Whether the opened entry is drawn agent by agent and not as a transcript."
+  @spec agents_body?(State.t()) :: boolean()
+  def agents_body?(state) do
+    case opened(state) do
+      %{kind: kind, run: %{id: id}} when kind in [:swarm, :workflow] ->
+        state |> Hive.agents(id) |> Enum.any?(&(&1.role not in [:lead, :assistant]))
+
+      _ ->
+        false
+    end
+  end
+
+  @doc """
+  The agent under the cursor of an opened entry; without one the first that
+  works, else the first.
+  """
+  @spec selected_agent(State.t()) :: map() | nil
+  def selected_agent(state) do
+    agents = if entry = opened(state), do: agents(state, entry), else: []
+
+    Enum.find(agents, &(&1.id == state.agent_cursor)) ||
+      Enum.find(agents, &(&1.state in [:working, :thinking])) || List.first(agents)
+  end
+
+  # ------------------------------------------------------------- the keys
+
+  @doc "Whether the view's own keys are live: an empty draft in the shell's composer."
+  @spec keys?(State.t()) :: boolean()
+  def keys?(state) do
+    State.surface(state) == :shell and state.focus == "composer" and many?(state) and
+      Keymap.draft_text(state) == ""
+  end
+
+  @doc "Whether Up, Down and Enter choose: All runs, the side list, an opened entry's agents."
+  @spec choosing?(State.t()) :: boolean()
+  def choosing?(state), do: of(state) == :runs or side?(state) or agents_body?(state)
+
+  @doc """
+  The run Ctrl-C stops: with many entries the newest live one of `current/1`
+  that this session has not asked to stop yet, else the turn in view.
+  """
+  @spec stop_target(State.t()) :: map() | nil
+  def stop_target(state) do
+    if many?(state) do
+      case current(state) do
+        %{runs: runs} ->
+          runs
+          |> Enum.filter(&(&1.state in @live and &1.id not in state.stops_asked))
+          |> List.last()
+
+        nil ->
+          nil
+      end
+    else
+      Keymap.live_turn(state, @live)
+    end
+  end
+
+  @doc "With many entries: the one Ctrl-C stops a run of now, or nil."
+  @spec stoppable(State.t()) :: entry() | nil
+  def stoppable(state) do
+    case stop_target(state) do
+      %{allowed_actions: actions} -> if :stop in actions, do: current(state)
+      nil -> nil
+    end
+  end
+
+  @doc "Whether the entry works, waits for you or is paused."
+  @spec live?(entry()) :: boolean()
+  def live?(entry), do: entry.state in @open
+
+  # -------------------------------------------------- the bar and its count
+
+  @doc "The pieces of the entry's bar (`Projector.RunFrame.bar/3`): counted facts only (D6)."
+  @spec parts(State.t(), entry()) :: [%{state: atom(), role: atom()}]
+  def parts(state, entry),
+    do: Enum.map(part_states(state, entry), &%{state: &1, role: entry.role})
+
+  @doc "The count beside the bar, at most 13 cells; empty when there is nothing to count."
+  @spec count(State.t(), entry()) :: binary()
+  def count(state, entry) do
+    text = count_text(state, entry)
+
+    if Draw.cells(text, state) > @count_cells,
+      do: String.replace(text, ~r/( of)? \S+$/, ""),
+      else: text
+  end
+
+  defp part_states(_state, %{kind: :assistant, run: %{plan: [_ | _] = plan}} = entry) do
+    Enum.map(plan, fn
+      %{status: :done} -> :ended
+      %{status: :in_progress} -> if entry.state in @open, do: run_part(entry), else: :none
+      _ -> :none
+    end)
+  end
+
+  defp part_states(
+         _state,
+         %{kind: :assistant, run: %{consensus: true, rounds: rounds} = run} = entry
+       )
+       when is_integer(rounds) and rounds > 1,
+       do: steps(run.round, rounds, entry)
+
+  defp part_states(_state, %{kind: :goal, run: %{goal_iterations: limit} = run} = entry)
+       when is_integer(limit) and limit > 0,
+       do: steps(run.goal_iteration, limit, entry)
+
+  defp part_states(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}),
+    do: Enum.map(phases, &phase_part/1)
+
+  defp part_states(state, %{kind: kind} = entry) when kind in [:swarm, :workflow] do
+    case agents(state, entry) do
+      [] -> [run_part(entry)]
+      agents -> agents |> Enum.sort_by(&{&1.started_at, &1.id}) |> Enum.map(&agent_part/1)
+    end
+  end
+
+  defp part_states(_state, entry), do: [run_part(entry)]
+
+  # One piece per round or turn: the ones before the current one have ended.
+  defp steps(current, count, entry) do
+    current = current || 1
+
+    for n <- 1..count do
+      cond do
+        n < current -> :ended
+        n == current -> run_part(entry)
+        true -> :none
+      end
+    end
+  end
+
+  # The run as one piece.
+  defp run_part(%{state: :working}), do: :live
+  defp run_part(%{state: state}) when state in [:needs_you, :paused], do: :waiting
+  defp run_part(%{state: :done}), do: :ended
+  defp run_part(_entry), do: :fail
+
+  defp phase_part(%{state: :running}), do: :live
+  defp phase_part(%{state: state}) when state in [:waiting, :paused], do: :waiting
+  defp phase_part(%{state: :queued}), do: :none
+  defp phase_part(%{agent_count: 0}), do: :none
+  defp phase_part(%{state: :done}), do: :ended
+  defp phase_part(%{state: :failed}), do: :fail
+
+  defp agent_part(%{state: state}) when state in [:working, :thinking], do: :live
+  defp agent_part(%{state: state}) when state in [:needs_you, :waiting, :paused], do: :waiting
+  defp agent_part(%{state: state}) when state in [:failed, :stopped, :turn_limit], do: :fail
+  defp agent_part(%{state: :queued}), do: :none
+  # It had its own copy of the project and changed nothing (D7).
+  defp agent_part(%{changes_stat: ""}), do: :warn
+  defp agent_part(_agent), do: :ended
+
+  defp count_text(_state, %{kind: :assistant, run: %{plan: [_ | _] = plan}}) do
+    total = length(plan)
+    done = Enum.count(plan, &(&1.status == :done))
+    current = Enum.find_index(plan, &(&1.status == :in_progress)) || done
+
+    if done == total,
+      do: "#{done} of #{total} done",
+      else: "step #{min(current + 1, total)} of #{total}"
+  end
+
+  defp count_text(_state, %{kind: :assistant, run: %{consensus: true, rounds: rounds} = run})
+       when is_integer(rounds) and rounds > 1,
+       do: "round #{run.round || 1} of #{rounds}"
+
+  defp count_text(_state, %{kind: :assistant, state: state}) when state in @open, do: "no plan"
+
+  defp count_text(_state, %{kind: :goal, run: %{goal_iteration: turn} = run})
+       when is_integer(turn) do
+    if (run.goal_iterations || 0) > 0,
+      do: "turn #{turn} of #{run.goal_iterations}",
+      else: "turn #{turn}"
+  end
+
+  # Only the turn that writes it exists.
+  defp count_text(_state, %{kind: :workflow, run: %{kind: :chat}, state: state})
+       when state in @open,
+       do: "being written"
+
+  defp count_text(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}) do
+    ended = Enum.count(phases, &(phase_part(&1) in [:ended, :fail]))
+    "#{ended} of #{length(phases)} phases"
+  end
+
+  defp count_text(state, %{kind: kind} = entry) when kind in [:swarm, :workflow] do
+    agents = agents(state, entry)
+
+    cond do
+      agents != [] ->
+        ended = Enum.count(agents, &(agent_part(&1) in [:ended, :warn, :fail]))
+        "#{ended} of #{length(agents)} ended"
+
+      kind == :swarm and entry.state in @open ->
+        "splitting"
+
+      true ->
+        ""
+    end
+  end
+
+  defp count_text(_state, _entry), do: ""
+end
