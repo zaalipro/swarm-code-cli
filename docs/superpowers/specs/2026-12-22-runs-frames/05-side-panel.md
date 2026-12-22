@@ -51,7 +51,8 @@ opened entry that entry, or the side list's cursor while it has the keys.
 - assistant, goal: plan steps, `▸ ` current, `✓ ` done, `· ` to do; at most 7, around the current.
   A judged turn without a plan: its judges as for a swarm
 - swarm: per agent mark, name (`min(20, inner - 2 - 16 - 1)` cells), 8 columns, time in 8 cells
-- workflow: per phase mark, name, and `6 of 6 failed`, `2 of 6 ended` or `no agents`
+- workflow: per phase mark, name, and `6 of 6 failed`, `2 of 6 ended`, `not started` (queued) or
+  `no agents`
 - research: nothing
 
 `selected?` is true for the same entry as in the main area. `hint?` only while the side list has the

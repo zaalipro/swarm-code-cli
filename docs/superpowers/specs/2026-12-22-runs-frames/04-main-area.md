@@ -65,6 +65,7 @@ The bar row is: bar, two blanks, count padded to 13, two blanks, columns.
   newest wraps to at most 3 rows and is `:text_primary`, older ones `:text_muted`. Source: the
   transcript items of the run that carry words (as `Turns.context/2` finds them); when none is
   loaded, the agent's `said` without a time.
+  Words the row above says whole already (`now`, or an agent's own row below) are not drawn again.
 - **Needs you**: the question's first line in `:warning` bold, at most 2 rows, then
   `Ctrl-N answer` (`Ctrl-N` in `:key`). The card itself opens as today.
 - **Swarm, running workflow phase**: per agent
@@ -81,9 +82,10 @@ The bar row is: bar, two blanks, count padded to 13, two blanks, columns.
 - **Failed workflow or swarm**: when all failed agents have the same `error`:
   `All 8 agents stopped on the same error: ` + the error in `:error` (at most 2 rows). When the error
   contains `unknown provider for model`:
-  `Check Workflow model in Settings (F2), then run /name again.` Otherwise one row per different
-  error, at most 3.
-- **Ended**: at most one row: the finding or the last words. No row when there are none.
+  `Check Workflow model in Settings (F2), then run /name again.` Otherwise `N failed` in `:error`,
+  then one row per different error, at most 3.
+- **Ended**: at most one row: the finding or the last words. No row when there are none. Above it
+  `N failed` in `:error` when agents of a swarm or workflow failed.
 
 All runs never lists tool calls, at any level of the setting.
 

@@ -32,7 +32,8 @@ tool names in this order, counting different files, folders and sites once:
 | `git_*` | `checked git` |
 | any other | `used N other tool(s)` |
 
-A row that is shown on its own (failed, written, running) is not counted.
+A row that is shown on its own (failed, written, running) is not counted, and neither is a call that
+verbose does not draw: a spawn whose agent has its own line or frame.
 
 ## 7.2 Where
 

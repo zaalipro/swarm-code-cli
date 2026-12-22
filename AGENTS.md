@@ -1056,6 +1056,10 @@ migration, `body_version` stays 1.
   digits) on agents and runs, `said`, `request`, `all_failed`, `thought` on a transcript item,
   `staged_images`, and `researches` (shell snapshot and delta, `Service.Researches`). A client older
   than these refuses a body that carries them, so update the terminal with the serve.
+- **What an agent writes now** (its `now` while a model call streams) is held in memory only:
+  `PersistedBackend`'s `live_text` keeps the whole sentences of the newest `{:nodes_patch, …}` text
+  (`PanelFacts.live_text/2`), at most 1,280 bytes for each of 512 calls, until the call or its run
+  ends. The rows `AgentStatus` summarizes never carry it, so it costs no call and no write.
 - **An opened run's rows** come from its own run watch beside the conversation's (at most 200
   records; the agent view loads the rest); `ReadModel.release/2` drops them when it closes.
 - `scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS]` is a loopback OpenAI-compatible model
