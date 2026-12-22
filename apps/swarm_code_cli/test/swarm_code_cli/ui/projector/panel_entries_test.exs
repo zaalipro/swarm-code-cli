@@ -518,5 +518,7 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
     rows = rows(state)
     assert hd(rows) == "▌✳ review the checkout code"
     refute Enum.any?(rows, &(&1 =~ "All runs"))
+    # Nor does a research of another chat make it a list.
+    assert rows(put_researches(state, [research("7")])) == rows
   end
 end

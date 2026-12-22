@@ -65,7 +65,8 @@ defmodule SwarmCodeCLI.UI.Projector.Shell do
   # A conversation with no run has nothing to inspect: the welcome takes the
   # dock's columns instead of a pane that says "No run selected".
   defp without_idle_inspector(state, %{rects: %{inspector: _, main: main} = rects} = layout) do
-    if Support.run(state) == nil and state.destination != :activity do
+    if Support.run(state) == nil and state.destination != :activity and
+         not MainView.many?(state) do
       width = layout.size.columns
       rects = Map.delete(rects, :inspector)
       rects = %{rects | main: %{main | width: width}}

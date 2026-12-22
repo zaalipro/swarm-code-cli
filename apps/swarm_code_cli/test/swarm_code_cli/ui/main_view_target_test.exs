@@ -34,8 +34,12 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
           state <- @live ++ @ended do
         state = open([in_state(run, state)], agents: [lead("r")])
 
-        assert shown(MainView.target(state)) ==
-                 %{to: :assistant, key: nil, name: "Assistant", hint: @today}
+        for state <- [state, put_researches(state, [research("7")])],
+            do:
+              assert(
+                shown(MainView.target(state)) ==
+                  %{to: :assistant, key: nil, name: "Assistant", hint: @today}
+              )
       end
     end
   end

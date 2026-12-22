@@ -331,6 +331,9 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     if why && not said?, do: [{Draw.g(:failed, state) <> " " <> why, :error}], else: []
   end
 
+  def now(%{research: %{state: :done}}, _people, _phases?, _state),
+    do: [{"report ready", :text_muted}]
+
   def now(%{run: run}, _people, _phases?, _state),
     do: if(label = run && Turns.stop_label(run), do: [{label, :warning}], else: [])
 
@@ -362,6 +365,15 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
       key -> [{key, :key, [:bold]}, {" answer", :text_muted}]
     end
   end
+
+  # Nobody of a research is on the wire: its round says how far it is.
+  defp doing(%{research: %{state: :queued}}, _people, _phases?, _state), do: "queued"
+  defp doing(%{research: %{state: :reporting}}, _people, _phases?, _state), do: "writing report"
+  defp doing(%{research: %{planned: 0}}, _people, _phases?, _state), do: "planning"
+
+  defp doing(%{research: %{planned: planned, reported: reported}}, _people, _phases?, _state),
+    do:
+      "#{min(reported, planned)} of #{planned} #{if planned == 1, do: "agent", else: "agents"} reported"
 
   defp doing(%{run: nil}, _people, _phases?, _state), do: nil
 

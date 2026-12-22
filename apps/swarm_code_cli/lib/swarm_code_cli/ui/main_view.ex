@@ -4,8 +4,9 @@ defmodule SwarmCodeCLI.UI.MainView do
   entry the main area, the side list, the title and every key refer to. Pure.
 
   An entry is one piece of work: all chat turns together (the assistant), a
-  workflow with the turn that wrote it, the turns of one goal, or a run of its
-  own. A conversation with one entry has no view to choose: `of/1` answers
+  workflow with the turn that wrote it, the turns of one goal, a run of its
+  own, or a deep research, which runs in a hidden conversation and so has no run
+  here, only what the service says of it. A conversation with one entry has no view to choose: `of/1` answers
   `:stream` and no key and no row changes.
 
   `Support.run/1` and the side panel's `:auto` mode ask this module, so
@@ -13,6 +14,7 @@ defmodule SwarmCodeCLI.UI.MainView do
   the layout.
   """
   alias SwarmCodeCLI.UI.{Keymap, Layout, State}
+  alias SwarmCodeCLI.UI.DataSource.DTO.ResearchFact
   alias SwarmCodeCLI.UI.Projector.Inspector
   alias SwarmCodeCLI.UI.Projector.Inspector.Hive
   alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model}
@@ -27,6 +29,7 @@ defmodule SwarmCodeCLI.UI.MainView do
           name: binary(),
           run: map() | nil,
           runs: [map()],
+          research: ResearchFact.t() | nil,
           state: :needs_you | :working | :paused | :failed | :stopped | :done,
           request: binary(),
           started_at: non_neg_integer() | nil,
@@ -67,8 +70,8 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   @doc """
   The entries of the conversation on screen, in display order: the assistant,
-  what works or waits by start, then what ended, newest end first. `[]` for
-  any other destination.
+  what works or waits by start, then what ended, newest end first; researches
+  after the runs of either group. `[]` for any other destination.
   """
   @spec entries(State.t()) :: [entry()]
   def entries(%{entries: entries, destination: {:conversation, _}}) when is_list(entries),
@@ -84,8 +87,12 @@ defmodule SwarmCodeCLI.UI.MainView do
 
     {open, ended} = Enum.split_with(rest, &(&1.state in @open))
 
-    # `rest` is in start order.
-    assistant ++ open ++ (ended |> Enum.reverse() |> Enum.sort_by(&(-(&1.finished_at || 0))))
+    # `rest` is in start order, the researches last.
+    assistant ++
+      open ++
+      (ended
+       |> Enum.reverse()
+       |> Enum.sort_by(&{&1.research != nil, -(&1.finished_at || 0)}))
   end
 
   @doc """
@@ -118,13 +125,18 @@ defmodule SwarmCodeCLI.UI.MainView do
     end)
   end
 
-  # The runs each entry holds, by start; `created_sequence` is when the run was
+  # The runs each entry holds, by start, then the researches; `created_sequence` is when the run was
   # created, so the order and the names' numbers never move. An entry has its
   # group's key and runs, so held entries answer for them.
   defp groups(%{entries: entries, destination: {:conversation, _}}) when is_list(entries),
     do: entries
 
-  defp groups(%{destination: {:conversation, id}} = state) do
+  defp groups(%{destination: {:conversation, id}} = state),
+    do: with_researches(run_groups(state, id), state, id)
+
+  defp groups(_state), do: []
+
+  defp run_groups(state, id) do
     runs =
       state.read_model.runs
       |> Map.values()
@@ -153,13 +165,45 @@ defmodule SwarmCodeCLI.UI.MainView do
     Enum.sort_by(groups, fn %{runs: [first | _]} -> {first.created_sequence, first.id} end)
   end
 
-  defp groups(_state), do: []
+  # A research is the project's. One the user started from this conversation
+  # belongs to it; any other stands beside two entries, and never makes a
+  # conversation with one entry into one with a view to choose.
+  defp with_researches(groups, %{read_model: %{researches: []}}, _id), do: groups
+
+  defp with_researches(groups, state, id) do
+    # The service has the newest first.
+    researches = Enum.reverse(state.read_model.researches)
+    own = Enum.filter(researches, &(state.own_researches[&1.id] == id))
+    shown = if match?([_, _ | _], groups ++ own), do: researches, else: own
+
+    groups ++
+      Enum.map(shown, &%{key: {:research, &1.id}, look: :research, runs: [], research: &1})
+  end
 
   defp group(look, [first | _] = runs), do: %{key: {:run, first.id}, look: look, runs: runs}
 
   # The turn that writes a workflow; the workflow it starts is its child.
   defp author?(run),
     do: run.kind == :chat and String.starts_with?(run.title, "/create-workflow")
+
+  defp entry(%{key: key, look: look, research: research}, state) do
+    {kind, role, name} = Map.fetch!(@looks, look)
+
+    %{
+      key: key,
+      kind: kind,
+      role: role,
+      mark: Draw.mark(look, state),
+      name: name,
+      run: nil,
+      runs: [],
+      research: research,
+      state: if(ResearchFact.live?(research), do: :working, else: research.state),
+      request: Model.flat(research.title),
+      started_at: research.started_at,
+      finished_at: research.finished_at
+    }
+  end
 
   defp entry(%{key: key, look: look, runs: [first | _] = runs}, state) do
     {kind, role, name} = Map.fetch!(@looks, look)
@@ -182,6 +226,7 @@ defmodule SwarmCodeCLI.UI.MainView do
       name: name,
       run: run,
       runs: runs,
+      research: nil,
       state: entry_state(run),
       request: request(asked),
       started_at: asked.started_at,
@@ -225,7 +270,8 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   @doc """
   What the main area shows. With many entries the chat is always the opened
-  assistant; an entry that is gone falls back to All runs.
+  assistant, or the one run there is beside researches: they never open All
+  runs by themselves. An entry that is gone falls back to All runs.
   """
   @spec of(State.t()) :: :stream | :runs | {:entry, key()}
   def of(state), do: view(state, groups(state))
@@ -234,7 +280,7 @@ defmodule SwarmCodeCLI.UI.MainView do
     key =
       case state.main_view do
         {:entry, key} -> key
-        :stream -> :assistant
+        :stream -> chat_key(entries)
         :runs -> nil
       end
 
@@ -242,6 +288,13 @@ defmodule SwarmCodeCLI.UI.MainView do
   end
 
   defp view(_state, _entries), do: :stream
+
+  defp chat_key(entries) do
+    case Enum.reject(entries, &match?({:research, _}, &1.key)) do
+      [%{key: key}] -> key
+      _ -> :assistant
+    end
+  end
 
   @doc "Whether the side list has the arrows; only where the side panel draws it."
   @spec side?(State.t()) :: boolean()
@@ -559,6 +612,15 @@ defmodule SwarmCodeCLI.UI.MainView do
     end
   end
 
+  # One piece per agent of the round, the ones that have reported first.
+  defp part_states(_state, %{research: %{planned: planned} = research} = entry)
+       when planned > 0 do
+    reported = min(research.reported, planned)
+    rest = if research.state == :reporting, do: :ended, else: run_part(entry)
+    List.duplicate(:ended, reported) ++ List.duplicate(rest, planned - reported)
+  end
+
+  defp part_states(_state, %{research: %{state: :reporting}}), do: [:ended]
   defp part_states(_state, entry), do: [run_part(entry)]
 
   # One piece per round or turn: the ones before the current one have ended.
@@ -625,6 +687,10 @@ defmodule SwarmCodeCLI.UI.MainView do
     end
   end
 
+  def progress(_state, %{research: %{round: round, rounds: rounds}})
+      when round > 0 and rounds > 0,
+      do: {min(round, rounds), rounds}
+
   def progress(_state, _entry), do: nil
 
   defp count_text(state, entry) do
@@ -640,7 +706,9 @@ defmodule SwarmCodeCLI.UI.MainView do
       else: "step #{n} of #{total}"
   end
 
-  defp counted(%{kind: :assistant}, n, total), do: "round #{n} of #{total}"
+  defp counted(%{kind: kind}, n, total) when kind in [:assistant, :research],
+    do: "round #{n} of #{total}"
+
   defp counted(%{kind: :goal}, n, total), do: "turn #{n} of #{total}"
 
   defp counted(%{kind: :workflow, run: %{phases: [_ | _]}}, n, total),

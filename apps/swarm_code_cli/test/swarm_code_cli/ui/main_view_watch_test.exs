@@ -280,8 +280,11 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       world = world([run("chat", :chat, 1)])
       world = act(world, {:main_view, {:open, :assistant}})
       ui = %{world.ui | main_view: {:entry, {:run, "chat"}}}
-      {next, effects} = Reducer.update(ui, {:focus, "main"})
-      assert watched(next) == nil and effects == []
+
+      for ui <- [ui, put_researches(ui, [research("7")])] do
+        {next, effects} = Reducer.update(ui, {:terminal_focus, :lost, 0})
+        assert watched(next) == nil and effects == []
+      end
     end
 
     test "goes from the turn that writes a workflow to the workflow" do

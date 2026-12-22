@@ -179,9 +179,13 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
   defp right(entry, state), do: AllRuns.right(entry, state)
 
   defp request_row(entry, inner, state) do
-    request = Draw.elide(entry.request, inner - @column_cells - 2, state)
+    # A research has no tool calls to say, so its question has their cells too.
+    {calls, room} =
+      if run = entry.run,
+        do: {AllRuns.calls(run, @columns, entry.role, state), inner - @column_cells - 2},
+        else: {[], inner}
 
-    {[{request, :text_primary}], AllRuns.calls(entry.run || %{}, @columns, entry.role, state)}
+    {[{Draw.elide(entry.request, room, state), :text_primary}], calls}
   end
 
   defp bar_row(entry, inner, state) do

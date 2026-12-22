@@ -45,6 +45,7 @@ defmodule SwarmCodeCLI.UI.MotionTest do
 
     test "never with one entry, nor once nothing works" do
       refute Motion.light?(one())
+      refute Motion.light?(put_researches(one(), [research("7")]))
       refute Motion.light?(all_ended(example()))
       assert Motion.tick(one()) == 0
     end

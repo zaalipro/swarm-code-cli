@@ -741,6 +741,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   @doc false
   def time_dependent?(%{lifecycle: :running, read_model: model, now: now} = ui) do
     Enum.any?(model.runs, fn {_, run} -> run.state in @live_run_states end) or
+      Enum.any?(Map.get(model, :researches, []), &DataSource.DTO.ResearchFact.live?/1) or
       SwarmCodeCLI.UI.State.fading_notice?(ui) or settings_ticking?(ui) or
       case Map.get(model, :toasts, []) do
         [%{at: at} | _] when is_integer(at) and is_integer(now) -> now - at < @toast_window_ms

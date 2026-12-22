@@ -195,9 +195,16 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
         assert MainView.of(state) == :stream
         refute MainView.side?(state) or MainView.keys?(state) or MainView.choosing?(state)
         assert MainView.opened(state) == nil and MainView.current(state).key == :assistant
+
+        # A research of another chat of the project is no second one.
+        foreign = put_researches(state, [research("7")])
+        assert MainView.of(foreign) == :stream
+        assert MainView.entries(foreign) == MainView.entries(state)
+        refute MainView.side?(foreign) or MainView.keys?(foreign) or MainView.choosing?(foreign)
       end
 
       assert MainView.current(open([])) == nil
+      assert MainView.current(put_researches(open([]), [research("7")])) == nil
     end
 
     test "with many entries the chat is the opened assistant" do
@@ -305,6 +312,7 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
     test "with one entry it stays the newest run" do
       state = open([run("one", :chat, 1), ended(run("two", :chat, 2))])
       assert Support.run(state).id == "two"
+      assert Support.run(put_researches(state, [research("7")])).id == "two"
       assert MainView.current(state).run.id == "one"
     end
   end
@@ -486,6 +494,7 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
     test "one entry: the turn in view, as before" do
       state = open([run("one", :chat, 1), run("two", :chat, 2)])
       assert MainView.stop_target(state).id == "two"
+      assert MainView.stop_target(put_researches(state, [research("7")])).id == "two"
       assert MainView.stop_target(open([ended(run("one", :chat, 1))])) == nil
     end
 

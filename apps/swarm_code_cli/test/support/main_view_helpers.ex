@@ -66,6 +66,35 @@ defmodule SwarmCodeCLI.UI.MainViewHelpers do
   def put_runs(state, runs),
     do: %{state | read_model: %{state.read_model | runs: Map.new(runs, &{&1.id, &1})}}
 
+  @doc "A deep research of the project, in the second of its three rounds."
+  def research(id, fields \\ []) do
+    struct!(
+      %DTO.ResearchFact{
+        id: id,
+        title: "which markdown editors work offline",
+        state: :running,
+        round: 2,
+        rounds: 3,
+        planned: 9,
+        reported: 5,
+        started_at: now() - 120_000
+      },
+      fields
+    )
+  end
+
+  @doc """
+  The project's researches, the newest first as the service has them; those
+  with an id of `own` were started from the conversation "c".
+  """
+  def put_researches(state, researches, own \\ []) do
+    %{
+      state
+      | read_model: %{state.read_model | researches: researches},
+        own_researches: Map.new(own, &{&1, "c"})
+    }
+  end
+
   # ------------------------------------------------- the spec's conversation
 
   # The end of a 20-second column, so that columns of every length end here.

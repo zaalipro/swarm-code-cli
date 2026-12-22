@@ -723,8 +723,10 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
 
   describe "one entry" do
     test "has no name on the input line and never steers" do
-      for run <- [run("s", :swarm, 1), run("s", :chat, 1), run("s", :goal, 1)] do
+      for run <- [run("s", :swarm, 1), run("s", :chat, 1), run("s", :goal, 1)],
+          researches <- [[], [research("7")]] do
         state = open([run], agents: [agent("lead", "s", 1, role: :lead, depth: 0)])
+        state = put_researches(state, researches)
         assert input_line(state) == "Type a message, or / for commands…"
         {next, effects} = state |> type("hello") |> enter()
         assert kinds(effects) == [{:dispatch, :send, "hello", :main, []}]

@@ -2186,7 +2186,11 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp entry_tab(state, direction) do
     entries = Enum.reject(MainView.entries(state), &match?({:research, _}, &1.key))
-    open_entry(state, neighbour(entries, MainView.current(state).key, & &1.key, direction).key)
+
+    case neighbour(entries, MainView.current(state).key, & &1.key, direction) do
+      %{key: key} -> open_entry(state, key)
+      nil -> {state, []}
+    end
   end
 
   defp neighbour(items, current, id, direction) do
@@ -3010,6 +3014,18 @@ defmodule SwarmCodeCLI.UI.Reducer do
        )
        when action in [:start, :resume],
        do: started_run(state, conv, run_id)
+
+  # A deep research belongs to the conversation it was started from; its own id
+  # is the last one. It moves no view.
+  defp note_feature_run(
+         state,
+         %{
+           kind: {:feature_command, :research, :start, nil, _},
+           scope: %{kind: :conversation, id: conv}
+         },
+         %Outcome{status: :accepted, identifiers: [_ | _] = ids}
+       ),
+       do: %{state | own_researches: Map.put(state.own_researches, List.last(ids), conv)}
 
   defp note_feature_run(state, _request, _outcome), do: state
 

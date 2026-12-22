@@ -266,7 +266,8 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   @doc """
   Esc with many entries, once no `!` command is left to stop: it goes back one
   level and stops nothing. In All runs it says which key stops the selected
-  run, and with no live run it is the first press of the rewind list's two.
+  run, and with no live run it is the first press of the rewind list's two: a
+  research is no turn of this conversation.
   """
   def escape(state) do
     cond do
@@ -276,7 +277,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       stoppable = MainView.stoppable(state) ->
         {%{state | notice: {:command_feedback, "Ctrl-C stops #{stoppable.name}."}}, []}
 
-      Enum.any?(MainView.entries(state), &MainView.live?/1) ->
+      Enum.any?(MainView.entries(state), &(&1.run != nil and MainView.live?(&1))) ->
         {state, []}
 
       true ->

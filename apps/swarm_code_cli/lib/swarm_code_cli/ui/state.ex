@@ -255,6 +255,10 @@ defmodule SwarmCodeCLI.UI.State do
     agent_cursor: nil,
     # The side list has the arrows (Ctrl-G); read it through `MainView.side?/1`.
     runs_side?: false,
+    # The deep researches the user started in this session, by the conversation
+    # they were started from: `%{research_id => conversation_id}`. Nothing
+    # else says where one belongs, so another conversation does not reset it.
+    own_researches: %{},
     # The entries of the conversation on screen, held for one projection only
     # (`MainView.with_entries/1`): two dozen readers a frame ask for them.
     entries: nil

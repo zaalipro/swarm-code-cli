@@ -6,6 +6,7 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
   """
   use ExUnit.Case, async: true
 
+  import SwarmCodeCLI.Cli020EHelpers, only: [plan: 1]
   import SwarmCodeCLI.UI.MainViewHelpers
   import SwarmCodeCLI.UI.Pass73Helpers, except: [run: 2, run: 3]
 
@@ -135,9 +136,14 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       }
     end
 
+    # Another chat of the project has a research at work, and one that ended.
+    defp foreign(state) do
+      put_researches(state, [research("8"), research("7", state: :done, finished_at: now())])
+    end
+
     defp without_view(state) do
       history = Enum.map(state.history, &Map.drop(&1, @view))
-      state |> Map.drop(@view) |> Map.put(:history, history)
+      state |> foreign() |> Map.drop(@view) |> Map.put(:history, history)
     end
 
     test "every key of the table does what it did" do
@@ -155,19 +161,30 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
           name = "#{binding.id} in #{context}"
 
           refute match?({:ok, {:main_view, _}}, resolved), name
-          assert Keymap.resolve(input, hostile(state), %{}) == resolved, name
 
-          with {:ok, action} <- resolved do
-            {next, effects} = update(state, action)
-            {other, other_effects} = update(hostile(state), action)
-            assert other_effects == effects, name
-            assert without_view(other) == without_view(next), name
+          for other <- [hostile(state), foreign(state), state |> hostile() |> foreign()] do
+            assert Keymap.resolve(input, other, %{}) == resolved, name
+
+            with {:ok, action} <- resolved do
+              {next, effects} = update(state, action)
+              {other, other_effects} = update(other, action)
+              assert other_effects == effects, name
+              assert without_view(other) == without_view(next), name
+            end
           end
 
           context
         end
 
       assert length(Enum.uniq(seen)) == 9
+    end
+
+    test "a research of another chat changes no cell of any screen" do
+      for {context, state} <- contexts(), {columns, rows} <- [{170, 45}, {100, 30}, {80, 24}] do
+        state = update!(state, {:resize, %Size{columns: columns, rows: rows}})
+        assert length(MainView.entries(foreign(state))) == 1
+        assert plan(foreign(state)) == plan(state), "#{context} at #{columns} cells"
+      end
     end
 
     # The keys this change gives a second meaning, spelled out.
