@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
   @moduledoc """
-  Runs in frames, 4.6: an opened swarm or workflow is what was asked,
+  Runs in frames, 4.6 and 4.7: an opened swarm or workflow is what was asked,
   what its lead did and one frame per agent; its scrolling and its cursor.
   Which watch it opens is `MainViewWatchTest`.
   """
@@ -24,6 +24,7 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
   @up Input.key(:up)
   @down Input.key(:down)
   @enter Input.key(:enter)
+  @esc Input.key(:escape)
 
   defp tier(state, caps), do: %{state | capabilities: struct!(state.capabilities, caps)}
   defp rich(state), do: tier(state, glyph_tier: :rich, color_mode: :truecolor)
@@ -159,6 +160,53 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
     assert [row] = row.()
     assert Width.cells(row_text(row), :narrow) == 38
     assert row_text(row) =~ ~r/^▌ ● Exq report  searching/
+  end
+
+  # -------------------------------------------------------- the opened agent
+
+  describe "an opened agent" do
+    test "closes on the swarm as it was" do
+      state = rich(open_swarm(columns: 170, rows: 30))
+      state = state |> press!(@up) |> press!(@up) |> press!(@down)
+      assert state.agent_cursor == "broadway"
+
+      opened = press!(state, @enter)
+      assert %{run_id: "s", node_id: "broadway"} = opened.overlay
+
+      # Its rows go on arriving under it.
+      opened = add_items(opened, [words("late", "s", "oban", 1, "One more thing.")])
+      fields = [:main_view, :agent_cursor, :runs_offset, :runs_cursor]
+      assert Map.take(press!(opened, @esc), fields) == Map.take(state, fields)
+    end
+
+    test "leaves the cursor on the last agent the user stepped to" do
+      state = rich(open_swarm(columns: 100, rows: 20))
+      opened = press!(state, @enter)
+      assert opened.overlay.node_id == "exq"
+
+      stepped = opened |> press!(Input.key(:left)) |> press!(Input.key(:left))
+      assert stepped.overlay.node_id == "oban"
+      # Nothing of the swarm moves under it.
+      assert stepped.agent_cursor == "exq"
+      assert stepped.runs_offset == opened.runs_offset
+
+      closed = press!(stepped, @esc)
+      assert closed.overlay == nil and closed.agent_cursor == "oban"
+      assert at(main(closed), ~r/Oban report .*41s/)
+    end
+
+    test "leaves it where it was after the lead, which has no frame" do
+      state = rich(open_swarm())
+      state = update!(state, {:overlay_open, "s", "lead-s"})
+      closed = press!(state, @esc)
+      assert closed.overlay == nil and closed.agent_cursor == nil
+    end
+
+    test "an agent of another run moves nothing" do
+      state = rich(open_swarm())
+      closed = state |> update!({:overlay_open, "a", "lead-a"}) |> press!(@esc)
+      assert closed.agent_cursor == nil and closed.runs_offset == state.runs_offset
+    end
   end
 
   test "an opened swarm at 170 columns" do

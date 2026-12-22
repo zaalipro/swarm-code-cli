@@ -244,11 +244,17 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   @doc """
   After every action: a conversation that has just opened shows All runs when
   another run than the assistant's is live, and a run the assistant started
-  is announced. Neither moves a view the user is reading. The opened run has a
-  watch of its own.
+  is announced. Neither moves a view the user is reading. A closed agent page
+  leaves the cursor on its agent, and the opened run has a watch of its own.
   """
   def after_update(before, next, action, effects) do
-    next = next |> opened_conversation() |> first_agent(before) |> announce(before, action)
+    next =
+      next
+      |> opened_conversation()
+      |> first_agent(before)
+      |> agent_closed(before)
+      |> announce(before, action)
+
     {next, watched} = watch_opened(next)
     {next, effects ++ watched}
   end
@@ -308,6 +314,21 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   end
 
   defp first_agent(state, _before), do: state
+
+  # An agent's page closes on the opened run as it was; only the cursor follows
+  # when the user went on to another agent there.
+  defp agent_closed(%{overlay: nil} = state, %{overlay: %{run_id: run, node_id: node}}) do
+    with true <- MainView.agents_body?(state),
+         %{run: %{id: ^run}} = entry <- MainView.opened(state),
+         true <- MainView.selected_agent(state).id != node,
+         true <- Enum.any?(MainView.agents(state, entry), &(&1.id == node)) do
+      keep_visible(%{state | agent_cursor: node}, node)
+    else
+      _ -> state
+    end
+  end
+
+  defp agent_closed(state, _before), do: state
 
   @doc "A run the user started is on screen now: All runs, with the cursor on it."
   def started(state, run_id) do
