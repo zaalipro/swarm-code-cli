@@ -165,6 +165,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
         {next, effects} = home_after_update(state, next, effects)
         {next, effects} = home_closed_interactions(state, next, effects)
         {next, effects} = Reducer.MainView.after_update(state, next, action, effects)
+        next = Pages.keep_drawn(next, state)
         # orbit int (SMOKE-F2): last, so a notice Home's own step set (the send
         # it deferred, a command it refused) is stamped too; stamped nowhere,
         # `notice_at` stayed nil and the notice never faded.

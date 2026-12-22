@@ -28,6 +28,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   alias SwarmCodeCLI.UI.Keymap.Bindings
   alias SwarmCodeCLI.UI.Reducer.PathCompletion
   alias SwarmCodeCLI.UI.Projector.RunsDashboard
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @type key :: {term(), [atom()]}
 
@@ -253,9 +254,11 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     selected = Map.get(state.selection, state.focus)
 
     # cli020 D17: `o` on a tool row opens its output, cut or not.
-    if Keymap.tool_row?(state, selected),
-      do: Keymap.tool_open(state, selected),
-      else: open_detail(state, table, run_id)
+    cond do
+      Turns.count_row?(state, selected) -> Keymap.expand_calls(state, selected)
+      Keymap.tool_row?(state, selected) -> Keymap.tool_open(state, selected)
+      true -> open_detail(state, table, run_id)
+    end
   end
 
   # ------------------------------------------------------- selection, scroll
@@ -287,8 +290,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   def run(:toggle_expand, _key, state, _table) do
     case selected(state) do
-      id when is_binary(id) -> ok({:expand, id, not MapSet.member?(state.expansions, id)})
-      _ -> :ignore
+      id when is_binary(id) ->
+        if Turns.count_row?(state, id),
+          do: Keymap.expand_calls(state, id),
+          else: ok({:expand, id, not MapSet.member?(state.expansions, id)})
+
+      _ ->
+        :ignore
     end
   end
 
@@ -649,8 +657,18 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   defp expansion(state, expanded?) do
     case selected(state) do
-      id when is_binary(id) -> ok({:expand, id, expanded?})
+      id when is_binary(id) -> ok({:expand, expansion_key(state, id, expanded?), expanded?})
       _ -> :ignore
+    end
+  end
+
+  # Runs in frames: a row that counts tool calls opens them. On one of them `h`
+  # folds the call's own output, then the whole group.
+  defp expansion_key(state, id, expanded?) do
+    case Turns.tool_group(state, id) do
+      {:folded, key} -> key
+      {:open, key} when not expanded? -> if id in state.expansions, do: id, else: key
+      _ -> id
     end
   end
 

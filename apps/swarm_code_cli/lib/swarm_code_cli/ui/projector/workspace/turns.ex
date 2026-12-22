@@ -30,6 +30,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   * A worker's items collapse into one lane line (`✦ worker-a ✓ 16s · 2 tools
     "…"`) that expands in place; agents with no item yet get a queued line.
   * A failed run ends in an error card with what to do next.
+  * At `/logs minimal` a finished call that went well takes no row, and at
+    `/logs medium` the calls under one message take one row that counts them.
 
   Every row belongs to exactly one item, so the height `ScrollMetrics` reports
   for an item is exactly the rows painted for it. Rows are specs (styled
@@ -52,6 +54,12 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   @summary_cells 36
   @lanes [:agent_lane_1, :agent_lane_2, :agent_lane_3, :agent_lane_4, :agent_lane_5]
   @worker_roles [:worker, :sub, :judge]
+  # Tool calls that have a row of their own at every level: they wrote a file,
+  # or asked the user.
+  @always_shown ~w(write_file edit_file edit_files move_file delete_file integrate_agent ask_user)
+  @commands ~w(run_command bash shell)
+  # What a count row counts, in its order.
+  @counted [:read, :command, :code, :web, :page, :folder, :agent, :git, :other]
   @live [:queued, :running, :streaming, :retrying, :waiting_question, :waiting_approval, :paused]
 
   @doc "Cells before the first cell of a transcript row's mark (the selection rail sits in them)."
@@ -313,8 +321,11 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       lead_tools: Enum.filter(lead_work, &(&1.kind == :tool)),
       notices: notices(state, run, items),
       view_first?: false,
-      pending?: false
+      pending?: false,
+      tool_groups: %{},
+      open_calls: %{}
     }
+    |> with_tool_groups(state)
   end
 
   @doc """
@@ -371,6 +382,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     |> context_for_items(run_id, own, %{runs: %{}, items: %{}})
     |> Map.put(:frames, name)
     |> lead_words()
+    |> with_tool_groups(state)
   end
 
   # A chat turn's answer has the words of all its steps, which `decompose/2`
@@ -424,12 +436,13 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     # Its last step's words are its report.
     repeated = if report && last && repeats_start?(report.text, last.text), do: last.id
 
+    steps = Enum.reject(steps, &(&1.id == repeated))
+    counts = tool_groups(steps, state, &words?/1)
+
     rows =
-      steps
-      |> Enum.reject(&(&1.id == repeated))
-      |> Enum.flat_map(fn
+      Enum.flat_map(steps, fn
         %{kind: :tool} = item ->
-          tool_rows(item, state, width, 0)
+          call_rows(item, counts, state, width, 0)
 
         item ->
           if words?(item),
@@ -1385,18 +1398,15 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp lead_rows(%{kind: :thinking} = item, ctx, state, width),
     do: step_rows(item, ctx, state, width)
 
-  # pass72 D9 (owner bug): a spawn and its agent's line were two rows for one
-  # agent; the agent's line stays, the spawn row goes unless it failed.
-  defp lead_rows(
-         %{kind: :tool, tool: %{name: "spawn_agent", status: status}},
-         ctx,
-         _state,
-         _width
-       )
-       when status != :failed and (map_size(ctx.workers) > 0 or is_map_key(ctx, :frames)),
-       do: []
+  defp lead_rows(%{kind: :tool} = item, ctx, state, width) do
+    cond do
+      # The count stands before what follows: a spawn is counted too.
+      calls = ctx.tool_groups[item.id] -> [count_row(calls, @body)]
+      call_drawn?(item, ctx, state) -> tool_rows(item, state, width)
+      true -> []
+    end
+  end
 
-  defp lead_rows(%{kind: :tool} = item, _ctx, state, width), do: tool_rows(item, state, width)
   # cli020 E12: a failed run prints its error once, in its failure block.
   defp lead_rows(%{kind: :error} = item, ctx, state, width) do
     if failure_repeat?(item, ctx), do: [], else: error_rows(item, state, width)
@@ -1447,6 +1457,220 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       end
 
     words ++ detail
+  end
+
+  # --- how much of the tool calls shows -------------------------------------------------------
+
+  @doc """
+  Whether a tool call has a row of its own at the level in force: at verbose
+  every one; else one that runs, waits, went wrong, wrote a file or asked the
+  user. Of the others medium has a count (`count_row?/2`), minimal nothing.
+  """
+  def tool_shown?(item, state) do
+    tool = item.tool || %DTO.ToolCall{}
+
+    level(state) == :verbose or
+      if(item.tool, do: tool.status, else: item.state) not in [:done, :superseded] or
+      tool.name in @always_shown or
+      Enum.any?([tool.added, tool.removed, tool.diff_ref], &(&1 != nil)) or
+      went_on?(item, tool)
+  end
+
+  defp level(state), do: Map.get(state, :tool_calls, :verbose)
+
+  # A finished call of a command that still runs, or did not end with 0. Only
+  # one in the background has fields for that; the others' output starts with it.
+  defp went_on?(_item, %{exit_code: code}) when is_integer(code) and code != 0, do: true
+
+  defp went_on?(_item, %{background_state: words}) when is_binary(words) and words != "",
+    do: words != "exit 0"
+
+  defp went_on?(_item, %{background: true, exit_code: code}), do: is_nil(code)
+
+  defp went_on?(item, %{name: name} = tool) when name in @commands do
+    case Enum.find([item.text, tool.detail], &String.starts_with?(&1 || "", "exit code ")) do
+      nil -> false
+      # The command it asks about has its own row.
+      "exit code pending" <> _ -> not poll?(tool)
+      words -> first_line(words) != "exit code 0"
+    end
+  end
+
+  defp went_on?(_item, _tool), do: false
+
+  # At medium: the calls without a row between one message and the next, by
+  # the first of them, whose place their count takes.
+  defp tool_groups(items, state, words?) do
+    if level(state) == :medium do
+      items
+      |> Enum.reduce([[]], fn item, [calls | groups] = all ->
+        cond do
+          words?.(item) -> [[] | all]
+          item.kind == :tool and not tool_shown?(item, state) -> [[item | calls] | groups]
+          true -> all
+        end
+      end)
+      |> Enum.reject(&(&1 == []))
+      |> Map.new(&{List.last(&1).id, Enum.reverse(&1)})
+    else
+      %{}
+    end
+  end
+
+  # The turn's own groups: `tool_groups` those that are a count, `open_calls`
+  # the calls of the opened ones, each with the key that folds its group.
+  defp with_tool_groups(ctx, state) do
+    if level(state) == :medium and not is_map_key(ctx.marker.runs, ctx.run_id) do
+      groups =
+        ctx.items
+        |> Enum.reject(&worker_item?(&1, ctx))
+        |> tool_groups(state, &says?(&1, ctx))
+
+      {opened, folded} =
+        Enum.split_with(groups, fn {_id, calls} -> open_key(calls, ctx, state) end)
+
+      open_calls =
+        for {_id, calls} <- opened,
+            key = open_key(calls, ctx, state),
+            call <- calls,
+            into: %{},
+            do: {call.id, key}
+
+      %{ctx | tool_groups: Map.new(folded), open_calls: open_calls}
+    else
+      ctx
+    end
+  end
+
+  # A call that ended later can become the first of an opened group, which
+  # stays open. One without a row to show stays a count.
+  defp open_key(calls, ctx, state) do
+    key = Enum.find_value(calls, &(group_key(&1.id) in state.expansions && group_key(&1.id)))
+    if key && not Enum.all?(calls, &silent_spawn?(&1, ctx)), do: key
+  end
+
+  defp group_key(id), do: "tools:" <> id
+
+  # Whether an item of the turn itself draws words, which end a group.
+  defp says?(%{role: :user}, _ctx), do: true
+  defp says?(%{kind: :shell}, _ctx), do: true
+  defp says?(%{kind: :thinking, id: id}, ctx), do: is_map_key(ctx.step_texts, id)
+  defp says?(%{kind: :error} = item, ctx), do: not failure_repeat?(item, ctx)
+
+  defp says?(%{kind: kind, id: id, text: text}, ctx) when kind in [:text, :system],
+    do:
+      not match?(%{answer: %{id: ^id}}, ctx) and not is_map_key(ctx.repeats, id) and
+        String.trim(text || "") != ""
+
+  defp says?(_item, _ctx), do: false
+
+  @doc """
+  The group of tool calls the item stands in at medium: `{:folded, key}` when
+  it draws their count, `{:open, key}` when it is one of an opened group's
+  rows, else nil. `key` in `State.expansions` is what opens the group.
+  """
+  def tool_group(state, id) do
+    if ctx = call_context(state, id) do
+      cond do
+        is_map_key(ctx.tool_groups, id) -> {:folded, group_key(id)}
+        key = ctx.open_calls[id] -> {:open, key}
+        true -> nil
+      end
+    end
+  end
+
+  @doc "The item whose row counts the call `id`, or nil."
+  def counted_by(state, id) do
+    if ctx = call_context(state, id) do
+      Enum.find_value(ctx.tool_groups, fn {first, calls} ->
+        if Enum.any?(calls, &(&1.id == id)), do: first
+      end)
+    end
+  end
+
+  defp call_context(state, id) do
+    with :medium <- level(state),
+         %{kind: :tool, run_id: run_id} <- Map.get(state.read_model.transcript, id) do
+      context(state, run_id)
+    else
+      _ -> nil
+    end
+  end
+
+  @doc "Whether the row of item `id` counts calls instead of showing one."
+  def count_row?(state, id), do: match?({:folded, _key}, tool_group(state, id))
+
+  defp call_drawn?(item, ctx, state),
+    do:
+      not silent_spawn?(item, ctx) and
+        (tool_shown?(item, state) or is_map_key(ctx.open_calls, item.id))
+
+  # pass72 D9 (owner bug): a spawn and its agent's line were two rows for one
+  # agent; the agent's line stays, the spawn row goes unless it failed.
+  defp silent_spawn?(%{tool: %{name: "spawn_agent", status: status}}, ctx),
+    do: status != :failed and (map_size(ctx.workers) > 0 or is_map_key(ctx, :frames))
+
+  defp silent_spawn?(_item, _ctx), do: false
+
+  # A call where nothing opens a group: in an agent's frame or under its line.
+  defp call_rows(item, counts, state, width, indent) do
+    cond do
+      calls = counts[item.id] -> [count_row(calls, indent)]
+      tool_shown?(item, state) -> tool_rows(item, state, width, indent)
+      true -> []
+    end
+  end
+
+  #       read 6 files · ran 2 commands · searched the code 3 times
+  # Under the verbs of the rows it stands for.
+  defp count_row(calls, indent) do
+    calls = Enum.group_by(calls, &counted_as((&1.tool && &1.tool.name) || ""), & &1.tool)
+    words = for kind <- @counted, tools = calls[kind], do: count_words(kind, tools)
+    pad = String.duplicate(" ", indent + 2)
+
+    [{pad, :plain}, {Enum.join(words, " · "), :muted}]
+    |> spec(nil)
+    |> Map.put(:keep_right, true)
+  end
+
+  defp counted_as("read_file"), do: :read
+  defp counted_as(name) when name in @commands, do: :command
+  defp counted_as(name) when name in ["grep", "find_files"], do: :code
+  defp counted_as("web_search"), do: :web
+  defp counted_as("web_fetch"), do: :page
+  defp counted_as("list_dir"), do: :folder
+  defp counted_as("spawn_agent"), do: :agent
+  defp counted_as("git_" <> _), do: :git
+
+  # A search tool of an MCP server; `search_issues` is no web search.
+  defp counted_as("mcp__" <> name) do
+    if String.ends_with?(name, "_search") or String.contains?(name, "web_search"),
+      do: :web,
+      else: :other
+  end
+
+  defp counted_as(_name), do: :other
+
+  defp count_words(:read, tools), do: "read " <> number(places(tools), "file")
+  defp count_words(:command, tools), do: "ran " <> number(length(tools), "command")
+  defp count_words(:code, tools), do: "searched the code " <> times(length(tools))
+  defp count_words(:web, tools), do: "searched the web " <> times(length(tools))
+  defp count_words(:page, tools), do: "opened " <> number(places(tools), "page")
+  defp count_words(:folder, tools), do: "listed " <> number(places(tools), "folder")
+  defp count_words(:agent, tools), do: "started " <> number(length(tools), "agent")
+  defp count_words(:git, _tools), do: "checked git"
+  defp count_words(:other, tools), do: "used " <> number(length(tools), "other tool")
+
+  defp number(1, word), do: "1 " <> word
+  defp number(n, word), do: "#{n} #{word}s"
+  defp times(1), do: "once"
+  defp times(n), do: "#{n} times"
+
+  # The same file, page or folder again is not another one.
+  defp places(tools) do
+    tools
+    |> Enum.uniq_by(&if(&1.files == [], do: target(&1, verb(&1)), else: &1.files))
+    |> length()
   end
 
   # --- tool rows ------------------------------------------------------------------------------
@@ -1532,7 +1756,9 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     [spec(left ++ [{:right, right}], nil) | body]
   end
 
-  defp show_diffs?(state), do: Map.get(state, :show_diffs, true) != false
+  # A switch of its own that only verbose has a use for.
+  defp show_diffs?(state),
+    do: level(state) == :verbose and Map.get(state, :show_diffs, true) != false
 
   defp background_pending?(item, tool),
     do:
@@ -1781,7 +2007,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   # A command's verdict is usually its last line ("11 tests, 1 failure"); a
   # read's is not, so only commands say it.
   defp last_line(%{text: text}, %{name: name})
-       when is_binary(text) and text != "" and name in ["run_command", "bash", "shell"] do
+       when is_binary(text) and text != "" and name in @commands do
     tail = binary_part(text, max(0, byte_size(text) - 512), min(byte_size(text), 512))
 
     tail
@@ -1810,9 +2036,12 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     line = lane_line(agent, agent_id, items, ctx, state)
 
     detail =
-      if expanded?,
-        do: Enum.flat_map(items, &worker_detail_rows(&1, ctx, state, width, true)),
-        else: stopped_report_rows(items, agent, ctx, state, width)
+      if expanded? do
+        counts = tool_groups(items, state, &(&1.kind not in [:tool, :thinking]))
+        Enum.flat_map(items, &worker_detail_rows(&1, ctx, state, width, counts))
+      else
+        stopped_report_rows(items, agent, ctx, state, width)
+      end
 
     [line | detail]
   end
@@ -1911,14 +2140,15 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   defp stat_words(_stat), do: nil
 
   # A worker's other items take no row until its lane is expanded; expanded,
-  # each shows under the lane line.
-  defp worker_detail_rows(item, ctx, state, width, force? \\ false) do
+  # each shows under the lane line (`counts` are its calls that are counted).
+  defp worker_detail_rows(item, ctx, state, width, counts \\ nil) do
+    force? = counts != nil
     first = Map.get(ctx.first_by_worker, item.agent_id)
     expanded? = MapSet.member?(state.expansions, first)
 
     cond do
       force? and item.kind == :tool ->
-        tool_rows(item, state, width, @body + 2)
+        call_rows(item, counts, state, width, @body + 2)
 
       force? and item.kind == :text ->
         report_rows(item.text, agent(item, state), state, width, @body + 2)
@@ -1932,7 +2162,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       expanded? or item.id == first ->
         []
 
-      selected?(state, item.id) ->
+      selected?(state, item.id) and (item.kind != :tool or tool_shown?(item, state)) ->
         tool_rows(item, state, width, @body + 2)
 
       true ->
@@ -2120,7 +2350,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   defp answer_rows(ctx, state, width) do
     text = String.trim(ctx.residual)
-    shown_before? = Enum.any?(ctx.items, &drawn_work?(&1, ctx))
+    shown_before? = Enum.any?(ctx.items, &drawn_work?(&1, ctx, state))
     slot = if ctx.answer.state in [:streaming, :running], do: {:answer, ctx.answer.id}, else: nil
 
     cond do
@@ -2162,17 +2392,24 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   # Whether an item of the turn draws a row between the header and the
   # answer: a call, an error, a worker's lane, a step that says something.
   # A folded step draws nothing, so the answer follows the header directly.
-  defp drawn_work?(item, ctx) do
+  defp drawn_work?(item, ctx, state) do
     cond do
       item.id == ctx.answer.id or item.role == :user -> false
       item.kind == :error and failure_repeat?(item, ctx) -> false
-      item.kind in [:tool, :error] -> true
+      item.kind == :error -> true
       Map.has_key?(ctx.worker_ids, item.id) -> true
+      item.kind == :tool and level(state) != :verbose -> own_call_drawn?(item, ctx, state)
+      item.kind == :tool -> true
       Map.has_key?(ctx.step_texts, item.id) -> true
       item.kind == :text and not worker_item?(item, ctx) -> String.trim(item.text || "") != ""
       true -> false
     end
   end
+
+  defp own_call_drawn?(item, ctx, state),
+    do:
+      not worker_item?(item, ctx) and
+        (is_map_key(ctx.tool_groups, item.id) or call_drawn?(item, ctx, state))
 
   defp failure_repeat?(item, %{run: %{state: :failed} = run}) do
     reason = present(run.error) || present(Map.get(run, :stop_label))

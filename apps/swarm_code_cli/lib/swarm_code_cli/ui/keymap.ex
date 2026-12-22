@@ -38,6 +38,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
   }
 
   alias SwarmCodeCLI.UI.Keymap.{Bindings, Context, Special}
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
   alias SwarmCodeCLI.UI.Settings
 
   # cli74 U1-2: the settings layer's contexts (spec §3.9.1).
@@ -1018,6 +1019,10 @@ defmodule SwarmCodeCLI.UI.Keymap do
           resolved -> resolved
         end
 
+      # Runs in frames: Enter on a row that counts tool calls shows them.
+      Turns.count_row?(state, selected) ->
+        expand_calls(state, selected)
+
       # cli020 D17 (ux-live-12): Enter on a tool row opens its full output
       # whether or not the row cut it; with no output to open it folds the
       # row open where one is drawn (pass70 Q9), else does nothing.
@@ -1035,6 +1040,12 @@ defmodule SwarmCodeCLI.UI.Keymap do
       true ->
         find_target(state, table, &match?({:local, {:expand, ^selected, _}}, &1))
     end
+  end
+
+  @doc false
+  def expand_calls(state, selected) do
+    {:folded, key} = Turns.tool_group(state, selected)
+    result({:expand, key, true})
   end
 
   @doc false
