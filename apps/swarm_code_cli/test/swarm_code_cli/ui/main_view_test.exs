@@ -446,6 +446,22 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
       state = beside(author)
       assert part_states(state, {:run, "author"}) == [:live]
       assert count(state, {:run, "author"}) == "being written"
+
+      # The turn's own helpers are not the workflow's agents: one piece still.
+      helpers = [
+        agent("lead", "author", 2, role: :lead, depth: 0),
+        agent("reader", "author", 3, state: :done, panel_state: :done),
+        agent("writer", "author", 4)
+      ]
+
+      state = beside(author, agents: helpers)
+      assert part_states(state, {:run, "author"}) == [:live]
+      assert count(state, {:run, "author"}) == "being written"
+
+      # It ended and wrote none: the bar and the count still agree.
+      state = beside(ended(author, :failed), agents: helpers)
+      assert part_states(state, {:run, "author"}) == [:fail]
+      assert count(state, {:run, "author"}) == ""
     end
 
     test "a goal's turns" do

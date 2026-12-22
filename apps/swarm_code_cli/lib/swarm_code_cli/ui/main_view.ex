@@ -365,6 +365,10 @@ defmodule SwarmCodeCLI.UI.MainView do
        when is_integer(limit) and limit > 0,
        do: steps(run.goal_iteration, limit, entry)
 
+  # Only the turn that writes it exists: its helpers are not the workflow's agents.
+  defp part_states(_state, %{kind: :workflow, run: %{kind: :chat}} = entry),
+    do: [run_part(entry)]
+
   defp part_states(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}),
     do: Enum.map(phases, &phase_part/1)
 
@@ -434,10 +438,9 @@ defmodule SwarmCodeCLI.UI.MainView do
       else: "turn #{turn}"
   end
 
-  # Only the turn that writes it exists.
-  defp count_text(_state, %{kind: :workflow, run: %{kind: :chat}, state: state})
-       when state in @open,
-       do: "being written"
+  # As in `part_states/2`: nothing to count once that turn has ended.
+  defp count_text(_state, %{kind: :workflow, run: %{kind: :chat}, state: state}),
+    do: if(state in @open, do: "being written", else: "")
 
   defp count_text(_state, %{kind: :workflow, run: %{phases: [_ | _] = phases}}) do
     ended = Enum.count(phases, &(phase_part(&1) in [:ended, :fail]))
