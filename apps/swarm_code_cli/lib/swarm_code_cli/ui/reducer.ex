@@ -2486,12 +2486,14 @@ defmodule SwarmCodeCLI.UI.Reducer do
   defp still_sending(next, _state, _intent, _effects), do: next
 
   # Runs in frames: a message to a run's lead names it under itself, as one
-  # from the agent overlay does, which records its own.
+  # from the agent overlay does, which records its own. With one entry nothing
+  # but the overlay steers by name.
   defp steered(%{overlay: nil} = state, [{:command, %{kind: {:steer, run, node, text, _}}}]) do
     name =
       with(%{name: name} <- Map.get(state.read_model.agents, node), do: name) || "the agent"
 
-    %{state | steers: Enum.take([{run, String.trim(text), node, name} | state.steers], 50)}
+    steers = Enum.take([{run, String.trim(text), node, name} | state.steers], 50)
+    if MainView.many?(state), do: %{state | steers: steers}, else: state
   end
 
   defp steered(state, _effects), do: state

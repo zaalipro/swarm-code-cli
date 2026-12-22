@@ -568,6 +568,17 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
         assert next.main_view == state.main_view
       end
     end
+
+    test "says no more than today under a message the palette steered" do
+      working = item("w", "chat", 9, node_id: "root-chat", state: :running)
+      state = open([run("chat", :chat, 1)], agents: [root("chat")]) |> put_items([working])
+      {state, effects} = state |> type("hello") |> press!(ctrl("p")) |> type("steer") |> enter()
+      assert kinds(effects) == [{:steer, "chat", "root-chat", "hello", []}]
+
+      state = deliver(state, :node_upsert, user_row("u", "chat", "hello"), "chat")
+      assert screen_text(state) =~ "→ to the running turn"
+      refute screen_text(state) =~ "steered to"
+    end
   end
 
   # The request as the wire has it: made-up ids are no UUIDs, so they become
