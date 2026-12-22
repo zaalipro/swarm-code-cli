@@ -7324,13 +7324,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     kind = delta["kind"]
 
-    # The cheap checks (route, run scope) come before `member?/2`, which reads
-    # the database for a run-scoped watch.
+    # The cheap checks (route, run scope) come before `hears?/2`, which reads
+    # the database for the watch of a run that is not held here.
     relevant =
       for {key, entry} <- state.watches,
           routed?(entry.slot, kind),
           entry.scope.kind != :run or entry.scope.id == delta["run_id"],
-          member?(state, entry.scope),
+          hears?(state, entry.scope),
           do: {key, entry}
 
     case relevant do
@@ -7345,6 +7345,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end)
     end
   end
+
+  # Runs in frames: an opened run is watched as long as it is on screen, and its
+  # every chunk comes by here. A run this process holds is its conversation's.
+  defp hears?(%{runs: runs}, %{kind: :run, id: id}) when is_map_key(runs, id), do: true
+  defp hears?(state, scope), do: member?(state, scope)
 
   defp deliver(acc, key, entry, delta, size) do
     # Coalesce complete entity replacements only. Stream events must retain
