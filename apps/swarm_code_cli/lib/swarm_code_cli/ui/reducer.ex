@@ -655,7 +655,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # many entries it goes back instead of stopping a run.
   defp transition(state, {:interrupt, :escape}) do
     cond do
-      shell_running?(state) ->
+      SwarmCodeCLI.UI.Composer.shell_running?(state) ->
         Remote.send(state, {:shell_stop, Remote.conversation(state)}, :shell)
 
       MainView.many?(state) ->
@@ -3476,21 +3476,6 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
       %{state | prompt_history: history, history_cursor: nil}
     end
-  end
-
-  # cli020 D7: a shell command of the conversation in view is running: its
-  # `shell.run` is unanswered, or its transcript row (kind `:shell`, C15)
-  # has no exit yet.
-  defp shell_running?(state) do
-    conversation = Remote.conversation(state)
-
-    Enum.any?(state.requests, fn {_, request} ->
-      match?({:shell_run, ^conversation, _}, request.kind)
-    end) or
-      Enum.any?(state.read_model.transcript, fn {_, item} ->
-        Map.get(item, :kind) == :shell and Map.get(item, :exit, :none) == nil and
-          Map.get(item, :conversation_id, conversation) == conversation
-      end)
   end
 
   # At most @history_conversations conversations keep a history; the one just

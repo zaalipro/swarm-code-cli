@@ -1020,8 +1020,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     key = fn ids -> home_key_words(ids, :composer, overrides, ascii?) end
     stops = MainView.stoppable(state)
     stop = if stops, do: "stop"
+    back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
 
-    # The binding ids of each hint and its words, nil where the key does nothing.
+    # The binding ids of each hint and its words, none where the key does nothing.
     hints =
       cond do
         MainView.of(state) == :runs ->
@@ -1035,23 +1036,27 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           [
             {[:composer_up, :composer_down], "choose run"},
             {[:send], "open"},
-            {[:interrupt_turn], "close list"}
+            {[:interrupt_turn], back? && "close list"}
           ]
 
         MainView.agents_body?(state) ->
           [
             {[:composer_up, :composer_down], "choose agent"},
             {[:send], "open"},
-            {[:interrupt_turn], "back"},
+            {[:interrupt_turn], back? && "back"},
             {[:runs_dashboard], "runs"},
             {[:interrupt], stop}
           ]
 
         true ->
-          [{[:interrupt_turn], "back"}, {[:runs_dashboard], "runs"}, {[:interrupt], stop}]
+          [
+            {[:interrupt_turn], back? && "back"},
+            {[:runs_dashboard], "runs"},
+            {[:interrupt], stop}
+          ]
       end
 
-    for {ids, words} <- hints, words != nil, label = key.(ids), do: {label, words}
+    for {ids, words} <- hints, words, label = key.(ids), do: {label, words}
   end
 
   defp draft_hints(state) do

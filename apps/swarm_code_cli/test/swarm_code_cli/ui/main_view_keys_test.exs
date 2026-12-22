@@ -416,6 +416,12 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       {state, effects} = press(state, @enter)
       assert [{:shell_run, _, _}] = Cli020State.commands(effects)
 
+      # So no hint says "back" meanwhile, in the side list neither.
+      assert Composer.esc_action(state) == :none
+
+      for state <- [state, press!(state, ctrl("g")), Cli020State.type(state, "next")],
+          do: refute(List.keymember?(Status.composer_hints(state), "Esc", 0))
+
       {state, effects} = press(state, @esc)
       assert [{:shell_stop, _}] = Cli020State.commands(effects)
       assert state.main_view == {:entry, @swarm}

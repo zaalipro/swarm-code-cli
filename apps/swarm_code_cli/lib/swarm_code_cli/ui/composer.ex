@@ -33,6 +33,7 @@ defmodule SwarmCodeCLI.UI.Composer do
   """
 
   alias SwarmCodeCLI.UI.{Drafts, Editor, Keymap, MainView, SlashPalette, State, WorkflowKeyword}
+  alias SwarmCodeCLI.UI.Reducer.Remote
 
   @type enter_action ::
           :send
@@ -90,7 +91,8 @@ defmodule SwarmCodeCLI.UI.Composer do
   so a surface can name it), `:close_layer`/`:close_overlay` closes what is
   on top, `:dismiss_completion` closes the `@path` list, `:back` leaves an
   opened run or the side list (with many entries, `UI.MainView`, Esc stops
-  nothing), `:none` nothing.
+  no run), `:none` nothing. A `!` command that runs is stopped before Esc goes
+  back, so it is not `:back` meanwhile.
   """
   @spec esc_action(map()) :: esc_action()
   def esc_action(state) do
@@ -112,7 +114,7 @@ defmodule SwarmCodeCLI.UI.Composer do
         :none
 
       MainView.many?(state) ->
-        if MainView.of(state) == :runs, do: :none, else: :back
+        if MainView.of(state) == :runs or shell_running?(state), do: :none, else: :back
 
       true ->
         case Keymap.live_turn(state) do
@@ -180,6 +182,24 @@ defmodule SwarmCodeCLI.UI.Composer do
       "!" <> rest -> String.trim(rest)
       _ -> nil
     end
+  end
+
+  @doc """
+  cli020 D7: whether a shell command of the conversation in view is running:
+  its `shell.run` is unanswered, or its transcript row (kind `:shell`, C15)
+  has no exit yet.
+  """
+  @spec shell_running?(map()) :: boolean()
+  def shell_running?(state) do
+    conversation = Remote.conversation(state)
+
+    Enum.any?(state.requests, fn {_, request} ->
+      match?({:shell_run, ^conversation, _}, request.kind)
+    end) or
+      Enum.any?(state.read_model.transcript, fn {_, item} ->
+        Map.get(item, :kind) == :shell and Map.get(item, :exit, :none) == nil and
+          Map.get(item, :conversation_id, conversation) == conversation
+      end)
   end
 
   defp composer_action(state, text) do
