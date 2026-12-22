@@ -11,7 +11,7 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
   import SwarmCodeCLI.UI.Pass73Helpers, only: [press!: 2, letter: 1, ctrl: 1]
 
   alias SwarmCodeCLI.UI.{Input, Keymap, Layout, Reducer, SafeText, ScrollMetrics}
-  alias SwarmCodeCLI.UI.DataSource.DTO
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO}
   alias SwarmCodeCLI.UI.Projector.{AgentFrames, FrameList}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
@@ -135,7 +135,7 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
         # The first run on screen has no blank row above it.
         for id <- Turns.view_order(state),
             id != "ask",
-            do: assert(height.(id) == by_item[id] || 0)
+            do: assert(height.(id) == Map.get(by_item, id, 0), "#{level} #{id}")
 
         painted = Enum.reject(main(state), &(&1 == ""))
         drawn = state |> rows() |> Enum.reject(&(&1 == ""))
@@ -377,11 +377,76 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
     end
 
     test "Ctrl-T never starts on a call without a row" do
-      items = chat() ++ [item("more", "a", 10, role: :user, text: "and the taxes")]
-      items = items ++ [%{read("r9", "lib/tax.ex") | run_id: "a"}, step("end", "")]
-      state = turn(items) |> at(:minimal) |> press!(ctrl("t"))
+      items = [asked(), step("w1", "First."), answer("First."), read("r1", "lib/a.ex")]
+      state = turn(items) |> at(:minimal)
+      assert row_of(state, "r1") == []
+      state = press!(state, ctrl("t"))
       assert state.focus == "main"
-      assert ScrollMetrics.height(%{state | selection: %{}}, :main, selected(state)) > 0
+      assert selected(state) == "w1"
+    end
+
+    test "a selected call that ends does not move the text being read" do
+      words = Enum.map_join(1..80, "\n\n", &"line #{&1}")
+      running = tool("r1", "read_file", "read lib/a.ex", status: :running, duration_ms: nil)
+      items = [asked(), step("w1", words), answer(words), read("r0", "lib/b.ex"), running]
+
+      for level <- @levels do
+        state = turn(items, rows: 30) |> at(level) |> press!(ctrl("t"))
+        assert selected(state) == "r1"
+        reading = state |> press!(Input.key(:page_up)) |> press!(Input.key(:page_up))
+        assert {"w1", _, _} = reading.scrolls.main.anchor
+
+        ended = deliver(reading, %{running | tool: %{running.tool | status: :done}})
+        kept = %{minimal: "w1", medium: "r0", verbose: "r1"}
+        assert selected(ended) == kept[level]
+        assert ended.scrolls.main.anchor == reading.scrolls.main.anchor, "#{level}"
+        # Selected, the words have a rail beside them.
+        top =
+          &(&1
+            |> main()
+            |> Enum.take(10)
+            |> Enum.map(fn row -> String.replace(row, ~r/^[▐ ]+/u, "") end))
+
+        assert top.(ended) == top.(reading), "#{level}"
+      end
+    end
+
+    test "the view follows when it stood on the call that lost its row" do
+      state = turn(chat()) |> select("r2")
+      scroll = %{state.scrolls.main | follow?: false, anchor: {"r2", 0, :top}}
+      state = %{state | scrolls: %{state.scrolls | main: scroll}}
+      assert update!(state, {:tool_calls, :medium}).scrolls.main.anchor == {"r1", 0, :top}
+    end
+
+    # The same item again, as the service sends it.
+    defp deliver(state, item) do
+      watch = state.watches.workspace
+      sequence = watch.sequence + 1
+
+      delta = %Delta{
+        kind: :node_upsert,
+        entity_id: item.id,
+        run_id: item.run_id,
+        conversation_id: "c",
+        body: %{item | revision: sequence},
+        revision: sequence,
+        sequence: sequence
+      }
+
+      update!(
+        state,
+        {:data,
+         %Delivery{
+           kind: :delta,
+           watch_ref: watch.watch_ref,
+           request_id: nil,
+           scope: watch.scope,
+           generation: watch.generation,
+           revision: sequence,
+           sequence: sequence,
+           body: delta
+         }}
+      )
     end
   end
 
@@ -427,7 +492,23 @@ defmodule SwarmCodeCLI.UI.Projector.ToolCallsTest do
       refute Enum.any?(rows(at(state, :minimal)), &(&1 =~ "spawn"))
       opened = %{at(state, :medium) | expansions: MapSet.new(["tools:sp"])}
       assert rows(opened) == rows(at(state, :medium))
-      # Enter on the worker's line is no count.
+
+      # Opened with other calls, the cursor goes to the first that has a row.
+      [ask, spawn, work] = items
+      spawns = [spawn, %{spawn | id: "sp2"}]
+      calls = [step("w1", "First."), answer("First.")] ++ spawns ++ [read("r1", "lib/b.ex")]
+      state = %{with_worker([ask | calls] ++ [work]) | expansions: MapSet.new()}
+      folded = state |> at(:medium) |> select("sp")
+      opened = press!(folded, @enter)
+      assert selected(opened) == "r1"
+      assert MapSet.to_list(opened.expansions) == ["tools:sp"]
+      refolded = press!(opened, letter("h"))
+      assert {selected(refolded), MapSet.size(refolded.expansions)} == {"sp", 0}
+    end
+
+    test "Enter on the worker's line is no count" do
+      items = [asked(), call("k0", "a", "scout", 80, "read lib/a.ex", name: "read_file")]
+      state = %{with_worker(items) | expansions: MapSet.new()}
       refute Turns.count_row?(at(state, :medium), "k0")
     end
   end

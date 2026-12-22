@@ -1579,12 +1579,20 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     end
   end
 
-  @doc "The item whose row counts the call `id`, or nil."
-  def counted_by(state, id) do
-    if ctx = call_context(state, id) do
-      Enum.find_value(ctx.tool_groups, fn {first, calls} ->
-        if Enum.any?(calls, &(&1.id == id)), do: first
-      end)
+  @doc """
+  The items that stand for the group of the call `id` at medium: the one that
+  draws its count, or the calls of an opened group, in order.
+  """
+  def group_rows(state, id) do
+    case call_context(state, id) do
+      %{open_calls: %{^id => key} = calls} = ctx ->
+        for item <- ctx.items, calls[item.id] == key, do: item.id
+
+      %{tool_groups: groups} ->
+        for {first, calls} <- groups, Enum.any?(calls, &(&1.id == id)), do: first
+
+      nil ->
+        []
     end
   end
 

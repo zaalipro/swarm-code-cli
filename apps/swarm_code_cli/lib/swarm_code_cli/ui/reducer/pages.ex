@@ -222,7 +222,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
 
   # Runs in frames: with fewer tool calls shown (`State.tool_calls`) the
   # selected one can lose its row, when the level changes or when it ends. The
-  # selection goes to the row that counts it, else to the nearest one drawn.
+  # selection goes to a row of its group, else to the nearest one drawn. The view
+  # stays, but where it stood on the lost row.
   def keep_drawn(%{focus: "main", layers: [], tool_calls: level} = state, before)
       when level != :verbose do
     id = Map.get(state.selection, "main")
@@ -231,9 +232,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
          %{kind: :tool} <- Map.get(state.read_model.transcript, id),
          height_for = ScrollMetrics.height_fun(state, :main),
          0 <- height_for.(id),
-         other when other != nil <- Turns.counted_by(state, id) || nearest(state, id, height_for) do
-      scroll = Map.get(state.scrolls, :main, %Scroll{})
-      scroll = if scroll.follow?, do: scroll, else: %{scroll | anchor: {other, 0, :top}}
+         other when other != nil <-
+           Enum.find(Turns.group_rows(state, id), &(height_for.(&1) > 0)) ||
+             nearest(state, id, height_for) do
+      scroll =
+        case Map.get(state.scrolls, :main, %Scroll{}) do
+          %{follow?: false, anchor: {^id, _, _}} = scroll ->
+            %{scroll | anchor: {other, 0, :top}}
+
+          scroll ->
+            scroll
+        end
 
       %{
         state
