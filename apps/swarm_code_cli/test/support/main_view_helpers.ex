@@ -310,8 +310,11 @@ defmodule SwarmCodeCLI.UI.MainViewHelpers do
     hunk = "@@ -0,0 +1,2 @@\n+# Broadway\n+Back-pressure is built in."
 
     items = [
-      item("s-2", "s", 240, agent_id: "lead-s", text: "One agent for each library."),
-      # The service makes an agent's report when the agent starts.
+      # The service makes an agent's item when the agent starts: the lead's has
+      # its last words once it is done, and its steps have what it says until then.
+      item("s-2", "s", 246, agent_id: "lead-s", state: :running),
+      words("s-4", "s", "lead-s", 240, "One agent for each library."),
+      words("s-5", "s", "lead-s", 78, "Oban is done, I wait for the other two."),
       item("oban-0", "s", 240,
         agent_id: "oban",
         text: "Now I will write the report.\n\n[No file changes.]"
@@ -342,7 +345,9 @@ defmodule SwarmCodeCLI.UI.MainViewHelpers do
       )
     ]
 
-    state |> put_items(example_items() ++ items) |> Map.put(:main_view, {:entry, {:run, "s"}})
+    state
+    |> put_items(Enum.sort_by(example_items() ++ items, & &1.at))
+    |> Map.put(:main_view, {:entry, {:run, "s"}})
   end
 
   @doc "A workflow at the second of its three phases, opened."

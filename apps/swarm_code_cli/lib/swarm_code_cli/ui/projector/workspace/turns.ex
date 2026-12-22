@@ -370,6 +370,33 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     state
     |> context_for_items(run_id, own, %{runs: %{}, items: %{}})
     |> Map.put(:frames, name)
+    |> lead_words()
+  end
+
+  # A chat turn's answer has the words of all its steps, which `decompose/2`
+  # finds in it. A swarm's lead has an item with its last words alone, and with
+  # none while it works: its steps say their own, but for the last one when that
+  # is the report, and the swarm's own message, the report again, says nothing.
+  defp lead_words(%{run: %{kind: :chat}} = ctx), do: ctx
+
+  defp lead_words(ctx) do
+    report = String.trim((ctx.answer && ctx.answer.text) || "")
+    steps = Enum.filter(ctx.items, &(&1.kind == :thinking and words?(&1)))
+    last = List.last(steps)
+    steps = if last && repeats_start?(report, last.text), do: Enum.drop(steps, -1), else: steps
+
+    again =
+      for %{kind: :system, text: text, id: id} <- ctx.items,
+          report != "" and String.trim(text) == report,
+          into: %{},
+          do: {id, true}
+
+    %{
+      ctx
+      | step_texts: Map.new(steps, &{&1.id, String.trim(&1.text)}),
+        residual: report,
+        repeats: Map.merge(ctx.repeats, again)
+    }
   end
 
   @doc """
@@ -1365,9 +1392,9 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
        when is_map_key(repeats, id),
        do: []
 
-  defp lead_rows(item, _ctx, state, width) do
+  defp lead_rows(item, ctx, state, width) do
     slot = if item.state in [:streaming, :running], do: {:lead, item.id}, else: nil
-    prose_rows(item.text, state, width, @body, slot) ++ cut_rows(item, state)
+    prose_rows(item.text, state, width, @body, slot) ++ cut_rows(item, ctx, state)
   end
 
   # What a step said, where the answer started with it; else nothing unless
@@ -1378,6 +1405,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     selected? = selected?(state, item.id)
 
     words = if said, do: prose_rows(said, state, width, @body), else: []
+
+    # A step of an opened swarm's lead says its own words, not the answer's:
+    # what is cut off them stands nowhere else.
+    words = if said && ctx[:frames], do: words ++ cut_rows(item, ctx, state), else: words
 
     detail =
       if expanded? or (selected? and words == []) do
@@ -2078,16 +2109,20 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         []
 
       shown_before? ->
-        [blank() | prose_rows(text, state, width, @body, slot)] ++ cut_rows(ctx.answer, state)
+        [blank() | prose_rows(text, state, width, @body, slot)] ++
+          cut_rows(ctx.answer, ctx, state)
 
       true ->
-        prose_rows(text, state, width, @body, slot) ++ cut_rows(ctx.answer, state)
+        prose_rows(text, state, width, @body, slot) ++ cut_rows(ctx.answer, ctx, state)
     end
   end
 
   # pass71 F1 (review R1): a reply longer than what the daemon sends inline
-  # (8 KB) says so under its last row, and names the key that opens it all.
-  defp cut_rows(item, state) do
+  # (8 KB) says so under its last row, and names the key that opens it all. No
+  # key does in an opened swarm, whose rows select mode cannot reach.
+  defp cut_rows(item, %{frames: _name}, state), do: rest_rows(item, @body, state)
+
+  defp cut_rows(item, _ctx, state) do
     key =
       if selected?(state, item.id), do: "Enter opens it all", else: "Ctrl-T, Enter opens it all"
 

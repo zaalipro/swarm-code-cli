@@ -8,7 +8,7 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
 
   import SwarmCodeCLI.Cli020EHelpers, only: [screen: 1]
   import SwarmCodeCLI.UI.MainViewHelpers
-  import SwarmCodeCLI.UI.Pass73Helpers, only: [press!: 2]
+  import SwarmCodeCLI.UI.Pass73Helpers, only: [ctrl: 1, press!: 2]
 
   alias SwarmCodeCLI.UI.{Input, Layout, MainView, Reducer, SafeText, ScrollMetrics, Theme, Width}
   alias SwarmCodeCLI.UI.DataSource.DTO
@@ -217,11 +217,11 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
 
       ⋔ Lead                                                                                                thinking ▮  4m 06s
         ✓ search queue benchmarks
+        One agent for each library.
+        Oban is done, I wait for the other two.
 
       ▏ also compare the licences                                                                                        #{later}
           → Swarm
-
-        One agent for each library.
 
     ╭─ ! Oban report  ended, changed no files ────────────────────────────────────────────────────── ▁▄▂▂▃▂▂▁▁▁      2m 41s ─╮
     │ ✓ fetch the Oban guides                                                                                           1.2s │
@@ -287,11 +287,11 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
 
       S Lead                                                     thinking |  4m 06s
         + search queue benchmarks
+        One agent for each library.
+        Oban is done, I wait for the other two.
 
       | also compare the licences                                             #{later}
           -> Swarm
-
-        One agent for each library.
 
     +- ! Oban report  ended, changed no files ----------------- _--.__    2m 41s -+
     | + fetch the Oban guides                                                1.2s |
@@ -448,7 +448,84 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
 
   # ------------------------------------------------- what the run did itself
 
+  # The swarm of `open_swarm/1` after its lead's last words.
+  defp lead_done(state, text, items, fields \\ []) do
+    state
+    |> update_run("s", state: :done, finished_at: now())
+    |> update_in([Access.key!(:read_model), Access.key!(:transcript), "s-2"], fn item ->
+      struct!(item, [state: :done, text: text] ++ fields)
+    end)
+    |> add_items(items)
+  end
+
+  defp above(rows), do: Enum.take(rows, at(rows, ~r/^╭─/u))
+  defp count(rows, text), do: Enum.count(rows, &(&1 =~ text))
+
+  defp assert_in_order(rows, texts) do
+    found = Enum.map(texts, &at(rows, &1))
+    assert Enum.all?(found) and found == Enum.sort(found), inspect(Enum.zip(texts, found))
+  end
+
   describe "above the agents" do
+    test "the lead's messages in their time, and its report once at the end" do
+      state = rich(open_swarm())
+      working = ["search queue", "One agent for", "Oban is done", "also compare", ~r/^╭─/u]
+      assert_in_order(list(state), ["▏ /swarm compare", ~r/⋔ Lead .* thinking/u | working])
+
+      # Its item has its last words alone, and so has the swarm's own message.
+      report = "Use Broadway.\n\nIt has back-pressure."
+
+      done =
+        lead_done(state, report, [
+          words("s-6", "s", "lead-s", 3, report),
+          item("s-7", "s", 1, kind: :system, agent_id: "lead-s", text: report)
+        ])
+
+      rows = list(done)
+      assert_in_order(rows, List.insert_at(working, 4, "Use Broadway."))
+      for text <- ["Use Broadway.", "back-pressure."], do: assert(count(above(rows), text) == 1)
+
+      # Another word of the swarm is no repeat.
+      stopped = item("s-7", "s", 1, kind: :system, text: "Swarm stopped by user.")
+      assert at(list(add_items(state, [stopped])), "Swarm stopped by user.")
+    end
+
+    test "a message the report begins with, whole, and not the start of the report" do
+      state = rich(open_swarm())
+
+      # The service cut the last step's words shorter than the report.
+      cut = %DTO.DetailRef{id: "s-7", total_bytes: 3_000}
+
+      rows =
+        state
+        |> lead_done("Use Broadway. It has back-pressure.", [
+          words("s-6", "s", "lead-s", 30, "Use Broadway."),
+          words("s-7", "s", "lead-s", 3, "Use Broadway. It has", detail_ref: cut)
+        ])
+        |> list()
+        |> above()
+
+      assert Enum.filter(rows, &(&1 =~ "Broadway")) ==
+               ["    Use Broadway.", "    Use Broadway. It has back-pressure."]
+    end
+
+    test "how much of a long message the service kept, and no key that does nothing here" do
+      cut = &%DTO.DetailRef{id: &1, total_bytes: 20_000}
+      state = rich(open_swarm())
+
+      state =
+        add_items(state, [words("s-6", "s", "lead-s", 30, "A plan.", detail_ref: cut.("s-6"))])
+
+      state = lead_done(state, "Use Broadway.", [], detail_ref: cut.("s-2"))
+      rows = list(state)
+
+      for text <- ["A plan.", "Use Broadway."],
+          do: assert(Enum.at(rows, at(rows, text) + 1) =~ ~r/^    … 20.0 kB more$/)
+
+      # Select mode has no rows to choose from in an opened swarm.
+      assert press!(state, ctrl("t")).focus == "composer"
+    end
+
     test "the lead's calls but the ones that started the agents" do
       spawned = item("s-5", "s", 239, kind: :tool, role: :tool)
       spawned = %{spawned | tool: %DTO.ToolCall{name: "spawn_agent", title: "Exq", status: :done}}
@@ -460,9 +537,8 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
       }
 
       rows = open_swarm() |> rich() |> add_items([spawned, failed]) |> list()
-      above = Enum.take(rows, at(rows, ~r/^╭─/u))
-      refute Enum.any?(above, &(&1 =~ "Exq"))
-      assert at(above, "fourth one")
+      refute at(above(rows), "Exq")
+      assert at(above(rows), "fourth one")
     end
 
     test "a message the user sent to the lead, with the entry's own name" do
@@ -531,9 +607,16 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
         ended(run("author", :chat, 3, title: "/create-workflow a nightly check"), :done, now())
     }
 
+    # The answer of a chat turn has the words of all its steps.
+    steps = ["I read the project first.", "I write its phases."]
+
     items = [
       item("n-0", "author", 200, role: :user, text: "/create-workflow a nightly check"),
-      item("n-1", "author", 199, text: "It has three phases.")
+      item("n-1", "author", 199, text: Enum.join(steps ++ ["It has three phases."], "\n\n"))
+      | for(
+          {text, n} <- Enum.with_index(steps),
+          do: words("n-#{n + 2}", "author", nil, 198 - n, text)
+        )
     ]
 
     state = update_in(state.read_model.runs, &Map.merge(&1, runs))
@@ -544,6 +627,7 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
     answer = at(rows, "It has three phases.")
     launched = at(rows, "▏ /outdated-packages")
     assert asked < answer and answer < launched and launched < at(rows, "✓ Baseline  1 agent")
+    for text <- steps, do: assert(count(rows, text) == 1)
     assert at(rows, ~r/^╭─ ● Runtime packages  running mix hex.outdated/u)
   end
 
