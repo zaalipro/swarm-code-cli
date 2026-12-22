@@ -9,7 +9,15 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   alias SwarmCodeCLI.UI.Projector.{AgentFrames, AllRuns, FrameList}
   alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind, Watch}
 
-  @fields [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
+  @fields [
+    :main_view,
+    :main_view_for,
+    :runs_cursor,
+    :runs_offset,
+    :runs_message,
+    :agent_cursor,
+    :runs_side?
+  ]
 
   @doc "The view's fields and their defaults: another conversation starts afresh."
   def fields, do: Map.take(%State{}, @fields)
@@ -114,6 +122,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       | main_view: {:entry, key},
         scrolls: Map.put(state.scrolls, :main, Scroll.new()),
         runs_offset: 0,
+        runs_message: nil,
         agent_cursor: nil,
         runs_side?: false,
         last_escape_at: nil
@@ -140,68 +149,58 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
     |> keep_visible(key)
   end
 
-  # The frame under the cursor is on screen after every move, and the rows of
-  # `{:message, run}` when one has been sent; those are no frame of the list.
+  # The frame under the cursor is on screen after every move; a message is no
+  # frame of the list.
   defp keep_visible(state, key) do
-    {layout, height} = frames(state)
-    message? = &match?({:message, _}, &1)
-
-    layout =
-      if message?.(key),
-        do: layout,
-        else: %{layout | spans: Enum.reject(layout.spans, &message?.(&1.key))}
-
-    %{state | runs_offset: FrameList.keep_visible(state.runs_offset, layout, key, height)}
+    {layout, height, offset} = frames(state)
+    frames = %{layout | spans: Enum.reject(layout.spans, &match?({:message, _}, &1.key))}
+    offset = FrameList.keep_visible(offset, frames, key, height)
+    %{state | runs_offset: offset, runs_message: nil}
   end
 
   @doc """
   What leaves the composer is what you look at next: the entry a message or a
-  `!` command went to opens, at its newest rows, and an opened swarm shows what
-  was said last. A slash command moves nothing: the run it starts does.
+  `!` command went to opens, at its newest rows. A list of frames has no end to
+  follow: it keeps the message on screen, whatever arrives around it. A slash
+  command moves nothing: the run it starts does.
   """
   def sent(%{overlay: nil} = state, [{:command, request}]) do
-    key = if MainView.many?(state), do: landed(state, request.kind)
-
-    cond do
-      key == nil -> state
-      state.main_view == {:entry, key} -> show_message(state, key)
-      true -> state |> opened(key) |> show_message(key)
+    with true <- MainView.many?(state),
+         {key, run_id} when key != nil <- landed(state, request.kind) do
+      state = if state.main_view == {:entry, key}, do: state, else: opened(state, key)
+      %{state | runs_message: run_id}
+    else
+      _ -> state
     end
   end
 
   def sent(state, _effects), do: state
 
-  # The entry a request puts the draft in. The service gives a message to the
-  # chat turn that runs; one that is queued starts a turn of the assistant's.
-  defp landed(state, {:steer, run_id, _, _, _}), do: MainView.key_of(state, run_id)
-  defp landed(_state, {:shell_run, _, _}), do: :assistant
+  # The entry a request puts the draft in and the live run that gets it as a
+  # message. The service gives a message to the chat turn that runs; one that
+  # is queued starts a turn of the assistant's.
+  defp landed(state, {:steer, run_id, _, _, _}), do: {MainView.key_of(state, run_id), run_id}
+  defp landed(_state, {:shell_run, _, _}), do: {:assistant, nil}
 
   defp landed(state, {:dispatch, operation, text, _, _}) do
     turn = if operation == :send, do: MainView.steered_run(state)
 
     cond do
       String.starts_with?(String.trim_leading(text), "/") -> nil
-      turn -> MainView.key_of(state, turn.id)
-      true -> :assistant
+      turn -> {MainView.key_of(state, turn.id), turn.id}
+      true -> {:assistant, nil}
     end
   end
 
   defp landed(_state, _kind), do: nil
-
-  # A list of frames has no end to follow.
-  defp show_message(state, key) do
-    if MainView.agents_body?(state) and match?({:run, _}, key),
-      do: keep_visible(state, {:message, MainView.opened(state).run.id}),
-      else: state
-  end
 
   @doc "Whether the main area is a list of frames, which `scroll/2` moves, and no transcript."
   def frames?(state), do: MainView.of(state) == :runs or MainView.agents_body?(state)
 
   @doc "The wheel and the paging keys over the frames: only they move."
   def scroll(state, operation) do
-    {%{total: total}, height} = frames(state)
-    offset = FrameList.clamp(state.runs_offset, total, height)
+    {%{total: total}, height, offset} = frames(state)
+    offset = FrameList.clamp(offset, total, height)
 
     offset =
       case operation do
@@ -214,15 +213,16 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
         _ -> offset
       end
 
-    %{state | runs_offset: FrameList.clamp(offset, total, height)}
+    %{state | runs_offset: FrameList.clamp(offset, total, height), runs_message: nil}
   end
 
+  # The list, the rows there are for it and the first one on screen.
   defp frames(state) do
     width = ScrollMetrics.viewport(state, :main).width
+    height = ScrollMetrics.content_height(state, :main)
     list = if MainView.of(state) == :runs, do: AllRuns, else: AgentFrames
-
-    {state |> list.blocks(width) |> FrameList.layout(),
-     ScrollMetrics.content_height(state, :main)}
+    layout = state |> list.blocks(width) |> FrameList.layout()
+    {layout, height, AgentFrames.offset(state, layout, height)}
   end
 
   defp entry_keys(state), do: Enum.map(MainView.entries(state), & &1.key)
@@ -301,7 +301,6 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       |> opened_conversation()
       |> first_agent(before)
       |> agent_closed(before)
-      |> message_arrived(before, action)
       |> announce(before, action)
 
     {next, watched} = watch_opened(next)
@@ -378,26 +377,6 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   end
 
   defp agent_closed(state, _before), do: state
-
-  # The service sends the message back once the run has it: only then an
-  # opened swarm has a row to show.
-  defp message_arrived(
-         %{overlay: nil} = state,
-         before,
-         {:data, %{kind: :delta, body: %{kind: :node_upsert, entity_id: id, body: item}}}
-       ) do
-    with %{role: :user, run_id: run_id, text: text} when is_binary(text) <- item,
-         false <- Map.has_key?(before.read_model.transcript, id),
-         text = String.trim(text),
-         true <- Enum.any?(state.steers, &match?({^run_id, ^text, _, _}, &1)),
-         %{key: key, run: %{id: ^run_id}} <- MainView.opened(state) do
-      show_message(state, key)
-    else
-      _ -> state
-    end
-  end
-
-  defp message_arrived(state, _before, _action), do: state
 
   @doc "A run the user started is on screen now: All runs, with the cursor on it."
   def started(state, run_id) do

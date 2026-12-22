@@ -21,13 +21,22 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFrames do
   @doc "The rows of the opened entry on a `width` by `height` screen, at the state's offset."
   @spec content(State.t(), pos_integer(), non_neg_integer()) :: [Block.VirtualList.t()]
   def content(state, width, height) do
-    rows =
-      state
-      |> blocks(width)
-      |> FrameList.window(state.runs_offset, height, width - 1, state)
-
+    blocks = blocks(state, width)
+    offset = offset(state, FrameList.layout(blocks), height)
+    rows = FrameList.window(blocks, offset, height, width - 1, state)
     [%Block.VirtualList{total_count: length(rows), first_index: 0, items: rows}]
   end
+
+  @doc """
+  The first row on screen: the state's, unless the message just sent would not
+  be there. The rows above it are still arriving, and the message itself comes
+  only once its run has it.
+  """
+  @spec offset(State.t(), FrameList.layout(), non_neg_integer()) :: non_neg_integer()
+  def offset(%{runs_message: nil} = state, _layout, _height), do: state.runs_offset
+
+  def offset(%{runs_message: run_id} = state, layout, height),
+    do: FrameList.keep_visible(state.runs_offset, layout, {:message, run_id}, height)
 
   @doc """
   The opened entry on a screen of `width` cells: a block per agent and what

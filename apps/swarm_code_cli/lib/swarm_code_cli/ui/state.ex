@@ -245,6 +245,9 @@ defmodule SwarmCodeCLI.UI.State do
     runs_cursor: nil,
     # The first drawn row of All runs or of an opened swarm.
     runs_offset: 0,
+    # The run a message has just gone to: opened, a swarm keeps its last message
+    # on screen until the user moves (`Projector.AgentFrames.offset/3`).
+    runs_message: nil,
     # The selected agent of an opened entry that is drawn agent by agent.
     agent_cursor: nil,
     # The side list has the arrows (Ctrl-G); read it through `MainView.side?/1`.

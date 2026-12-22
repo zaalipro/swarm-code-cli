@@ -29,7 +29,15 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
   alias SwarmCodeCLI.UI.Projector
   alias SwarmCodeCLI.UI.Projector.Status
 
-  @view [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
+  @view [
+    :main_view,
+    :main_view_for,
+    :runs_cursor,
+    :runs_offset,
+    :runs_message,
+    :agent_cursor,
+    :runs_side?
+  ]
   @up Input.key(:up)
   @down Input.key(:down)
   @enter Input.key(:enter)
@@ -531,6 +539,7 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
                main_view_for: nil,
                runs_cursor: nil,
                runs_offset: 0,
+               runs_message: nil,
                agent_cursor: nil,
                runs_side?: false
              }
