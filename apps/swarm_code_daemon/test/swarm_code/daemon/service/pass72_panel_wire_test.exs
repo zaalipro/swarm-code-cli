@@ -450,34 +450,98 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
   end
 
   test "a conversation of 200 long runs with 200 agents still opens", c do
+    {_, snapshot} = large!(c, fn _ -> "running" end)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+
+    assert Enum.all?(
+             snapshot.agents,
+             &(byte_size(&1.calls) == 64 and byte_size(&1.said) in 190..200)
+           )
+
+    assert Enum.all?(snapshot.runs, &(byte_size(&1.request) == 512))
+  end
+
+  # A tool row whose output is longer than the 2 KB a snapshot shows of it.
+  @long_row %{
+    op_type: "run_command",
+    title: "run: " <> String.duplicate("mix test apps/one/test/one_test.exs ", 5),
+    result: String.duplicate("one test failed in the queue\n", 100)
+  }
+
+  test "when its rows are long too, the frames of ended runs give up what only they read", c do
+    {body, snapshot} = large!(c, &if(&1 > 150, do: "running", else: "done"), @long_row)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+    {live, ended} = Enum.split_with(body["runs"], &(&1["finished_at"] == nil))
+    assert {length(live), length(ended)} == {50, 150}
+    assert Enum.all?(live, &(byte_size(&1["request"]) == 512 and is_binary(&1["calls"])))
+    assert Enum.all?(ended, &(byte_size(&1["request"]) in 110..120))
+
+    for body <- ended ++ Enum.filter(body["agents"], & &1["finished_at"]),
+        do: refute(Enum.any?(~w(said calls calls_at), &is_map_key(body, &1)))
+
+    for body <- body["agents"],
+        body["finished_at"] == nil,
+        do: assert(is_binary(body["said"]) and is_binary(body["calls"]))
+  end
+
+  test "when all of its long runs still work, it opens without what only the frames read", c do
+    {body, snapshot} = large!(c, fn _ -> "running" end, @long_row)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+
+    for body <- body["runs"] ++ body["agents"],
+        do: refute(Enum.any?(~w(request said calls calls_at), &is_map_key(body, &1)))
+
+    # What the panel read before is all there.
+    assert Enum.all?(snapshot.agents, &(&1.now != "" and &1.panel_state != nil))
+  end
+
+  # A conversation of 200 runs with one agent each, as its first watch opens it.
+  defp large!(c, status, row \\ %{}) do
     {:ok, conv} = Conversations.create(c.project.id)
 
-    for i <- 1..200 do
-      {:ok, run} =
-        Conversations.create_run(%{
-          conversation_id: conv.id,
-          kind: "swarm",
-          label: "Review part #{i}",
-          prompt: String.duplicate("Compare the queue libraries. ", 72),
-          status: "running",
-          started_at: c.t0
-        })
+    ops =
+      for i <- 1..200 do
+        status = status.(i)
+        ended = if status == "done", do: DateTime.add(c.t0, 320)
 
-      agent =
-        node!(%{run_id: run.id, kind: "agent", role: "lead", status: "running", started_at: c.t0})
+        {:ok, run} =
+          Conversations.create_run(%{
+            conversation_id: conv.id,
+            kind: "swarm",
+            label: "Review part #{i}",
+            prompt: String.duplicate("Compare the queue libraries. ", 72),
+            status: status,
+            started_at: c.t0,
+            finished_at: ended
+          })
 
-      node!(%{
-        run_id: run.id,
-        parent_id: agent.id,
-        kind: "op",
-        op_type: "llm",
-        status: "done",
-        result: String.duplicate("One of the libraries is not maintained. ", 20),
-        started_at: c.t0
-      })
+        agent =
+          node!(%{
+            run_id: run.id,
+            kind: "agent",
+            role: "lead",
+            status: status,
+            result: ended && String.duplicate("One of the libraries is not maintained. ", 20),
+            started_at: c.t0,
+            finished_at: ended
+          })
 
-      op!(run, agent, "grep", "grep a", c.t0, c.t0, "done")
-      op!(run, agent, "grep", "grep b", DateTime.add(c.t0, 315), nil, "running")
+        op = %{run_id: run.id, parent_id: agent.id, kind: "op", status: "done", started_at: c.t0}
+
+        node!(
+          Map.merge(op, %{
+            op_type: "llm",
+            result: String.duplicate("One of the libraries is not maintained. ", 20)
+          })
+        )
+
+        op
+      end
+
+    # The newest 200 rows, the ones a snapshot shows, are all tool calls.
+    for s <- [0, 315], op <- ops do
+      grep = %{op_type: "grep", title: "grep a", started_at: DateTime.add(c.t0, s)}
+      op |> Map.merge(grep) |> Map.merge(row) |> node!()
     end
 
     backend =
@@ -492,15 +556,26 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
         id: :large
       )
 
-    {_, snapshot} = workspace!(backend, %Scope{kind: :conversation, id: conv.id, generation: 1})
-    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+    Cache.clear()
 
-    assert Enum.all?(
-             snapshot.agents,
-             &(byte_size(&1.calls) == 64 and byte_size(&1.said) in 190..200)
-           )
+    request = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 5000,
+      params: %{
+        "watch_ref" => "workspace",
+        "slot" => "workspace",
+        "page_size" => 200,
+        "byte_limit" => 1_048_576
+      }
+    }
 
-    assert Enum.all?(snapshot.runs, &(byte_size(&1.request) == 512))
+    scope = %Scope{kind: :conversation, id: conv.id, generation: 1}
+
+    assert {:watch, 0, _, "workspace_snapshot", body} =
+             GenServer.call(backend, {:service_watch, self(), "watch", scope, request}, 30_000)
+
+    assert {:ok, snapshot} = DTO.WorkspaceSnapshot.decode(body)
+    {body, snapshot}
   end
 
   @doc false

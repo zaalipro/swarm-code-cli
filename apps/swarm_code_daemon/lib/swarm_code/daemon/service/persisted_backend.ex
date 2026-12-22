@@ -7132,7 +7132,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass71 F1 (review R1): a reply or prompt travels whole up to
   # `@reply_bytes` (the projection reads that much); a tool's output keeps the
   # 2 KB preview and opens through its detail. A snapshot that would not fit
-  # its byte limit falls back to 2 KB for every item (`snapshot/5`).
+  # its byte limit falls back to 2 KB for every item (`snapshot/4`).
   @reply_bytes 8192
 
   defp transcript(run, state, bound \\ @reply_bytes),
@@ -7685,15 +7685,24 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp sync_vitals(state), do: state
 
+  # A snapshot over its byte limit gives up in steps: the length of the messages,
+  # then what only the frames of the runs read, first that of ended work. The last
+  # step has none of it, so a conversation that opened without them opens still.
+  @snapshot_steps [{@reply_bytes, :all}, {2_048, :all}, {2_048, :live}, {2_048, :none}]
+
   defp snapshot(params, scope, request_id, state) do
-    case snapshot(params, scope, request_id, state, @reply_bytes) do
-      {:error, :capacity_exceeded} -> snapshot(params, scope, request_id, state, 2048)
-      other -> other
-    end
+    projected = query_projection(params, scope, state)
+
+    Enum.reduce_while(@snapshot_steps, nil, fn step, _over ->
+      case snapshot(params, scope, request_id, projected, step) do
+        {:error, :capacity_exceeded} = over -> {:cont, over}
+        other -> {:halt, other}
+      end
+    end)
   end
 
-  defp snapshot(params, scope, request_id, state, bound) do
-    with {:ok, state, before, after_cursor} <- query_projection(params, scope, state) do
+  defp snapshot(params, scope, request_id, projected, {bound, facts}) do
+    with {:ok, state, before, after_cursor} <- projected do
       runs =
         state.order |> Enum.map(&state.runs[&1]) |> Enum.filter(&run_member?(&1, scope, state))
 
@@ -7704,7 +7713,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> Enum.sort_by(&{&1["created_sequence"], &1["id"]})
 
       pending = Enum.flat_map(runs, & &1.interactions)
-      run_bodies = Enum.map(runs, &summary(&1, state))
+      run_bodies = Enum.map(runs, &(&1 |> summary(state) |> frame_facts(facts)))
+
+      agents =
+        Enum.flat_map(runs, & &1.agents) |> Enum.take(limit) |> Enum.map(&frame_facts(&1, facts))
+
       slot = params["slot"]
 
       source =
@@ -7768,7 +7781,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                 "interactions" => Enum.take(pending, limit),
                 "changes" => changes_for(runs, state),
                 "verdicts" => verdicts_for(runs, state),
-                "agents" => Enum.flat_map(runs, & &1.agents) |> Enum.take(limit),
+                "agents" => agents,
                 "background" => background_for(runs, state),
                 "shells" =>
                   state.shells
@@ -7781,7 +7794,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             "inspector" ->
               Map.merge(base, %{
                 "run" => List.first(selected),
-                "agents" => Enum.flat_map(runs, & &1.agents) |> Enum.take(limit),
+                "agents" => agents,
                 "transcript" => transcript,
                 "tab" => "thread"
               })
@@ -7796,6 +7809,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         fit(kind, body, params["byte_limit"])
       end
     end
+  end
+
+  defp frame_facts(body, :all), do: body
+  defp frame_facts(body, :none), do: Map.drop(body, ~w(request said calls calls_at))
+  defp frame_facts(%{"finished_at" => nil} = body, :live), do: body
+
+  # The turns of a goal are told apart by their whole request.
+  defp frame_facts(body, :live) do
+    body = Map.drop(body, ~w(said calls calls_at))
+
+    if is_binary(body["request"]) and body["kind"] != "goal",
+      do: Map.update!(body, "request", &clip(&1, 120)),
+      else: body
   end
 
   defp fit(kind, body, bytes) do

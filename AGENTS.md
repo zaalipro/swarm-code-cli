@@ -1055,7 +1055,9 @@ migration, `body_version` stays 1.
 - **Wire** (all optional, left out when empty): `calls`, `calls_at` (tool calls per 5 seconds, base-36
   digits) on agents and runs, `said`, `request`, `all_failed`, `thought` on a transcript item,
   `staged_images`, and `researches` (shell snapshot and delta, `Service.Researches`). A client older
-  than these refuses a body that carries them, so update the terminal with the serve.
+  than these refuses a body that carries them, so update the terminal with the serve. A snapshot over
+  its byte limit gives up `said`, `calls` and the length of `request`, of ended work first
+  (`@snapshot_steps`): a new key joins `frame_facts/2`, or a long conversation is refused.
 - **What an agent writes now** (its `now` while a model call streams) is held in memory only:
   `PersistedBackend`'s `live_text` keeps the whole sentences of the newest `{:nodes_patch, …}` text
   (`PanelFacts.live_text/2`), at most 1,280 bytes for each of 512 calls, until the call or its run
