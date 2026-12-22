@@ -5,26 +5,20 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   conversation opens with another run live, and when a run the user started
   appears. Nothing here does anything in a conversation with one entry.
   """
-  alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll}
-  alias SwarmCodeCLI.UI.Reducer.{Overlay, Rewind}
+  alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, State}
+  alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind}
+
+  @fields [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
 
   @doc "The view's fields and their defaults: another conversation starts afresh."
-  def fields do
-    %{
-      main_view: :stream,
-      main_view_for: nil,
-      runs_cursor: nil,
-      runs_offset: 0,
-      agent_cursor: nil,
-      runs_side?: false
-    }
-  end
+  def fields, do: Map.take(%State{}, @fields)
 
   # ------------------------------------------------------------- the keys
 
   @doc """
-  One `{:main_view, op}`: the next state, or `{state, action}` when the step
-  is another action's (an agent's overlay, the Deep Research page).
+  One `{:main_view, op}`: the next state, `{state, effects}` when it opened an
+  entry, or `{state, action}` when the step is another action's (an agent's
+  overlay, the Deep Research page).
   """
   def handle(state, op) do
     if MainView.many?(state), do: step(state, op), else: state
@@ -98,21 +92,25 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   defp open(state, key) do
     if key in entry_keys(state) do
-      # Under the agent overlay the opened run would not show.
-      state = Overlay.close(state)
+      # Under the agent overlay or Home the opened run would not show, and no
+      # destination changes (D20), so nothing else closes Home.
+      {state, effects} = state |> Overlay.close() |> Home.close(:opened)
 
-      typing(
-        %{
-          state
-          | main_view: {:entry, key},
-            scrolls: Map.put(state.scrolls, :main, Scroll.new()),
-            runs_offset: 0,
-            agent_cursor: nil,
-            runs_side?: false,
-            last_escape_at: nil
-        },
-        ["main"]
-      )
+      opened =
+        typing(
+          %{
+            state
+            | main_view: {:entry, key},
+              scrolls: Map.put(state.scrolls, :main, Scroll.new()),
+              runs_offset: 0,
+              agent_cursor: nil,
+              runs_side?: false,
+              last_escape_at: nil
+          },
+          ["main"]
+        )
+
+      {opened, effects}
     else
       state
     end

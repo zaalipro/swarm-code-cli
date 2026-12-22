@@ -13,6 +13,7 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
   alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO, Request}
   alias SwarmCodeCLI.UI.{Action, Composer, Input, Keymap, MainView, Reducer, Scroll, State, Vim}
   alias SwarmCodeCLI.UI.Keymap.Bindings
+  alias SwarmCodeCLI.UI.Projector
   alias SwarmCodeCLI.UI.Projector.Status
 
   @view [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
@@ -646,6 +647,39 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
       opened = state |> update!({:open_layer, {:runs_dashboard, "layer"}}) |> press!(alt("2"))
       assert opened.layers == [] and opened.main_view == {:entry, @swarm}
+    end
+
+    # No destination changes, which is what closes Home everywhere else.
+    test "over Home they close it: the run would open underneath" do
+      home = many(init: [home?: true])
+      assert State.surface(home) == :home
+      asked = home.home.overview_request
+      assert is_binary(asked)
+
+      dashboard = press!(home, ctrl("g"))
+      {_scene, table} = Projector.project(dashboard)
+      {:ok, action} = Keymap.resolve(@enter, dashboard, table)
+      assert action == {:navigate, {:run, "swarm"}}
+
+      {:ok, tab} = Keymap.resolve(alt("2"), dashboard, table)
+
+      for {state, action} <- [
+            {dashboard, action},
+            {dashboard, tab},
+            {home, {:main_view, {:open, @swarm}}}
+          ],
+          # Also when it is the entry that was open before Home.
+          state <- [state, view(state, {:entry, @swarm})] do
+        {state, effects} = update(state, action)
+        assert State.surface(state) == :shell and state.home == nil
+        assert state.main_view == {:entry, @swarm}
+        assert {:cancel_request, asked} in effects
+        refute Map.has_key?(state.requests, asked)
+      end
+
+      # Nothing opens: Home stays.
+      assert update!(home, {:main_view, {:open, {:run, "gone"}}}).home != nil
+      assert update!(home, {:main_view, {:open, {:research, "r"}}}).home != nil
     end
 
     test "a hint digit opens the entry" do

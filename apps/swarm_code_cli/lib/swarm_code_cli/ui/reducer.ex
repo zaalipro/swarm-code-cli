@@ -942,6 +942,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # Runs in frames: a step that is another action's comes back with it.
   defp transition(state, {:main_view, operation}) do
     case Reducer.MainView.handle(state, operation) do
+      {state, effects} when is_list(effects) -> {state, effects}
       {state, action} -> transition(state, action)
       state -> {state, []}
     end
