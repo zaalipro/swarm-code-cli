@@ -45,7 +45,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     width = width - 1
     {entries, earlier} = MainView.listed(state)
     selected = MainView.selected(state)
-    frames? = width - 4 >= @min_inner
+    frames? = frames?(width)
     draw = if frames?, do: &frame/4, else: &line/4
     blank = row(fn -> Draw.blank(width, state) end)
 
@@ -55,6 +55,10 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     [row(fn -> scale(width, state) end)] ++
       frames ++ earlier(earlier, blank, width, state) ++ shell(entries, width + 1, state)
   end
+
+  @doc "Whether a frame of `width` cells says anything; below that a run or an agent is one row."
+  @spec frames?(integer()) :: boolean()
+  def frames?(width), do: width - 4 >= @min_inner
 
   # A row of its own that is no entry's.
   defp row(draw), do: {nil, 1, fn -> [draw.()] end}
@@ -173,9 +177,18 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp columns(inner) when inner >= 60, do: {16, 4}
   defp columns(_inner), do: nil
 
-  defp agent_columns(inner) when inner >= 90, do: {16, 4}
-  defp agent_columns(inner) when inner >= 60, do: {8, 8}
-  defp agent_columns(_inner), do: nil
+  @doc "The columns with an agent's tool calls in a frame of `inner` cells, or none."
+  @spec agent_calls(map(), pos_integer(), atom(), State.t()) :: [RunFrame.segment()]
+  def agent_calls(agent, inner, role, state) do
+    columns =
+      cond do
+        inner >= 90 -> {16, 4}
+        inner >= 60 -> {8, 8}
+        true -> nil
+      end
+
+    calls(agent, columns, role, state)
+  end
 
   defp bar_cells(inner) do
     columns = with {count, _slots} <- columns(inner), do: count + 2
@@ -230,7 +243,14 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   defp phase_row(_entry, _inner, _state), do: []
 
-  defp phase(phase, %{state: part, role: role}, width, state) do
+  defp phase(phase, part, width, state) do
+    role = if part.state == :live, do: :text_primary, else: :text_muted
+    [phase_mark(phase, part, state), {Draw.pad_to(" " <> phase.name, width - 1, state), role}]
+  end
+
+  @doc "A phase's mark: `part` is its piece of the bar (`MainView.parts/2`)."
+  @spec phase_mark(map(), map(), State.t()) :: RunFrame.segment()
+  def phase_mark(phase, %{state: part, role: role}, state) do
     {token, color} =
       case part do
         :ended -> {:done, :success}
@@ -241,12 +261,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
         :waiting -> {:bang, :warning}
       end
 
-    name = Draw.pad_to(" " <> phase.name, width - 1, state)
-
-    [
-      {Draw.g(token, state), color},
-      {name, if(part == :live, do: :text_primary, else: :text_muted)}
-    ]
+    {Draw.g(token, state), color}
   end
 
   # ------------------------------------------------------- what happens now
@@ -468,8 +483,9 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     end
   end
 
-  # The start of a text as plain words on one line: three rows hold no more.
-  defp words(text) do
+  @doc "The start of a text as plain words on one line: three rows hold no more."
+  @spec words(binary()) :: binary()
+  def words(text) do
     text
     |> String.slice(0, 1_000)
     |> String.replace(~r/^\s*(#+|[-*+]|\d+\.)\s+/m, "")
@@ -479,16 +495,14 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # ----------------------------------------------------------------- agents
 
-  # The agents of the phase that runs: they start phase by phase, so their
-  # counts place them; where the counts do not add up, the ones at work.
+  # The agents of the phase that runs; where none is known to be its own, the
+  # ones at work.
   defp phase_agents(phases, agents) do
-    index = Enum.find_index(phases, &(&1.state in [:running, :waiting, :paused]))
+    running = &(elem(&1, 0).state in [:running, :waiting, :paused])
 
-    if index && Enum.sum_by(phases, & &1.agent_count) == length(agents) do
-      earlier = phases |> Enum.take(index) |> Enum.sum_by(& &1.agent_count)
-      Enum.slice(agents, earlier, Enum.at(phases, index).agent_count)
-    else
-      Enum.filter(agents, &(MainView.agent_part(&1) in [:live, :waiting]))
+    case phases |> MainView.phase_agents(agents) |> List.wrap() |> Enum.find(running) do
+      {_phase, own} -> own
+      nil -> Enum.filter(agents, &(MainView.agent_part(&1) in [:live, :waiting]))
     end
   end
 
@@ -518,11 +532,13 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
        {name <> " ", {:tone, role, :full}, [:bold]},
        {words, words_role}
      ],
-     calls(agent, agent_columns(inner), role, state) ++
+     agent_calls(agent, inner, role, state) ++
        [{String.pad_leading(time, @time_cells), :text_muted}]}
   end
 
-  defp agent_words(agent, role, state) do
+  @doc "An agent's glyph and its role, and what it does or how it ended with that text's role."
+  @spec agent_words(map(), atom(), State.t()) :: {atom(), term(), binary(), term()}
+  def agent_words(agent, role, state) do
     sentence = sentence(agent, state)
 
     case {MainView.agent_part(agent), agent.state} do
@@ -575,19 +591,25 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # --------------------------------------------------------------- failures
 
-  # Why the agents of a failed swarm or workflow stopped. A turn's helpers do
-  # not say why it failed: it has its own error and its last words.
-  defp errors(%{kind: kind, run: %{kind: run}}, agents)
-       when kind in [:swarm, :workflow] and run != :chat do
+  @doc """
+  The different errors the agents of a swarm or workflow stopped on. A turn's
+  helpers do not say why it failed: it has its own error and its last words.
+  """
+  @spec errors(MainView.entry(), [map()]) :: [binary()]
+  def errors(%{kind: kind, run: %{kind: run}}, agents)
+      when kind in [:swarm, :workflow] and run != :chat do
     for %{state: :failed, error: error} <- agents,
         text = Model.present(error) && error |> Turns.humane_error() |> Model.flat(),
         uniq: true,
         do: text
   end
 
-  defp errors(_entry, _agents), do: []
+  def errors(_entry, _agents), do: []
 
-  defp failure_rows(entry, agents, inner, state) do
+  @doc "Why a failed entry's agents stopped, and what to do about it, as `{left, right}` rows."
+  @spec failure_rows(MainView.entry(), [map()], pos_integer(), State.t()) ::
+          [{[RunFrame.segment()], [RunFrame.segment()]}]
+  def failure_rows(entry, agents, inner, state) do
     case errors(entry, agents) do
       [] ->
         []

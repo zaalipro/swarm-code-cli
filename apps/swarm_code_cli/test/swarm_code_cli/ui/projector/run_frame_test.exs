@@ -173,6 +173,37 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrameTest do
     end
   end
 
+  test "a row that is drawn already stands between the edges as it is" do
+    drawn = fn segments, st -> {:spans, Draw.row(segments, [], 20, st, margin: 0).spans} end
+
+    for policy <- [:narrow, :wide], caps <- @tiers, selected? <- [true, false] do
+      st = state([ambiguous_width: policy] ++ caps)
+      spans = [drawn.([{"比較 read a page", :text_faint}], st), {:spans, []}]
+      frame = example(%{body: spans, selected?: selected?})
+
+      for row <- texts(RunFrame.frame(frame, st)),
+          do: assert(Width.cells(row, policy) == 46, inspect(row))
+    end
+
+    st = state()
+    chip = {" code ", {:chip, :run_goal, :quiet}}
+    row = drawn.([{"read ", :text_faint}, chip, {" on", :text_primary}], st)
+    frame = example(%{body: [row]})
+
+    [_, body, _] = RunFrame.frame(frame, st)
+    assert row_text(body) == "│ read  code  on" <> String.duplicate(" ", 29) <> "│"
+    {:spans, spans} = row
+    assert Enum.slice(body.spans, 1, length(spans)) == spans
+
+    # Selected it takes the tint, but for what has a background of its own.
+    [_, body, _] = RunFrame.frame(%{frame | selected?: true}, st)
+    tint = Theme.tone(:run_swarm, :tint, st.capabilities)
+    [read, code, on] = body.spans |> Enum.slice(1, 3) |> Enum.map(& &1.style)
+    assert read.background == tint and on.background == tint
+    assert read.foreground == Theme.style(:text_muted, st.capabilities).foreground
+    assert code.background == Theme.tone(:run_goal, :quiet, st.capabilities)
+  end
+
   test "without a tint the edge, the chip and the words still show the selection" do
     for mode <- [:ansi16, :monochrome] do
       st = state(color_mode: mode)

@@ -6,7 +6,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   appears. Nothing here does anything in a conversation with one entry.
   """
   alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, ScrollMetrics, State}
-  alias SwarmCodeCLI.UI.Projector.{AllRuns, FrameList}
+  alias SwarmCodeCLI.UI.Projector.{AgentFrames, AllRuns, FrameList}
   alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind, Watch}
 
   @fields [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
@@ -31,7 +31,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
         {entries, _earlier} = MainView.listed(state)
         keys = Enum.map(entries, & &1.key)
         cursor = move(keys, MainView.selected(state).key, direction)
-        keep_visible(%{state | runs_cursor: cursor})
+        keep_visible(%{state | runs_cursor: cursor}, cursor)
 
       MainView.side?(state) ->
         rows = [:all | entry_keys(state)]
@@ -43,7 +43,8 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
       MainView.agents_body?(state) ->
         ids = Enum.map(MainView.agents(state, MainView.opened(state)), & &1.id)
-        %{state | agent_cursor: move(ids, MainView.selected_agent(state).id, direction)}
+        cursor = move(ids, MainView.selected_agent(state).id, direction)
+        keep_visible(%{state | agent_cursor: cursor}, cursor)
 
       true ->
         state
@@ -137,17 +138,19 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       },
       ["main", "inspector"]
     )
-    |> keep_visible()
+    |> keep_visible(key)
   end
 
   # The frame under the cursor is on screen after every move.
-  defp keep_visible(state) do
+  defp keep_visible(state, key) do
     {layout, height} = frames(state)
-    offset = FrameList.keep_visible(state.runs_offset, layout, state.runs_cursor, height)
-    %{state | runs_offset: offset}
+    %{state | runs_offset: FrameList.keep_visible(state.runs_offset, layout, key, height)}
   end
 
-  @doc "The wheel and the paging keys over All runs: only the frames move."
+  @doc "Whether the main area is a list of frames, which `scroll/2` moves, and no transcript."
+  def frames?(state), do: MainView.of(state) == :runs or MainView.agents_body?(state)
+
+  @doc "The wheel and the paging keys over the frames: only they move."
   def scroll(state, operation) do
     {%{total: total}, height} = frames(state)
     offset = FrameList.clamp(state.runs_offset, total, height)
@@ -168,8 +171,10 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   defp frames(state) do
     width = ScrollMetrics.viewport(state, :main).width
-    layout = state |> AllRuns.blocks(width) |> FrameList.layout()
-    {layout, ScrollMetrics.content_height(state, :main)}
+    list = if MainView.of(state) == :runs, do: AllRuns, else: AgentFrames
+
+    {state |> list.blocks(width) |> FrameList.layout(),
+     ScrollMetrics.content_height(state, :main)}
   end
 
   defp entry_keys(state), do: Enum.map(MainView.entries(state), & &1.key)
@@ -253,13 +258,18 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   # same slot, and gives it back here when it closes.
   defp watch_opened(state) do
     wanted = watched_run(state)
-    scope = state.watches.inspector.scope
 
-    cond do
-      Watch.paged?(state) or wanted == (scope && scope.id) -> {state, []}
-      wanted == nil -> Watch.release(state, :inspector)
-      state.watches.workspace.status == :ready -> Watch.open(state, :inspector, :run, wanted)
-      true -> {state, []}
+    case Map.get(state.watches, :inspector) do
+      nil ->
+        {state, []}
+
+      %{scope: scope} ->
+        cond do
+          Watch.paged?(state) or wanted == (scope && scope.id) -> {state, []}
+          wanted == nil -> Watch.release(state, :inspector)
+          state.watches.workspace.status == :ready -> Watch.open(state, :inspector, :run, wanted)
+          true -> {state, []}
+        end
     end
   end
 

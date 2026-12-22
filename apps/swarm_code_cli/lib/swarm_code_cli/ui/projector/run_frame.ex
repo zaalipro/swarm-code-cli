@@ -9,7 +9,8 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   """
   alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Glyph}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
-  alias SwarmCodeCLI.UI.Scene.Block
+  alias SwarmCodeCLI.UI.SafeText
+  alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.State
 
   @type role :: atom() | {:tone | :chip, atom(), atom()}
@@ -25,8 +26,9 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   time (`time_text/1`). When the title row is too narrow the head goes first,
   then the time, then the end of the chip's text. A body row is `{left,
   right}` in the `width - 4` cells between the edges; `left` is elided where
-  it would meet `right`, and with no `right` it may take them all. `badge` is
-  the hint letter before the chip.
+  it would meet `right`, and with no `right` it may take them all. It is
+  `{:spans, spans}` for a row that is drawn already and fits. `badge` is the
+  hint letter before the chip.
   """
   @spec frame(
           %{
@@ -35,7 +37,7 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
             required(:chip) => binary(),
             required(:head) => [segment()],
             required(:right) => [segment()],
-            required(:body) => [{[segment()], [segment()]}],
+            required(:body) => [{[segment()], [segment()]} | {:spans, [Span.t()]}],
             required(:selected?) => boolean(),
             optional(:hint?) => boolean(),
             optional(:badge) => segment() | nil
@@ -52,7 +54,37 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
         [bottom(frame, edge, state)]
 
     # The whole row travels as `left`: a right side would keep one cell free.
-    Enum.map(rows, &Draw.row(&1, [], frame.width, state, margin: 0, background: bg))
+    Enum.map(rows, fn
+      {:spans, spans} -> drawn(spans, frame, edge, bg, state)
+      row -> Draw.row(row, [], frame.width, state, margin: 0, background: bg)
+    end)
+  end
+
+  # The edges around a row of the transcript, on the frame's background; what
+  # has its own (a code card) keeps it.
+  defp drawn(spans, %{width: width} = frame, edge, bg, state) do
+    used = Enum.sum_by(spans, &Draw.cells(SafeText.value(&1.text), state))
+    side = &Draw.row(&1, [], &2, state, margin: 0, background: bg).spans
+    left = side.([left_edge(frame, edge, state)], 2)
+    right = side.([{blanks(width - 4 - used), :plain}, right_edge(edge, state)], width - 2 - used)
+    %Block.RichText{spans: left ++ on(spans, bg, state) ++ right}
+  end
+
+  defp on(spans, nil, _state), do: spans
+
+  defp on(spans, bg, state) do
+    %{background: tint} = Draw.style(:plain, state, [], bg)
+    faint = Draw.style(:text_faint, state).foreground
+    muted = Draw.style(:text_muted, state).foreground
+
+    Enum.map(spans, fn
+      %{style: %{background: nil, foreground: color} = style} = span ->
+        color = if color == faint, do: muted, else: color
+        %{span | style: %{style | background: tint, foreground: color}}
+
+      span ->
+        span
+    end)
   end
 
   defp title(%{kind_role: kind, selected?: selected?} = frame, edge, state) do
@@ -88,6 +120,8 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   defp spaced([], _state), do: 0
   defp spaced(word, state), do: cells(word, state) + 1
 
+  defp body({:spans, _spans} = row, _frame, _edge, _state), do: row
+
   defp body({left, right}, %{selected?: selected?} = frame, edge, state) do
     inner = frame.width - 4
     left = content(left, selected?, state)
@@ -98,11 +132,15 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
     {left, used} =
       Draw.fit(left, if(right == [], do: inner, else: inner - right_cells - 1), state)
 
-    [{g(if(selected?, do: :frame_sel, else: :pipe), state) <> " ", edge}] ++
+    [left_edge(frame, edge, state)] ++
       left ++
-      [{blanks(inner - used - right_cells), :plain}] ++
-      right ++ [{" " <> g(:pipe, state), edge}]
+      [{blanks(inner - used - right_cells), :plain}] ++ right ++ [right_edge(edge, state)]
   end
+
+  defp left_edge(%{selected?: selected?}, edge, state),
+    do: {g(if(selected?, do: :frame_sel, else: :pipe), state) <> " ", edge}
+
+  defp right_edge(edge, state), do: {" " <> g(:pipe, state), edge}
 
   defp bottom(%{selected?: true, hint?: true} = frame, edge, state) do
     [

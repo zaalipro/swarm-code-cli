@@ -279,12 +279,34 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   defp find(entries, key), do: Enum.find(entries, &(&1.key == key))
 
-  @doc "The sub-agents of the entry's run as `Panel.Model.agents/2` rows, without the lead."
+  @doc "The sub-agents of the entry's run as `Panel.Model.agents/2` rows, without the lead, by start."
   @spec agents(State.t(), entry()) :: [map()]
   def agents(_state, %{run: nil}), do: []
 
   def agents(state, %{run: run}),
-    do: state |> Model.agents(run) |> Enum.reject(&(&1.role in [:lead, :assistant]))
+    do:
+      state
+      |> Model.agents(run)
+      |> Enum.reject(&(&1.role in [:lead, :assistant]))
+      |> Enum.sort_by(&{&1.started_at, &1.id})
+
+  @doc """
+  The agents of each phase as `[{phase, agents}]`, or nil where nothing says
+  whose they are. An agent does not name its phase; `agents`, by start, are
+  started phase by phase, so the phases' counts place them when they add up.
+  """
+  @spec phase_agents([map()], [map()]) :: [{map(), [map()]}] | nil
+  def phase_agents(phases, agents) do
+    if Enum.sum_by(phases, & &1.agent_count) == length(agents) do
+      {placed, []} =
+        Enum.map_reduce(phases, agents, fn phase, left ->
+          {own, left} = Enum.split(left, phase.agent_count)
+          {{phase, own}, left}
+        end)
+
+      placed
+    end
+  end
 
   @doc "Whether the opened entry is drawn agent by agent and not as a transcript."
   @spec agents_body?(State.t()) :: boolean()
@@ -297,6 +319,15 @@ defmodule SwarmCodeCLI.UI.MainView do
         false
     end
   end
+
+  @doc "Whether the opened run's own rows are still on their way (`Reducer.MainView.after_update/4`)."
+  @spec loading?(State.t()) :: boolean()
+  def loading?(state),
+    do:
+      match?(
+        %{status: status} when status not in [:ready, :error],
+        Map.get(state.watches, :inspector)
+      )
 
   @doc """
   The agent under the cursor of an opened entry; without one the first that
@@ -421,7 +452,7 @@ defmodule SwarmCodeCLI.UI.MainView do
   defp part_states(state, %{kind: kind} = entry) when kind in [:swarm, :workflow] do
     case agents(state, entry) do
       [] -> [run_part(entry)]
-      agents -> agents |> Enum.sort_by(&{&1.started_at, &1.id}) |> Enum.map(&agent_part/1)
+      agents -> Enum.map(agents, &agent_part/1)
     end
   end
 

@@ -11,7 +11,6 @@ defmodule SwarmCodeCLI.UI.Projector.SceneBudgetTest do
 
   alias SwarmCodeCLI.Demo.Conversation
   alias SwarmCodeCLI.UI.{Capabilities, Paint, Projector, Size}
-  alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Paint.{Budget, Options}
 
   @sizes [{250, 70}, {160, 45}, {120, 36}, {90, 30}, {80, 24}, {500, 200}]
@@ -45,10 +44,13 @@ defmodule SwarmCodeCLI.UI.Projector.SceneBudgetTest do
         agent("r#{n}-#{k}", "r#{n}", k, fields ++ calls([3, 2, 1, 3, 2, 1]))
       end
 
+    code = "It is **here**:\n\n```elixir\ndef run(queue), do: {:ok, queue}\n```"
+
     items =
-      for k <- 1..30 do
-        tool = %DTO.ToolCall{name: "read_file", title: "read lib/part_#{k}.ex", status: :done}
-        item("item-#{k}", "r2", 100 - k, kind: :tool, tool: tool, agent_id: "r2-#{k}")
+      for k <- 1..30, kind <- [:tool, :words] do
+        if kind == :tool,
+          do: call("item-#{k}", "r2", "r2-#{k}", 100 - k, "read lib/part_#{k}.ex"),
+          else: words("words-#{k}", "r2", "r2-#{k}", 100 - k, code)
       end
 
     state = runs |> open(agents: agents, columns: size.columns, rows: size.rows)

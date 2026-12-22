@@ -1248,9 +1248,10 @@ defmodule SwarmCodeCLI.UI.Reducer do
        when region in ["main", "panel"],
        do: Reducer.Home.scroll(state, delta)
 
-  # All runs is a list of frames: the transcript it covers stays where it is.
+  # All runs and an opened swarm are lists of frames: the transcript they
+  # cover stays where it is.
   defp transition(state, {:scroll, region, operation}) do
-    if region == "main" and MainView.of(state) == :runs,
+    if region == "main" and Reducer.MainView.frames?(state),
       do: {Reducer.MainView.scroll(state, operation), []},
       else: Pages.scroll(state, region, operation)
   end

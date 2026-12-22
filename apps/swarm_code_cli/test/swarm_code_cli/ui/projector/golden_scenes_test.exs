@@ -19,10 +19,12 @@ defmodule SwarmCodeCLI.UI.Projector.GoldenScenesTest do
     first_reply: ["Read mix.exs", "The app boots the repo"],
     approval: ["ls -la notes", "Type a message"],
     approval_edit: ["guard.ex", "Type a message"],
-    # pass 75: the slugs read humanised.
-    swarm: ["Worker a accounts", "Worker b live"],
+    # Runs in frames: an opened run starts at its request, so on a small screen
+    # its head says how far it is; its agents' frames and why it failed come
+    # below (`AgentFramesTest`). pass 75: the slugs read humanised.
+    swarm: ["/swarm summarise", "1 of 3 ended", "Worker b live"],
     long: ["The app boots the repo"],
-    failed_workflow: ["/design-coloring", "Failed"],
+    failed_workflow: ["/design-coloring", "13 of 13", "phase apply-fixes failed", "Recoloured 2"],
     trouble: ["not trusted", "retrying in 42s", "exit 2"],
     empty: ["Ready to build", "Enter"]
   }

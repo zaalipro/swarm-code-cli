@@ -8,7 +8,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
   alias SwarmCodeCLI.UI.{MainView, SafeText, SlashPalette, Theme}
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.Paint.{Metrics, Options}
-  alias SwarmCodeCLI.UI.Projector.{AllRuns, ApprovalCard, Composer, Density, RunRow, Support}
+  alias SwarmCodeCLI.UI.Projector.{AgentFrames, AllRuns, ApprovalCard, Composer, Density}
+  alias SwarmCodeCLI.UI.Projector.{RunRow, Support}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @enter_key SwarmCodeCLI.UI.Projector.KeyLabel.primary(
@@ -30,6 +31,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
       cond do
         state.destination == :activity -> activity_content(state, rect.width, height)
         MainView.of(state) == :runs -> AllRuns.content(state, rect.width, height)
+        MainView.agents_body?(state) -> AgentFrames.content(state, rect.width, height)
         Turns.view_order(state) != [] -> content(state, rect.width, height)
         MainView.opened(state) != nil -> loading_content(state, rect.width, height)
         true -> welcome_content(state, rect.width, height)
@@ -748,12 +750,14 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
 
   # An opened run none of whose rows is here yet: the conversation's newest
   # rows are all of other runs.
-  defp loading_content(_state, _width, height) when height <= 0, do: []
-
-  defp loading_content(state, width, _height) do
-    text = if state.capabilities.ascii?, do: "  loading...", else: "  loading…"
-    row = Support.styled(text, :text_muted, state, width)
-    [%Block.VirtualList{total_count: 1, first_index: 0, items: [row]}]
+  # A run without a row: they are on their way, or it has none.
+  defp loading_content(state, width, height) do
+    if height > 0 and MainView.loading?(state) do
+      row = Support.styled("  " <> Turns.loading_text(state), :text_muted, state, width)
+      [%Block.VirtualList{total_count: 1, first_index: 0, items: [row]}]
+    else
+      []
+    end
   end
 
   defp cursor(state, key) do

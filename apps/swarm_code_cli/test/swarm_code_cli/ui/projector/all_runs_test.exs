@@ -779,12 +779,20 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     assert rule =~ ~r/^ ─+$/u
   end
 
-  test "an opened run without a row yet says so, and has nothing to scroll" do
-    state = example() |> put_items(Enum.filter(example_items(), &(&1.run_id == "a")))
-    state = opened(state, {:run, "s"})
+  test "an opened run without a row says so while they are on their way, and has nothing to scroll" do
+    state = example()
+    runs = Map.put(state.read_model.runs, "goal", run("goal", :goal, 4))
+    state = state |> put_model(runs: runs) |> opened({:run, "goal"})
+
+    # The first action opens the run's own watch.
+    {state, _effects} = Reducer.update(state, {:scroll, "main", {:line, -3}})
     assert Enum.at(main(state), 3) == "  loading…"
     assert ScrollMetrics.order(state, :main, :workspace) == []
-    assert {_state, _effects} = Reducer.update(state, {:scroll, "main", {:line, -3}})
+    assert {state, []} = Reducer.update(state, {:scroll, "main", {:line, -3}})
+
+    # It has none.
+    ready = put_in(state.watches.inspector.status, :ready)
+    assert ready |> main() |> Enum.drop(3) |> Enum.all?(&(&1 == ""))
   end
 
   # --------------------------------------------- the assistant's transcript

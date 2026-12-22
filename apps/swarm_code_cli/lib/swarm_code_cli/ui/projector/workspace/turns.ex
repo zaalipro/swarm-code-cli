@@ -189,18 +189,18 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   """
   def context(state, run_id) do
     marker = marker(state, fn -> view_order(state) end)
+    context_for_items(state, run_id, run_items(state, run_id), marker)
+  end
 
-    items =
-      state
-      |> order()
-      |> Enum.flat_map(fn id ->
-        case ReadModel.transcript_item(state.read_model, id) do
-          %{run_id: ^run_id} = item -> [item]
-          _ -> []
-        end
-      end)
-
-    context_for_items(state, run_id, items, marker)
+  defp run_items(state, run_id) do
+    state
+    |> order()
+    |> Enum.flat_map(fn id ->
+      case ReadModel.transcript_item(state.read_model, id) do
+        %{run_id: ^run_id} = item -> [item]
+        _ -> []
+      end
+    end)
   end
 
   # Runs in frames: in the opened assistant each other entry is one marker, on
@@ -348,6 +348,97 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   defp said_at(%{at: at}) when is_integer(at) and at > 0, do: at
   defp said_at(_item), do: nil
+
+  # --- a run drawn agent by agent ("runs in frames") ----------------------------------
+
+  @doc """
+  The items of `run_id` in reading order: those of no sub-agent, and each
+  sub-agent's by its id.
+  """
+  def split_items(state, run_id) do
+    {theirs, own} =
+      state |> run_items(run_id) |> Enum.split_with(&worker?(&1, state.read_model.agents))
+
+    {own, Enum.group_by(theirs, & &1.agent_id)}
+  end
+
+  @doc """
+  The context of a run's `own` items (`split_items/2`) for `own_rows/3`: its
+  sub-agents are drawn elsewhere, and a message it got later went to `name`.
+  """
+  def own_context(state, run_id, own, name) do
+    state
+    |> context_for_items(run_id, own, %{runs: %{}, items: %{}})
+    |> Map.put(:frames, name)
+  end
+
+  @doc """
+  The rows of a run's own items as the transcript has them, but for its end:
+  that is `footer_rows/3`, for after its agents.
+  """
+  def own_rows(ctx, state, width), do: Enum.flat_map(ctx.items, &item_rows(&1, ctx, state, width))
+
+  @doc "What was asked, as a message row, when the message itself is not loaded."
+  def request_rows(text, at, state, width) do
+    item = %DTO.TranscriptItem{id: "request", role: :user, state: :done, text: text, at: at || 0}
+    user_rows(item, %{first_id: item.id, last_id: item.id, view_first?: true}, state, width)
+  end
+
+  @doc """
+  One sub-agent's `items` from the first column on: what it said, its tool
+  calls and, last, its report. How much of the calls shows is decided here.
+  """
+  def agent_rows(state, items, width) do
+    {reports, steps} = Enum.split_with(items, &(&1.kind == :text))
+    report = Enum.find(reports, &words?/1)
+    last = steps |> Enum.filter(&words?/1) |> List.last()
+
+    # Its last step's words are its report.
+    repeated = if report && last && repeats_start?(report.text, last.text), do: last.id
+
+    rows =
+      steps
+      |> Enum.reject(&(&1.id == repeated))
+      |> Enum.flat_map(fn
+        %{kind: :tool} = item ->
+          tool_rows(item, state, width, 0)
+
+        item ->
+          if words?(item),
+            do: prose_rows(item.text, state, width, 0) ++ rest_rows(item, 0, state),
+            else: []
+      end)
+
+    closing =
+      if report,
+        do:
+          report_rows(report.text, agent(report, state), state, width, 0) ++
+            rest_rows(report, 0, state),
+        else: []
+
+    if rows == [] or closing == [], do: rows ++ closing, else: rows ++ [blank() | closing]
+  end
+
+  @doc """
+  Whether a sub-agent's item is words it said: a step with an answer, or its
+  report, which until it is done holds what the engine notes.
+  """
+  def words?(%{kind: :thinking, thought: thought?, text: text}),
+    do: not thought? and String.trim(text) != ""
+
+  def words?(%{kind: :text, state: state, text: text}),
+    do: state == :done and String.trim(text) != ""
+
+  def words?(_item), do: false
+
+  defp repeats_start?(report, words),
+    do: report |> String.trim() |> String.starts_with?(String.trim(words))
+
+  @doc "What stands where rows are still on their way."
+  def loading_text(state), do: "loading" <> ellipsis(state)
+
+  @doc "One of the rows above as spans, in `width - 1` cells or fewer."
+  def render_spans(row, width, state), do: render(row, width, state, false)
 
   # pass73 T7: every change of the approval policy prints a notice in the
   # transcript ("Approvals: auto → full access", K's `policy_notices`), after
@@ -782,7 +873,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     lead ++
       rows ++
       steer_rows(item, state) ++
-      steered_rows(item, state) ++ trail ++ continued_rows(item, ctx, state)
+      steered_rows(item, ctx, state) ++ trail ++ continued_rows(item, ctx, state)
   end
 
   # pass73 G2 (QA Q2-10): the rows a run adds after a message it took in (a
@@ -874,14 +965,14 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   # pass73 T3/T8: a message the running turn took in (S's `target_kind:
   # :steer`, or K's delivery marked `:steered` until that arrives) says so
-  # under itself.
-  defp steered_rows(%{text: text} = item, state) when is_binary(text) do
+  # under itself. In an opened swarm it names the swarm: its lead reads it.
+  defp steered_rows(%{text: text} = item, ctx, state) when is_binary(text) do
     if steered?(item, state),
       do: [
         spec(
           [
             {String.duplicate(" ", @body + 2), :plain},
-            {arrow(state) <> " to the running turn", :faint}
+            {arrow(state) <> " " <> (ctx[:frames] || "to the running turn"), :faint}
           ],
           nil
         )
@@ -889,7 +980,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       else: []
   end
 
-  defp steered_rows(_item, _state), do: []
+  defp steered_rows(_item, _ctx, _state), do: []
 
   defp steered?(%{run_id: run, text: text} = item, state) when is_binary(text) do
     trimmed = String.trim(text)
@@ -1256,7 +1347,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
          _state,
          _width
        )
-       when status != :failed and map_size(ctx.workers) > 0,
+       when status != :failed and (map_size(ctx.workers) > 0 or is_map_key(ctx, :frames)),
        do: []
 
   defp lead_rows(%{kind: :tool} = item, _ctx, state, width), do: tool_rows(item, state, width)
@@ -1949,6 +2040,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   # After the run's last item: workers that have not started, the answer, and
   # for a run that failed or stopped, a card saying what happened.
+  defp tail_rows(%{frames: _name} = ctx, state, width), do: answer_rows(ctx, state, width)
+
   defp tail_rows(ctx, state, width) do
     queued = queued_rows(ctx, state)
     answer = answer_rows(ctx, state, width)
@@ -1994,26 +2087,23 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   # pass71 F1 (review R1): a reply longer than what the daemon sends inline
   # (8 KB) says so under its last row, and names the key that opens it all.
-  defp cut_rows(%{detail_ref: %{total_bytes: total}} = item, state)
-       when is_integer(total) do
-    shown = byte_size(item.text || "")
-    more = bytes(max(total - shown, 1))
-
+  defp cut_rows(item, state) do
     key =
       if selected?(state, item.id), do: "Enter opens it all", else: "Ctrl-T, Enter opens it all"
 
-    [
-      spec(
-        [
-          {String.duplicate(" ", @body), :plain},
-          {"#{ellipsis(state)} #{more} more · #{key}", :faint}
-        ],
-        nil
-      )
-    ]
+    rest_rows(item, @body, state, " · " <> key)
   end
 
-  defp cut_rows(_item, _state), do: []
+  defp rest_rows(item, indent, state, key \\ "")
+
+  defp rest_rows(%{detail_ref: %{total_bytes: total}} = item, indent, state, key)
+       when is_integer(total) do
+    more = bytes(max(total - byte_size(item.text || ""), 1))
+    text = "#{ellipsis(state)} #{more} more" <> key
+    [spec([{String.duplicate(" ", indent), :plain}, {text, :faint}], nil)]
+  end
+
+  defp rest_rows(_item, _indent, _state, _key), do: []
 
   # Whether an item of the turn draws a row between the header and the
   # answer: a call, an error, a worker's lane, a step that says something.
@@ -2047,8 +2137,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       else: String.trim(text)
   end
 
-  # A failed run says what failed and what to do; a stopped one says so once.
-  defp footer_rows(%{run: %{state: :failed} = run}, state, width) do
+  @doc "How the run of `ctx` ended: a failed one says what failed and what to do; a stopped one says so once."
+  def footer_rows(%{run: %{state: :failed} = run}, state, width) do
     inner = max(1, width - @body - 3)
 
     reason = present(run.error) || present(Map.get(run, :stop_label))
@@ -2092,7 +2182,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     [blank()] ++ head ++ hint
   end
 
-  defp footer_rows(%{run: %{state: :stopped}} = ctx, _state, _width) do
+  def footer_rows(%{run: %{state: :stopped}} = ctx, _state, _width) do
     residual = String.trim(ctx.residual || "")
 
     cond do
@@ -2114,7 +2204,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     end
   end
 
-  defp footer_rows(_ctx, _state, _width), do: []
+  def footer_rows(_ctx, _state, _width), do: []
 
   # The swarm's own message has the `swarm` role, which arrives as a
   # `:system` item.
