@@ -293,13 +293,15 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   @doc """
   After every action: a conversation that has just opened shows All runs when
   another run than the assistant's is live, and a run the assistant started
-  is announced. Neither moves a view the user is reading. A closed agent page
-  leaves the cursor on its agent, and the opened run has a watch of its own.
+  is announced. Neither moves a view the user is reading. All runs always has a
+  selected entry, a closed agent page leaves the cursor on its agent, and the
+  opened run has a watch of its own.
   """
   def after_update(before, next, action, effects) do
     next =
       next
       |> opened_conversation()
+      |> selected_entry()
       |> first_agent(before)
       |> agent_closed(before)
       |> announce(before, action)
@@ -353,6 +355,18 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   defp draws_the_eye?(%{kind: kind} = entry),
     do: kind not in [:assistant, :research] and MainView.live?(entry)
+
+  # The entries change places when a run ends or the chat begins. What Ctrl-C and
+  # a message go by is an entry from the first moment on, never "the first one",
+  # and the list a second run brought up stays when the chat begins.
+  defp selected_entry(state) do
+    if MainView.of(state) == :runs do
+      view = if state.main_view == :stream, do: :runs, else: state.main_view
+      %{state | main_view: view, runs_cursor: MainView.selected(state).key}
+    else
+      state
+    end
+  end
 
   # An opened run is drawn agent by agent from its first agent on: select mode
   # ends with the rows it selected.

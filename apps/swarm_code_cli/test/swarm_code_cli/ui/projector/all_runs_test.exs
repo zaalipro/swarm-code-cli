@@ -794,7 +794,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
   end
 
   test "the wheel and the paging keys move the frames, never the transcript behind them" do
-    state = %{example(rows: 16) | runs_cursor: nil}
+    state = %{example(rows: 16) | runs_cursor: :assistant}
     state = put_in(state.pages[:workspace].before_cursor, "older")
     height = ScrollMetrics.content_height(state, :main)
     total = length(layout(state, width(state)).rows)

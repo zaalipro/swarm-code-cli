@@ -423,7 +423,9 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
       assert update!(state, {:run_tab, :previous}).main_view == {:entry, :assistant}
 
       alone = put_researches(open([]), [research("8"), research("7")], ["7", "8"])
-      assert update!(alone, {:run_tab, :next}) == alone
+      stepped = update!(alone, {:run_tab, :next})
+      assert %{main_view: :runs, runs_cursor: @mine} = stepped
+      assert update!(stepped, {:run_tab, :next}) == stepped
     end
 
     test "it is a row of the panel that no hint letter opens" do

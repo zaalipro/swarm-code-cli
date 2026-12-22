@@ -546,6 +546,46 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       assert state.main_view == {:entry, :assistant}
     end
 
+    # The list's order changes when a run ends or the chat begins, and Ctrl-C and
+    # a message go by the selection: it is an entry from the first moment on.
+    test "selects the first run there is, whatever becomes of the order" do
+      lead = &agent(&1, &2, &3, role: :lead, depth: 0)
+      one = run("one", :swarm, 1)
+      agents = [lead.("lead1", "one", 1), lead.("lead2", "two", 2)]
+      opened = open([one, run("two", :swarm, 2)], agents: agents)
+
+      # The other way into All runs: a second swarm where there is no assistant.
+      alone = open([one], agents: agents)
+      assert alone.main_view == :stream and alone.runs_cursor == nil
+      grown = deliver(alone, :workspace, run("two", :swarm, 2))
+
+      for state <- [opened, grown] do
+        assert MainView.of(state) == :runs and state.runs_cursor == {:run, "one"}
+        assert %{to: {:lead, "one", "lead1"}, name: "Swarm 1"} = MainView.target(state)
+
+        over = deliver(state, :workspace, %{ended(one) | revision: 4})
+        assert [{:run, "two"}, {:run, "one"}] = Enum.map(MainView.entries(over), & &1.key)
+        assert MainView.selected(over).key == {:run, "one"}
+
+        assert %{to: :assistant, hint: "Swarm 1 takes no messages." <> _} =
+                 MainView.target(over)
+
+        {quit, effects} = press(over, ctrl("c"))
+        assert stops(effects) == [] and is_binary(quit.quit_armed)
+
+        chat = deliver(state, :workspace, run("chat", :chat, 3, parent_run_id: "one"))
+        assert hd(MainView.entries(chat)).key == :assistant
+        assert MainView.selected(chat).key == {:run, "one"}
+        {_state, effects} = press(chat, ctrl("c"))
+        assert stops(effects) == ["one"]
+      end
+    end
+
+    test "a selected run that is gone gives way to the first one, for good" do
+      state = %{view(many(), :runs) | runs_cursor: {:run, "gone"}}
+      assert deliver(state, :workspace, run("swarm", :swarm, 2)).runs_cursor == :assistant
+    end
+
     test "another one starts afresh, and Alt-Left restores the opened run" do
       state = %{many() | runs_cursor: @swarm, agent_cursor: "reader"} |> view({:entry, @swarm})
 
