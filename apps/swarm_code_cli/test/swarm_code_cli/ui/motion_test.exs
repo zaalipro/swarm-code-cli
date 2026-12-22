@@ -37,6 +37,18 @@ defmodule SwarmCodeCLI.UI.MotionTest do
   defp drawn({:glyph, glyph, _width, style}, plan), do: {glyph, elem(plan.palette, style)}
   defp drawn(cell, _plan), do: {cell, nil}
 
+  # The clock's own message, as many times as the light has steps.
+  defp steps(runtime, count) do
+    for _ <- 1..count do
+      %{clock_timer: {id, _timer}} = :sys.get_state(runtime)
+      send(runtime, {:clock, id})
+    end
+  end
+
+  defp wait(check, attempts \\ 2_000)
+  defp wait(_check, 0), do: flunk("condition never held")
+  defp wait(check, attempts), do: if(check.(), do: :ok, else: wait(check, attempts - 1))
+
   describe "light?/1" do
     test "with two entries of which one works, while the terminal has the focus" do
       assert Motion.light?(example())
@@ -76,18 +88,39 @@ defmodule SwarmCodeCLI.UI.MotionTest do
     end
   end
 
-  test "the session repaints with the light's steps only while it moves" do
-    state = example()
-    assert SessionRuntime.clock_ms(state) == Motion.step_ms()
+  describe "the session's clock" do
+    test "is the light's step only while it moves" do
+      state = example()
+      assert SessionRuntime.clock_ms(state) == Motion.step_ms()
 
-    for still <- [
-          one(),
-          all_ended(state),
-          update!(state, {:terminal_focus, :lost, 0}),
-          tier(state, reduced_motion?: true),
-          update!(state, {:settings_open, nil})
-        ],
-        do: assert(SessionRuntime.clock_ms(still) == 1_000)
+      for still <- [
+            one(),
+            all_ended(state),
+            update!(state, {:terminal_focus, :lost, 0}),
+            tier(state, reduced_motion?: true),
+            update!(state, {:settings_open, nil})
+          ],
+          do: assert(SessionRuntime.clock_ms(still) == 1_000)
+    end
+
+    # What is left of the timer the runtime has just armed.
+    defp armed(runtime) do
+      steps(runtime, 1)
+      %{clock_timer: {_id, timer}} = :sys.get_state(runtime)
+      Process.read_timer(timer)
+    end
+
+    test "is what the runtime arms its timer with" do
+      runtime = Cli020Runtime.start(wall_clock: true, clock: &now/0)
+      wait(fn -> :sys.get_state(runtime).clock_timer != nil end)
+      # Every read is of a timer armed for it, so a slow one is only read again.
+      :sys.replace_state(runtime, &%{&1 | ui: example()})
+      wait(fn -> armed(runtime) in 0..Motion.step_ms() end, 20)
+
+      SessionRuntime.action(runtime, {:terminal_focus, :lost, 0})
+      refute Motion.light?(SessionRuntime.snapshot(runtime))
+      wait(fn -> armed(runtime) in (Motion.step_ms() + 1)..1_000 end, 20)
+    end
   end
 
   describe "one step of the light" do
@@ -125,14 +158,6 @@ defmodule SwarmCodeCLI.UI.MotionTest do
       end
     end
 
-    # The clock's own message, as many times as the light has steps.
-    defp steps(runtime, count) do
-      for _ <- 1..count do
-        %{clock_timer: {id, _timer}} = :sys.get_state(runtime)
-        send(runtime, {:clock, id})
-      end
-    end
-
     test "gets at most one state a second from the clock" do
       {:ok, clock} = Agent.start_link(fn -> 1_800_000_000_100 end)
       time = fn -> Agent.get(clock, & &1) end
@@ -149,9 +174,5 @@ defmodule SwarmCodeCLI.UI.MotionTest do
       steps(runtime, 4)
       assert pushed(runtime) == [1_800_000_001_050]
     end
-
-    defp wait(check, attempts \\ 2_000)
-    defp wait(_check, 0), do: flunk("condition never held")
-    defp wait(check, attempts), do: if(check.(), do: :ok, else: wait(check, attempts - 1))
   end
 end
