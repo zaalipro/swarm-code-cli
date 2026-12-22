@@ -256,6 +256,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     # cli020 D17: `o` on a tool row opens its output, cut or not.
     cond do
       Turns.count_row?(state, selected) -> Keymap.expand_calls(state, selected)
+      Turns.hidden_call?(state, selected) -> :ignore
       Keymap.tool_row?(state, selected) -> Keymap.tool_open(state, selected)
       true -> open_detail(state, table, run_id)
     end

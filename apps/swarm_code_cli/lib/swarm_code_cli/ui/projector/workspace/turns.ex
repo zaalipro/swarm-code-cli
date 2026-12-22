@@ -1608,6 +1608,26 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   @doc "Whether the row of item `id` counts calls instead of showing one."
   def count_row?(state, id), do: match?({:folded, _key}, tool_group(state, id))
 
+  @doc """
+  Whether the level leaves the call `id` without a row. As the last item of its
+  turn it still has the answer's rows, so select mode can stand on it.
+  """
+  def hidden_call?(state, id) do
+    with true <- level(state) != :verbose,
+         %{kind: :tool, run_id: run_id} = item <- Map.get(state.read_model.transcript, id) do
+      ctx = context(state, run_id)
+
+      cond do
+        # The row of another entry, or a worker's line.
+        is_map_key(ctx.marker.runs, run_id) or is_map_key(ctx.worker_ids, id) -> false
+        worker_item?(item, ctx) -> not tool_shown?(item, state)
+        true -> not own_call_drawn?(item, ctx, state)
+      end
+    else
+      _ -> false
+    end
+  end
+
   defp call_drawn?(item, ctx, state),
     do:
       not silent_spawn?(item, ctx) and

@@ -1023,6 +1023,10 @@ defmodule SwarmCodeCLI.UI.Keymap do
       Turns.count_row?(state, selected) ->
         expand_calls(state, selected)
 
+      # One whose own row is not drawn has only the answer's: nothing to open.
+      Turns.hidden_call?(state, selected) ->
+        :ignore
+
       # cli020 D17 (ux-live-12): Enter on a tool row opens its full output
       # whether or not the row cut it; with no output to open it folds the
       # row open where one is drawn (pass70 Q9), else does nothing.
