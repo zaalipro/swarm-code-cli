@@ -7,7 +7,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   """
   alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, ScrollMetrics, State}
   alias SwarmCodeCLI.UI.Projector.{AllRuns, FrameList}
-  alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind}
+  alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind, Watch}
 
   @fields [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
 
@@ -239,12 +239,35 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   @doc """
   After every action: a conversation that has just opened shows All runs when
   another run than the assistant's is live, and a run the assistant started
-  is announced. Neither moves a view the user is reading.
+  is announced. Neither moves a view the user is reading. The opened run has a
+  watch of its own.
   """
   def after_update(before, next, action, effects) do
     next = next |> opened_conversation() |> first_agent(before) |> announce(before, action)
-    {next, effects}
+    {next, watched} = watch_opened(next)
+    {next, effects ++ watched}
   end
+
+  # The conversation's snapshot holds the newest 200 rows of all runs together:
+  # an opened run's own watch brings its newest 200. A page of details uses the
+  # same slot, and gives it back here when it closes.
+  defp watch_opened(state) do
+    wanted = watched_run(state)
+    scope = state.watches.inspector.scope
+
+    cond do
+      Watch.paged?(state) or wanted == (scope && scope.id) -> {state, []}
+      wanted == nil -> Watch.release(state, :inspector)
+      state.watches.workspace.status == :ready -> Watch.open(state, :inspector, :run, wanted)
+      true -> {state, []}
+    end
+  end
+
+  defp watched_run(%{main_view: {:entry, {:run, _}}} = state) do
+    with %{run: %{id: id}} <- MainView.opened(state), do: id
+  end
+
+  defp watched_run(_state), do: nil
 
   defp opened_conversation(%{destination: {:conversation, id}, main_view_for: seen} = state)
        when seen != id do

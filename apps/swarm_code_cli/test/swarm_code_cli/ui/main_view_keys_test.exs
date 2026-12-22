@@ -382,7 +382,9 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       {opened, effects} = press(side, @esc)
       assert effects == [] and not opened.runs_side?
       {runs, effects} = press(opened, @esc)
-      assert effects == [] and runs.main_view == :runs and runs.runs_cursor == @swarm
+      assert runs.main_view == :runs and runs.runs_cursor == @swarm
+      # Only the run's own watch ends.
+      assert [{:unwatch, _}] = effects
 
       {said, effects} = press(runs, @esc)
       assert effects == [] and said.main_view == :runs

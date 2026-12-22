@@ -77,7 +77,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     transcript = state.read_model.transcript
 
     {groups, runs} =
-      Enum.reduce(ids, {%{}, []}, fn id, {groups, runs} ->
+      Enum.reduce(with_watched(state, ids), {%{}, []}, fn id, {groups, runs} ->
         case Map.get(transcript, id) do
           %{run_id: run_id} ->
             runs = if Map.has_key?(groups, run_id), do: runs, else: [run_id | runs]
@@ -89,6 +89,28 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       end)
 
     runs |> Enum.reverse() |> Enum.flat_map(&(groups |> Map.fetch!(&1) |> Enum.reverse()))
+  end
+
+  # Runs in frames: an opened run has a watch of its own. Its rows stand where
+  # they belong in time: after what only the conversation has of that run.
+  defp with_watched(state, ids) do
+    transcript = state.read_model.transcript
+
+    with [first | _] = own <- Map.get(state.read_model.order, :inspector, []),
+         %{key: {:run, _}, run: %{id: run_id}} <- MainView.opened(state),
+         %{run_id: ^run_id, created_sequence: at} <- Map.get(transcript, first) do
+      {older, rest} =
+        Enum.split_with(ids, fn id ->
+          match?(
+            %{run_id: ^run_id, created_sequence: sequence} when sequence < at,
+            Map.get(transcript, id)
+          )
+        end)
+
+      Enum.uniq(older ++ own ++ rest)
+    else
+      _ -> ids
+    end
   end
 
   @doc """

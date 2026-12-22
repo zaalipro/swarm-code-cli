@@ -86,6 +86,37 @@ defmodule SwarmCodeCLI.UI.ReadModel do
     install(model, slot, body)
   end
 
+  @doc """
+  Forgets a closed slot: the rows no other slot covers and what was streamed
+  into them. They would count toward the tables' limit until its next snapshot.
+  """
+  def release(model, slot) do
+    case Map.pop(model.coverage, slot) do
+      {nil, _coverage} ->
+        model
+
+      {fields, coverage} ->
+        dropped =
+          Map.new(@tables, fn field ->
+            kept = coverage |> Map.values() |> Enum.flat_map(&Map.get(&1, field, []))
+            {field, MapSet.difference(MapSet.new(Map.get(fields, field, [])), MapSet.new(kept))}
+          end)
+
+        model =
+          Enum.reduce(dropped, model, fn {field, ids}, acc ->
+            Map.update!(acc, field, &Map.drop(&1, MapSet.to_list(ids)))
+          end)
+
+        %{
+          model
+          | coverage: coverage,
+            snapshots: Map.delete(model.snapshots, slot),
+            order: Map.put(model.order, slot, []),
+            chunks: Enum.reduce(dropped.transcript, model.chunks, &ChunkDeque.delete(&2, &1))
+        }
+    end
+  end
+
   def items(model, slot) do
     table =
       if slot == :activity,
@@ -189,16 +220,19 @@ defmodule SwarmCodeCLI.UI.ReadModel do
       end
 
     table = Map.fetch!(model, field)
+    held = Map.get(table, id)
+    newer_held? = held != nil and entity_revision(held) > entity_revision(body)
 
     cond do
-      not Intent.valid_id?(id) or (not Map.has_key?(table, id) and map_size(table) >= 512) ->
+      not Intent.valid_id?(id) or (held == nil and map_size(table) >= 512) ->
         {:error, :snapshot_required}
 
-      Map.has_key?(table, id) and entity_revision(Map.fetch!(table, id)) > entity_revision(body) ->
+      # What another slot has brought already may still be new to this one.
+      newer_held? and id in get_in(model.coverage, [Access.key(slot, %{}), Access.key(field, [])]) ->
         {:ok, model, [], []}
 
       true ->
-        model = Map.put(model, field, Map.put(table, id, body))
+        model = Map.put(model, field, Map.put(table, id, if(newer_held?, do: held, else: body)))
         model = track(model, slot, field, [id])
         order = Map.get(model.order, slot, [])
 
@@ -209,7 +243,9 @@ defmodule SwarmCodeCLI.UI.ReadModel do
         order = if visible? and id not in order, do: order ++ [id], else: order
 
         chunks =
-          if kind == :node_upsert, do: ChunkDeque.delete(model.chunks, id), else: model.chunks
+          if kind == :node_upsert and not newer_held?,
+            do: ChunkDeque.delete(model.chunks, id),
+            else: model.chunks
 
         {:ok, %{model | order: Map.put(model.order, slot, order), chunks: chunks},
          if(visible?, do: [id], else: []), []}
@@ -444,6 +480,9 @@ defmodule SwarmCodeCLI.UI.ReadModel do
   end
 
   def bounded?(model), do: Enum.all?(@tables, &(map_size(Map.fetch!(model, &1)) <= 512))
+
+  @doc "Whether a table is full: `delta/3` refuses its next new row."
+  def full?(model), do: Enum.any?(@tables, &(map_size(Map.fetch!(model, &1)) >= 512))
 
   defp entity_revision(row), do: Map.get(row, :revision, Map.get(row, :expected_revision, 0))
 
