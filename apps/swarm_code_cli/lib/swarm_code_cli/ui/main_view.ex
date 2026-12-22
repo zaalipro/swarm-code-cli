@@ -209,13 +209,14 @@ defmodule SwarmCodeCLI.UI.MainView do
     {kind, role, name} = Map.fetch!(@looks, look)
     newest = List.last(runs)
 
-    # The assistant is its newest live turn, else the newest one.
-    {asked, run} =
+    # The assistant is its newest live turn, else the newest one. The engine
+    # starts turns too, with words of its own: those carry on what the user asked.
+    {begun, run, asked} =
       if key == :assistant do
         run = List.last(Enum.filter(runs, &(&1.state in @live))) || newest
-        {run, run}
+        {run, run, Enum.find([run | Enum.reverse(runs)], run, &(&1.parent_run_id == nil))}
       else
-        {first, newest}
+        {first, newest, first}
       end
 
     %{
@@ -229,7 +230,7 @@ defmodule SwarmCodeCLI.UI.MainView do
       research: nil,
       state: entry_state(run),
       request: request(asked),
-      started_at: asked.started_at,
+      started_at: begun.started_at,
       finished_at: run.finished_at
     }
   end
@@ -245,11 +246,12 @@ defmodule SwarmCodeCLI.UI.MainView do
     end
   end
 
-  # What was asked, on one line and without its command.
+  # What was asked, on one line and without its command, or without the engine's
+  # note on the workflow that ended.
   defp request(run) do
     (run.request || run.title)
     |> Model.flat()
-    |> String.replace(~r/^\/(swarm|goal|create-workflow)( |$)/, "")
+    |> String.replace(~r/^(\/(swarm|goal|create-workflow)|\[workflow .*? finished\])( |$)/, "")
   end
 
   # Two entries of one name get their place among them (D5).

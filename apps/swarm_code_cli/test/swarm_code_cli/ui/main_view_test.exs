@@ -48,6 +48,36 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
       assert [%{run: %{id: "two"}, state: :failed, finished_at: 2_900}] = MainView.entries(state)
     end
 
+    test "a turn the engine started has the title of the last one the user typed" do
+      internal = "[workflow nightly check finished]\nIt keeps its jobs. Results:"
+
+      runs = [
+        ended(run("first", :chat, 1, title: "/plan the release")),
+        ended(run("typed", :chat, 2, title: "look at the queue notes")),
+        ended(run("flow", :workflow, 3, title: "/nightly-check")),
+        run("follow", :chat, 4, title: internal, parent_run_id: "flow", started_at: 9_000)
+      ]
+
+      # It works and counts the time of the turn that runs, whoever started it.
+      assert %{request: "look at the queue notes", run: %{id: "follow"}, state: :working} =
+               assistant = entry(open(runs), :assistant)
+
+      assert assistant.started_at == 9_000
+
+      # Two of them, and the last one has ended.
+      later = ended(run("later", :chat, 5, title: internal, parent_run_id: "flow"))
+      assert entry(open(runs ++ [later]), :assistant).request == "look at the queue notes"
+
+      # A question beside a turn that works does not take its title.
+      side = ended(run("side", :chat, 5, title: "/btw which port is it"))
+      live = Enum.map(runs, &if(&1.id == "typed", do: %{&1 | state: :running}, else: &1))
+      live = Enum.reject(live, &(&1.id == "follow"))
+      assert entry(open(live ++ [side]), :assistant).request == "look at the queue notes"
+
+      # The typed turns are no longer among the newest: its own words, as such.
+      assert entry(open(Enum.drop(runs, 2)), :assistant).request == "It keeps its jobs. Results:"
+    end
+
     test "three judged turns alone are one entry" do
       state = open(for n <- 1..3, do: ended(run("judged-#{n}", :chat, n, consensus: true)))
       assert keys(state) == [:assistant]
