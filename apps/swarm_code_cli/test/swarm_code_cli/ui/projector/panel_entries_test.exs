@@ -234,6 +234,12 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
     failed = update_agent(example(), "broadway", state: :failed, panel_state: :failed)
     assert note.(failed, "Swarm") == "● 1 working · 1 failed · 1 changed no fil…"
 
+    # An agent that was stopped has not failed.
+    stopped = update_agent(example(), "broadway", state: :stopped, panel_state: :stopped)
+    assert note.(stopped, "Swarm") == "● 1 working · 1 changed no files"
+    phase = open_workflow() |> update_agent("dev", state: :stopped, panel_state: :stopped)
+    assert "● Hunt                        1 of 2 ended" in frame(phase, "Workflow")
+
     # What the run itself stopped on, when not all of its agents did.
     broken =
       update_run(failed, "s", state: :failed, error: "The disk is full.", finished_at: now())

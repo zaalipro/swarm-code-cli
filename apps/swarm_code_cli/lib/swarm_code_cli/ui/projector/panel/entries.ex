@@ -221,19 +221,19 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
 
   # Who works is said by the agents; nobody at work, by the lead.
   defp swarm_words(entry, agents, now, state) do
-    parts = Enum.frequencies_by(agents, &MainView.agent_part/1)
+    part = fn part -> Enum.count(agents, &(MainView.agent_part(&1) == part)) end
 
     counts =
-      for {part, word, role} <- [
-            {:fail, "failed", :error},
-            {:warn, "changed no files", :text_muted}
+      for {n, word, role} <- [
+            {Enum.count(agents, &failed?/1), "failed", :error},
+            {part.(:warn), "changed no files", :text_muted}
           ],
-          n = parts[part],
+          n > 0,
           do: {"#{n} #{word}", role}
 
-    working = if entry.state == :working, do: parts[:live]
+    working = part.(:live)
 
-    if working do
+    if entry.state == :working and working > 0 do
       words = parted([{"#{working} working", :text_primary} | counts])
       {[{Draw.g(:working, state) <> " ", {:tone, entry.role, :full}} | words], []}
     else
@@ -241,15 +241,22 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
     end
   end
 
-  # Only when it is all there is to say: otherwise the run says why itself.
+  # Every one of them, or the run says itself why it failed.
+  defp failed_words([_ | _] = agents) do
+    if Enum.all?(agents, &failed?/1) do
+      words =
+        if match?([_], agents),
+          do: "its agent failed",
+          else: "all #{length(agents)} agents failed"
+
+      [{words, :error}]
+    end
+  end
+
   defp failed_words([]), do: nil
 
-  defp failed_words(agents) do
-    if Enum.all?(agents, &(MainView.agent_part(&1) == :fail)) do
-      if match?([_], agents), do: "its agent failed", else: "all #{length(agents)} agents failed"
-    end
-    |> then(&(&1 && [{&1, :error}]))
-  end
+  # A stopped agent has a failed piece of the bar, but it did not fail.
+  defp failed?(agent), do: agent.state in [:failed, :turn_limit]
 
   defp parted(words), do: Enum.intersperse(words, {" · ", :text_muted})
 
@@ -296,11 +303,13 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Entries do
     do: {"#{done || 0} of #{count} ended", :text_muted}
 
   defp phase_words(%{agent_count: count}, agents) do
-    parts = Enum.map(agents, &MainView.agent_part/1)
+    case Enum.count(agents, &failed?/1) do
+      0 ->
+        ended = Enum.count(agents, &(MainView.agent_part(&1) in [:ended, :warn, :fail]))
+        {"#{ended} of #{count} ended", :text_muted}
 
-    case Enum.count(parts, &(&1 == :fail)) do
-      0 -> {"#{Enum.count(parts, &(&1 in [:ended, :warn]))} of #{count} ended", :text_muted}
-      failed -> {"#{failed} of #{count} failed", :error}
+      failed ->
+        {"#{failed} of #{count} failed", :error}
     end
   end
 
