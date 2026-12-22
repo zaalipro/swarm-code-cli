@@ -137,6 +137,54 @@ defmodule SwarmCodeCLI.UI.MainViewHelpers do
     end)
   end
 
+  @doc """
+  `count` entries in All runs: the assistant with a plan and earlier finished
+  turns, the swarm and the failed workflow of `example/1`, a waiting swarm, a
+  goal, and swarms and goals that have ended.
+  """
+  def crowd(count, opts \\ []) do
+    earlier =
+      for n <- 1..3, do: ended(run("chat-#{n}", :chat, n - 10, started_at: @now - 900_000))
+
+    waiting =
+      run("ask", :swarm, 4,
+        title: "/swarm 比較 three ways to store a schedule in the database",
+        started_at: @now - 90_000,
+        state: :waiting_question,
+        needs_you: [
+          %{
+            kind: :question,
+            node_id: "ask-1",
+            text: "Which one first?",
+            requested_at: @now - 41_000
+          }
+        ]
+      )
+
+    goal =
+      run("goal", :goal, 5,
+        title: "/goal keep the tests green",
+        started_at: @now - 60_000,
+        goal_iteration: 2,
+        goal_iterations: 5
+      )
+
+    ended =
+      for n <- 6..20 do
+        kind = if rem(n, 2) == 0, do: :swarm, else: :goal
+        fields = [title: "piece of work number #{n}", started_at: @now - 80_000 + n * 1_000]
+        ended(run("e#{n}", kind, n, fields), :done, @now - 50_000 + n)
+      end
+
+    agents =
+      example_agents() ++
+        [agent("ask-1", "ask", 1, title: "Schedule reader", started_at: @now - 80_000)]
+
+    entries = example_runs() ++ [waiting, goal | ended]
+    state = example(opts)
+    state |> put_runs(earlier ++ Enum.take(entries, count)) |> put_agents(agents)
+  end
+
   def example_runs do
     steps = [
       "Read the domain layer",

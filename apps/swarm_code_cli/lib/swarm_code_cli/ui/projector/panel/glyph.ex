@@ -81,6 +81,8 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Glyph do
     frame_bl: {"╰", "⎣", "+"},
     frame_br: {"╯", "⎦", "+"},
     frame_sel: {"▌", "▐", ">"},
+    # the plan's current step
+    step: {"▸", "▸", ">"},
     # and the rows above and below what is on screen
     above: {"↑", "▴", "^"},
     below: {"↓", "▾", "v"}

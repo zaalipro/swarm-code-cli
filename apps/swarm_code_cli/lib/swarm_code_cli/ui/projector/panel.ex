@@ -23,11 +23,15 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   (P7, D7); the glyphs stay. Every row is exactly the pane's width
   (`Panel.Draw.row/5`), so nothing reaches past the pane's edge.
 
+  With two or more entries in the conversation (`UI.MainView`) the rows between
+  the vitals and what was spent are the side list's, one frame per entry
+  (`Panel.Entries`).
+
   `plan/3` returns the rows with the target each one stands for, which
   `PanelOrder.entries/1` reads, so the hint keys and the rows never disagree.
   """
   alias SwarmCodeCLI.UI.MainView
-  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model, Shapes}
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Entries, Model, Shapes}
   alias SwarmCodeCLI.UI.Projector.Inspector.Changes
   alias SwarmCodeCLI.UI.Projector.Vitals
 
@@ -102,7 +106,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     height = height - length(top)
     ctx = context(state, width)
 
-    if ctx.runs == [] do
+    if ctx.runs == [] and not ctx.many? do
       top ++ empty(ctx, height)
     else
       top ++ layout(ctx, height)
@@ -112,7 +116,17 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   # ------------------------------------------------------------ context
 
   defp context(state, width) do
-    runs = Model.runs(state)
+    # The entries are worked out once for all the rows.
+    state = MainView.with_entries(state)
+    entries = MainView.entries(state)
+    many? = MainView.many?(state)
+
+    # The band and what was spent are this conversation's, ended runs included.
+    runs =
+      if many?,
+        do: entries |> Enum.flat_map(& &1.runs) |> Enum.uniq_by(& &1.id),
+        else: Model.runs(state)
+
     chat = Model.in_chat(state)
     views = Map.new(runs, &{&1.id, Model.agents(state, &1)})
     needs = Model.needs(state, runs, views)
@@ -132,6 +146,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
       state: state,
       width: width,
       mode: mode(state),
+      many?: many?,
+      entries: entries,
+      current: MainView.current(state),
+      side?: MainView.side?(state),
       runs: runs,
       chat_id: chat && chat.id,
       views: views,
@@ -150,7 +168,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   # pass 75 V2 (7.6): every candidate ends with the keys row and the rows
   # are top-anchored; blank rows fill the pane below them.
   defp layout(ctx, height) do
-    all = candidates(ctx)
+    all = candidates(ctx, height)
 
     Enum.find_value(all, fn build ->
       rows = build.()
@@ -159,11 +177,14 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
       (
         # The spent, earlier and keys rows stay whole under the cut rows.
         {body, [_blank | tail]} =
-          Enum.split(List.last(all).(), -length(tail_rows(ctx, ctx.mode == :full)))
+          Enum.split(List.last(all).(), -length(tail_rows(ctx, earlier?(ctx))))
 
         cut(body, tail, height, ctx)
       )
   end
+
+  # With many entries an ended run is an entry.
+  defp earlier?(ctx), do: ctx.mode == :full and not ctx.many?
 
   defp fill(rows, height, ctx),
     do: rows ++ List.duplicate(blank(ctx), max(0, height - length(drawn(rows))))
@@ -182,6 +203,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     skip =
       min(max(0, Map.get(ctx.state, :panel_scroll, 0) || 0), max(0, drawn - max(room - 1, 0)))
 
+    skip = to_cursor(skip, drawn(rows), room)
     rows = scrolled(rows, skip)
 
     {kept, _} =
@@ -204,6 +226,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
 
     words =
       cond do
+        # Ctrl-G is the way into this very list there.
+        ctx.many? and skip == 0 -> "more below"
+        ctx.many? and length(drawn(rows)) < room -> "more above"
+        ctx.many? -> "more above and below"
         left > 0 and skip > 0 -> "+#{left} more · more above · Ctrl-G all runs"
         left > 0 -> "+#{left} more · Ctrl-G all runs"
         skip > 0 -> "more above · Ctrl-G all runs"
@@ -212,6 +238,16 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
 
     more = if room >= 1, do: [row(ctx, [{words, :text_faint}], [])], else: []
     kept ++ more ++ footer
+  end
+
+  # The side list's cursor stays on screen, whatever the wheel asked for.
+  defp to_cursor(skip, rows, room) do
+    {pinned, rows} = Enum.split_with(rows, &Keyword.get(elem(&1, 2), :band, false))
+
+    case Enum.find_index(rows, &Keyword.get(elem(&1, 2), :cursor, false)) do
+      nil -> skip
+      at -> skip |> max(length(pinned) + at - room + 2) |> min(at)
+    end
   end
 
   defp scrolled(rows, 0), do: rows
@@ -229,9 +265,12 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
 
   # Where the band goes: inside the full body, after the headers (V2, S3);
   # first in compact.
-  defp candidates(%{mode: :full} = ctx), do: bodies(ctx, [])
+  defp candidates(%{many?: true} = ctx, height),
+    do: Entries.candidates(ctx, band_rows(ctx), tail_rows(ctx, false), height)
 
-  defp candidates(ctx) do
+  defp candidates(%{mode: :full} = ctx, _height), do: bodies(ctx, [])
+
+  defp candidates(ctx, _height) do
     case band_rows(ctx) do
       [] -> bodies(ctx, [])
       band -> Enum.map(bodies(ctx, []), fn build -> fn -> band ++ [blank(ctx) | build.()] end end)
@@ -590,7 +629,8 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
   defp run_badge(%{hint?: false}, _run), do: nil
   defp run_badge(ctx, run), do: Map.get(ctx.labels, {:run, run.id})
 
-  defp badge_segments(ctx, label) do
+  @doc false
+  def badge_segments(ctx, label) do
     text = Draw.pad_to(" " <> label, 3, ctx.state)
     [{text, :on_accent, [:bold]}, {" ", :plain}]
   end

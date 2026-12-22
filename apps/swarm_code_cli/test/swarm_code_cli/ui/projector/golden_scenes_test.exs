@@ -112,8 +112,9 @@ defmodule SwarmCodeCLI.UI.Projector.GoldenScenesTest do
       "earlier  2 finished runs in this chat"
     ],
     swarm: [
+      # Runs in frames: a chat turn and a swarm are the side list's two frames.
       "Worker a accounts",
-      "1 of 3 in · no files changed",
+      "1 working · 1 done",
       "1 needs you · oldest first",
       "Worker b live wants to run"
     ]
