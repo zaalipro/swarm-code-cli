@@ -170,7 +170,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
 
       old = state.watches[slot]
       old_model = state.read_model
-      candidate = install_snapshot(state, slot, delivery.body)
+      candidate = state |> step_back(slot, delivery.body) |> install_snapshot(slot, delivery.body)
 
       if ReadModel.bounded?(candidate.read_model) do
         superseded_page =
@@ -319,6 +319,21 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
   end
 
   defp ahead?(_model, _body), do: false
+
+  # The same the other way round: while the conversation's watch waited, the
+  # run's wrote the words of a message. The conversation's queue brings them
+  # again, from its snapshot on, so the message starts from the snapshot's row.
+  defp step_back(state, :workspace, %{transcript: %{items: rows}}) do
+    further =
+      for %{id: id, revision: revision} = row <- rows,
+          id != row.node_id,
+          match?(%{^id => %{revision: held}} when held > revision, state.read_model.transcript),
+          do: id
+
+    update_in(state.read_model.transcript, &Map.drop(&1, further))
+  end
+
+  defp step_back(state, _slot, _body), do: state
 
   # Runs in frames: an opened run is watched beside its conversation. Each
   # snapshot keeps the rows the other slot covers, so a full table would never

@@ -700,6 +700,29 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       assert text(world) == "r00001 one two three four five six" and world.asked == asked + 2
     end
 
+    # The same the other way round: the run's watch writes while the conversation
+    # waits for its snapshot, which was made before those words.
+    test "words the run's watch wrote before the conversation's snapshot stand once" do
+      world = world(runs(), s: 1) |> open_entry(@swarm) |> settle() |> overflow(:workspace)
+      main = world.ui.watches.workspace.watch_ref
+      asked = world.asked
+
+      world =
+        world
+        |> step(main)
+        |> say(:inspector, 4, " two")
+        |> wait(:workspace, 5, " two three")
+
+      assert status(world).workspace == :resyncing and text(world) == "r00001 two"
+
+      # The snapshot's row, until the conversation's queue goes on from there.
+      world = step(world, main)
+      assert text(world) == "r00001"
+
+      world = world |> settle() |> say(:inspector, 5, " three") |> assert_settled()
+      assert text(world) == "r00001 two three" and world.asked == asked
+    end
+
     test "a node's row that the run's snapshot brought further is no reason to ask again" do
       world = world(runs(), s: 1)
       node = &%{&1 | node_id: &1.id}
