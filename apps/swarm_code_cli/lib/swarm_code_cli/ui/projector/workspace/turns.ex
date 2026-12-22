@@ -1716,7 +1716,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     # cli020 E19 (ux-live-12): C10 says how a backgrounded command ended
     # (`exit 0`, `killed at quit`, `still running`, `ended (exit not
     # recorded)`); that replaces `exit code pending` and the `background` word.
-    ended = background_state(item)
+    ended = background_state(tool)
 
     pending? =
       status == :done and is_nil(code) and background_pending?(item, tool) and
@@ -1795,8 +1795,8 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
   defp poll?(tool), do: String.starts_with?(tool.title || "", "poll background process")
 
-  defp background_state(item) do
-    case Map.get(item, :background_state) do
+  defp background_state(tool) do
+    case Map.get(tool, :background_state) do
       words when is_binary(words) and words != "" -> words
       _ -> nil
     end

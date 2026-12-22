@@ -16,7 +16,9 @@ defmodule SwarmCodeCLI.Cli020.E19BackgroundRowTest do
       started_at: 1,
       finished_at: 2,
       duration_ms: 18_000,
-      files: []
+      files: [],
+      background: true,
+      background_state: background_state
     }
 
     run = %{H.run("s", :done) | created_sequence: 1}
@@ -35,16 +37,7 @@ defmodule SwarmCodeCLI.Cli020.E19BackgroundRowTest do
         snapshot: %{transcript: %DTO.TranscriptWindow{items: items}}
       )
 
-    # `background` and C10's `background_state` go on after the DTO
-    # validation, as the reducer holds them once C lands.
-    state = Map.put(state, :panel_mode, :hidden)
-
-    put_in(
-      state.read_model.transcript["t"],
-      state.read_model.transcript["t"]
-      |> Map.update!(:tool, &Map.put(&1, :background, true))
-      |> Map.put(:background_state, background_state)
-    )
+    Map.put(state, :panel_mode, :hidden)
   end
 
   defp row(state),
