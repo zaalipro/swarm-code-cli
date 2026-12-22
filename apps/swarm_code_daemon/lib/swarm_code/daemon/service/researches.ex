@@ -12,6 +12,7 @@ defmodule SwarmCode.Daemon.Service.Researches do
   it in owned work, never in a callback. `percent` is left out: it is partly a
   clock, and a fact that moves by itself would be sent again on every read.
   """
+  alias SwarmCode.Daemon.Service.PanelFacts
   alias SwarmCode.Domain.Research
 
   @listed 5
@@ -72,19 +73,8 @@ defmodule SwarmCode.Daemon.Service.Researches do
   end
 
   # The question on one line.
-  defp title(question), do: question |> String.split() |> Enum.join(" ") |> clip()
-
-  defp clip(text) when byte_size(text) <= @title_bytes, do: text
-
-  defp clip(text),
-    do: text |> binary_part(0, @title_bytes) |> utf8_prefix() |> String.trim_trailing()
-
-  defp utf8_prefix(text),
-    do:
-      if(String.valid?(text),
-        do: text,
-        else: utf8_prefix(binary_part(text, 0, byte_size(text) - 1))
-      )
+  defp title(question),
+    do: question |> String.split() |> Enum.join(" ") |> PanelFacts.clip(@title_bytes)
 
   defp ms(%DateTime{} = at), do: max(DateTime.to_unix(at, :millisecond), 0)
   defp ms(_none), do: nil

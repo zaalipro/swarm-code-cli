@@ -126,7 +126,7 @@ defmodule SwarmCode.Daemon.Service.RunsFramesResearchesTest do
       assert Enum.map(rest, & &1["title"]) == for(n <- 5..2//-1, do: "research #{n}")
       assert byte_size(first["title"]) in 195..200
       assert String.valid?(first["title"])
-      assert String.starts_with?(long, first["title"])
+      assert String.starts_with?(long, String.trim_trailing(first["title"], "…"))
     end
   end
 
