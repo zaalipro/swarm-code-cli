@@ -128,9 +128,8 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     inner = width - 4
     people = people(entry, state)
 
-    below =
-      phase_row(entry, inner, state) ++
-        now_row(entry, people, inner, state) ++ body(entry, people, inner, state)
+    now = now_row(entry, people, inner, state)
+    below = phase_row(entry, inner, state) ++ now ++ body(entry, people, now, inner, state)
 
     draw = fn ->
       RunFrame.frame(
@@ -457,15 +456,17 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
   # ---------------------------------------------------------------- the body
 
-  defp body(%{run: nil}, _people, _inner, _state), do: []
+  # `now` is the row above it, if there is one.
+  defp body(%{run: nil}, _people, _now, _inner, _state), do: []
 
-  defp body(%{state: :needs_you} = entry, people, inner, state),
-    do: ask_rows(entry.run, inner, state) ++ work_rows(entry, people, inner, state)
+  defp body(%{state: :needs_you} = entry, people, now, inner, state),
+    do: ask_rows(entry.run, inner, state) ++ work_rows(entry, people, now, inner, state)
 
-  defp body(%{state: state_} = entry, people, inner, state) when state_ in [:working, :paused],
-    do: work_rows(entry, people, inner, state)
+  defp body(%{state: state_} = entry, people, now, inner, state)
+       when state_ in [:working, :paused],
+       do: work_rows(entry, people, now, inner, state)
 
-  defp body(entry, %{lead: lead, agents: agents}, inner, state) do
+  defp body(entry, %{lead: lead, agents: agents}, _now, inner, state) do
     failures = if entry.state == :failed, do: failure_rows(entry, agents, inner, state), else: []
 
     if failures == [],
@@ -501,29 +502,42 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     Enum.map(question, &{[{&1, :warning, [:bold]}], []}) ++ answer
   end
 
-  defp work_rows(%{kind: kind} = entry, people, inner, state) when kind in [:assistant, :goal],
-    do: message_rows(entry, people.lead, inner, state)
+  defp work_rows(%{kind: kind} = entry, people, now, inner, state)
+       when kind in [:assistant, :goal],
+       do: message_rows(entry, people.lead, now, inner, state)
 
   # The turn that writes a workflow: its helpers are not the workflow's agents.
-  defp work_rows(%{kind: :workflow, run: %{kind: :chat}} = entry, %{lead: lead}, _inner, state) do
-    for %{text: text} <- entry |> messages(lead, state) |> Enum.take(-1),
+  defp work_rows(%{kind: :workflow, run: %{kind: :chat}} = entry, people, now, inner, state) do
+    for %{text: text} <- entry |> messages(people.lead, state) |> Enum.take(-1),
+        not said?(now, text, inner, state),
         do: {[{words(text), :text_primary}], []}
   end
 
-  defp work_rows(%{kind: :workflow, run: run} = entry, %{agents: agents}, inner, state),
+  defp work_rows(%{kind: :workflow, run: run} = entry, %{agents: agents}, _now, inner, state),
     do: agent_rows(entry, phase_agents(run.phases, agents), inner, state)
 
-  defp work_rows(%{kind: :swarm} = entry, %{agents: agents}, inner, state),
+  defp work_rows(%{kind: :swarm} = entry, %{agents: agents}, _now, inner, state),
     do: agent_rows(entry, agents, inner, state)
 
-  defp work_rows(_entry, _people, _inner, _state), do: []
+  defp work_rows(_entry, _people, _now, _inner, _state), do: []
+
+  # Whether the row above ends with the very words of `text`, and with room for
+  # them all: then they are not drawn again.
+  defp said?([{left, right}], text, inner, state) do
+    room = if right == [], do: inner, else: inner - 1 - cells(right, state)
+    said = left |> List.last() |> elem(0) |> String.trim()
+    said == words(text) and cells(left, state) <= room
+  end
+
+  defp said?([], _text, _inner, _state), do: false
 
   # --------------------------------------------------------------- messages
 
-  defp message_rows(entry, lead, inner, state) do
+  defp message_rows(entry, lead, now, inner, state) do
     messages = entry |> messages(lead, state) |> Enum.take(-3)
     indent = if Enum.any?(messages, & &1.at), do: @clock_cells, else: 0
     {older, newest} = Enum.split(messages, -1)
+    newest = Enum.reject(newest, &said?(now, &1.text, inner, state))
 
     for(
       {message, row} <- Enum.map(older, &{&1, words(&1.text)}),
@@ -576,8 +590,11 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
 
     rows =
       for agent <- agents, agent in urgent do
-        [agent_row(agent, entry.role, inner, state)] ++
-          if(detailed?, do: said_rows(agent) ++ wrote_rows(agent, inner, state), else: [])
+        row = agent_row(agent, entry.role, inner, state)
+
+        if detailed?,
+          do: [row] ++ said_rows(agent, row, inner, state) ++ wrote_rows(agent, inner, state),
+          else: [row]
       end
 
     case length(agents) - length(urgent) do
@@ -616,10 +633,11 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     end
   end
 
-  defp said_rows(agent) do
+  defp said_rows(agent, row, inner, state) do
     role = if agent.state in [:working, :thinking], do: :text_primary, else: :text_muted
 
     for text <- List.wrap(Model.present(agent.said) || agent.finding),
+        not said?([row], text, inner, state),
         do: {[{indent(), :plain}, {words(text), role}], []}
   end
 

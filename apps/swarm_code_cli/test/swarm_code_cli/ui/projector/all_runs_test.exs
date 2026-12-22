@@ -356,6 +356,16 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     end
   end
 
+  # Every frame ends where the next one's place begins.
+  defp whole!(state) do
+    for entry <- MainView.entries(state) do
+      rows = frame_rows(state, entry.key)
+      assert row_text(hd(rows)) =~ entry.name
+      assert row_text(List.last(rows)) =~ ~r/^⎣.*⎦$/
+      assert Enum.count(rows, &(row_text(&1) =~ ~r/^[⎡⎣]/u)) == 2
+    end
+  end
+
   describe "the body" do
     test "the assistant's newest message takes at most three rows, older ones one each" do
       state = example()
@@ -411,6 +421,51 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
                state
                |> frame({:run, "n"})
                |> List.update_at(0, &(&1 |> String.split("  ", trim: true) |> Enum.at(1)))
+    end
+
+    test "what an agent does now and said last are drawn once when they are the same" do
+      state =
+        update_agent(example(), "exq", now: "I run the checks.", said: "I run\nthe checks. ")
+
+      rows = frame(state, {:run, "s"})
+      assert List.last(rows) =~ ~r/^⦁ Exq report +I run the checks\. /
+      assert Enum.count(rows, &(&1 =~ "I run the checks.")) == 1
+      whole!(state)
+
+      # Two things to say are two rows.
+      state = update_agent(state, "exq", said: "I run the checks. All of them.")
+      assert ["⦁ Exq report" <> _, said] = state |> frame({:run, "s"}) |> Enum.take(-2)
+      assert String.trim(said) == "I run the checks. All of them."
+      whole!(state)
+
+      # Where its row has no room for them all, the row under it has them.
+      long = "I run the checks of both parts now."
+      state = [columns: 80] |> example() |> update_agent("exq", now: long, said: long)
+      assert ["⦁ Exq report" <> cut, said] = state |> frame({:run, "s"}) |> Enum.take(-2)
+      assert cut =~ "…" and String.trim(said) == long
+    end
+
+    test "the assistant's newest message is left out when the row above has its words" do
+      last = "The retry path looks wrong, I am checking it."
+      state = update_agent(example(), "lead-a", now: last)
+
+      assert [_bar, now, first] = frame(state, :assistant)
+      assert now =~ ~r/^⦁ The retry path looks wrong, I am checking it\. +Read the domain layer$/
+      assert first =~ ~r/^\d\d:\d\d  I will start with the payment module\.$/
+      whole!(state)
+
+      # A turn that waits says so above, and what it said last stays.
+      paused = update_run(state, "a", state: :paused)
+      assert List.last(frame(paused, :assistant)) =~ last
+
+      # The turn that writes a workflow says its last words the same way.
+      author = run("n", :chat, 4, title: "/create-workflow a nightly check")
+      state = put_model(state, runs: Map.put(state.read_model.runs, "n", author))
+      lead = agent("lead-n", "n", 1, role: :assistant, now: "The first phase reads it.")
+      state = put_agents(state, [lead | Map.values(state.read_model.agents)])
+      state = put_items(state, [item("n-1", "n", 5, text: "The first phase reads it.")])
+      assert [_bar, "⦁ The first phase reads it."] = frame(state, {:run, "n"})
+      whole!(state)
     end
 
     test "agents: a failed one says its error, files are counted, the 13th is not drawn" do
