@@ -1,7 +1,8 @@
 defmodule SwarmCodeCLI.UI.MainViewHelpers do
   @moduledoc false
   # Runs in frames: made-up runs and agents of the conversation "c" that
-  # `SwarmCodeCLI.UI.Pass73Helpers` opens.
+  # `SwarmCodeCLI.UI.Pass73Helpers` opens, and `example/1`, the conversation
+  # the spec's drawings show.
 
   alias SwarmCodeCLI.UI.DataSource.DTO
   alias SwarmCodeCLI.UI.Pass73Helpers
@@ -64,4 +65,224 @@ defmodule SwarmCodeCLI.UI.MainViewHelpers do
 
   def put_runs(state, runs),
     do: %{state | read_model: %{state.read_model | runs: Map.new(runs, &{&1.id, &1})}}
+
+  # ------------------------------------------------- the spec's conversation
+
+  # The end of a 20-second column, so that columns of every length end here.
+  @edge 1_800_000_000_000
+  @now @edge - 1_000
+
+  def now, do: @now
+
+  @doc "Tool calls as `Lane.calls_window/4` reads them: `count` per ten seconds, the last ones now."
+  def calls(counts),
+    do: [calls: Enum.map_join(counts, &"#{Integer.to_string(&1, 36)}0"), calls_at: @edge]
+
+  @doc "A transcript item of `run_id`, `seconds` ago."
+  def item(id, run_id, seconds, fields) do
+    struct!(
+      %DTO.TranscriptItem{
+        id: id,
+        run_id: run_id,
+        conversation_id: "c",
+        node_id: "lead",
+        revision: 1,
+        role: :assistant,
+        state: :done,
+        text: "",
+        reasoning: "",
+        attempt_id: "a",
+        allowed_actions: [],
+        at: @now - seconds * 1_000
+      },
+      fields
+    )
+  end
+
+  @doc "The transcript of the conversation on screen, in the given order."
+  def put_items(state, items) do
+    model = state.read_model
+
+    %{
+      state
+      | read_model: %{
+          model
+          | transcript: Map.new(items, &{&1.id, &1}),
+            order: Map.put(model.order, :workspace, Enum.map(items, & &1.id))
+        }
+    }
+  end
+
+  @doc """
+  One chat turn with a plan, one swarm of three agents and one failed
+  workflow of four phases, as the README of the spec draws them, in All runs.
+  """
+  def example(opts \\ []) do
+    opts = Keyword.put_new(opts, :columns, 170)
+
+    open(example_runs(), [agents: example_agents()] ++ opts)
+    |> put_items(example_items())
+    |> Map.merge(%{main_view: :runs, runs_cursor: {:run, "s"}, now: @now})
+    |> then(fn state ->
+      change = %DTO.Change{
+        id: "change",
+        run_id: "s",
+        agent_id: "broadway",
+        path: "docs/broadway.md",
+        file_state: :created,
+        at: @now
+      }
+
+      %{state | read_model: %{state.read_model | changes: %{change.id => change}}}
+    end)
+  end
+
+  def example_runs do
+    steps = [
+      "Read the domain layer",
+      "Read the payment module",
+      "Check the retry path",
+      "Run the tests",
+      "Write the review"
+    ]
+
+    phases =
+      for {name, state, count} <- [
+            {"Baseline", :failed, 2},
+            {"Hunt", :failed, 4},
+            {"Verify", :queued, 0},
+            {"Report", :failed, 2}
+          ],
+          do: %DTO.Phase{name: name, state: state, agent_count: count, done: count}
+
+    plan = for step <- steps, do: %DTO.PlanItem{text: step, status: :pending}
+    plan = List.update_at(plan, 0, &%{&1 | status: :in_progress})
+
+    [
+      run(
+        "a",
+        :chat,
+        1,
+        [title: "review the checkout code", started_at: @now - 319_000, plan: plan] ++
+          calls(
+            [2, 3, 4, 2, 1, 5, 7, 4, 2, 1, 3, 4, 2, 1, 0, 2, 4, 5, 3, 2, 1, 3, 4, 2, 1] ++
+              [2, 3, 4, 2, 1, 3, 2]
+          )
+      ),
+      run(
+        "s",
+        :swarm,
+        2,
+        [title: "compare three queue libraries", started_at: @now - 246_000] ++
+          calls([1, 2, 1, 3, 4, 2, 1, 0, 2, 4, 5, 3, 2, 1, 3, 4, 2, 1, 2, 3, 4, 2, 1, 3, 2])
+      ),
+      ended(
+        run(
+          "w",
+          :workflow,
+          3,
+          [
+            title: "/outdated-packages",
+            request: "find outdated packages",
+            started_at: @now - 225_000,
+            phases: phases,
+            all_failed: true
+          ] ++ calls([2, 1, 0, 2, 4, 5, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        ),
+        :done,
+        @now - 100_000
+      )
+    ]
+  end
+
+  def example_agents do
+    failed =
+      for n <- 1..8 do
+        agent("w#{n}", "w", n,
+          state: :failed,
+          panel_state: :failed,
+          error: "unknown provider for model x/y",
+          started_at: @now - 225_000 + n * 1_000,
+          finished_at: @now - 100_000 - n * 1_000
+        )
+      end
+
+    [
+      agent("lead-a", "a", 1,
+        role: :assistant,
+        name: "assistant",
+        depth: 0,
+        now: "running a command",
+        started_at: @now - 319_000
+      ),
+      agent("lead-s", "s", 1,
+        role: :lead,
+        name: "lead",
+        depth: 0,
+        panel_state: :waiting,
+        now: "waiting on exq-report",
+        started_at: @now - 246_000
+      ),
+      agent(
+        "oban",
+        "s",
+        2,
+        [
+          title: "Oban report",
+          state: :done,
+          panel_state: :done,
+          changes_stat: "",
+          said: "Now I will write the report.",
+          started_at: @now - 240_000,
+          finished_at: @now - 79_000
+        ] ++ calls([1, 5, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      ),
+      agent(
+        "broadway",
+        "s",
+        3,
+        [
+          title: "Broadway report",
+          state: :done,
+          panel_state: :done,
+          changes_stat: "1 file changed, 40 insertions(+)",
+          started_at: @now - 230_000,
+          finished_at: @now - 48_000
+        ] ++ calls([4, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0])
+      ),
+      agent(
+        "exq",
+        "s",
+        4,
+        [
+          title: "Exq report",
+          now: "searching the web",
+          said: "Two of the four benchmarks are too old to use.",
+          started_at: @now - 218_000
+        ] ++ calls([4, 4, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 1])
+      )
+    ] ++ failed
+  end
+
+  def example_items do
+    first = "I will start with the payment module."
+    second = "The retry path looks wrong, I am checking it."
+
+    [
+      item("a-0", "a", 319, role: :user, text: "review the checkout code"),
+      item("a-1", "a", 318, state: :streaming, text: first <> "\n\n" <> second),
+      item("a-2", "a", 200, kind: :thinking, text: first),
+      item("a-3", "a", 190,
+        kind: :tool,
+        tool: %DTO.ToolCall{name: "read_file", title: "read lib/payment.ex", status: :done}
+      ),
+      item("a-4", "a", 100, kind: :thinking, text: second),
+      item("s-0", "s", 246, role: :user, text: "/swarm compare three queue libraries"),
+      item("s-1", "s", 245,
+        kind: :tool,
+        tool: %DTO.ToolCall{name: "web_search", title: "search queue benchmarks", status: :done}
+      ),
+      item("w-0", "w", 225, role: :user, text: "/outdated-packages")
+    ]
+  end
 end

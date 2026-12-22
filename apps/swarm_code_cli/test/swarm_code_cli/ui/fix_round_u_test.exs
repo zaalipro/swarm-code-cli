@@ -300,7 +300,13 @@ defmodule SwarmCodeCLI.UI.FixRoundUTest do
 
     @waiting "queued · sends after the running turn"
 
-    defp scene(size \\ {160, 45}), do: Pass73Scenes.screenshot_11(elem(size, 0), elem(size, 1))
+    # Runs in frames: what waits on the queue hangs under the assistant, or
+    # under the only turn, so the turn is alone here.
+    defp scene({columns, rows} \\ {160, 45}) do
+      state = Pass73Scenes.screenshot_11(columns, rows)
+      {_swarm, state} = pop_in(state.read_model.runs[Pass73Scenes.swarm_id()])
+      state
+    end
 
     defp with_queue(state, fields) do
       workspace = Map.merge(state.read_model.snapshots.workspace, Map.new(fields))

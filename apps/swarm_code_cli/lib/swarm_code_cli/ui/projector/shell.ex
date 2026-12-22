@@ -1,9 +1,10 @@
 defmodule SwarmCodeCLI.UI.Projector.Shell do
   @moduledoc false
-  alias SwarmCodeCLI.UI.{SafeText, Theme, Width}
+  alias SwarmCodeCLI.UI.{MainView, SafeText, Theme, Width}
   alias SwarmCodeCLI.UI.Scene.{Block, Region, Span}
 
   alias SwarmCodeCLI.UI.Projector.Inspector.Words
+  alias SwarmCodeCLI.UI.Projector.Panel.Draw
 
   alias SwarmCodeCLI.UI.Projector.{
     Composer,
@@ -130,13 +131,15 @@ defmodule SwarmCodeCLI.UI.Projector.Shell do
     left_cells =
       Enum.reduce(left, 0, &(Width.cells(SafeText.value(&1.text), policy) + &2))
 
-    gap = 3
+    # Among many runs the row says which one is open; the side list has the rest.
+    many? = MainView.of(state) != :stream
+    gap = if many?, do: 2, else: 3
     room = rect.width - left_cells - gap
 
     spans =
       if room >= 12 do
-        %Block.RichText{spans: tabs} = tabline(state, room)
-        left ++ [plain_gap(gap, state)] ++ tabs
+        %Block.RichText{spans: rest} = if many?, do: path(state, room), else: tabline(state, room)
+        left ++ [plain_gap(gap, state)] ++ rest
       else
         left
       end
@@ -157,6 +160,23 @@ defmodule SwarmCodeCLI.UI.Projector.Shell do
   # The row between the transcript and the composer: a hairline, or the title
   # of the approval that has taken the composer slot.
   defp blocks(:activity, state, rect, _class), do: {[Composer.edge(state, rect)], nil}
+
+  # `All runs`, or `All runs › ⋔ Swarm 2`: the opened entry's chip.
+  defp path(state, width) do
+    segments =
+      case MainView.opened(state) do
+        nil ->
+          [{"All runs", :text_primary}]
+
+        entry ->
+          [
+            {"All runs " <> Draw.g(:next, state) <> " ", :text_faint},
+            {" " <> entry.mark <> " " <> entry.name <> " ", {:chip, entry.role, :solid}}
+          ]
+      end
+
+    Draw.row(segments, [], width, state, margin: 0)
+  end
 
   # The launcher's banner, in words for the title. A saved session is the
   # product, not a dev build, so it reads as SwarmCode until the daemon names

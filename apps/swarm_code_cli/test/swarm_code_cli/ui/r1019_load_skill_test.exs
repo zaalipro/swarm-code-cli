@@ -66,7 +66,8 @@ defmodule SwarmCodeCLI.UI.R1019LoadSkillTest do
         order: %{model.order | workspace: model.order.workspace ++ [tool.id]}
     }
 
-    %{state | read_model: model}
+    # Beside the swarm the turn's tool rows are on screen once it is opened.
+    %{state | read_model: model, main_view: {:entry, {:run, chat}}}
   end
 
   test "the load_skill tool reads as a verb and a target in the transcript" do

@@ -39,13 +39,9 @@ defmodule SwarmCodeCLI.UI.Projector.SwarmChromeTest do
   # row 1, so the hive edge is drawn only with the panel hidden.
   defp hidden(state), do: Map.put(state, :panel_mode, :hidden)
 
-  # The strip is of the run on screen; beside a chat turn that is the swarm
-  # only once it is opened.
-  defp opened(state), do: %{state | main_view: {:entry, {:run, "demo-run-2"}}}
-
   describe "the hive strip" do
     test "a live swarm with the panel hidden draws every agent on the composer's edge" do
-      rows = scene(:swarm, {110, 34}) |> quiet() |> hidden() |> opened() |> screen()
+      rows = scene(:swarm, {110, 34}) |> quiet() |> hidden() |> screen()
       strip = Enum.find(rows, &(&1 =~ ~r/^── hive /))
       assert strip, Enum.join(rows, "\n")
 
@@ -58,7 +54,7 @@ defmodule SwarmCodeCLI.UI.Projector.SwarmChromeTest do
     end
 
     test "names are shortened only when the row is full" do
-      rows = scene(:swarm, {70, 30}) |> quiet() |> hidden() |> opened() |> screen()
+      rows = scene(:swarm, {70, 30}) |> quiet() |> hidden() |> screen()
       strip = Enum.find(rows, &(&1 =~ ~r/^── hive /))
       assert strip
       assert String.length(strip) <= 70
@@ -71,7 +67,7 @@ defmodule SwarmCodeCLI.UI.Projector.SwarmChromeTest do
             quiet(scene(:swarm, {110, 34})),
             scene(:swarm, {110, 34})
           ],
-          do: refute(state |> opened() |> screen() |> Enum.any?(&(&1 =~ "── hive")))
+          do: refute(state |> screen() |> Enum.any?(&(&1 =~ "── hive")))
 
       refute scene(:first_reply, {110, 34}) |> screen() |> Enum.any?(&(&1 =~ "── hive"))
     end

@@ -194,7 +194,9 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73NamesTest do
   end
 
   test "the /create-workflow turn in chat is the Workflow author in the panel and the chat" do
-    state = Pass73Scenes.screenshot_11(160, 45)
+    # Runs in frames: beside the swarm the turn is on screen once it is opened.
+    opened = {:entry, {:run, Pass73Scenes.chat_id()}}
+    state = %{Pass73Scenes.screenshot_11(160, 45) | main_view: opened}
     rows = screen(state)
     panel = state |> then(&region(rows, &1, :inspector)) |> Enum.join("\n")
     main = state |> then(&region(rows, &1, :main)) |> Enum.join("\n")

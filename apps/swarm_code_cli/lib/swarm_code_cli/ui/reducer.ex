@@ -13,6 +13,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     MainView,
     ModelPicker,
     SafeText,
+    ScrollMetrics,
     FeatureForm,
     Question
   }
@@ -792,12 +793,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
         else: transition(state, {:focus_region, "main"})
 
     if next.focus == "main" do
-      ids =
-        Map.get(
-          next.read_model.order,
-          if(next.destination == :activity, do: :activity, else: :workspace),
-          []
-        )
+      ids = selectable(next)
 
       next =
         if Map.get(next.selection, "main") in ids or ids == [],
@@ -1252,7 +1248,12 @@ defmodule SwarmCodeCLI.UI.Reducer do
        when region in ["main", "panel"],
        do: Reducer.Home.scroll(state, delta)
 
-  defp transition(state, {:scroll, region, operation}), do: Pages.scroll(state, region, operation)
+  # All runs is a list of frames: the transcript it covers stays where it is.
+  defp transition(state, {:scroll, region, operation}) do
+    if region == "main" and MainView.of(state) == :runs,
+      do: {Reducer.MainView.scroll(state, operation), []},
+      else: Pages.scroll(state, region, operation)
+  end
 
   defp transition(state, {:retry_page, slot, direction}),
     do: Pages.request(state, slot, direction)
@@ -2188,6 +2189,20 @@ defmodule SwarmCodeCLI.UI.Reducer do
     {state, closed} = close_switcher(state)
     {state, effects} = transition(state, {:main_view, {:open, key}})
     {state, closed ++ effects}
+  end
+
+  # The rows select mode starts on. Among many runs only those the opened one
+  # draws: another run's are not on screen, or are its one marker.
+  defp selectable(%{destination: :activity} = state),
+    do: Map.get(state.read_model.order, :activity, [])
+
+  defp selectable(state) do
+    if MainView.opened(state) do
+      height = ScrollMetrics.height_fun(state, :main)
+      state |> ScrollMetrics.order(:main, :workspace) |> Enum.filter(&(height.(&1) > 0))
+    else
+      Map.get(state.read_model.order, :workspace, [])
+    end
   end
 
   # Why there is nothing to select: a view of frames draws no transcript.
@@ -4261,7 +4276,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   end
 
   defp reveal_run(state, run) do
-    ids = SwarmCodeCLI.UI.ScrollMetrics.order(state, :main, :workspace)
+    ids = ScrollMetrics.order(state, :main, :workspace)
     transcript = state.read_model.transcript
 
     case Enum.find(ids, &match?(%{run_id: ^run}, Map.get(transcript, &1))) do

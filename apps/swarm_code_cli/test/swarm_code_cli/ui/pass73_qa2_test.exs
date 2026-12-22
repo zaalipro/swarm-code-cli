@@ -256,7 +256,8 @@ defmodule SwarmCodeCLI.UI.Pass73Qa2Test do
   # ------------------------------------------------------------------ Q2-07
 
   # Screenshot 11 with the Workflow author asking to run /format-and-test
-  # (auto mode), after its workflow tool calls.
+  # (auto mode), after its workflow tool calls. The turn is opened: beside the
+  # swarm its tool rows are on screen only then.
   defp workflow_scene(columns, rows) do
     state = Pass73Scenes.screenshot_11(columns, rows)
     chat = Pass73Scenes.chat_id()
@@ -314,7 +315,7 @@ defmodule SwarmCodeCLI.UI.Pass73Qa2Test do
         snapshots: Map.put(model.snapshots, :workspace, %{workspace | approval_mode: :auto})
     }
 
-    {%{state | read_model: model}, approval}
+    {%{state | read_model: model, main_view: {:entry, {:run, chat}}}, approval}
   end
 
   test "Q2-07 a workflow run is named in words in the band, the run row and the tool rows" do

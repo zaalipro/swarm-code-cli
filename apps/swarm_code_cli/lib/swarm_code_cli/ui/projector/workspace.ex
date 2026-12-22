@@ -5,10 +5,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
   @palette_key SwarmCodeCLI.UI.Projector.KeyLabel.primary(
                  SwarmCodeCLI.UI.Keymap.Bindings.fetch(:command_palette)
                )
-  alias SwarmCodeCLI.UI.{SafeText, SlashPalette, Theme}
+  alias SwarmCodeCLI.UI.{MainView, SafeText, SlashPalette, Theme}
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.Paint.{Metrics, Options}
-  alias SwarmCodeCLI.UI.Projector.{ApprovalCard, Composer, Density, RunRow, Support}
+  alias SwarmCodeCLI.UI.Projector.{AllRuns, ApprovalCard, Composer, Density, RunRow, Support}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @enter_key SwarmCodeCLI.UI.Projector.KeyLabel.primary(
@@ -29,7 +29,9 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
     content =
       cond do
         state.destination == :activity -> activity_content(state, rect.width, height)
+        MainView.of(state) == :runs -> AllRuns.content(state, rect.width, height)
         Turns.view_order(state) != [] -> content(state, rect.width, height)
+        MainView.opened(state) != nil -> loading_content(state, rect.width, height)
         true -> welcome_content(state, rect.width, height)
       end
 
@@ -156,11 +158,22 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
   end
 
   defp head(state, rect, class) do
-    run = Support.run(state)
     facts = Composer.facts(state, rect.width)
-    panel = if run, do: mode_panel(state, run, rect.width, class), else: []
-    panel = if panel == [], do: [], else: panel ++ [Support.text(" ", state, rect.width)]
+
+    panel =
+      case MainView.of(state) do
+        :stream -> run_panel(state, rect.width, class)
+        :runs -> []
+        {:entry, _key} -> AllRuns.head(state, MainView.opened(state), rect.width)
+      end
+
     facts ++ desktop_banner(state, rect.width) ++ trust_banner(state, rect.width) ++ panel
+  end
+
+  defp run_panel(state, width, class) do
+    run = Support.run(state)
+    panel = if run, do: mode_panel(state, run, width, class), else: []
+    if panel == [], do: [], else: panel ++ [Support.text(" ", state, width)]
   end
 
   # cli020 E16 (bugs-6, C4): the ncode app opened on the same database while
@@ -731,6 +744,16 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
         overscan: 0
       }
     ]
+  end
+
+  # An opened run none of whose rows is here yet: the conversation's newest
+  # rows are all of other runs.
+  defp loading_content(_state, _width, height) when height <= 0, do: []
+
+  defp loading_content(state, width, _height) do
+    text = if state.capabilities.ascii?, do: "  loading...", else: "  loading…"
+    row = Support.styled(text, :text_muted, state, width)
+    [%Block.VirtualList{total_count: 1, first_index: 0, items: [row]}]
   end
 
   defp cursor(state, key) do

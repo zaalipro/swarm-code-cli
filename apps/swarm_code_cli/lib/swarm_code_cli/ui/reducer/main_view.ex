@@ -5,7 +5,8 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   conversation opens with another run live, and when a run the user started
   appears. Nothing here does anything in a conversation with one entry.
   """
-  alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, State}
+  alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, ScrollMetrics, State}
+  alias SwarmCodeCLI.UI.Projector.{AllRuns, FrameList}
   alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind}
 
   @fields [:main_view, :main_view_for, :runs_cursor, :runs_offset, :agent_cursor, :runs_side?]
@@ -27,7 +28,10 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   defp step(state, {:move, direction}) do
     cond do
       MainView.of(state) == :runs ->
-        %{state | runs_cursor: move(entry_keys(state), MainView.selected(state).key, direction)}
+        {entries, _earlier} = MainView.listed(state)
+        keys = Enum.map(entries, & &1.key)
+        cursor = move(keys, MainView.selected(state).key, direction)
+        keep_visible(%{state | runs_cursor: cursor})
 
       MainView.side?(state) ->
         rows = [:all | entry_keys(state)]
@@ -133,6 +137,39 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       },
       ["main", "inspector"]
     )
+    |> keep_visible()
+  end
+
+  # The frame under the cursor is on screen after every move.
+  defp keep_visible(state) do
+    {layout, height} = frames(state)
+    offset = FrameList.keep_visible(state.runs_offset, layout, state.runs_cursor, height)
+    %{state | runs_offset: offset}
+  end
+
+  @doc "The wheel and the paging keys over All runs: only the frames move."
+  def scroll(state, operation) do
+    {%{total: total}, height} = frames(state)
+    offset = FrameList.clamp(state.runs_offset, total, height)
+
+    offset =
+      case operation do
+        {:line, count} -> offset + count
+        {:half_page, count} -> offset + count * max(1, div(height, 2))
+        # The two rows that say how much is cut are no rows of the list.
+        {:page, count} -> offset + count * max(1, height - 2)
+        :first -> 0
+        :last -> total
+        _ -> offset
+      end
+
+    %{state | runs_offset: FrameList.clamp(offset, total, height)}
+  end
+
+  defp frames(state) do
+    width = ScrollMetrics.viewport(state, :main).width
+    layout = state |> AllRuns.blocks(width) |> FrameList.layout()
+    {layout, ScrollMetrics.content_height(state, :main)}
   end
 
   defp entry_keys(state), do: Enum.map(MainView.entries(state), & &1.key)
@@ -260,7 +297,8 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
     with false <- Map.has_key?(before.read_model.runs, id),
          %{parent_run_id: parent} = run when parent != nil <- Map.get(state.read_model.runs, id),
          true <- MainView.many?(state),
-         key when key != nil <- MainView.key_of(state, id),
+         # The assistant starting its own next turn is no news.
+         key when key not in [nil, :assistant] <- MainView.key_of(state, id),
          # An author's own workflow is the entry the user already knows.
          false <- run.kind == :workflow and key != {:run, id},
          false <- MainView.of(state) == {:entry, key} do

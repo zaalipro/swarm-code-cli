@@ -13,10 +13,11 @@ defmodule SwarmCodeCLI.Demo.Conversation do
     * `:approval` — the first turn plus a second one waiting on a shell command.
     * `:approval_edit` — the first turn plus a second one waiting on a file change
       long enough to grow the approval card into main.
-    * `:swarm` — a lead with three workers, one waiting on a command.
+    * `:swarm` — a lead with three workers, one waiting on a command; the swarm
+      is the opened run.
     * `:long` — five runs, an 80-line reply and a 21-call run.
     * `:failed_workflow` — ten runs ending in a failed 14-agent workflow, the shape
-      of the conversation that crashed the run palette.
+      of the conversation that crashed the run palette; the workflow is opened.
     * `:trouble` — an untrusted project: an edit with its diff, a failing test
       command, a server left in the background, and a turn the provider
       rate-limited, retrying in 42 seconds.
@@ -90,10 +91,15 @@ defmodule SwarmCodeCLI.Demo.Conversation do
       read_model: model,
       drafts: drafts,
       focus: "composer",
+      main_view: main_view(scene),
       revision: 1,
       now: @clock
     }
   end
+
+  defp main_view(:swarm), do: {:entry, {:run, "demo-run-2"}}
+  defp main_view(:failed_workflow), do: {:entry, {:run, "demo-run-10"}}
+  defp main_view(_scene), do: :stream
 
   defp workspace(runs) do
     %DTO.WorkspaceSnapshot{

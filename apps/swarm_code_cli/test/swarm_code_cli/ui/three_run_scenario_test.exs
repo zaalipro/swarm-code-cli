@@ -78,15 +78,20 @@ defmodule SwarmCodeCLI.UI.ThreeRunScenarioTest do
     SessionRuntime.input(runtime, {:key, :press, :left, [:shift]})
     action(runtime, {:draft_target, a, :main})
     action(runtime, {:composer_height, {:nudge, 1}})
+    # Two runs work here, so the conversation opens on All runs; the
+    # transcript this scrolls is the opened assistant's.
+    assert SessionRuntime.snapshot(runtime).main_view == :runs
+    action(runtime, {:main_view, {:open, :assistant}})
     action(runtime, {:focus_region, "main"})
     action(runtime, {:scroll, "main", :first})
     action(runtime, {:scroll, "main", {:line, 5}})
     before = SessionRuntime.snapshot(runtime)
     assert Editor.text(draft(before, a).editor) == "Review authentication\nand its tests"
     # message-A-1 opens the transcript as two rows (its speaker line and one
-    # line of text, no blank row above the first turn); five lines down is
-    # message-A-2's second text row (blank, speaker line, then its lines).
-    assert before.scrolls.main.anchor == {"message-A-2", 3, :top}
+    # line of text, no blank row above the first turn). message-A-2 is the
+    # swarm's: in the assistant's view its marker, a blank row and one line,
+    # and five lines down is the last row there is.
+    assert before.scrolls.main.anchor == {"message-A-2", 1, :top}
     assert before.scrolls.main.follow? == false
     assert Editor.cursor(draft(before, a).editor) == 33
     assert Editor.selection(draft(before, a).editor) == {33, 34}
