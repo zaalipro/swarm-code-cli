@@ -1499,15 +1499,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   def handle_info({:git_timeout, _ref}, state), do: {:noreply, state}
 
-  # Runs in frames: the project's researches were read, or the read failed and
-  # what is held stays.
+  # Runs in frames: the project's researches were read.
   def handle_info({ref, facts}, %{researches: %{task: %Task{ref: ref}}} = state) do
     Process.demonitor(ref, [:flush])
     {:noreply, researches_read(state, facts)}
   end
 
-  def handle_info({:DOWN, ref, :process, _, _}, %{researches: %{task: %Task{ref: ref}}} = state),
-    do: {:noreply, researches_read(state, state.researches.facts)}
+  # The read failed: what is held stays, and they are read again even when that
+  # is nothing, since a research that runs already may send no event for long.
+  def handle_info({:DOWN, ref, :process, _, _}, %{researches: %{task: %Task{ref: ref}}} = state) do
+    researches = %{state.researches | task: nil, again?: false}
+    {:noreply, read_researches(%{state | researches: researches})}
+  end
 
   # cli020 C3: the ledger prune ended (its count is only logged).
   def handle_info({ref, pruned}, %{ledger_prune: %Task{ref: ref}} = state) do

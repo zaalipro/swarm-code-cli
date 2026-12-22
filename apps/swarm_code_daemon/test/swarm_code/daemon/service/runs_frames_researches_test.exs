@@ -326,6 +326,21 @@ defmodule SwarmCode.Daemon.Service.RunsFramesResearchesTest do
       refute_received {:service_delta, _, "shell", %{"kind" => "researches"}}
     end
 
+    test "a first read that fails, with nothing held yet, is tried again too", c do
+      backend = backend!(c)
+      watch!(backend)
+      ExUnit.CaptureLog.capture_log(fn -> read!(backend, :crash) end)
+      assert %{facts: [], task: nil, timer: timer} = held(backend)
+      assert is_reference(timer)
+      # Not before its time.
+      refute_received {:read, _, _, _}
+
+      long_ago(backend)
+      send(backend, {:timeout, timer, :researches_due})
+      read!(backend, [fact("7", "running")])
+      assert %{"list" => [%{"id" => "7"}]} = told!()
+    end
+
     test "the last shell watch that leaves takes the timer with it", c do
       backend = backend!(c)
       watch!(backend)
