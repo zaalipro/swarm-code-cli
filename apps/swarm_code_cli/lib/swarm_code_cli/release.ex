@@ -75,8 +75,9 @@ defmodule SwarmCodeCLI.Release do
 
   Exit codes: 0 done, 1 the run failed, 2 usage, 3 startup refused,
   4 changed elsewhere (ncode config), 129/143 closed by SIGHUP/SIGTERM.
-  Keys in the full-screen view: Ctrl-P palette, ? every key, Esc stops a turn,
-  Ctrl-F opens an agent from the side panel, Ctrl-B its shape, Ctrl-C twice quits.
+  Keys in the full-screen view: Ctrl-P palette, ? every key, Esc stops a turn or
+  goes back, Ctrl-F opens an agent from the side panel, Ctrl-B its shape,
+  Ctrl-C twice quits.
   """
 
   # The prompt's size is the composer's: one paste.

@@ -1042,7 +1042,7 @@ migration, `body_version` stays 1.
 - **Where a message goes**: `MainView.target/1`, and `Keymap.composer_send/2` is the one answer to
   Enter. A live swarm, a goal and a workflow being written get `run.steer`; everything else, `!cmd`
   and `/` included, goes to the assistant.
-- **Drawing.** `Projector.RunFrame` (`frame/2`, `bar/4`, `columns/4`), `FrameList` (only the visible
+- **Drawing.** `Projector.RunFrame` (`frame/2`, `bar/3`, `columns/4`), `FrameList` (only the visible
   frames are drawn), `AllRuns`, `AgentFrames`, `Panel.Entries`. A selected frame differs by its fill,
   its thick left edge and its words, not by colour alone (ASCII, `NO_COLOR`). The kind hues are theme
   roles (`:run_assistant`, `:run_swarm`, `:run_ultra`, `:run_workflow`, `:run_goal`,

@@ -25,7 +25,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
   for the projector to use instead of the shell's.
   """
 
-  alias SwarmCodeCLI.UI.{Drafts, Keymap, SafeText, Theme, Width}
+  alias SwarmCodeCLI.UI.{Drafts, Keymap, MainView, SafeText, Theme, Width}
   alias SwarmCodeCLI.UI.Projector.{ApprovalCard, Density, Support}
   alias SwarmCodeCLI.UI.Projector.Panel.Model, as: PanelModel
   alias SwarmCodeCLI.UI.Projector.Panel.Name
@@ -471,7 +471,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
           width
         ),
         blank(state),
-        line(state, [{" Esc back to chat", st(state, :text_faint)}], width)
+        line(state, [{" Esc " <> back(state), st(state, :text_faint)}], width)
       ]
     else
       head =
@@ -504,7 +504,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
 
     right =
       if wide?,
-        do: rail ++ [{"      Esc back to chat ", st(state, :text_faint)}],
+        do: rail ++ [{"      Esc " <> back(state) <> " ", st(state, :text_faint)}],
         else: rail ++ [{" ", st(state, :text_faint)}]
 
     # pass72 G13 (QA Q14): the run title gives way first; the agent's name
@@ -1568,7 +1568,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
         else: "Tab band · activity · composer"
 
     keys = [
-      {"Esc", "back to chat"},
+      {"Esc", back(state)},
       {"[ ]", "agents"},
       {"Tab", String.replace_prefix(focus_words, "Tab ", "")},
       {"Enter", if(state.overlay.focus == :composer, do: "steer", else: "expand / send")},
@@ -1586,6 +1586,9 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
 
     spread(state, segments, [{"agent overlay ", st(state, :text_ghost)}], width)
   end
+
+  # Runs in frames: with several runs what is under this page is one of them.
+  defp back(state), do: if(MainView.many?(state), do: "back", else: "back to chat")
 
   defp rule_row(state, width) do
     line(state, [{String.duplicate(one_cell(state, "─", "-"), width), st(state, :border)}], width)

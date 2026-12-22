@@ -148,7 +148,8 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :layers,
       label: "Runs",
-      help: "Runs dashboard; the same chord closes it",
+      help:
+        "Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it",
       hint: 5
     },
     # Everywhere but the composer's NORMAL and VISUAL modes, where Ctrl-R is
@@ -456,7 +457,8 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :session,
       label: "Interrupt",
-      help: "Clear the draft, else stop the turn; twice with nothing to stop quits",
+      help:
+        "Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits",
       hint: [composer: 2]
     },
     %Binding{
@@ -489,7 +491,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:composer],
       group: :session,
       label: "Interrupt",
-      help: "Stop the turn that is streaming; the draft stays",
+      help: "Stop the turn that is streaming; with several runs, go back; the draft stays",
       hint: [composer: 8]
     },
     # cli020 D6 (decision 4b): the composer's Shift-Tab cycles the approval
@@ -643,7 +645,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :runs,
       label: "Run 1",
-      help: "Switch to the first run tab as drawn",
+      help: "Switch to the first run, as the tabs or the side list show them",
       hint: 0
     },
     %Binding{
@@ -653,7 +655,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :runs,
       label: "Run 2",
-      help: "Switch to the second run tab as drawn",
+      help: "Switch to the second run, as the tabs or the side list show them",
       hint: 0
     },
     %Binding{
@@ -663,7 +665,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :runs,
       label: "Run 3",
-      help: "Switch to the third run tab as drawn",
+      help: "Switch to the third run, as the tabs or the side list show them",
       hint: 0
     },
     %Binding{
@@ -673,7 +675,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:global],
       group: :runs,
       label: "Run 4",
-      help: "Switch to the fourth run tab as drawn",
+      help: "Switch to the fourth run, as the tabs or the side list show them",
       hint: 0
     },
     %Binding{
@@ -1373,7 +1375,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       contexts: [:composer],
       group: :edit,
       label: "Up",
-      help: "Up a line; on an empty draft, the previous prompt; up the slash list",
+      help: "Up a line; on an empty draft, the previous prompt or run; up the slash list",
       hint: 0,
       repeat: true
     },

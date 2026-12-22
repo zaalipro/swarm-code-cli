@@ -97,9 +97,10 @@ Session:
 The older SWARM_* names (SWARM_MODEL, SWARM_API_KEY, ...) still work; when both
 are set, the NCODE_* one wins. swarmcode and swarm-code are old names of ncode.
 
-Keys: type to write; Enter sends, Esc stops a turn, Ctrl-C twice quits,
-Ctrl-P palette (also /resume, /new, /model, /approval), Ctrl-T select, ? every key,
-Ctrl-F agents (side-panel hints), Ctrl-B panel (full, compact, hidden).
+Keys: type to write; Enter sends, Esc stops a turn or goes back,
+Ctrl-C twice quits, Ctrl-P palette (also /resume, /new, /model, /approval),
+Ctrl-T select, ? every key, Ctrl-F agents (side-panel hints),
+Ctrl-B panel (full, compact, hidden).
 SWARM_PROJECT_ROOT is ignored; name the directory instead.'
 }
 

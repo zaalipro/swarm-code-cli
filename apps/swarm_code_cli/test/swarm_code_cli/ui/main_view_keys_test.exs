@@ -1057,6 +1057,21 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
     end
   end
 
+  test "an agent's page goes back to the chat only where that is all there is" do
+    alone = update!(one(), {:overlay_open, "chat", "helper"})
+    beside = many() |> view({:entry, @swarm}) |> update!({:overlay_open, "swarm", "reader"})
+    gone = &%{&1 | read_model: %{&1.read_model | agents: %{}}}
+
+    for state <- [alone, gone.(alone)],
+        do: assert(Enum.any?(SwarmCodeCLI.Cli020EHelpers.screen(state), &(&1 =~ "back to chat")))
+
+    for state <- [beside, gone.(beside)] do
+      rows = SwarmCodeCLI.Cli020EHelpers.screen(state)
+      assert Enum.any?(rows, &(&1 =~ "Esc back"))
+      refute Enum.any?(rows, &(&1 =~ "back to chat"))
+    end
+  end
+
   test "the surface of the shell never changes" do
     for main_view <- [:runs, {:entry, @swarm}],
         do: assert(State.surface(view(many(), main_view)) == :shell)
