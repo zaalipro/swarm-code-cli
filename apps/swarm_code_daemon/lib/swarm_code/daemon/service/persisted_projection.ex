@@ -365,15 +365,19 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     )
   end
 
+  @panel_ops_per_agent 64
+  @panel_ops_limit 4_000
+
+  @doc "How many operations `panel_ops/2` reads: of one agent, and in all."
+  def panel_ops_limits, do: {@panel_ops_per_agent, @panel_ops_limit}
+
   @doc """
   pass72 S: the operations the side panel reads for the agents of the live runs
-  `ids`: each agent's newest 64 and every open one, newest first. The
-  detail (an llm op's reasoning) is cut to 1 280 bytes, and `said` is the head
+  `ids`: each agent's newest 64 and every open one, newest first, 4,000 in all.
+  The detail (an llm op's reasoning) is cut to 1 280 bytes, and `said` is the head
   of what a finished llm op answered. Clock-free, so a
   projection is a function of the database alone.
   """
-  @panel_ops_per_agent 64
-
   def panel_ops(_conversation, []), do: []
 
   def panel_ops(conversation, ids) do
@@ -390,13 +394,6 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           status: n.status,
           title: fragment("substr(coalesce(?, ''), 1, 200)", n.title),
           detail: fragment("substr(coalesce(?, ''), 1, 1280)", n.detail),
-          said:
-            fragment(
-              "case when ? = 'llm' and ? = 'done' then substr(coalesce(?, ''), 1, 400) end",
-              n.op_type,
-              n.status,
-              n.result
-            ),
           started_at: n.started_at,
           finished_at: n.finished_at,
           inserted_at: n.inserted_at,
@@ -408,11 +405,15 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         }
       )
 
+    # Results are long, and a run that works for hours has thousands: only
+    # those of the operations it keeps are read.
     Repo.all(
       from(o in subquery(ranked),
+        left_join: n in Node,
+        on: n.id == o.id,
         where: o.rank <= ^@panel_ops_per_agent or o.status in ^@open_ops,
         order_by: [desc: o.started_at, desc: o.inserted_at, desc: o.id],
-        limit: 4000,
+        limit: ^@panel_ops_limit,
         select: %{
           id: o.id,
           run_id: o.run_id,
@@ -421,7 +422,13 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
           status: o.status,
           title: o.title,
           detail: o.detail,
-          said: o.said,
+          said:
+            fragment(
+              "case when ? = 'llm' and ? = 'done' then substr(coalesce(?, ''), 1, 400) end",
+              o.op_type,
+              o.status,
+              n.result
+            ),
           started_at: o.started_at,
           finished_at: o.finished_at
         }
@@ -432,7 +439,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   @doc """
   Runs in frames: how many tool calls each agent of the runs `ids` started in
   each five-second slot (unix seconds divided by 5). A model call and a
-  compaction are no tool calls.
+  compaction are no tool calls. It reads a run's whole history; a live run's
+  calls are followed from its newest operations (`PanelFacts.follow_calls/4`).
   """
   def tool_calls(_conversation, []), do: []
 

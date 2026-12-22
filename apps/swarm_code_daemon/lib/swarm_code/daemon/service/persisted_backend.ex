@@ -7192,54 +7192,76 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       files: PersistedProjection.files_changed(conv, ids),
       workflows: PersistedProjection.workflow_phases(workflows),
       goals: PersistedProjection.goal_facts(rows),
-      calls: panel_calls(state, conv, rows)
+      calls: panel_calls(state, conv, rows, live, ops)
     }
   end
 
-  # The encoded tool calls of each run and its agents,
-  # `%{run_id => {finished_at, %{run: calls, agents: %{agent_id => calls}}}}`.
-  # An ended run's never change, so a reload keeps the ones it read.
-  defp panel_calls(state, conv, rows) do
+  # The encoded tool calls of each run and its agents. An ended run's never
+  # change, so a reload keeps the ones it read; a live run's are followed from its
+  # agents' newest operations. Its history is only read when the two leave a gap
+  # (it is seen for the first time, long after it started).
+  defp panel_calls(state, conv, rows, live, ops) do
     cached = if state.inputs, do: state.inputs.panel.calls, else: %{}
+    ops_by_run = Enum.group_by(ops, & &1.run_id)
+    {per_agent, limit} = PersistedProjection.panel_ops_limits()
+    oldest = if length(ops) == limit, do: List.last(ops)
 
-    {kept, unread} =
-      Enum.split_with(rows, fn %{id: id, finished_at: at} ->
-        at != nil and match?(%{^id => {^at, _}}, cached)
-      end)
+    follow = fn id, held ->
+      PanelFacts.follow_calls(Map.get(ops_by_run, id, []), held, per_agent, oldest)
+    end
 
-    counts =
-      conv
-      |> PersistedProjection.tool_calls(Enum.map(unread, & &1.id))
-      |> Enum.group_by(& &1.run_id)
+    kept =
+      for row <- rows,
+          calls = kept_calls(row, cached[row.id], row.id in live, follow),
+          into: %{} do
+        {row.id, calls}
+      end
 
-    Map.new(unread, &{&1.id, {&1.finished_at, run_calls(Map.get(counts, &1.id, []))}})
-    |> Map.merge(Map.take(cached, Enum.map(kept, & &1.id)))
+    unread = for row <- rows, not is_map_key(kept, row.id), do: row
+    counts = PersistedProjection.tool_calls(conv, Enum.map(unread, & &1.id))
+    counts_by_run = Enum.group_by(counts, & &1.run_id)
+
+    for row <- unread, into: kept do
+      counted =
+        counts_by_run
+        |> Map.get(row.id, [])
+        |> Enum.group_by(& &1.agent_id, &{&1.slot, &1.count})
+        |> Map.new(fn {id, slots} -> {id, Map.new(slots)} end)
+
+      held = if row.id in live, do: follow.(row.id, {counted, :all})
+      {row.id, run_calls(row, if(held, do: elem(held, 0), else: counted), held)}
+    end
   end
 
-  defp run_calls(counts) do
+  defp kept_calls(row, cached, true, follow) do
+    with {counted, _} = held <- follow.(row.id, cached && cached.held),
+         do: run_calls(row, counted, held)
+  end
+
+  defp kept_calls(%{finished_at: at}, %{finished_at: at} = cached, false, _) when at != nil,
+    do: cached
+
+  defp kept_calls(_row, _cached, _live?, _follow), do: nil
+
+  defp run_calls(row, counted, held) do
+    run = Enum.reduce(counted, %{}, fn {_, own}, all -> Map.merge(all, own, &add_calls/3) end)
+
     %{
-      run: encoded_calls(counts),
-      agents:
-        counts
-        |> Enum.group_by(& &1.agent_id)
-        |> Map.new(fn {id, own} -> {id, encoded_calls(own)} end)
+      finished_at: row.finished_at,
+      held: held,
+      run: PanelFacts.calls(run),
+      agents: Map.new(counted, fn {id, own} -> {id, PanelFacts.calls(own)} end)
     }
   end
 
-  defp encoded_calls(counts) do
-    counts
-    |> Enum.reduce(%{}, fn %{slot: slot, count: n}, slots ->
-      Map.update(slots, slot, n, &(&1 + n))
-    end)
-    |> PanelFacts.calls()
-  end
+  defp add_calls(_slot, a, b), do: a + b
 
   # The agents' panel facts (merged into their wire bodies) and the run's.
   # Only they read the live text: `panel.ops`, which AgentStatus decides by, is
   # what the rows say. A chat turn's agents do not: a conversation that has
   # nothing beside its assistant looks as it did before there were frames.
   defp panel_run(run, row, ns, interactions, panel, state, complete?) do
-    {_, calls} = panel.calls[row.id]
+    calls = panel.calls[row.id]
 
     owner = fn i ->
       get_in(i, ["approval", "agent_id"]) || panel.parents[i["node_id"]] || i["node_id"]

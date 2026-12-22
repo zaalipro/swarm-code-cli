@@ -86,14 +86,19 @@ The client rolls it forward (1.7).
 ## 1.3 Where it is read, and the cache
 
 `svc/persisted_backend.ex`, `panel_inputs/2`: add the key
-`calls: %{run_id => {finished_at, %{run: calls, agents: %{agent_id => calls}}}}`, where each `calls` is
-the **encoded** map of `PanelFacts.calls/1`. Never keep the rows: an hour of eight agents is thousands
-of them, and only the last 64 slots are ever sent.
+`calls: %{run_id => %{finished_at, held, run: calls, agents: %{agent_id => calls}}}`, where each `calls`
+is the **encoded** map of `PanelFacts.calls/1` and `held` (a live run's only) the last 64 slots of each
+agent. Never keep the rows: an hour of eight agents is thousands of them, and only the last 64 slots are
+ever sent.
 
 - A run with a `finished_at` whose entry in the previous `state.inputs.panel.calls` has the same
   `finished_at`: reuse that entry. `state.inputs` may be nil.
+- A live run is followed: `PanelFacts.follow_calls/4` adds the operations `panel_ops/2` just read (the
+  newest 64 of each agent) to what was held. It answers nil when more started since than were read, or
+  when nothing is held of a run that is older than they reach.
 - Read all other runs with **one** `PersistedProjection.tool_calls(conversation, ids)`, group the rows
-  by run and agent, and encode them there. The run's own `calls` are its agents' slots summed.
+  by run and agent, and encode them there. So a live run's history is read once, not on every reload.
+  The run's own `calls` are its agents' slots summed.
 - The `{:partial, cached, _}` branches keep `cached`; they need no edit.
 
 `panel_run/6` only merges these maps into the agents' bodies and the run's facts.
@@ -103,11 +108,12 @@ while a swarm works.
 
 ## 1.4 `said`: the last thing an agent said
 
-In `PersistedProjection.panel_ops/2` add to the ranked and the outer select:
+In `PersistedProjection.panel_ops/2` join the node again by its id in the outer query (`n`) and select
+there, so that only the results of the operations that are kept are read:
 
 ```elixir
 said: fragment("case when ? = 'llm' and ? = 'done' then substr(coalesce(?, ''), 1, 400) end",
-        n.op_type, n.status, n.result)
+        o.op_type, o.status, n.result)
 ```
 
 In `PanelFacts.agent/3`: `"said"` = the newest non-empty `said` of the agent's ops, made one line

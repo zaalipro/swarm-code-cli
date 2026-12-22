@@ -124,6 +124,55 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   end
 
   @doc """
+  Follows the tool calls of a live run: `{%{agent_id => %{slot => count}}, newest}`,
+  `newest` being the slot of its newest operation. `ops` are its newest operations,
+  newest first: `per_agent` of each agent (and its older open ones), none older
+  than `oldest` when that one ended the list. `held` is the answer of the time
+  before, or `{counts, :all}` when the whole history was just counted, or nil.
+  A run records its operations as they start, so what `ops` leaves out was
+  counted before if it is older than `newest` was then. Otherwise the answer is
+  nil, and the history has to be read.
+  """
+  @spec follow_calls([map()], {map(), integer() | :all} | nil, pos_integer(), map() | nil) ::
+          {map(), integer()} | nil
+  def follow_calls(ops, held, per_agent, oldest) do
+    ops = Enum.filter(ops, & &1.started_at)
+    {counted, newest} = held || {%{}, 0}
+    floor = if oldest, do: call_slot(oldest), else: 0
+
+    # Up to its `edge` an agent may have more calls than `ops` holds; 0: it has not.
+    recent =
+      for {id, own} <- Enum.group_by(ops, & &1.parent_id) do
+        last = Enum.at(own, per_agent - 1)
+        {id, own, if(last, do: call_slot(last), else: floor)}
+      end
+
+    edge = Enum.max([floor | Enum.map(recent, &elem(&1, 2))])
+
+    if edge == 0 or newest == :all or edge < newest do
+      counted =
+        for {id, own, edge} <- recent, into: counted do
+          before = counted |> Map.get(id, %{}) |> Map.filter(fn {slot, _} -> slot <= edge end)
+          since = for op <- own, op.op_type not in @think, call_slot(op) > edge, do: call_slot(op)
+          {id, Map.merge(before, Enum.frequencies(since))}
+        end
+
+      {Map.new(counted, fn {id, slots} -> {id, last_slots(slots)} end),
+       if(ops == [], do: 0, else: call_slot(hd(ops)))}
+    end
+  end
+
+  defp last_slots(slots) when map_size(slots) == 0, do: slots
+
+  defp last_slots(slots) do
+    last = slots |> Map.keys() |> Enum.max()
+    Map.filter(slots, fn {slot, _count} -> slot > last - @call_slots end)
+  end
+
+  defp call_slot(%{started_at: nil}), do: 0
+  defp call_slot(%{started_at: at}), do: div(DateTime.to_unix(at), 5)
+
+  @doc """
   pass75: an agent the engine stopped at its turn budget. The domain persists
   it as `done` with `error_kind "turn_budget"` (and whatever it had written so
   far as its result); it is a stop, not a report.

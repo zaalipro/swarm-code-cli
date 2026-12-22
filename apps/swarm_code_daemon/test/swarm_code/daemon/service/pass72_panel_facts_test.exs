@@ -617,6 +617,94 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelFactsTest do
 
       assert %{"calls" => "1"} = Facts.calls(%{@slot => 9, (@slot + 64) => 1})
     end
+
+    # `ops` are newest first; four of an agent are read.
+    defp follow(ops, held, oldest \\ nil), do: Facts.follow_calls(ops, held, 4, oldest)
+    defp slot(s), do: div(DateTime.to_unix(at(s)), 5)
+    defp greps(seconds, attrs \\ %{}), do: for(s <- seconds, do: op("grep", "", s, s, attrs))
+
+    test "a young run's calls are all among its newest operations" do
+      ops = [op("llm", "", 12, nil), op("grep", "", 11, 12), op("grep", "", 10, 11)]
+      assert follow(ops, nil) == {%{"a1" => %{slot(10) => 2}}, slot(12)}
+      assert follow([], nil) == {%{}, 0}
+    end
+
+    test "what the newest operations leave out was counted before" do
+      {_, _} = held = follow(greps([20, 10, 0]), nil)
+      assert {%{"a1" => slots}, newest} = follow(greps([41, 40, 20, 10]), held)
+      assert slots == %{slot(0) => 1, slot(10) => 1, slot(20) => 1, slot(40) => 2}
+      assert newest == slot(40)
+    end
+
+    test "a gap asks for the history, and the history closes it" do
+      assert follow(greps([40, 30, 20, 10]), nil) == nil
+      held = follow(greps([10, 0]), nil)
+      # The call at 15 s can be one of several that nobody counted.
+      assert follow(greps([40, 30, 20, 15]), held) == nil
+
+      history = %{"a1" => %{slot(0) => 1, slot(10) => 3, slot(15) => 2}}
+      assert {%{"a1" => slots}, _} = follow(greps([40, 30, 20, 15]), {history, :all})
+      assert slots[slot(15)] == 2 and slots[slot(10)] == 3 and slots[slot(40)] == 1
+    end
+
+    test "an agent that a cut list leaves out keeps its calls" do
+      [oldest] = greps([30])
+      held = {%{"a2" => %{slot(5) => 2}}, slot(35)}
+      ops = greps([50, 40, 30])
+      assert {%{"a1" => _, "a2" => own}, _} = follow(ops, held, oldest)
+      assert own == %{slot(5) => 2}
+      # Nobody knows what it did between the two lists.
+      assert follow(ops, {%{}, slot(30)}, oldest) == nil
+      assert follow(ops, nil, oldest) == nil
+    end
+
+    test "followed calls are the counted ones, whatever the pace" do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      # Runs of 40 reloads each; the lists of the second half are cut.
+      histories_read =
+        for limit <- [1_000, 14], _run <- 1..40 do
+          {_, _, read} = Enum.reduce(1..40, {[], nil, 0}, fn _, seen -> reload(seen, limit) end)
+          read
+        end
+
+      assert Enum.sum(histories_read) in 1..(80 * 40 - 1)
+    end
+
+    defp reload({all, held, read}, limit) do
+      all = Enum.reduce(1..:rand.uniform(14), all, fn _, all -> [any_op(all) | all] end)
+
+      ops =
+        all
+        |> Enum.group_by(& &1.parent_id)
+        |> Enum.flat_map(fn {_, own} -> Enum.take(own, 4) end)
+        |> Enum.sort_by(& &1.n, :desc)
+        |> Enum.take(limit)
+
+      oldest = if length(ops) == limit, do: List.last(ops)
+      counted = all_calls(all)
+      followed = follow(ops, held, oldest)
+      {calls, _} = held = followed || follow(ops, {counted, :all}, oldest)
+      for {id, slots} <- counted, do: assert(Facts.calls(calls[id]) == Facts.calls(slots))
+
+      {all, held, if(followed, do: read, else: read + 1)}
+    end
+
+    # The next operation of a run: one of five agents, up to 8 s after the last.
+    defp any_op(all) do
+      {n, s} = if all == [], do: {0, 0}, else: {hd(all).n, hd(all).s}
+      s = s + :rand.uniform() * 8
+      agent = "a#{:rand.uniform(5)}"
+      op(Enum.random(~w(grep read_file llm)), "", s, s, %{parent_id: agent, n: n + 1, s: s})
+    end
+
+    defp all_calls(ops) do
+      ops
+      |> Enum.group_by(& &1.parent_id)
+      |> Map.new(fn {id, own} ->
+        {id, Enum.frequencies(for(o <- own, o.op_type != "llm", do: slot(o.s)))}
+      end)
+    end
   end
 
   describe "said" do

@@ -6,6 +6,7 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
   the CLI's DTOs decode them.
   """
   use ExUnit.Case, async: false
+  alias SwarmCode.Daemon.Service.PanelFacts
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Repo}
   alias SwarmCode.Domain.Checkpoints.Checkpoint
@@ -355,12 +356,57 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
     second = full!(c.backend)
     :telemetry.detach(handler)
 
-    # The backend's own timers may add a reload of their own.
-    assert [first | [_ | _] = later] = call_queries([])
-    assert run.id in first and c.run.id in first
-    refute Enum.any?(later, &(run.id in &1))
-    assert Enum.all?(later, &(c.run.id in &1))
+    # The runs that work are followed from their operations.
+    ids = List.flatten(call_queries([]))
+    assert Enum.count(ids, &(&1 == run.id)) == 1
+    refute c.run.id in ids
     assert second.runs[run.id].panel["calls"] == "1"
+  end
+
+  test "a run's calls are not read again however long it works", c do
+    calls = fn seconds ->
+      for s <- seconds,
+          do: op!(c.run, c.web, "grep", "grep a", DateTime.add(c.t0, s), nil, "done")
+    end
+
+    same_as_counted = fn state ->
+      for {body, agents} <- [
+            {agent_body(state, c.run.id, c.web.id), [c.web.id]},
+            {state.runs[c.run.id].panel, [c.lead.id, c.web.id]}
+          ],
+          do: assert(Map.take(body, ~w(calls calls_at)) == counted(c.run, agents))
+    end
+
+    # The service first sees it after two hours and 700 calls.
+    calls.(Enum.map(1..700, &(60 + 10 * &1 + rem(&1, 7))))
+    handler = "pass-runs-long-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:swarm_code, :domain, :repo, :query],
+      &__MODULE__.handle_query/4,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    c.backend |> full!() |> same_as_counted.()
+    reads = fn -> Enum.count(call_queries([]), &(c.run.id in &1)) end
+    assert reads.() == 1
+
+    # It goes on: a few calls between two reloads, then almost as many as are read.
+    for seconds <- [[7_100, 7_101, 7_130], Enum.map(1..60, &(7_140 + 3 * &1)), []] do
+      calls.(seconds)
+      c.backend |> full!() |> same_as_counted.()
+    end
+
+    assert reads.() == 0
+
+    # More calls than are read, and not one reload among them: its history is
+    # read once more, or the calls between would be missing.
+    calls.(Enum.map(1..90, &(7_400 + 3 * &1)))
+    c.backend |> full!() |> same_as_counted.()
+    c.backend |> full!() |> same_as_counted.()
+    assert reads.() == 1
   end
 
   test "an agent says its newest finished answer, an ended one its finding", c do
@@ -582,6 +628,17 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
   def handle_query(_event, _measurements, meta, pid) do
     if String.contains?(meta[:query] || "", "strftime"),
       do: send(pid, {:calls_query, inspect(meta[:params], limit: :infinity)})
+  end
+
+  # The calls of these agents as the whole history has them.
+  defp counted(run, agents) do
+    for(
+      n <- Conversations.list_nodes(run.id),
+      n.parent_id in agents and n.kind == "op" and n.op_type not in ["llm", "compact"],
+      do: div(DateTime.to_unix(n.started_at), 5)
+    )
+    |> Enum.frequencies()
+    |> PanelFacts.calls()
   end
 
   # The parameters of every tool-call query that ran, oldest first.
