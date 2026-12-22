@@ -199,7 +199,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     assert rows |> Enum.join("\n") |> String.trim_trailing() == String.trim_trailing(expected)
   end
 
-  # In ASCII the bar says its states by its characters.
+  # In ASCII the bar says its states by its characters; the light stands still.
   test "the same runs in ASCII at 80 columns" do
     [started, checking] =
       for seconds <- [200, 100], do: Turns.clock(now() - seconds * 1_000)
@@ -232,7 +232,8 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     +-----------------------------------------------------------------------------+
     """
 
-    state = [columns: 80, rows: 45] |> example() |> tier(ascii?: true, color_mode: :monochrome)
+    caps = [ascii?: true, color_mode: :monochrome, reduced_motion?: true]
+    state = [columns: 80, rows: 45] |> example() |> tier(caps)
 
     assert state |> list() |> Enum.map_join("\n", &String.trim_trailing/1) ==
              String.trim_trailing(expected)

@@ -27,6 +27,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     Reducer,
     Projector,
     Keymap,
+    Motion,
     SceneSlot,
     TimerSupervisor,
     EffectRunner,
@@ -154,6 +155,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        wall_clock?: Keyword.get(opts, :wall_clock, init.now == 0),
        # Only a launcher that asked for the wall clock repaints on the clock.
        ticking?: Keyword.get(opts, :wall_clock, false) == true,
+       # What the wall clock reads, in milliseconds (a test holds it still).
+       clock: Keyword.get(opts, :clock, fn -> System.system_time(:millisecond) end),
        clock_timer: nil,
        # pass70 Q4: a typed key is being applied without projecting it
        # (`lazy?`); the scene and table are behind the state (`dirty?`).
@@ -172,6 +175,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        # closing words name it.
        last_conversation_id: SwarmCodeCLI.UI.Home.current_conversation_id(ui),
        companion: companion,
+       # The second of the last state the companion got (`commit/3`).
+       companion_second: div(ui.now, 1_000),
        final_pending?: false,
        close_kind: nil,
        shutdown_token: nil,
@@ -311,10 +316,12 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   def handle_info({:clock, id}, %{phase: :running, clock_timer: {id, _}} = state) do
     state = %{state | clock_timer: nil}
 
-    if time_dependent?(state.ui),
-      do:
-        {:noreply, commit(%{state | ui: %{state.ui | revision: state.ui.revision + 1}}, state.ui)},
-      else: {:noreply, state}
+    if time_dependent?(state.ui) do
+      next = %{state | ui: %{state.ui | revision: state.ui.revision + 1}}
+      {:noreply, commit(next, state.ui, :clock)}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:frame, id}, %{phase: :running, draw: {:timer, id}} = state),
@@ -662,12 +669,17 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp remove_edit(_), do: :ok
 
   # Every state the terminal will see is also the companion's; the hub
-  # coalesces, so this is one message per change and nothing more.
-  defp commit(next, previous) do
+  # coalesces, so this is one message per change and nothing more. The page
+  # shows whole seconds and no light, so the clock alone (`cause`) sends it one
+  # state a second, however often it repaints.
+  defp commit(next, previous, cause \\ :change) do
     next = next |> tick() |> remember_conversation()
-    push(next.companion, next.ui)
+    second = div(next.ui.now, 1_000)
 
-    next
+    if cause == :change or second != next.companion_second,
+      do: push(next.companion, next.ui)
+
+    %{next | companion_second: second}
     |> invalidate_generation(previous.terminal_generation)
     |> pause_frame()
     |> project_or_defer()
@@ -696,7 +708,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # pass70 Q2: what the screen says about time (a live run's elapsed clock, a
   # toast that fades after a few seconds) changes while nothing else does, so
   # a wall-clock session repaints once a second while any of it is on screen,
-  # and not at all when idle.
+  # and not at all when idle. The light in the bars is quicker (`UI.Motion`):
+  # `schedule/1` starts no frame while one is in flight, so a slow terminal
+  # only gets fewer of its steps.
   @clock_ms 1_000
   @toast_window_ms 8_000
   @live_run_states [
@@ -712,13 +726,17 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp clock(%{ticking?: true, wall_clock?: true, phase: :running, clock_timer: nil} = state) do
     if time_dependent?(state.ui) do
       id = make_ref()
-      %{state | clock_timer: {id, Process.send_after(self(), {:clock, id}, @clock_ms)}}
+      timer = Process.send_after(self(), {:clock, id}, clock_ms(state.ui))
+      %{state | clock_timer: {id, timer}}
     else
       state
     end
   end
 
   defp clock(state), do: state
+
+  @doc false
+  def clock_ms(ui), do: if(Motion.light?(ui), do: Motion.step_ms(), else: @clock_ms)
 
   @doc false
   def time_dependent?(%{lifecycle: :running, read_model: model, now: now} = ui) do
@@ -748,8 +766,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   # A live session reads the wall clock at every commit, so the tabs' elapsed
   # times move. A scripted session (a demo, a test) was given a fixed clock at
   # init and keeps it, or its golden output would change with the date.
-  defp tick(%{wall_clock?: true} = state),
-    do: %{state | ui: %{state.ui | now: System.system_time(:millisecond)}}
+  defp tick(%{wall_clock?: true, clock: clock} = state),
+    do: %{state | ui: %{state.ui | now: clock.()}}
 
   defp tick(state), do: state
 

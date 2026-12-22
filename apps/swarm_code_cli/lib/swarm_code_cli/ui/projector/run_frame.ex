@@ -7,11 +7,10 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   `:run_research_frame`, which is no theme role: as a colour it is always
   `{:tone, kind_role, :full}`.
   """
+  alias SwarmCodeCLI.UI.{Motion, SafeText, State}
   alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Glyph}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
-  alias SwarmCodeCLI.UI.SafeText
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
-  alias SwarmCodeCLI.UI.State
 
   @type role :: atom() | {:tone | :chip, atom(), atom()}
   @type segment :: {binary(), role()} | {binary(), role(), [atom()]}
@@ -189,10 +188,10 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
   One piece per part, exactly `cells` wide: one blank between pieces, none
   when a piece would have no cell left, and one bar in proportion to the
   states when there are more parts than cells. A live piece has a light that
-  moves from end to end inside it.
+  moves from end to end inside it (`UI.Motion`).
   """
   @spec bar([%{state: part_state(), role: atom()}], pos_integer(), State.t()) :: [segment()]
-  def bar(parts, cells, state), do: bar(parts, cells, state, tick(state))
+  def bar(parts, cells, state), do: bar(parts, cells, state, Motion.tick(state))
 
   @doc false
   def bar([], cells, _state, _tick), do: [{blanks(cells), :plain}]
@@ -213,10 +212,6 @@ defmodule SwarmCodeCLI.UI.Projector.RunFrame do
     |> Enum.intersperse(gap)
     |> List.flatten()
   end
-
-  # The motion (`Motion.tick/1`) comes with stage 7; until then the light
-  # stands still.
-  defp tick(_state), do: 0
 
   defp shares(parts, n, cells), do: Enum.zip(parts, widths(n, cells))
 
