@@ -11,7 +11,20 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
   alias SwarmCodeCLI.Test.Cli020State
   alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO, Request}
-  alias SwarmCodeCLI.UI.{Action, Composer, Input, Keymap, MainView, Reducer, Scroll, State, Vim}
+
+  alias SwarmCodeCLI.UI.{
+    Action,
+    Composer,
+    Input,
+    Keymap,
+    MainView,
+    Reducer,
+    Scroll,
+    Size,
+    State,
+    Vim
+  }
+
   alias SwarmCodeCLI.UI.Keymap.Bindings
   alias SwarmCodeCLI.UI.Projector
   alias SwarmCodeCLI.UI.Projector.Status
@@ -863,6 +876,36 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       state = view(state, :runs)
       assert Composer.esc_action(state) == :none
       assert [{"Enter", _} | _] = Status.composer_hints(state)
+    end
+
+    # The keys of the hints the status row draws at this width.
+    defp drawn(state, columns) do
+      state = update!(state, {:resize, %Size{columns: columns, rows: 40}})
+      row = state |> SwarmCodeCLI.Cli020EHelpers.screen() |> List.last()
+
+      for {key, words} <- Status.composer_hints(state),
+          String.contains?(row, key <> " " <> words),
+          do: key
+    end
+
+    test "draws as many of them as fit, in their order, and always the way back" do
+      state = %{view(many(), {:entry, @swarm}) | runs_cursor: @swarm}
+      all = ["↑↓", "Enter", "Esc", "Ctrl-G", "Ctrl-C"]
+      assert drawn(state, 170) == all
+      assert drawn(state, 80) == all
+      assert drawn(state, 60) == ["↑↓", "Enter", "Esc"]
+      assert drawn(view(state, :runs), 60) == ["↑↓", "Enter", "Ctrl-C"]
+      assert drawn(press!(state, ctrl("g")), 120) == ["↑↓", "Enter", "Esc"]
+
+      # Beside long facts fewer fit; those that go are the last ones.
+      long =
+        Map.put(state.read_model.snapshots.workspace, :chat_model, "a-model-with-a-long-name")
+
+      state = put_in(state.read_model.snapshots[:workspace], long)
+      assert drawn(state, 110) == all
+      assert drawn(state, 100) == ["↑↓", "Enter", "Esc", "Ctrl-G"]
+      assert drawn(state, 80) == ["↑↓", "Enter", "Esc"]
+      assert drawn(state, 70) == ["↑↓", "Esc"]
     end
   end
 

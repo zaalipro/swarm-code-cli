@@ -44,9 +44,17 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     right =
       toast ||
         cond do
-          home? -> home_hints(state, context, if(class in [:xl, :wide, :medium], do: 4, else: 1))
-          select_mode?(state) -> select_hints(state)
-          true -> hints(state, context, budget)
+          home? ->
+            home_hints(state, context, if(class in [:xl, :wide, :medium], do: 4, else: 1))
+
+          select_mode?(state) ->
+            select_hints(state)
+
+          context == :composer and MainView.keys?(state) ->
+            run_hint_spans(state, budget, width - lead_cells, parts)
+
+          true ->
+            hints(state, context, budget)
         end
 
     right = if right == [], do: [], else: right ++ [gap(" ", state)]
@@ -1009,7 +1017,34 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   state. Pure; the status row takes as many as fit.
   """
   def composer_hints(state) do
-    if MainView.keys?(state), do: run_hints(state), else: draft_hints(state)
+    if MainView.keys?(state),
+      do: for({_ids, key, words} <- run_hints(state), do: {key, words}),
+      else: draft_hints(state)
+  end
+
+  # Runs in frames: as many of the view's hints, in their order, as stand
+  # beside every fact, and never fewer than elsewhere; for those the facts
+  # give way, but for the ones that matter most. The way back always stays.
+  defp run_hint_spans(state, budget, width, parts) do
+    policy = state.capabilities.ambiguous_width
+    hints = run_hints(state)
+
+    take = fn count ->
+      hints
+      |> Enum.with_index()
+      |> Enum.filter(fn {{ids, _, _}, i} -> i < count or ids == [:interrupt_turn] end)
+      |> Enum.map(fn {{_ids, key, words}, _i} -> {key, words} end)
+      |> hint_spans(state)
+    end
+
+    # The row's last cell and the two between the facts and the hints.
+    beside? = fn spans, parts ->
+      cells(render(parts, state), policy) + cells(spans, policy) + 3 <= width
+    end
+
+    all = length(hints)..budget//-1 |> Enum.map(take) |> Enum.find(&beside?.(&1, parts))
+    few = budget..0//-1 |> Enum.map(take)
+    all || Enum.find(few, &beside?.(&1, essential(parts))) || List.last(few)
   end
 
   # Runs in frames: over an empty draft of a conversation with many entries,
@@ -1022,7 +1057,8 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     stop = if stops, do: "stop"
     back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
 
-    # The binding ids of each hint and its words, none where the key does nothing.
+    # The binding ids of each hint and its words, none where the key does
+    # nothing: `{ids, key, words}`.
     hints =
       cond do
         MainView.of(state) == :runs ->
@@ -1056,7 +1092,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           ]
       end
 
-    for {ids, words} <- hints, words, label = key.(ids), do: {label, words}
+    for {ids, words} <- hints, words, label = key.(ids), do: {ids, label, words}
   end
 
   defp draft_hints(state) do
