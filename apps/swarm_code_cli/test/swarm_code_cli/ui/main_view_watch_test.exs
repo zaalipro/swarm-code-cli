@@ -7,8 +7,9 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import SwarmCodeCLI.Cli020EHelpers, only: [screen: 1]
   import SwarmCodeCLI.UI.MainViewHelpers
-  import SwarmCodeCLI.UI.Pass73Helpers, only: [press: 2, press!: 2, snapshot: 2]
+  import SwarmCodeCLI.UI.Pass73Helpers, only: [press: 2, snapshot: 2]
 
   alias SwarmCodeCLI.UI.{Input, MainView, ReadModel, Reducer}
   alias SwarmCodeCLI.UI.DataSource.{DTO, Delivery, Delta}
@@ -27,7 +28,7 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
   defp world(runs, rows \\ []) do
     world = %{ui: open(runs), runs: runs, rows: [], wires: %{}, n: 0, asked: 0}
     watch = world.ui.watches.workspace
-    wire = %{slot: :workspace, watch: watch, sent: 0, seen: 0, queue: []}
+    wire = %{slot: :workspace, watch: watch, sent: 0, seen: 0, queue: [], failed?: false}
     world = put_in(world.wires[watch.watch_ref], wire)
 
     Enum.reduce(rows, world, fn {run_id, count}, acc ->
@@ -68,6 +69,7 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
   defp arrive(world, run_id, count),
     do: Enum.reduce(1..count//1, world, fn _, world -> arrive(world, run_id) end)
 
+  defp covers?(%{failed?: true}, _run_id), do: false
   defp covers?(%{watch: %{scope: %{kind: :run, id: id}}}, run_id), do: id == run_id
   defp covers?(_wire, _run_id), do: true
 
@@ -100,7 +102,10 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
     wire = Map.fetch!(world.wires, ref)
 
     rows =
-      world.rows |> Enum.filter(&covers?(wire, &1.run_id)) |> Enum.take(200) |> Enum.reverse()
+      world.rows
+      |> Enum.filter(&covers?(%{wire | failed?: false}, &1.run_id))
+      |> Enum.take(200)
+      |> Enum.reverse()
 
     transcript = %DTO.TranscriptWindow{items: rows}
 
@@ -118,8 +123,45 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       end
 
     ready = delivery(wire, :watch_ready, world.n, nil, body)
-    wire = %{wire | sent: wire.seen, queue: [ready]}
+    wire = %{wire | sent: wire.seen, queue: [ready], failed?: false}
     %{world | wires: Map.put(world.wires, ref, wire), asked: world.asked + 1}
+  end
+
+  # The service gives a slot's watch up: nothing comes on it until it is asked
+  # for again.
+  defp fail(world, slot) do
+    with_wire(world, slot, fn ref, wire ->
+      error = SwarmCodeCLI.UI.DataSource.AdmissionError.new(:not_allowed)
+
+      put_in(world.wires[ref], %{wire | queue: [], failed?: true})
+      |> act({:data, delivery(wire, :error, nil, nil, error)})
+    end)
+  end
+
+  # The service drops what waits for a slow client and starts over with a fresh
+  # snapshot, which nobody asked for.
+  defp overflow(world, slot) do
+    with_wire(world, slot, fn ref, _wire ->
+      update_in(ask(world, ref).wires[ref], fn wire ->
+        %{wire | queue: [delivery(wire, :resyncing, nil, nil, nil) | wire.queue]}
+      end)
+    end)
+  end
+
+  defp with_wire(world, slot, fun) do
+    case Enum.find(world.wires, fn {_ref, wire} -> wire.slot == slot and not wire.failed? end) do
+      {ref, wire} -> fun.(ref, wire)
+      nil -> world
+    end
+  end
+
+  defp retry(world, slot), do: act(world, {:retry_page, slot, :after})
+
+  # The user asks again for every watch that failed.
+  defp retry_failed(world) do
+    for({slot, :error} <- status(world), do: slot)
+    |> Enum.reduce(world, &retry(&2, &1))
+    |> settle()
   end
 
   defp act(world, action) do
@@ -133,7 +175,7 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
   end
 
   defp effect({:watch, %{slot: slot} = watch}, world) when slot in [:workspace, :inspector] do
-    wire = %{slot: slot, watch: watch, sent: 0, seen: 0, queue: []}
+    wire = %{slot: slot, watch: watch, sent: 0, seen: 0, queue: [], failed?: false}
     ask(put_in(world.wires[watch.watch_ref], wire), watch.watch_ref)
   end
 
@@ -219,6 +261,7 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       assert map_size(world.wires) == 1
       refute Map.has_key?(world.ui.read_model.coverage, :inspector)
       assert Map.get(world.ui.read_model.order, :inspector, []) == []
+      refute Map.has_key?(world.ui.pages, :inspector)
       # The conversation's own rows stay.
       assert held(world) == 5
     end
@@ -302,14 +345,17 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
     end
 
     test "an error of its watch is no reason to open it again and again" do
-      world = world(runs(), s: 2) |> open_entry(@swarm)
-      wire = Enum.find(Map.values(world.wires), &(&1.slot == :inspector))
-      error = SwarmCodeCLI.UI.DataSource.AdmissionError.new(:not_allowed)
-      world = act(world, {:data, delivery(wire, :error, nil, nil, error)})
+      world = world(runs(), s: 2) |> open_entry(@swarm) |> fail(:inspector)
       assert status(world).inspector == :error
+      assert List.last(screen(world.ui)) =~ "new messages did not load"
 
       {ui, effects} = Reducer.update(world.ui, {:main_view, {:move, :down}})
       assert effects == [] and watched(ui) == {:run, "s"}
+
+      # Nor does it stay on screen after the run.
+      world = key(world, @esc)
+      assert world.ui.main_view == :runs
+      refute List.last(screen(world.ui)) =~ "did not load"
     end
   end
 
@@ -465,6 +511,37 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
       end
     end
 
+    # The conversation has 450 rows and its watch has failed: the 200 of an old
+    # run find no room, and nothing but the user's retry brings a fresh snapshot.
+    test "a failed conversation and a run without room are both there after a retry" do
+      old = {:open_layer, {:run_inspector, "old", :agents}}
+      open = [&open_entry(&1, @old), &act(&1, old)]
+
+      for open <- open, first <- [:workspace, :inspector] do
+        world = world(runs(), old: 200, s: 200) |> arrive("s", 250) |> settle() |> open.()
+        assert held(world) == 450 and watched(world) == {:run, "old"}
+
+        world = world |> fail(:workspace) |> settle()
+        assert status(world).workspace == :error
+
+        world = world |> retry(:workspace) |> settle(first) |> assert_settled()
+        assert watched(world) == {:run, "old"}
+        assert Enum.all?(ids(world, "old"), &Map.has_key?(world.ui.read_model.transcript, &1))
+      end
+    end
+
+    test "a page of details finds room also where no conversation is watched" do
+      world = world(runs(), old: 200, s: 200) |> arrive("s", 250) |> settle()
+      world = world |> act({:navigate, :activity}) |> settle()
+      assert %{workspace: :closed} = status(world)
+
+      world = world |> act({:open_layer, {:run_inspector, "old", :agents}}) |> settle()
+      assert %{inspector: :ready} = status(world)
+      assert world.ui.read_model.order.inspector == ids(world, "old")
+
+      world |> act(:close_top_layer) |> act(:back) |> settle() |> assert_settled()
+    end
+
     test "what a closed page of details left behind does not lock the conversation out" do
       world =
         world([run("chat", :chat, 1), ended(run("old", :chat, 2))], old: 200, chat: 200)
@@ -478,6 +555,8 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
     end
 
     property "whatever arrives in whatever order, every watch ends ready" do
+      slots = [:workspace, :inspector]
+
       steps =
         list_of(
           frequency([
@@ -487,15 +566,24 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
             {1, constant(:back)},
             {2, tuple({constant(:page), member_of(["chat", "old"])})},
             {1, constant(:close)},
-            {1, constant(:away)}
+            {1, constant(:away)},
+            {2, tuple({member_of([:fail, :overflow, :retry]), member_of(slots)})}
           ]),
           min_length: 4,
           max_length: 14
         )
 
-      check all(steps <- steps, order <- list_of(integer(0..5), max_length: 60), max_runs: 60) do
+      # The conversation's first 200 rows alone, or with 240 it was sent since.
+      check all(
+              grown <- member_of([0, 240]),
+              steps <- steps,
+              order <- list_of(integer(0..5), max_length: 60),
+              max_runs: 150
+            ) do
+        world = world(runs(), chat: 210, old: 210, s: 60) |> arrive("s", grown) |> settle()
+
         world =
-          Enum.reduce(steps, world(runs(), chat: 210, old: 210, s: 60), fn
+          Enum.reduce(steps, world, fn
             {:arrive, run, count}, world -> arrive(world, run, count)
             {:deliver, picks}, world -> deliver_some(world, picks)
             {:open, entry}, world -> open_entry(world, entry)
@@ -503,10 +591,13 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
             {:page, run}, world -> act(world, {:open_layer, {:run_inspector, run, :agents}})
             :close, world -> act(world, :close_top_layer)
             :away, world -> world |> act({:navigate, {:conversation, "d"}}) |> act(:back)
+            {:fail, slot}, world -> fail(world, slot)
+            {:overflow, slot}, world -> overflow(world, slot)
+            {:retry, slot}, world -> retry(world, slot)
           end)
 
         rows = world.n
-        world = world |> shuffle(order) |> assert_settled()
+        world = world |> shuffle(order) |> retry_failed() |> assert_settled()
         # Every fresh snapshot is paid for by rows that arrived: no loop.
         assert world.asked <= 4 * length(steps) + 8 + div(rows, 50)
 
@@ -565,15 +656,35 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
     test "words streamed to both watches stand once" do
       world = world(runs(), s: 1) |> open_entry(@swarm) |> settle()
       %{workspace: main, inspector: own} = world.ui.watches
-      id = List.last(ids(world, "s"))
+      asked = world.asked
 
-      chunk = fn ui, slot, revision, text ->
-        watch = ui.watches[slot]
-        sequence = watch.sequence + 1
+      world =
+        world
+        |> say(:workspace, 10, " one")
+        |> say(:inspector, 11, " one two")
+        |> say(:workspace, 11, " two")
+        |> say(:inspector, 12, " three")
+        |> say(:workspace, 12, " three")
+
+      assert text(world) == "r00001 one two three" and world.asked == asked
+      assert %{status: :ready, sequence: 3} = world.ui.watches.workspace
+      assert %{status: :ready, sequence: 2} = world.ui.watches.inspector
+      assert main.watch_ref == world.ui.watches.workspace.watch_ref
+      assert own.watch_ref == world.ui.watches.inspector.watch_ref
+    end
+
+    # `wait/4` puts words of the one row in the queue of one of the watches, and
+    # `say/4` delivers them, too.
+    defp say(world, slot, revision, text),
+      do: world |> wait(slot, revision, text) |> step(world.ui.watches[slot].watch_ref)
+
+    defp wait(world, slot, revision, text) do
+      with_wire(world, slot, fn ref, wire ->
+        sequence = wire.sent + 1
 
         delta = %Delta{
           kind: :stream_append,
-          entity_id: id,
+          entity_id: "r00001",
           run_id: "s",
           conversation_id: "c",
           channel: :text,
@@ -583,29 +694,12 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
           sequence: sequence
         }
 
-        {ui, []} =
-          Reducer.update(
-            ui,
-            {:data, delivery(%{watch: watch}, :delta, revision, sequence, delta)}
-          )
-
-        ui
-      end
-
-      ui =
-        world.ui
-        |> chunk.(:workspace, 10, " one")
-        |> chunk.(:inspector, 11, " one two")
-        |> chunk.(:workspace, 11, " two")
-        |> chunk.(:inspector, 12, " three")
-        |> chunk.(:workspace, 12, " three")
-
-      assert ReadModel.transcript_item(ui.read_model, id).text == id <> " one two three"
-      assert %{status: :ready, sequence: 3} = ui.watches.workspace
-      assert %{status: :ready, sequence: 2} = ui.watches.inspector
-      assert main.watch_ref == ui.watches.workspace.watch_ref
-      assert own.watch_ref == ui.watches.inspector.watch_ref
+        waiting = wire.queue ++ [delivery(wire, :delta, revision, sequence, delta)]
+        put_in(world.wires[ref], %{wire | sent: sequence, queue: waiting})
+      end)
     end
+
+    defp text(world), do: ReadModel.transcript_item(world.ui.read_model, "r00001").text
 
     test "a row the run's watch brought first is the conversation's too" do
       world = world(runs(), s: 1) |> open_entry(@swarm) |> settle()
@@ -635,8 +729,18 @@ defmodule SwarmCodeCLI.UI.MainViewWatchTest do
     defp ids_shown(ui), do: Turns.view_order(ui)
   end
 
-  test "the wheel's keys still answer while the run's rows are loading" do
-    world = world(runs(), s: 1) |> open_entry(@swarm)
-    assert press!(world.ui, Input.key(:page_down)).main_view == @swarm
+  test "the paging keys move the frames while the run's rows are loading" do
+    agents = for n <- 1..20, do: agent("w#{n}", "s", n, said: "Reading part #{n}.")
+    world = world(runs(), s: 1)
+    world = open_entry(%{world | ui: put_agents(world.ui, agents)}, @swarm)
+    assert status(world).inspector == :frozen
+
+    # The transcript under them has an earlier page to ask for.
+    %{ui: ui} = put_in(world.ui.pages[:workspace].before_cursor, "earlier")
+    assert {down, []} = press(ui, Input.key(:page_down))
+    assert down.runs_offset > 0
+    assert {up, []} = press(down, Input.key(:page_up))
+    assert up.runs_offset == 0
+    assert up.scrolls == ui.scrolls and up.pages == ui.pages
   end
 end

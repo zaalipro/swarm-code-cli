@@ -68,10 +68,15 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
      }, effects}
   end
 
-  @doc "Closes `slot`'s watch, when it is open, and forgets the rows only it covered."
+  @doc "Closes `slot`'s watch, when it is open, and forgets its page and the rows only it covered."
   def release(state, slot) do
     {state, effects} = if state.watches[slot].scope, do: close(state, slot), else: {state, []}
-    {%{state | read_model: ReadModel.release(state.read_model, slot)}, effects}
+
+    {%{
+       state
+       | read_model: ReadModel.release(state.read_model, slot),
+         pages: Map.delete(state.pages, slot)
+     }, effects}
   end
 
   @doc "Whether a page of details or a run's inspector is open: the inspector's watch is theirs."
@@ -310,13 +315,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
     end
   end
 
-  defp crowded(state, :inspector, _delivery) do
-    if state.watches.workspace.status in [:frozen, :ready, :resyncing] do
+  defp crowded(state, :inspector, delivery) do
+    if state.watches.workspace.scope == nil and
+         Map.has_key?(state.read_model.coverage, :workspace) do
+      # No conversation is watched, so no snapshot of one is to come: it is the
+      # rows it left that give way.
+      {state, []} = release(state, :workspace)
+      matching(state, :inspector, delivery)
+    else
       {state, closed} = give_way(state)
       {state, asked} = refresh(state, :unbounded)
       {state, closed ++ asked}
-    else
-      resync(state, :inspector, :unbounded)
     end
   end
 
