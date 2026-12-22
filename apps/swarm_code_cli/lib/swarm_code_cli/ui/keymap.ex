@@ -262,8 +262,8 @@ defmodule SwarmCodeCLI.UI.Keymap do
   @doc """
   The slash commands the client answers itself, from the draft's text: a bare
   `/help`, `/quit` (`/exit`), `/new` (`/clear`), `/resume`, `/conversations`, `/home`,
-  `/trust`, and `/queue`, `/approval`, `/panel`, `/diff`, `/theme` and
-  `/mouse` with or without their argument.
+  `/trust`, and `/queue`, `/approval`, `/panel`, `/diff`, `/logs`,
+  `/theme` and `/mouse` with or without their argument.
   """
   @spec local_command(binary()) :: atom() | {:effort, :chat | :swarm} | nil
   def local_command(text) when is_binary(text) do
@@ -283,6 +283,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
       command?(trimmed, "/approval") -> :approval
       command?(trimmed, "/panel") -> :panel
       command?(trimmed, "/diff") -> :diff
+      command?(trimmed, "/logs") -> :logs
       command?(trimmed, "/theme") -> :theme
       command?(trimmed, "/mouse") -> :mouse
       settings_command?(trimmed) -> :settings

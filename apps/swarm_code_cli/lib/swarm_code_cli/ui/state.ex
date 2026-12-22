@@ -121,6 +121,9 @@ defmodule SwarmCodeCLI.UI.State do
     # pass73-K fields (published with the tag `p73-K-keyword`).
     # T1: tool rows show their diffs, previews and output tails (`/diff`).
     show_diffs: true,
+    # Runs in frames: how much of the tool calls the transcript shows
+    # (`/logs`, cli.json `tool_calls`): :minimal, :medium or :verbose.
+    tool_calls: :verbose,
     # pass75: AI status lines in the panel (cli.json agent_summaries).
     agent_summaries?: true,
     # pass75 interview: held answers per ask, node_id => UI.Question.interview()

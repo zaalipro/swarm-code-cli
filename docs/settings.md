@@ -146,6 +146,7 @@ Override: the environment variable or flag that wins over the stored value. The 
 | `terminal.composer_rows` | Composer height | cli | integer | 3 | at once | — |
 | `terminal.inspector_width` | Inspector width | cli | enum | default | at once | — |
 | `terminal.show_diffs` | Show diffs | cli | toggle | on | at once | — |
+| `terminal.tool_calls` | Tool calls | cli | enum | verbose | at once | — |
 | `terminal.agent_summaries` | AI status lines | cli | toggle | on | at once | — |
 | `terminal.notice_seconds` | Notices stay for | cli | duration | 6s | at once | — |
 | `terminal.notify` | Notify | cli | enum | auto | at once | — |

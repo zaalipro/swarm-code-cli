@@ -198,6 +198,18 @@ defmodule SwarmCode.Settings.Registry.Terminal do
       synonyms: ["diffs", "diff"],
       parity: "CLI /diff"
     ),
+    cli("terminal.tool_calls", :layout, "Tool calls",
+      group: "transcript",
+      description: "How much of the agents' tool calls the conversation shows.",
+      storage: {:cli, "tool_calls"},
+      type: :enum,
+      choices: choices([{"minimal", "minimal"}, {"medium", "medium"}, {"verbose", "verbose"}]),
+      default: "verbose",
+      applies: :at_once,
+      synonyms: ["tool calls", "tool rows", "logs", "quiet"],
+      since: :c74,
+      parity: "CLI /logs"
+    ),
     cli("terminal.agent_summaries", :layout, "AI status lines",
       group: "transcript",
       description:

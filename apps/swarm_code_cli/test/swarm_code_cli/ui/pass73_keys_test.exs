@@ -154,6 +154,44 @@ defmodule SwarmCodeCLI.UI.Pass73KeysTest do
       assert {:terminal_preferences, %{mouse?: true}} in effects
     end
 
+    test "/logs sets how much of the tool calls shows; bare it takes the next level" do
+      state = ready()
+      assert state.tool_calls == :verbose
+
+      {state, effects} = state |> paste("/logs") |> send()
+      assert state.tool_calls == :minimal
+      assert effects |> Enum.filter(&match?({:save_preferences, _}, &1)) |> length() == 1
+      assert {:save_preferences, %{tool_calls: :minimal}} in effects
+      assert requests(effects) == []
+      assert state.notice == {:command_feedback, "Tool calls: minimal"}
+      assert text(state) == ""
+
+      {state, _} = state |> paste("/logs") |> send()
+      assert state.tool_calls == :medium
+      {state, _} = state |> paste("/logs") |> send()
+      assert state.tool_calls == :verbose
+
+      {state, effects} = state |> paste("/logs Medium") |> send()
+      assert state.tool_calls == :medium
+      assert {:save_preferences, %{tool_calls: :medium}} in effects
+
+      {state, effects} = state |> paste("/logs quiet") |> send()
+      assert state.tool_calls == :medium
+      assert effects == []
+
+      assert state.notice ==
+               {:command_feedback, "Use /logs minimal, medium or verbose."}
+    end
+
+    test "the command palette's row names the level and takes the next one" do
+      state = %{ready() | tool_calls: :medium}
+
+      assert %{target: {:local, {:tool_calls, :next}}} =
+               state
+               |> SwarmCodeCLI.UI.Switcher.entries(%{})
+               |> Enum.find(&(&1.label == "Tool calls: medium"))
+    end
+
     test "the palette lists them with the client's words" do
       entries = SwarmCodeCLI.UI.SlashPalette.entries(type(ready(), "/"))
       diff = Enum.find(entries, &(&1.name == "diff"))

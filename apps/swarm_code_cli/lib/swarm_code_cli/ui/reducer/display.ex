@@ -5,6 +5,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
 
     * `/diff` (T1) toggles whether tool rows show their diffs, previews and
       output tails; `/diff on|off` sets it.
+    * `/logs` takes the next level of tool calls (minimal, medium, verbose);
+      `/logs minimal|medium|verbose` sets it.
     * `/theme` (T2) toggles dark and light; `/theme dark|light` sets it. The
       terminal's owner repaints at once (`{:terminal_preferences, …}`).
       `SWARM_THEME` still wins at the next launch, and the confirmation says so.
@@ -20,7 +22,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
   @on ~w(on show shown yes true 1)
   @off ~w(off hide hidden no false 0)
 
-  @doc "Applies `{:show_diffs | :theme_mode | :mouse, value}` (`:toggle` flips it)."
+  @doc "Applies `{:show_diffs | :tool_calls | :theme_mode | :mouse, value}` (`:toggle` flips it)."
   def set(state, :show_diffs, :toggle), do: set(state, :show_diffs, not state.show_diffs)
 
   def set(state, :show_diffs, on?) when is_boolean(on?) do
@@ -31,6 +33,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
 
     changed(%{state | show_diffs: on?}, words, [{:save_preferences, %{show_diffs: on?}}])
   end
+
+  def set(state, :tool_calls, :next) do
+    next = %{minimal: :medium, medium: :verbose, verbose: :minimal}
+    set(state, :tool_calls, Map.fetch!(next, state.tool_calls))
+  end
+
+  def set(state, :tool_calls, level) when level in [:minimal, :medium, :verbose],
+    do:
+      changed(%{state | tool_calls: level}, "Tool calls: #{level}", [
+        {:save_preferences, %{tool_calls: level}}
+      ])
 
   def set(state, :agent_summaries?, :toggle),
     do: set(state, :agent_summaries?, not state.agent_summaries?)
@@ -92,12 +105,22 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
   end
 
   @doc """
-  The slash command `/diff`, `/theme` or `/mouse` with its argument (the
+  The slash command `/diff`, `/logs`, `/theme` or `/mouse` with its argument (the
   draft's text): `{:ok, field, value}` to apply, or `{:error, words}` to say
   what the command takes.
   """
   def parse(:diff, text), do: switch(argument(text, "/diff"), :show_diffs, "/diff on or off")
   def parse(:mouse, text), do: switch(argument(text, "/mouse"), :mouse, "/mouse on or off")
+
+  def parse(:logs, text) do
+    case argument(text, "/logs") do
+      "" -> {:ok, :tool_calls, :next}
+      "minimal" -> {:ok, :tool_calls, :minimal}
+      "medium" -> {:ok, :tool_calls, :medium}
+      "verbose" -> {:ok, :tool_calls, :verbose}
+      _other -> {:error, "Use /logs minimal, medium or verbose."}
+    end
+  end
 
   def parse(:theme, text) do
     case argument(text, "/theme") do

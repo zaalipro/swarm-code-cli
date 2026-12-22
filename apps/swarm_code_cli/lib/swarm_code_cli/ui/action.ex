@@ -98,6 +98,7 @@ defmodule SwarmCodeCLI.UI.Action do
              | :trust
              | :panel
              | :diff
+             | :logs
              | :theme
              | :mouse
              | :home}
@@ -134,6 +135,7 @@ defmodule SwarmCodeCLI.UI.Action do
           | {:paste_image_slot, binary()}
           | {:paste_image_done, binary(), binary(), :ok | {:error, :no_image | :failed}}
           | {:show_diffs, boolean() | :toggle}
+          | {:tool_calls, :minimal | :medium | :verbose | :next}
           | {:theme_mode, :dark | :light | :toggle}
           | {:mouse, boolean() | :toggle}
           | {:approval_mode, :read_only | :auto | :full_access}
@@ -291,6 +293,7 @@ defmodule SwarmCodeCLI.UI.Action do
           :trust,
           :panel,
           :diff,
+          :logs,
           :theme,
           :mouse,
           :settings,
@@ -392,6 +395,9 @@ defmodule SwarmCodeCLI.UI.Action do
 
   def validate({:show_diffs, value} = action),
     do: valid_action(action, is_boolean(value) or value == :toggle)
+
+  def validate({:tool_calls, value} = action),
+    do: valid_action(action, value in [:minimal, :medium, :verbose, :next])
 
   def validate({:theme_mode, value} = action),
     do: valid_action(action, value in [:dark, :light, :toggle])

@@ -197,6 +197,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # pass73-K: /diff, /theme, /mouse (T1, T2, T9), their palette rows, and
   # the rest of cli.json once the session has read it.
   defp transition(state, {:show_diffs, value}), do: Display.set(state, :show_diffs, value)
+  defp transition(state, {:tool_calls, value}), do: Display.set(state, :tool_calls, value)
   defp transition(state, {:theme_mode, value}), do: Display.set(state, :theme_mode, value)
   defp transition(state, {:palette, value}), do: Display.set(state, :palette, value)
   defp transition(state, {:mouse, value}), do: Display.set(state, :mouse, value)
@@ -3878,8 +3879,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
-  # pass73-K: /diff, /theme and /mouse, with or without their argument.
-  defp slash_local(state, command) when command in [:diff, :theme, :mouse] do
+  # pass73-K: /diff, /logs, /theme and /mouse, with or without their argument.
+  defp slash_local(state, command) when command in [:diff, :logs, :theme, :mouse] do
     case Display.parse(command, Keymap.draft_text(state)) do
       {:ok, field, value} ->
         {state, cleared} = clear_command_draft(state)

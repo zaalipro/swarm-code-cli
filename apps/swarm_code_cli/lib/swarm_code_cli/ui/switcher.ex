@@ -712,6 +712,11 @@ defmodule SwarmCodeCLI.UI.Switcher do
         {:local, {:show_diffs, :toggle}}
       ),
       entry(
+        "Tool calls: #{Map.get(state, :tool_calls, :verbose)}",
+        :action,
+        {:local, {:tool_calls, :next}}
+      ),
+      entry(
         if(Map.get(state, :theme_mode, :dark) == :light,
           do: "Theme: light",
           else: "Theme: dark"

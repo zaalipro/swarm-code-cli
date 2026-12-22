@@ -26,6 +26,7 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
 
   @notify %{"auto" => :auto, "bell" => :bell, "osc9" => :osc9, "os" => :os, "off" => :off}
   # cli020 E27: a fixed map, never `String.to_atom/1`.
+  @tool_calls %{"minimal" => :minimal, "medium" => :medium, "verbose" => :verbose}
   @palettes Map.new(
               ~w(carbon aurora dusk ember fjord graphite obsidian paper)a,
               &{Atom.to_string(&1), &1}
@@ -47,7 +48,8 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
     hint_letters: "hint_letters",
     reduced_motion?: "reduced_motion",
     exit_transcript: "exit_transcript",
-    palette: "palette"
+    palette: "palette",
+    tool_calls: "tool_calls"
   }
 
   # C-ARCH-12: the registry's bounds and defaults, read from its entries
@@ -82,7 +84,8 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
           hint_letters: String.t(),
           reduced_motion?: boolean(),
           exit_transcript: 0..20,
-          palette: atom()
+          palette: atom(),
+          tool_calls: :minimal | :medium | :verbose
         }
 
   @typedoc "One job of the session runtime's preference queue (§3.8.2)."
@@ -114,7 +117,8 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
       hint_letters: @hint_letters,
       reduced_motion?: false,
       exit_transcript: SwarmCode.Settings.Registry.default("terminal.exit_transcript"),
-      palette: :carbon
+      palette: :carbon,
+      tool_calls: :verbose
     }
 
   @doc "The json names of the preferences (the five legacy ones and E26's)."
@@ -144,7 +148,8 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
       hint_letters: letters(Map.get(values, "hint_letters"), d.hint_letters),
       reduced_motion?: boolean(Map.get(values, "reduced_motion"), d.reduced_motion?),
       exit_transcript: ranged(values, :exit_transcript, d),
-      palette: Map.get(@palettes, Map.get(values, "palette"), d.palette)
+      palette: Map.get(@palettes, Map.get(values, "palette"), d.palette),
+      tool_calls: Map.get(@tool_calls, Map.get(values, "tool_calls"), d.tool_calls)
     }
   end
 
@@ -183,6 +188,7 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
   defp valid_value?(:reduced_motion?, v), do: is_boolean(v)
   defp valid_value?(:hint_letters, v), do: letters?(v)
   defp valid_value?(:palette, v), do: v in Map.values(@palettes)
+  defp valid_value?(:tool_calls, v), do: v in Map.values(@tool_calls)
 
   defp valid_value?(key, v) when is_map_key(@ranges, key),
     do: is_integer(v) and v in Map.fetch!(@ranges, key)

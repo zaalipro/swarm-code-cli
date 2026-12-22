@@ -59,6 +59,16 @@ defmodule SwarmCodeCLI.UI.SlashPaletteTest do
     assert SlashPalette.rows() == 8
   end
 
+  test "/logs stands after /diff, in words that are not about log files" do
+    entries = SlashPalette.entries(state("/"))
+    at = Enum.find_index(entries, &(&1.name == "diff"))
+
+    assert %{name: "logs", args: "[minimal|medium|verbose]", desc: desc} =
+             Enum.at(entries, at + 1)
+
+    assert desc == "Show fewer or more tool calls"
+  end
+
   test "palette only opens for a focused command token at the end of an unselected draft" do
     for text <- ["hello /sw", "/swarm task", "/swarm\n", " /sw", "/not-known"] do
       assert SlashPalette.entries(state(text)) == []
