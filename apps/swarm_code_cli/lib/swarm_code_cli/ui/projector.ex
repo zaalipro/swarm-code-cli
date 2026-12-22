@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.UI.Projector do
   @moduledoc "Pure renderer-neutral projection. Source permissions remain behind opaque action IDs."
-  alias SwarmCodeCLI.UI.{ActionTarget, Layout, SafeText, Scene, State}
+  alias SwarmCodeCLI.UI.{ActionTarget, Layout, MainView, SafeText, Scene, State}
   alias SwarmCodeCLI.UI.Scene.Region
   alias SwarmCodeCLI.UI.Projector.{Composer, Density, Dialog, Shell, Support, Workspace}
 
@@ -30,7 +30,7 @@ defmodule SwarmCodeCLI.UI.Projector do
           {Scene.t(), %{binary() => ActionTarget.t()}, %{tuple() => list()}, map()}
   def project_reporting_with_streaming(state) do
     # cli020 M2: C15's shell commands become E15's `:shell` rows.
-    state = SwarmCodeCLI.UI.Projector.ShellItems.merge(state)
+    state = state |> SwarmCodeCLI.UI.Projector.ShellItems.merge() |> MainView.with_entries()
 
     {{scene, table}, computed, streaming} =
       SwarmCodeCLI.UI.Projector.MarkdownRows.collect_with_streaming(fn ->

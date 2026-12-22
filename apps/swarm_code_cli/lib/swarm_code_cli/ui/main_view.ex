@@ -47,6 +47,9 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   @count_cells 13
 
+  # All runs draws this many frames.
+  @listed 20
+
   # -------------------------------------------------------------- entries
 
   @doc """
@@ -55,6 +58,9 @@ defmodule SwarmCodeCLI.UI.MainView do
   any other destination.
   """
   @spec entries(State.t()) :: [entry()]
+  def entries(%{entries: entries, destination: {:conversation, _}}) when is_list(entries),
+    do: entries
+
   def entries(state) do
     {assistant, rest} =
       state
@@ -67,6 +73,24 @@ defmodule SwarmCodeCLI.UI.MainView do
 
     # `rest` is in start order.
     assistant ++ open ++ (ended |> Enum.reverse() |> Enum.sort_by(&(-(&1.finished_at || 0))))
+  end
+
+  @doc """
+  `state` with its entries worked out once, for a projection, which reads the
+  runs many times and never changes them.
+  """
+  @spec with_entries(State.t()) :: State.t()
+  def with_entries(state), do: %{state | entries: entries(state)}
+
+  @doc """
+  The entries All runs draws and how many it leaves out: the first 20, and an
+  earlier one while the cursor is on it.
+  """
+  @spec listed(State.t()) :: {[entry()], non_neg_integer()}
+  def listed(state) do
+    {listed, rest} = state |> entries() |> Enum.split(@listed)
+    {chosen, earlier} = Enum.split_with(rest, &(&1.key == state.runs_cursor))
+    {listed ++ chosen, length(earlier)}
   end
 
   @doc "Whether the conversation on screen has two or more entries."
@@ -82,7 +106,11 @@ defmodule SwarmCodeCLI.UI.MainView do
   end
 
   # The runs each entry holds, by start; `created_sequence` is when the run was
-  # created, so the order and the names' numbers never move.
+  # created, so the order and the names' numbers never move. An entry has its
+  # group's key and runs, so held entries answer for them.
+  defp groups(%{entries: entries, destination: {:conversation, _}}) when is_list(entries),
+    do: entries
+
   defp groups(%{destination: {:conversation, id}} = state) do
     runs =
       state.read_model.runs
@@ -329,6 +357,24 @@ defmodule SwarmCodeCLI.UI.MainView do
   @spec live?(entry()) :: boolean()
   def live?(entry), do: entry.state in @open
 
+  @doc "The word of the entry's state and its role, as a frame's title says it."
+  @spec word(entry(), State.t()) :: {binary(), atom() | tuple()}
+  def word(%{state: :needs_you}, state), do: {Draw.g(:bang, state) <> " needs you", :warning}
+  def word(%{state: :paused}, _state), do: {"paused", :text_muted}
+  def word(%{state: :failed}, state), do: {Draw.g(:failed, state) <> " failed", :error}
+  def word(%{state: :stopped}, _state), do: {"stopped", :text_muted}
+  def word(%{state: :done}, state), do: {Draw.g(:done, state) <> " done", :success}
+
+  def word(%{state: :working, role: role, run: run}, _state),
+    do:
+      {if(match?(%{state: :retrying}, run), do: "retrying", else: "working"),
+       {:tone, role, :full}}
+
+  @doc "How long the entry has run in ms, or nil while nothing says when it started or ended."
+  @spec elapsed(entry(), State.t()) :: non_neg_integer() | nil
+  def elapsed(entry, state),
+    do: if(live?(entry) or entry.finished_at, do: Model.elapsed(entry, state))
+
   # -------------------------------------------------- the bar and its count
 
   @doc "The pieces of the entry's bar (`Projector.RunFrame.bar/3`): counted facts only (D6)."
@@ -407,13 +453,14 @@ defmodule SwarmCodeCLI.UI.MainView do
   defp phase_part(%{state: :done}), do: :ended
   defp phase_part(%{state: :failed}), do: :fail
 
-  defp agent_part(%{state: state}) when state in [:working, :thinking], do: :live
-  defp agent_part(%{state: state}) when state in [:needs_you, :waiting, :paused], do: :waiting
-  defp agent_part(%{state: state}) when state in [:failed, :stopped, :turn_limit], do: :fail
-  defp agent_part(%{state: :queued}), do: :none
-  # It had its own copy of the project and changed nothing (D7).
-  defp agent_part(%{changes_stat: ""}), do: :warn
-  defp agent_part(_agent), do: :ended
+  @doc "The state of an agent's piece; `:warn` is its own copy of the project left unchanged (D7)."
+  @spec agent_part(map()) :: atom()
+  def agent_part(%{state: state}) when state in [:working, :thinking], do: :live
+  def agent_part(%{state: state}) when state in [:needs_you, :waiting, :paused], do: :waiting
+  def agent_part(%{state: state}) when state in [:failed, :stopped, :turn_limit], do: :fail
+  def agent_part(%{state: :queued}), do: :none
+  def agent_part(%{changes_stat: ""}), do: :warn
+  def agent_part(_agent), do: :ended
 
   defp count_text(_state, %{kind: :assistant, run: %{plan: [_ | _] = plan}}) do
     total = length(plan)

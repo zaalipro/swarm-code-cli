@@ -248,7 +248,10 @@ defmodule SwarmCodeCLI.UI.State do
     # The selected agent of an opened entry that is drawn agent by agent.
     agent_cursor: nil,
     # The side list has the arrows (Ctrl-G); read it through `MainView.side?/1`.
-    runs_side?: false
+    runs_side?: false,
+    # The entries of the conversation on screen, held for one projection only
+    # (`MainView.with_entries/1`): two dozen readers a frame ask for them.
+    entries: nil
   ]
 
   @type t :: %__MODULE__{}
