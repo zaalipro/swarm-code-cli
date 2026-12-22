@@ -825,9 +825,12 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # keys follow only where they work: Tab while the slash palette is open,
   # Ctrl-F while the panel has something to open, Ctrl-C "clear" over a draft.
   defp hints(state, :composer, budget) do
-    state
-    |> composer_hints()
-    |> Enum.take(budget)
+    hints = composer_hints(state)
+    # Runs in frames: who gets the draft is said, also behind the way back.
+    named = Enum.find_index(hints, &match?({_, "send to " <> _}, &1)) || 0
+
+    hints
+    |> Enum.take(max(budget, named + 1))
     |> hint_spans(state)
   end
 
@@ -844,7 +847,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     typing? = SwarmCodeCLI.UI.Keymap.typing_under_card?(state)
 
     enter =
-      case enter_words(action) do
+      case enter_words(action, state) do
         nil -> []
         words -> [{:activate, words, :dialog}]
       end
@@ -1118,7 +1121,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       end
 
     enter =
-      case enter_words(enter_action(state)) do
+      case enter_words(enter_action(state), state) do
         nil -> []
         _ when text == "" -> []
         words -> with(k when k != nil <- key.(:send), do: [{k, words}], else: (_ -> []))
@@ -1164,6 +1167,19 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   (`:send | :steer | :queue | :run_command | :complete | :none`).
   """
   def enter_action(state), do: SwarmCodeCLI.UI.Composer.enter_action(state)
+
+  # Runs in frames: a message another run than the assistant gets names it.
+  defp enter_words(action, state) do
+    name = if action in [:send, :steer], do: addressee(state)
+    if name, do: "send to " <> name, else: enter_words(action)
+  end
+
+  defp addressee(state) do
+    case MainView.target(state) do
+      %{key: key, name: name} when key not in [nil, :assistant] -> name
+      _ -> nil
+    end
+  end
 
   @doc "The word the status row gives each Enter action; nil hides the hint."
   def enter_words(:send), do: "send"

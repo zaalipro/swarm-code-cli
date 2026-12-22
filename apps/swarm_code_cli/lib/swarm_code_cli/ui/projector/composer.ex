@@ -4,6 +4,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
     Drafts,
     Editor,
     Intent,
+    MainView,
     SafeText,
     SlashPalette,
     State,
@@ -48,8 +49,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
   def mode_title("ultra", _label), do: "Ultra · workflows"
   def mode_title(_value, label), do: label
 
-  def placeholder(state, width),
-    do: Density.safe("Type a message, or / for commands…", state, width)
+  def placeholder(state, width), do: Density.safe(MainView.target(state).hint, state, width)
 
   def draft(state) do
     case State.current_draft_key(state) do
@@ -429,12 +429,14 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
         do: SafeText.value(Support.rail(state)),
         else: SafeText.value(Support.glyph(:composer_gutter, state))
 
-    editor_width = max(1, rect.width - 4)
+    policy = state.capabilities.ambiguous_width
+    name = name(state, rect.width - 4)
+    name_cells = Enum.sum_by(name, &Width.cells(elem(&1, 0), policy))
+    editor_width = max(1, rect.width - 4 - name_cells)
     focused? = state.focus == "composer" and state.layers == []
     gutter_style = if focused?, do: tint(:accent, state), else: tint(:text_faint, state)
 
     if draft do
-      policy = state.capabilities.ambiguous_width
       editor_height = max(1, rect.height)
       slice = Editor.visible_slice(draft.editor, editor_width, max(1, editor_height), policy)
       limits = %{Limits.composer_viewport() | ambiguous_width: policy}
@@ -473,8 +475,8 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
         |> Enum.map(fn {segments, index} ->
           lead =
             if index == 0,
-              do: [{gutter_value, gutter_style}, {"  ", gutter_style}],
-              else: [{"   ", gutter_style}]
+              do: [{gutter_value, gutter_style}, {"  ", gutter_style} | name],
+              else: [{String.duplicate(" ", 3 + name_cells), gutter_style}]
 
           row(lead ++ segments, [], :card, state, rect.width)
         end)
@@ -490,7 +492,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
         if focused? do
           %Cursor{
             x:
-              rect.x + 3 +
+              rect.x + 3 + name_cells +
                 min(editor_width - 1, Width.cells(List.last(prefix_lines) || "", policy)),
             y: rect.y + min(editor_height - 1, caret_row - first),
             shape: :bar,
@@ -500,12 +502,16 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
 
       {rows, cursor}
     else
+      hint = tint(:text_faint, state)
+
+      rest =
+        if name == [],
+          do: [{"  " <> placeholder_text(state), hint}],
+          else: [{"  ", gutter_style} | name] ++ [{placeholder_text(state), hint}]
+
       rows = [
         row(
-          [
-            {gutter_value, gutter_style},
-            {"  " <> placeholder_text(state), tint(:text_faint, state)}
-          ],
+          [{gutter_value, gutter_style} | rest],
           [],
           :card,
           state,
@@ -519,6 +525,30 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
            max(0, rect.height - 1)
          ), nil}
     end
+  end
+
+  # Runs in frames: whose message this is, before it, while the conversation has
+  # many entries and `width` cells leave the draft enough room.
+  @least_editor 24
+
+  defp name(state, width) do
+    with true <- MainView.many?(state),
+         %{name: name, role: role} = addressee(state),
+         name = [{name, tint(role, state, [:bold])}, {"  ", tint(role, state)}],
+         cells = Enum.sum_by(name, &Width.cells(elem(&1, 0), state.capabilities.ambiguous_width)),
+         true <- width - cells >= @least_editor do
+      name
+    else
+      _ -> []
+    end
+  end
+
+  # A command and a `!` command go to the conversation, whichever run gets the
+  # messages.
+  defp addressee(state) do
+    if String.trim(draft_text(state)) == "" or SwarmCodeCLI.UI.Composer.message?(state),
+      do: MainView.target(state),
+      else: MainView.assistant(state)
   end
 
   # pass73 T5: the word "workflow" (K's `WorkflowKeyword`: whole word, outside
