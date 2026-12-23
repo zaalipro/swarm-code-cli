@@ -17,7 +17,7 @@ defmodule SwarmCodeCLI.UI.Projector.Sessions do
 
   alias SwarmCodeCLI.UI.{Keymap, SafeText, Sessions, Width}
   alias SwarmCodeCLI.UI.Home.{Canvas, CopyCommand, View}
-  alias SwarmCodeCLI.UI.Keymap.{Context, SessionsBindings}
+  alias SwarmCodeCLI.UI.Keymap.SessionsBindings
   alias SwarmCodeCLI.UI.Projector.Panel.{Glyph, Model}
   alias SwarmCodeCLI.UI.Projector.Settings.{Popover, Text}
   alias SwarmCodeCLI.UI.Projector.Status
@@ -481,7 +481,8 @@ defmodule SwarmCodeCLI.UI.Projector.Sessions do
     do: put(canvas, row, 1, Canvas.clip(canvas, error, canvas.width - 2), :error) |> elem(0)
 
   defp footer(canvas, state, page, row) do
-    context = Context.of(state)
+    # The page's own keys, also while a window is open over it.
+    context = Sessions.context(page)
     marked = map_size(page.marks)
     selected = Sessions.selected(page)
 

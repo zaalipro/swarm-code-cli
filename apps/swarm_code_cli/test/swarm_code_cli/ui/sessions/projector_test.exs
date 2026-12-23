@@ -9,7 +9,18 @@ defmodule SwarmCodeCLI.UI.Sessions.ProjectorTest do
   import SwarmCodeCLI.Cli020EHelpers, only: [screen: 1, screen_text: 1, plan: 1]
 
   alias SwarmCodeCLI.UI.Keymap.Overrides
-  alias SwarmCodeCLI.UI.{Capabilities, Fixtures, Projector, Sessions, Size}
+
+  alias SwarmCodeCLI.UI.{
+    Capabilities,
+    Fixtures,
+    Input,
+    Keymap,
+    Projector,
+    Reducer,
+    Sessions,
+    Size
+  }
+
   alias SwarmCodeCLI.UI.Settings.{Buffer, Confirm}
 
   @tiers [
@@ -141,6 +152,29 @@ defmodule SwarmCodeCLI.UI.Sessions.ProjectorTest do
     assert text =~ "[ Cancel ]   [ y  Delete ]"
     assert screen_text(page({50, 14}, mode: confirm(counting?: true))) =~ "counting…"
   end
+
+  # The page stays drawn under what its own keys open: its footer must read its
+  # own key context, not the one of the window in front.
+  test "stays drawn under every window its own keys open" do
+    for {mode, keys} <- [
+          {:browse, ["?", {:function, 1}, "/^", "p^"]},
+          {{:rename, "x", Buffer.new("title", max: 480), nil}, [{:function, 1}, "/^"]},
+          {confirm(lines: ["x"]), [{:function, 1}, "/^"]}
+        ],
+        key <- keys do
+      state = page({118, 30}, mode: mode)
+      {:ok, action} = Keymap.resolve(input(key), state, %{})
+      {over, _} = Reducer.update(state, action)
+      assert [_ | _] = over.layers, "#{inspect(key)} opened nothing"
+      assert Enum.at(screen(over), 0) =~ "Sessions"
+    end
+  end
+
+  defp input(<<letter::binary-size(1), "^">>),
+    do: Input.text_fragment(:press, letter, [:control])
+
+  defp input(<<letter::binary-size(1)>>), do: Input.text_fragment(:press, letter, [])
+  defp input(key), do: {:key, :press, key, []}
 
   test "every size and tier paints within its cells" do
     row = hd(Sessions.rows(page({80, 20}).sessions))

@@ -533,6 +533,12 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
       assert state.sessions.marks == %{}
     end
 
+    test "a session that works is refused at once, and the page stays" do
+      state = opened([row(1, live: true), row(2)]) |> press(:delete)
+      assert state.sessions.mode == :browse
+      assert words(state) == "Not deleted: it has unfinished work. Stop that first."
+    end
+
     test "the open session goes as /delete does, and the page with it" do
       state = opened() |> press(:delete)
       state = answered(state, :conversations_preview, %{preview(1) | id: @open})

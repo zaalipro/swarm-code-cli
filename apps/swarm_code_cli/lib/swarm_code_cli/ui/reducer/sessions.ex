@@ -284,6 +284,10 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
       [] ->
         state
 
+      # The service would refuse it, and deleting the open one closes the page first.
+      [%{live: true}] ->
+        note(state, "Not deleted: " <> refused_words(:running, 1))
+
       [row] ->
         confirm = %{
           confirm: %Confirm{title: "Delete “#{row.title}”?", danger: "Delete", letter: "y"},
