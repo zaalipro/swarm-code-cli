@@ -1062,7 +1062,8 @@ migration, `body_version` stays 1.
   `PersistedBackend`'s `live_text` keeps the whole sentences of the newest `{:nodes_patch, …}` text
   (`PanelFacts.live_text/2`), at most 1,280 bytes for each of 512 calls, until the call or its run
   ends. The rows `AgentStatus` summarizes never carry it, so it costs no call and no write, and a
-  chat turn's agents never show it: a conversation with one entry looks as before.
+  chat turn's agents never show it: a conversation with only the assistant looks as before (a lone
+  swarm does show it).
 - **An opened run's rows** come from its own run watch beside the conversation's (at most 200
   records; the agent view loads the rest); `ReadModel.release/2` drops them when it closes.
 - `scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS]` is a loopback OpenAI-compatible model

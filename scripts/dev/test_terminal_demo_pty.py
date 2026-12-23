@@ -147,6 +147,10 @@ class LiveDemo(unittest.TestCase):
         end=time.monotonic()+20
         while b'Which review should proceed?' in d.screen() and time.monotonic()<end: d.pump()
         self.assertNotIn(b'Which review should proceed?',d.screen())
+        # Two runs live: the demo opens in All runs, which has no rows to select.
+        # Enter opens the Assistant, the entry it has selected.
+        self.settle(d,.5); d.send(b'\r'); self.settle(d,.5)
+        self.assertNotIn(b'All runs   ',d.screen().split(b'\n')[0])
         d.send(b'\x1b[200~PTY draft marker\x1b[201~'); d.wait_for(b'PTY draft marker'); d.capture('composer')
         # Select mode (Ctrl-T): `q` quits there and asks about the unsent draft
         # (or the live runs); Enter on the focused Cancel keeps everything.
@@ -219,7 +223,7 @@ class LiveDemo(unittest.TestCase):
         d.wait_for(b'Effort follows the default'); d.capture('effort-default')
         d.send(b'/effort'); d.wait_for(b'Reasoning effort of this conversation')
         d.send(b'\r'); d.wait_for(b'Effort \xc2\xb7 chat model')
-        self.assertIn(b'\xe2\x9c\x93 default',d.screen())
+        d.wait_for(b'\xe2\x9c\x93 default')
         d.send(b'\x1b'); self.settle(d,.5)
         self.assertNotIn(b'Effort \xc2\xb7 chat model',d.screen())
         self.quit(d)
