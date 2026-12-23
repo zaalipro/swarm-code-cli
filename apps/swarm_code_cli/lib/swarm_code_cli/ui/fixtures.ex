@@ -4,7 +4,7 @@ defmodule SwarmCodeCLI.UI.Fixtures do
   providers or domain execution is involved. Consensus and research text shows
   representative layout only, not functional orchestration or research.
   """
-  alias SwarmCodeCLI.UI.{Capabilities, Draft, Drafts, Editor, ReadModel, Size, State}
+  alias SwarmCodeCLI.UI.{Capabilities, Draft, Drafts, Editor, ReadModel, Sessions, Size, State}
   alias SwarmCodeCLI.UI.DataSource.DTO
 
   # 2026-09-03T12:00:00Z, the fake source's clock; items sit a few minutes before it.
@@ -838,4 +838,107 @@ defmodule SwarmCodeCLI.UI.Fixtures do
   defp prose(:research),
     do:
       "Static research report: evidence, sources, and open questions remain readable without claiming research execution."
+
+  # {title, state facts, runs, minutes since it was used}
+  @session_rows [
+    {"Checkout rewrite", [pinned: true, live: true], 3, 0},
+    {"Fix login bug", [], 5, 125},
+    {"Nightly import fails on Sundays", [scheduled: true], 1, 300},
+    {"New session", [], 0, 1_500},
+    {"Compare three queue libraries", [waiting: 1], 2, 1_600},
+    {"Fork: Fix login bug", [], 0, 4_400},
+    {"Speed up the product list", [unread: true], 4, 8_700},
+    {"Müşteri raporu için 日本語のタイトル", [held: true], 12, 20_000}
+  ]
+
+  @doc """
+  The /sessions page over the shell, with made-up sessions: `:tab`, `:mode`,
+  `:marks` (row numbers), `:query` and `:rows` change it.
+  """
+  @spec sessions_state(Size.t(), Capabilities.t(), keyword()) :: State.t()
+  def sessions_state(%Size{} = size, %Capabilities{} = capabilities, opts \\ []) do
+    state = home_state(size, capabilities, scene: :main)
+    {:conversation, open} = state.destination
+    project = @home_project
+    tab = Keyword.get(opts, :tab, :project)
+
+    rows =
+      Keyword.get_lazy(opts, :rows, fn ->
+        for {{title, facts, runs, minutes}, n} <- Enum.with_index(@session_rows, 1) do
+          struct!(
+            %DTO.ConversationRow{
+              id: if(n == 2, do: open, else: session_id(n)),
+              title: title,
+              project_id: project,
+              project: "shop",
+              root_path: "/Users/dev/shop",
+              created_at: @clock_ms - 11 * 86_400_000,
+              updated_at: @clock_ms - minutes * 60_000,
+              archived_at: if(tab == :archived, do: @clock_ms - minutes * 60_000),
+              runs: runs,
+              current: n == 2,
+              last_prompt: nil
+            },
+            if(tab == :archived, do: [], else: facts)
+          )
+        end
+      end)
+
+    selected = Enum.at(rows, 1) || List.first(rows)
+    query = Keyword.get(opts, :query, "")
+    marks = for n <- Keyword.get(opts, :marks, []), row = Enum.at(rows, n), do: {row.id, row}
+
+    page = %Sessions{
+      tab: tab,
+      query: query,
+      lists: %{tab => %{query: query, rows: rows, next: Keyword.get(opts, :next)}},
+      counts: %{project: 42, archived: 7, all: 113},
+      project: "shop",
+      project_id: project,
+      selected: selected && selected.id,
+      at: if(selected == Enum.at(rows, 1), do: 1, else: 0),
+      marks: Map.new(marks),
+      mode: Keyword.get(opts, :mode, :browse),
+      previews:
+        if(selected,
+          do: %{selected.id => {Sessions.preview_key(selected), session_preview(selected)}},
+          else: %{}
+        )
+    }
+
+    %{state | home: nil, sessions: page}
+  end
+
+  @doc "The made-up preview of a row of `sessions_state/3`."
+  def session_preview(row) do
+    said = fn role, minutes, text ->
+      %DTO.PreviewMessage{role: role, text: text, cut: false, at: @clock_ms - minutes * 60_000}
+    end
+
+    %DTO.ConversationPreview{
+      request_id: "preview",
+      id: row.id,
+      title: row.title,
+      project: row.project,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      runs: row.runs,
+      messages: 48,
+      tokens: 212_000,
+      cost_usd: 0.84,
+      branches: 2,
+      items: [
+        said.(:user, 15_000, "The token expires after ten minutes, find out why and fix it."),
+        said.(
+          :assistant,
+          14_990,
+          "The refresh call used the old clock.\n\nI changed it and added a test."
+        ),
+        said.(:user, 125, "Now do the same for the admin login.")
+      ]
+    }
+  end
+
+  defp session_id(n),
+    do: "5e551000-0000-4000-8000-" <> String.pad_leading(Integer.to_string(n), 12, "0")
 end

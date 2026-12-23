@@ -1122,3 +1122,111 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | `y` | Copy the command that opens the conversation under the cursor in a new terminal tab |
 | `Ctrl-N` | Go to the approval or question that waits for you (another project's: copy the command) |
 | `Ctrl-C` | Clear the search, then the draft; with nothing to clear a second press quits as in the shell |
+
+# Sessions
+
+`/sessions`, or "Sessions" under `Ctrl-P`, opens one page for every session:
+this project's, its archived ones and those of all projects, with what was
+said last in the selected one. The letters act on the selected session, or on
+the marked ones; while a text field is open they type. An archived session
+leaves every list, in this app and in the desktop app, and loses nothing: `a`
+in the Archived tab brings it back, and so does any new work in it. `Esc` goes
+one step back and then closes the page; opening the page or marking a session
+changes nothing in it.
+
+## Sessions: the list
+
+### Layers
+
+| Keys | Does |
+|---|---|
+| `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
+| `F2` | Settings: every setting, provider, search engine, MCP server and key (also /settings) |
+
+### Session
+
+| Keys | Does |
+|---|---|
+| `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-L` | Repaint the whole screen |
+
+### Sessions
+
+| Keys | Does |
+|---|---|
+| `Enter` | Open the session (another project's: copy the command that opens it there); in the search: go to the list; in a rename: save; in the question: press the button in focus |
+| `Esc` | One step back: the text field or the question, the search, the marks, then the page |
+| `↑` | The session above |
+| `↓` | The session below |
+| `PgUp` | A screen of sessions up |
+| `PgDn` | A screen of sessions down |
+| `Home` | The first session |
+| `End` | The last session loaded |
+| `Tab` | This project, Archived, All projects |
+| `Shift-Tab` | The same three, backwards |
+| `/` | Search the titles and your messages of this tab |
+| `r` | Rename it in its row |
+| `a` | Put it away without losing anything; in the Archived tab: bring it back |
+| `f` | Copy its messages into a new session |
+| `e` | Write it as Markdown to Downloads |
+| `p` | Pin it to the top, or unpin it |
+| `d` | Delete it for good, after a question |
+| `n` | Start a new session and open it |
+| `y` | Copy the command that resumes it in a terminal |
+| `Space` | Mark it, or unmark it, and go to the next; a, e, p and d act on the marked ones |
+| `A` | Mark every session loaded, at most 100, or clear the marks |
+| `Ctrl-N` | Open what waits for you in the open session, else go to the first session that waits |
+| `q` | Close the page |
+| `Ctrl-C` | Clear the text field, else close the page (in the question: leave it) |
+
+## Sessions: the search and a rename
+
+### Layers
+
+| Keys | Does |
+|---|---|
+| `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
+| `F2` | Settings: every setting, provider, search engine, MCP server and key (also /settings) |
+
+### Session
+
+| Keys | Does |
+|---|---|
+| `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-L` | Repaint the whole screen |
+
+### Sessions
+
+| Keys | Does |
+|---|---|
+| `Enter` | Open the session (another project's: copy the command that opens it there); in the search: go to the list; in a rename: save; in the question: press the button in focus |
+| `Esc` | One step back: the text field or the question, the search, the marks, then the page |
+| `↑` | The session above |
+| `↓` | The session below |
+| `PgUp` | A screen of sessions up |
+| `PgDn` | A screen of sessions down |
+| `Tab` | This project, Archived, All projects |
+| `Shift-Tab` | The same three, backwards |
+| `Ctrl-C` | Clear the text field, else close the page (in the question: leave it) |
+
+## Sessions: the question before a delete
+
+### Session
+
+| Keys | Does |
+|---|---|
+| `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-L` | Repaint the whole screen |
+
+### Sessions
+
+| Keys | Does |
+|---|---|
+| `Enter` | Open the session (another project's: copy the command that opens it there); in the search: go to the list; in a rename: save; in the question: press the button in focus |
+| `Esc` | One step back: the text field or the question, the search, the marks, then the page |
+| `Ctrl-C` | Clear the text field, else close the page (in the question: leave it) |
+| `y` | Yes, delete it: this cannot be undone |
+| `Tab` / `Shift-Tab` / `←` / `→` | Move between Cancel and Delete |

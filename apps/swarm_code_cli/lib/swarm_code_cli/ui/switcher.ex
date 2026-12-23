@@ -80,6 +80,10 @@ defmodule SwarmCodeCLI.UI.Switcher do
         entry("Run mode: next", :action, {:local, {:cycle_run_mode}})
         | search: "run mode build plan ultra consensus assistant next"
       },
+      %{
+        entry("Sessions: rename, archive, delete…", :action, {:local, :open_sessions}, true)
+        | search: "sessions conversations rename archive delete export fork pin manage"
+      },
       entry("Quit", :action, {:local, {:quit_requested, :detach}}),
       entry("New conversation", :conversation, {:local, :new_conversation}),
       # pass 89a (Gate B B09): the plain presenter cannot attach to ncode serve.

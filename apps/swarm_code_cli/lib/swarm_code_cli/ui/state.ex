@@ -94,6 +94,8 @@ defmodule SwarmCodeCLI.UI.State do
     # orbit (spec 3.6): Home, the layer over the conversation (nil while it is
     # closed), and the position the last closed Home left for the next one.
     home: nil,
+    # The /sessions page (`UI.Sessions`), over the shell and Home.
+    sessions: nil,
     home_resume: nil,
     key_overrides: nil,
     # The page stack, focus and tasks kept after the layer closes, for the
@@ -324,15 +326,16 @@ defmodule SwarmCodeCLI.UI.State do
   def dirty?(state), do: Drafts.dirty?(state.drafts) or FieldEditors.dirty?(state.field_editors)
 
   @typedoc "The surface that owns the keys (C-ARCH-8): see `surface/1`."
-  @type surface :: :hint | {:layer, term()} | :settings | :home | :overlay | :shell
+  @type surface ::
+          :hint | {:layer, term()} | :settings | :sessions | :home | :overlay | :shell
 
   @doc """
   The one surface that owns the keys, from the nullable surface fields, in the
   one written precedence order (the order `Keymap.Context.of/1` reads them):
   hint mode (it opens over a request card, so over a layer), then the top
-  layer, then the settings layer, then Home, then the agent overlay, else the
-  shell. Reducer guards and the keymap ask this instead of each re-deriving
-  the order from `hint`, `layers`, `settings`, `home` and `overlay`.
+  layer, then the settings layer, then the /sessions page, then Home, then the
+  agent overlay, else the shell. Reducer guards and the keymap ask this instead of each re-deriving
+  the order from `hint`, `layers`, `settings`, `sessions`, `home` and `overlay`.
   """
   @spec surface(t() | map()) :: surface()
   def surface(%{hint: %{}}), do: :hint
@@ -341,6 +344,7 @@ defmodule SwarmCodeCLI.UI.State do
   def surface(%{settings: settings}) when is_struct(settings, SwarmCodeCLI.UI.Settings.Layer),
     do: :settings
 
+  def surface(%{sessions: page}) when is_struct(page, SwarmCodeCLI.UI.Sessions), do: :sessions
   def surface(%{home: home}) when is_struct(home, SwarmCodeCLI.UI.Home), do: :home
   def surface(%{overlay: %{}}), do: :overlay
   def surface(_state), do: :shell

@@ -1503,7 +1503,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     )
   end
 
-  defp over_chat?(ui), do: ui.layers != [] or ui.settings != nil
+  defp over_chat?(ui),
+    do: ui.layers != [] or ui.settings != nil or ui.sessions != nil or ui.home != nil
 
   defp step_out(state) do
     Logger.error("ncode: closed what could not be drawn" <> in_front(state.ui))
@@ -1511,7 +1512,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     {ui, emitted} =
       case state.ui do
         %{layers: [_ | _]} = ui -> Reducer.update(ui, :close_top_layer)
-        ui -> Reducer.Settings.close(ui)
+        %{settings: %{}} = ui -> Reducer.Settings.close(ui)
+        %{sessions: %{}} = ui -> Reducer.Sessions.close(ui)
+        ui -> Reducer.Home.close(ui, :continue)
       end
 
     next = %{state | ui: ui, scene_failures: 0}
@@ -1540,6 +1543,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp in_front(%{settings: %{} = layer}),
     do: " (in front: settings #{inspect(SwarmCodeCLI.UI.Settings.Layer.section(layer))})"
 
+  defp in_front(%{sessions: %{} = page}), do: " (in front: sessions #{inspect(page.tab)})"
+  defp in_front(%{home: %{}}), do: " (in front: Home)"
   defp in_front(_ui), do: ""
 
   # A close the user did not ask for is said in plain words; a session that

@@ -8,9 +8,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.ConversationRow do
     fields: [
       id: :id,
       title: {:text, 480},
-      project_id: :id,
+      # Both nil for a session without a project.
+      project_id: {:optional, :id},
       project: {:text, 256},
-      # nil for a session without a project.
       root_path: {:optional, {:text, 4096}},
       created_at: :count,
       updated_at: :count,

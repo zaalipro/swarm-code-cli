@@ -7,7 +7,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   """
   alias SwarmCodeCLI.UI.{MainView, Reducer, Scroll, ScrollMetrics, State}
   alias SwarmCodeCLI.UI.Projector.{AgentFrames, AllRuns, FrameList}
-  alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind, Watch}
+  alias SwarmCodeCLI.UI.Reducer.{Home, Overlay, Rewind, Sessions, Watch}
 
   @fields [
     :main_view,
@@ -107,9 +107,10 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
     if key in entry_keys(state) do
       # Under the agent overlay or Home the opened run would not show, and no
       # destination changes (D20), so nothing else closes Home.
-      {state, effects} = state |> Overlay.close() |> Home.close(:opened)
+      {state, page} = state |> Overlay.close() |> Sessions.close()
+      {state, effects} = Home.close(state, :opened)
 
-      {state |> opened(key) |> typing(["main"]), effects}
+      {state |> opened(key) |> typing(["main"]), page ++ effects}
     else
       state
     end

@@ -100,12 +100,15 @@ defmodule SwarmCodeCLI.Demo.Cells do
   # first run, the map focused, and the compact and wide classes.
   @home for {scene, size} <- SwarmCodeCLI.Demo.Home.examples(),
             do: {{:home, scene}, size, :truecolor, false, :rich}
+  @sessions for {scene, size} <- SwarmCodeCLI.Demo.Sessions.examples(),
+                do: {{:sessions, scene}, size, :truecolor, false, :rich}
   @examples @core ++
               @dialogs ++
               @pane ++
               [{:too_small, {49, 13}, :monochrome, true, :measured}] ++
               @conversations ++
-              @pickers ++ @pass71 ++ @light ++ @panel ++ @panel_modes ++ @cli020 ++ @home
+              @pickers ++
+              @pass71 ++ @light ++ @panel ++ @panel_modes ++ @cli020 ++ @home ++ @sessions
 
   @doc "How many files `run/0` writes, the index included."
   def file_count, do: length(@examples) + 1
@@ -286,6 +289,9 @@ defmodule SwarmCodeCLI.Demo.Cells do
   defp fixture({:home, scene}, size, capabilities),
     do: SwarmCodeCLI.Demo.Home.state(scene, size, capabilities)
 
+  defp fixture({:sessions, scene}, size, capabilities),
+    do: SwarmCodeCLI.Demo.Sessions.state(scene, size, capabilities)
+
   defp fixture({:cli020, scene}, size, capabilities),
     do: SwarmCodeCLI.Demo.Cli020.state(scene, size, capabilities)
 
@@ -337,6 +343,9 @@ defmodule SwarmCodeCLI.Demo.Cells do
         {:home, scene} ->
           "home-" <> String.replace(Atom.to_string(scene), "_", "-")
 
+        {:sessions, scene} ->
+          "sessions-" <> Atom.to_string(scene)
+
         {:panel, scene, mode} ->
           String.replace(Atom.to_string(scene), "_", "-") <> "-" <> Atom.to_string(mode)
 
@@ -377,6 +386,7 @@ defmodule SwarmCodeCLI.Demo.Cells do
             {:light, scene} -> "light #{scene}"
             {:cli020, scene} -> "0.2.0 #{scene}"
             {:home, scene} -> "home #{scene}"
+            {:sessions, scene} -> "sessions #{scene}"
             {:panel, scene, mode} -> "#{scene} #{mode}"
             {:panel_hint, scene, mode} -> "#{scene} #{mode} hint"
             kind -> Atom.to_string(kind)

@@ -30,6 +30,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Sessions do
         state: :ready,
         tab: tab,
         project: "swarm-code",
+        project_id: Session.project_id(),
         current_id: session.current,
         project_count: length(tab_rows(script, :project)),
         archived_count: length(tab_rows(script, :archived)),

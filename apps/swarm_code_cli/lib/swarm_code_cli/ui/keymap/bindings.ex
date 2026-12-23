@@ -58,7 +58,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
   `keys_in_context/3` and `keys_for/2`.
   """
 
-  alias SwarmCodeCLI.UI.Keymap.{Binding, HomeBindings, Overrides, SettingsBindings}
+  alias SwarmCodeCLI.UI.Keymap.{
+    Binding,
+    HomeBindings,
+    Overrides,
+    SessionsBindings,
+    SettingsBindings
+  }
 
   # cli74 U1-2: the settings layer's seven contexts (spec §3.9.1). `:global`
   # never expands into them, and a bare printable key is only ever bound in
@@ -70,8 +76,15 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
   # the settings layer's they are never reached by `:global`; the composer and
   # the list type, so a bare printable key is data there.
   @home_contexts HomeBindings.contexts()
-  @home_typing HomeBindings.typing_contexts()
-  @home_passthrough Map.new(HomeBindings.passthrough())
+
+  # The /sessions page's three, under the same two rules.
+  @sessions_contexts SessionsBindings.contexts()
+  @page_typing HomeBindings.typing_contexts() ++ SessionsBindings.typing_contexts()
+  @page_passthrough Map.merge(
+                      Map.new(HomeBindings.passthrough()),
+                      Map.new(SessionsBindings.passthrough()),
+                      fn _id, home, sessions -> home ++ sessions end
+                    )
 
   @contexts [
               :composer,
@@ -84,7 +97,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
               :dialog,
               :overlay,
               :hint
-            ] ++ @settings_contexts ++ @home_contexts
+            ] ++ @settings_contexts ++ @home_contexts ++ @sessions_contexts
 
   # The contexts where a bare printable key is the user typing, not a binding.
   # The agent overlay has a composer of its own (pass 72); the settings
@@ -97,11 +110,23 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
                      :settings_search,
                      :settings_edit,
                      :settings_picker
-                   ] ++ HomeBindings.typing_contexts()
+                   ] ++ @page_typing
 
   # The groups the help sheet renders, in the order it renders them. Vim first:
   # it only appears in the NORMAL and VISUAL sheets, where it is the point.
-  @groups [:vim, :navigate, :focus, :runs, :act, :layers, :edit, :session, :settings, :home]
+  @groups [
+    :vim,
+    :navigate,
+    :focus,
+    :runs,
+    :act,
+    :layers,
+    :edit,
+    :session,
+    :settings,
+    :home,
+    :sessions
+  ]
 
   @inspector_tabs [:agents, :timeline, :changes]
 
@@ -2084,25 +2109,28 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
   # cli74 U1-2: F2 opens Settings from the shell; the layer's own rows follow.
   @bindings @bindings ++
               [SettingsBindings.open_binding() | SettingsBindings.all()] ++
-              [HomeBindings.open_binding() | HomeBindings.all()]
+              [HomeBindings.open_binding() | HomeBindings.all()] ++ SessionsBindings.all()
 
   @table Enum.reduce(@bindings, %{}, fn binding, table ->
            Enum.reduce(binding.keys, table, fn {code, mods} = key, table ->
              typing? = is_binary(code) and mods == []
 
-             # orbit U8: Home's pass-through rows add its contexts to existing ids.
-             extra = Map.get(@home_passthrough, binding.id, [])
+             # orbit U8: the pass-through rows of Home and of the /sessions page
+             # add their contexts to existing ids.
+             extra = Map.get(@page_passthrough, binding.id, [])
 
              contexts =
                Enum.flat_map(binding.contexts ++ extra, fn
                  :global when typing? ->
-                   @contexts -- (@typing_contexts ++ @settings_contexts ++ @home_contexts)
+                   @contexts --
+                     (@typing_contexts ++
+                        @settings_contexts ++ @home_contexts ++ @sessions_contexts)
 
                  :global ->
-                   @contexts -- (@settings_contexts ++ @home_contexts)
+                   @contexts -- (@settings_contexts ++ @home_contexts ++ @sessions_contexts)
 
                  context ->
-                   if typing? and (context in @settings_letterless or context in @home_typing),
+                   if typing? and (context in @settings_letterless or context in @page_typing),
                      do: [],
                      else: [context]
                end)
@@ -2162,6 +2190,10 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
   @doc "Home's three contexts (orbit), in the order the docs list them."
   @spec home_contexts() :: [atom()]
   def home_contexts, do: @home_contexts
+
+  @doc "The three contexts of the /sessions page, in the order the docs list them."
+  @spec sessions_contexts() :: [atom()]
+  def sessions_contexts, do: @sessions_contexts
 
   @doc "Every binding reachable in `context`, in table order."
   @spec for_context(atom()) :: [Binding.t()]

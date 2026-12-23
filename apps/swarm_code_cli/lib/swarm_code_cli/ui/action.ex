@@ -108,7 +108,8 @@ defmodule SwarmCodeCLI.UI.Action do
              | :logs
              | :theme
              | :mouse
-             | :home}
+             | :home
+             | :sessions}
           # pass73-K: Enter on the palette runs its command (T4); the opt-out
           # key sends a "workflow" message as it is (T5); /diff, /theme and
           # /mouse (T1, T2, T9) and the /approval picker's rows (T7).
@@ -121,6 +122,9 @@ defmodule SwarmCodeCLI.UI.Action do
           # orbit: Home (spec 3.6).
           | :open_home
           | {:home, SwarmCodeCLI.UI.Home.verb()}
+          # The /sessions page.
+          | :open_sessions
+          | {:sessions, term()}
           | {:cycle_permission_mode}
           | {:cycle_run_mode}
           | :key_window
@@ -309,6 +313,7 @@ defmodule SwarmCodeCLI.UI.Action do
           :settings,
           # orbit: `/home` opens Home.
           :home,
+          :sessions,
           # cli020 D10/D20.
           :rewind,
           :undo,
@@ -425,6 +430,11 @@ defmodule SwarmCodeCLI.UI.Action do
 
   def validate({:home, verb} = action),
     do: valid_action(action, SwarmCodeCLI.UI.Home.verb?(verb))
+
+  def validate(:open_sessions), do: {:ok, :open_sessions}
+
+  def validate({:sessions, verb} = action),
+    do: valid_action(action, SwarmCodeCLI.UI.Sessions.verb?(verb))
 
   def validate({:show_diffs, value} = action),
     do: valid_action(action, is_boolean(value) or value == :toggle)

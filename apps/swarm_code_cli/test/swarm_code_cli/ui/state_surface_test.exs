@@ -50,6 +50,17 @@ defmodule SwarmCodeCLI.UI.StateSurfaceTest do
     end
   end
 
+  test "the /sessions page is over Home and the overlay, under Settings and a layer" do
+    page = SwarmCodeCLI.UI.Sessions.new()
+    over = struct(base(), sessions: page, home: @home, overlay: @overlay)
+
+    assert State.surface(over) == :sessions
+    assert Context.of(over) == :sessions
+    assert State.surface(%{over | settings: @settings}) == :settings
+    assert State.surface(%{over | layers: [@layer]}) == {:layer, @layer}
+    assert SwarmCodeCLI.UI.Keymap.editor_context(over) == nil
+  end
+
   test "a state with no surface field set is the shell, whatever else it holds" do
     assert State.surface(%State{}) == :shell
     assert State.surface(%{focus: "composer"}) == :shell

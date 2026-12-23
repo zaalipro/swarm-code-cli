@@ -20,7 +20,8 @@ defmodule SwarmCodeCLI.UI.Motion do
   @spec light?(State.t()) :: boolean()
   def light?(ui) do
     not ui.capabilities.reduced_motion? and ui.terminal_focus == :gained and
-      ui.layers == [] and ui.settings == nil and ui.home == nil and ui.overlay == nil and
+      ui.layers == [] and ui.settings == nil and ui.sessions == nil and ui.home == nil and
+      ui.overlay == nil and
       MainView.many?(ui) and Enum.any?(MainView.entries(ui), &(&1.state == :working))
   end
 

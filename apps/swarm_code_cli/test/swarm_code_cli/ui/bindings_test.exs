@@ -187,7 +187,11 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
                      # nor Home.
                      context <-
                        Bindings.contexts() --
-                         [:inspector | Bindings.settings_contexts() ++ Bindings.home_contexts()],
+                         [
+                           :inspector
+                           | Bindings.settings_contexts() ++
+                               Bindings.home_contexts() ++ Bindings.sessions_contexts()
+                         ],
                      do: {id, context}
                    )
                )
@@ -297,11 +301,16 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
     # orbit: nor does it reach Home's, which has its own grammar; the rows
     # `HomeBindings.passthrough/0` names are added to Home's contexts, and a
     # bare printable key types there (composer, list).
-    home = Bindings.home_contexts()
-    home_typing = SwarmCodeCLI.UI.Keymap.HomeBindings.typing_contexts()
+    # The /sessions page has the same two rules.
+    alias SwarmCodeCLI.UI.Keymap.{HomeBindings, SessionsBindings}
+    home = Bindings.home_contexts() ++ Bindings.sessions_contexts()
+    home_typing = HomeBindings.typing_contexts() ++ SessionsBindings.typing_contexts()
 
     extra =
-      SwarmCodeCLI.UI.Keymap.HomeBindings.passthrough() |> Map.new() |> Map.get(binding.id, [])
+      for {id, contexts} <- HomeBindings.passthrough() ++ SessionsBindings.passthrough(),
+          id == binding.id,
+          context <- contexts,
+          do: context
 
     (binding.contexts ++ extra)
     |> Enum.flat_map(fn
@@ -499,6 +508,17 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
 
       :home_map ->
         %{state | focus: "composer", home: %SwarmCodeCLI.UI.Home{focus: :map}}
+
+      :sessions ->
+        %{state | sessions: SwarmCodeCLI.UI.Sessions.new()}
+
+      :sessions_text ->
+        buffer = SwarmCodeCLI.UI.Settings.Buffer.new("")
+        %{state | sessions: %SwarmCodeCLI.UI.Sessions{mode: {:search, buffer}}}
+
+      :sessions_confirm ->
+        asked = %{confirm: %SwarmCodeCLI.UI.Settings.Confirm{}, ids: [], numbers: nil}
+        %{state | sessions: %SwarmCodeCLI.UI.Sessions{mode: {:confirm, asked}}}
 
       settings ->
         settings(state, settings)

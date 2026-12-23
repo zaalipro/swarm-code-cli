@@ -257,12 +257,14 @@ defmodule SwarmCodeCLI.UI.Keymap do
     "/resume" => :resume,
     "/conversations" => :conversations,
     # orbit: Home, the startup dashboard.
-    "/home" => :home
+    "/home" => :home,
+    "/sessions" => :sessions
   }
 
   @doc """
   The slash commands the client answers itself, from the draft's text: a bare
   `/help`, `/quit` (`/exit`), `/new` (`/clear`), `/resume`, `/conversations`, `/home`,
+  `/sessions`,
   `/trust`, and `/queue`, `/approval`, `/panel`, `/diff`, `/logs`,
   `/theme` and `/mouse` with or without their argument.
   """
@@ -348,6 +350,8 @@ defmodule SwarmCodeCLI.UI.Keymap do
       # cli74 U1-2: a paste over the settings layer is the layer's (a secret's
       # paste target, a text editor, the search); never the draft beneath.
       settings_input?(state) -> result({:settings, {:paste, text}})
+      # The /sessions page's text field, or nothing: never a draft beneath it.
+      sessions_input?(state) -> result({:sessions, {:paste, text}})
       grace?(state) -> draft_edit(state, {:paste, text})
       true -> edit(state, {:paste, text})
     end
@@ -456,6 +460,18 @@ defmodule SwarmCodeCLI.UI.Keymap do
   defp fallthrough(context, code, mods, _state) when context in @settings_contexts,
     do: settings_fallthrough(context, code, mods)
 
+  # The text fields of the /sessions page keep their own text.
+  defp fallthrough(:sessions_text, code, [], _state) when is_binary(code),
+    do: result({:sessions, {:text, code}})
+
+  defp fallthrough(:sessions_text, code, mods, _state) do
+    key = settings_key(code, mods)
+
+    if SwarmCodeCLI.UI.Sessions.verb?({:key, key}),
+      do: result({:sessions, {:key, key}}),
+      else: :ignore
+  end
+
   # Hint mode takes every key: a printable one that is no badge ends it (the
   # reducer says nothing matched), anything else simply ends it. A hint key
   # never reaches the composer or an approval.
@@ -506,6 +522,8 @@ defmodule SwarmCodeCLI.UI.Keymap do
   # The layer owns keys and pastes while it is open and no shell layer (the
   # quit confirmation, say) sits over it.
   defp settings_input?(state), do: Context.of(state) in @settings_contexts
+
+  defp sessions_input?(state), do: State.surface(state) == :sessions
 
   defp settings_jump?(code, mods, %{settings: %Settings.Layer{jump: %{}}} = state),
     do: {code, mods} != {"c", [:control]} and Context.of(state) == :settings
@@ -769,6 +787,9 @@ defmodule SwarmCodeCLI.UI.Keymap do
       # cli74 U1-2: the settings layer scrolls the region under the pointer.
       [] when is_map_key(state, :settings) and is_struct(state.settings, Settings.Layer) ->
         result({:settings, {:wheel, delta, column || 0, row || 0}})
+
+      [] when is_struct(state.sessions, SwarmCodeCLI.UI.Sessions) ->
+        result({:sessions, {:wheel, delta}})
 
       [:help | _] ->
         result({:scroll, "dialog", {:line, delta}})
@@ -1214,6 +1235,9 @@ defmodule SwarmCodeCLI.UI.Keymap do
   # cli74 U1-2: the settings layer's editors keep their own text; nothing
   # typed there reaches the draft or the overlay beneath it.
   def editor_context(%{settings: %Settings.Layer{}}), do: nil
+
+  # The /sessions page keeps its own text too (`UI.Sessions`).
+  def editor_context(%{sessions: %SwarmCodeCLI.UI.Sessions{}}), do: nil
 
   # orbit: Home's composer is the session's own draft; its list types into the
   # search field; its map types nowhere (its letters are bindings).

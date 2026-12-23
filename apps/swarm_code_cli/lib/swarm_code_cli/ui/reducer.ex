@@ -163,8 +163,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
         next = SwarmCodeCLI.UI.Reducer.Settings.track_legacy(next, effects)
         {next, effects} = boot_settings(next, effects)
         {next, effects} = boot_resume_picker(next, effects)
-        {next, effects} = home_after_update(state, next, effects)
-        {next, effects} = home_closed_interactions(state, next, effects)
+        {next, effects} = pages_after_update(state, next, effects)
+        {next, effects} = page_closed_interactions(state, next, effects)
         {next, effects} = Reducer.MainView.after_update(state, next, action, effects)
         next = Pages.keep_drawn(next, state)
         # orbit int (SMOKE-F2): last, so a notice Home's own step set (the send
@@ -185,8 +185,22 @@ defmodule SwarmCodeCLI.UI.Reducer do
   defp transition(state, :boot), do: {state, []}
 
   # orbit: Alt-O, `/home`, and every key Home's contexts resolve to.
-  defp transition(state, :open_home), do: Reducer.Home.open(state, :key)
+  defp transition(state, :open_home) do
+    {state, closed} = Reducer.Sessions.close(state)
+    {state, opened} = Reducer.Home.open(state, :key)
+    {state, closed ++ opened}
+  end
+
   defp transition(state, {:home, verb}), do: Reducer.Home.handle(state, verb)
+
+  # The /sessions page: `/sessions` and its row in the palette, then its keys.
+  defp transition(state, :open_sessions) do
+    {state, closed} = close_switcher(state)
+    {state, opened} = Reducer.Sessions.open(state)
+    {state, closed ++ opened}
+  end
+
+  defp transition(state, {:sessions, verb}), do: Reducer.Sessions.handle(state, verb)
 
   # ------------------------------------ pass72-O: the panel, hints, the overlay
 
@@ -816,6 +830,9 @@ defmodule SwarmCodeCLI.UI.Reducer do
   defp transition(%{history_timer: id} = state, {:timer_fired, id}) when id != nil,
     do: HistorySearch.fire(state)
 
+  defp transition(%{sessions: %{rest: {id, _}}} = state, {:timer_fired, id}),
+    do: Reducer.Sessions.rested(state)
+
   defp transition(%{quit_armed: id} = state, {:timer_fired, id}) do
     state = disarm_quit(state)
 
@@ -906,8 +923,9 @@ defmodule SwarmCodeCLI.UI.Reducer do
     if state.destination == {:conversation, id} do
       # orbit int (UI-U-7): the pick over Home names the conversation Home sits
       # on, so no destination changes (D20) and nothing else would close it.
+      {state, page} = Reducer.Sessions.close(state)
       {state, left} = Reducer.Home.close(state, :opened)
-      {state, closed ++ left}
+      {state, closed ++ page ++ left}
     else
       {state, sent} = service_request(state, {:conversation_open, id}, {:conversation, :open})
       {state, closed ++ sent}
@@ -1839,6 +1857,10 @@ defmodule SwarmCodeCLI.UI.Reducer do
           # never reach the palette's conversation list.
           {_, body} when elem(request.origin, 0) == :home ->
             Reducer.Home.response(state, request, body)
+
+          # The same for the /sessions page: its rows stay its own.
+          {_, body} when elem(request.origin, 0) == :sessions ->
+            Reducer.Sessions.response(state, request, body)
 
           {:library_snapshot, body} ->
             if PathCompletion.owns?(state, request),
@@ -3134,7 +3156,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     # orbit int (UI-U-8): the send belongs to the conversation underneath. While
     # Home is open its own composer is the current draft, so the key, the draft
     # and the send are all read as they are with Home away.
-    view = %{state | home: nil}
+    view = %{state | home: nil, sessions: nil}
     status = Map.get(state.watches, :workspace, %{status: :closed}).status
 
     cond do
@@ -3399,7 +3421,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     State.surface(state) == :shell and
       (match?({:data, %{kind: kind}} when kind != :response, action) or
          action in [:close_top_layer, :boot] or match?({:navigate, _}, action) or
-         match?({:home, _}, action)) and
+         match?({:home, _}, action) or match?({:sessions, _}, action)) and
       state.focus in ["composer", "main", "inspector"] and
       Layout.for_state(state).mutations_visible?
   end
@@ -4011,6 +4033,12 @@ defmodule SwarmCodeCLI.UI.Reducer do
     {state, cleared ++ opened}
   end
 
+  defp slash_local(state, :sessions) do
+    {state, cleared} = clear_command_draft(state)
+    {state, opened} = Reducer.Sessions.open(state)
+    {state, cleared ++ opened}
+  end
+
   defp slash_local(state, :trust) do
     {state, cleared} = clear_command_draft(state)
     {state, sent} = service_request(state, {:project_update, nil, true}, {:project, :update})
@@ -4157,7 +4185,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # (pass70 C1), sent in the shell watch's scope, which the service accepts
   # for all of them.
   @doc false
-  def service_request(state, kind, origin) do
+  def service_request(state, kind, origin, deadline_ms \\ nil) do
     watch = Map.get(state.watches, :shell)
 
     expected =
@@ -4180,7 +4208,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
              scope: scope,
              generation: generation,
              origin: origin,
-             deadline: state.now + state.deadline_ms,
+             deadline: state.now + (deadline_ms || state.deadline_ms),
              expected_response: expected
            }) do
       effect = if expected == :outcome, do: :command, else: :query
@@ -4296,21 +4324,20 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   # orbit: Home asks again when the shell turned ready or a push moved the
   # revision, and closes when the destination changed (D20).
-  defp home_after_update(prev, next, effects) do
+  # The /sessions page goes the same way, before Home under it.
+  defp pages_after_update(prev, next, effects) do
+    {next, page} = Reducer.Sessions.after_update(prev, next)
     {next, more} = Reducer.Home.after_update(prev, next)
-    {next, effects ++ more}
+    {next, effects ++ page ++ more}
   end
 
   # D19: an approval that waited under Home opens as Home goes, also when it was
   # the destination change (after the step's own interaction sync) that closed it.
-  defp home_closed_interactions(
-         %{home: %SwarmCodeCLI.UI.Home{}} = previous,
-         %{home: nil} = next,
-         effects
-       ),
+  defp page_closed_interactions(previous, %{home: nil, sessions: nil} = next, effects)
+       when previous.home != nil or previous.sessions != nil,
        do: sync_interactions(next, effects, {:home, :close}, previous)
 
-  defp home_closed_interactions(_previous, next, effects), do: {next, effects}
+  defp page_closed_interactions(_previous, next, effects), do: {next, effects}
 
   # orbit: the steps `Reducer.Home` takes through the reducer's private parts.
 
@@ -4333,6 +4360,11 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   @doc false
   def home_replace_draft(state, key, text), do: replace_draft(state, key, text)
+
+  @doc false
+  # A slash command about the open session, sent as typed in its composer; no
+  # effect when the session is not ready for it.
+  def sessions_command(state, text), do: send_command_text(state, text)
 
   @doc false
   # Ctrl-C with nothing to clear: the press that arms the quit, and the one

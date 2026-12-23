@@ -29,7 +29,10 @@ defmodule SwarmCodeCLI.UI.Keymap.Docs do
     settings_popover: "Settings: a confirmation, the key help or the leave question",
     home_composer: "Home: the composer",
     home_list: "Home: the resume list and its search",
-    home_map: "Home: the project map"
+    home_map: "Home: the project map",
+    sessions: "Sessions: the list",
+    sessions_text: "Sessions: the search and a rename",
+    sessions_confirm: "Sessions: the question before a delete"
   ]
 
   @groups [
@@ -42,7 +45,8 @@ defmodule SwarmCodeCLI.UI.Keymap.Docs do
     vim: "Vim",
     session: "Session",
     settings: "Settings",
-    home: "Home"
+    home: "Home",
+    sessions: "Sessions"
   ]
 
   # cli020 D5 (Q5): wheel reports are off by default; alternate scroll makes
@@ -89,6 +93,20 @@ defmodule SwarmCodeCLI.UI.Keymap.Docs do
   session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
   """
 
+  @sessions_intro """
+
+  # Sessions
+
+  `/sessions`, or "Sessions" under `Ctrl-P`, opens one page for every session:
+  this project's, its archived ones and those of all projects, with what was
+  said last in the selected one. The letters act on the selected session, or on
+  the marked ones; while a text field is open they type. An archived session
+  leaves every list, in this app and in the desktop app, and loses nothing: `a`
+  in the Archived tab brings it back, and so does any new work in it. `Esc` goes
+  one step back and then closes the page; opening the page or marking a session
+  changes nothing in it.
+  """
+
   @doc """
   pass73 T9: the sentence about the mouse, for this reference and the help
   sheet (`?`) while wheel reports are on.
@@ -115,13 +133,18 @@ defmodule SwarmCodeCLI.UI.Keymap.Docs do
     #{@mouse_note}
     """
 
-    shell = Bindings.contexts() -- (Bindings.settings_contexts() ++ Bindings.home_contexts())
+    pages =
+      Bindings.settings_contexts() ++ Bindings.home_contexts() ++ Bindings.sessions_contexts()
+
+    shell = Bindings.contexts() -- pages
 
     header <>
       Enum.map_join(shell, "", &context/1) <>
       @settings_intro <>
       Enum.map_join(Bindings.settings_contexts(), "", &context/1) <>
-      @home_intro <> Enum.map_join(Bindings.home_contexts(), "", &context/1)
+      @home_intro <>
+      Enum.map_join(Bindings.home_contexts(), "", &context/1) <>
+      @sessions_intro <> Enum.map_join(Bindings.sessions_contexts(), "", &context/1)
   end
 
   @doc "The human title of `context`."

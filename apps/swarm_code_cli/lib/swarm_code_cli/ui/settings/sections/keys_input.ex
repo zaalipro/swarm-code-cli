@@ -28,7 +28,8 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.KeysInput do
     navigate: "moving around",
     act: "acting on a row",
     edit: "the composer",
-    vim: "vim (NORMAL and VISUAL)"
+    vim: "vim (NORMAL and VISUAL)",
+    sessions: "the sessions page"
   }
 
   @impl true

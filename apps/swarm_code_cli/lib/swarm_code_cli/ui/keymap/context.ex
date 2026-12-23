@@ -18,13 +18,14 @@ defmodule SwarmCodeCLI.UI.Keymap.Context do
   | `:hint` | hint mode (Ctrl-F), no layer |
   | `:overlay` | the agent overlay is open, no layer |
   | `:settings…` | the settings layer is open, no shell layer over it: one of seven by its mode and popover (`UI.Settings.context/1`, cli74) |
+  | `:sessions`, `:sessions_text`, `:sessions_confirm` | the /sessions page is open, no layer and no settings over it: letters act, a text field is open, or a question waits (`UI.Sessions.context/1`) |
   | `:home_composer`, `:home_list`, `:home_map` | Home is open (orbit), no layer and no settings over it: by its focus |
 
   A picker is a picker before it is a field: its query *is* the layer, and its
   keys (Ctrl-N, Home, the opening chord) have to beat the field editor's.
   """
 
-  alias SwarmCodeCLI.UI.{Keymap, Settings, State}
+  alias SwarmCodeCLI.UI.{Keymap, Sessions, Settings, State}
 
   @picker_layers [
     :switcher,
@@ -48,7 +49,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Context do
 
   @spec of(map()) :: atom()
   # C-ARCH-8: `State.surface/1` holds the precedence (hint, layers, settings,
-  # Home, overlay, else the shell); this maps the owner to its context.
+  # sessions, Home, overlay, else the shell); this maps the owner to its context.
   def of(state) do
     case State.surface(state) do
       # pass72 F: hint mode opens over a request card (the approval card and
@@ -69,6 +70,10 @@ defmodule SwarmCodeCLI.UI.Keymap.Context do
       # contexts.
       :settings ->
         Settings.context(state.settings)
+
+      # The /sessions page covers the shell and Home until it closes.
+      :sessions ->
+        Sessions.context(state.sessions)
 
       # orbit D8: Home covers the shell (and the agent overlay) until it
       # closes; layers and Settings, which open over it, are read before it.

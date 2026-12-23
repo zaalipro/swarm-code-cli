@@ -31,6 +31,7 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
     %{name: "trust", args: "", desc: "Trust this project: read its AGENTS.md and allow edits"},
     # orbit: Home, the startup dashboard (Alt-O).
     %{name: "home", args: "", desc: "Open Home: recent work, live runs, resume"},
+    %{name: "sessions", args: "", desc: "Every session: rename, archive, fork, export, delete"},
     %{
       name: "panel",
       args: "[full|compact|hidden|summaries on|off]",
