@@ -1282,7 +1282,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Script do
             total: 4,
             round: 1,
             rounds: 2,
-            verdict: "Two of three proposals meet the bar; the docs change needs another pass."
+            verdict: "Two of three proposals meet the bar; the docs change needs another pass.",
+            calls: "1102223312330333",
+            calls_at: @clock_ms,
+            request:
+              "Review the authentication flow and its tests, then harden the token refresh path."
           ]
 
         true ->
@@ -1336,7 +1340,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Script do
         now: "searching \"Repo\\.\" in lib/",
         lane: lane("▂▅▅▅▂▅▅▅▅▂▅▅"),
         lane_at: @clock_ms,
-        lane_now: :tools
+        lane_now: :tools,
+        calls: "1102013002110211",
+        calls_at: @clock_ms,
+        said: "Two call sites skip the expiry check. I am looking for others."
       ),
       agent(:scout_2, base,
         name: "scout-2",
@@ -1376,7 +1383,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Script do
         lane: lane("▅▅▂███▅▂████"),
         lane_at: @clock_ms,
         lane_now: :write,
-        files_changed: 2
+        files_changed: 2,
+        calls: "210310220122",
+        calls_at: @clock_ms
       ),
       agent(:judge, base,
         name: "judge",

@@ -15,10 +15,13 @@ defmodule SwarmCodeCLI.UI.Reducer.TerminalPrefs do
   | `wheel_lines`          | `wheel_lines`           | registry range (1..10), 3  |
   | `notice_seconds`       | `notice_ms`             | registry range (2..30 s), 6,000 ms |
   | `hint_letters`         | `hint_letters`          | 2..26 distinct a-z, none of `UI.Hint.forbidden/0` |
+  | `tool_calls`           | `tool_calls`            | minimal/medium/verbose   |
   | `reduced_motion`       | `capabilities.reduced_motion?` | boolean            |
   """
 
   @notify %{"auto" => :auto, "bell" => :bell, "osc9" => :osc9, "os" => :os, "off" => :off}
+
+  @tool_calls %{"minimal" => :minimal, "medium" => :medium, "verbose" => :verbose}
 
   # C-ARCH-12: the bounds are the registry's (`core/settings/registry/terminal.ex`),
   # read once at compile time.
@@ -41,6 +44,7 @@ defmodule SwarmCodeCLI.UI.Reducer.TerminalPrefs do
     |> put(:wheel_lines, integer(Map.get(prefs, "wheel_lines"), @wheel_lines))
     |> put(:notice_ms, seconds(Map.get(prefs, "notice_seconds")))
     |> put(:hint_letters, letters(Map.get(prefs, "hint_letters")))
+    |> put(:tool_calls, Map.get(@tool_calls, Map.get(prefs, "tool_calls"), :keep))
     |> reduced_motion(boolean(Map.get(prefs, "reduced_motion")))
   end
 

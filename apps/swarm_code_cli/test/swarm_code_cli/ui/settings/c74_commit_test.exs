@@ -162,6 +162,20 @@ defmodule SwarmCodeCLI.UI.Settings.C74CommitTest do
       assert [_] = state.settings_history.future
     end
 
+    test "the level of tool calls applies live, and undoing it to the default does too" do
+      state = ready() |> open("terminal.tool_calls")
+      {state, effects} = verb(state, :left)
+      write = cli_write(effects)
+      assert {:settings_cli_write, _, _, %{"tool_calls" => "medium"}, _} = write
+      {state, _} = answer(state, write)
+      assert state.tool_calls == :medium
+
+      {state, effects} = verb(state, :undo)
+      undo = cli_write(effects)
+      assert {:settings_cli_write, _, _, %{"tool_calls" => :remove}, _} = undo
+      assert elem(answer(state, undo), 0).tool_calls == :verbose
+    end
+
     test "a second value while one is in flight is queued and sent after the first answers" do
       state = ready() |> open("terminal.panel")
       {state, effects} = verb(state, :right)

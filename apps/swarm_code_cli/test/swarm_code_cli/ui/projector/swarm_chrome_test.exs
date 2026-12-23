@@ -62,9 +62,13 @@ defmodule SwarmCodeCLI.UI.Projector.SwarmChromeTest do
     end
 
     test "with the panel docked or stripped, an approval open, or the run finished there is no strip" do
-      refute scene(:swarm, {160, 45}) |> quiet() |> screen() |> Enum.any?(&(&1 =~ "── hive"))
-      refute scene(:swarm, {110, 34}) |> quiet() |> screen() |> Enum.any?(&(&1 =~ "── hive"))
-      refute scene(:swarm, {110, 34}) |> screen() |> Enum.any?(&(&1 =~ "── hive"))
+      for state <- [
+            quiet(scene(:swarm, {160, 45})),
+            quiet(scene(:swarm, {110, 34})),
+            scene(:swarm, {110, 34})
+          ],
+          do: refute(state |> screen() |> Enum.any?(&(&1 =~ "── hive")))
+
       refute scene(:first_reply, {110, 34}) |> screen() |> Enum.any?(&(&1 =~ "── hive"))
     end
   end

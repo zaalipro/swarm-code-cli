@@ -10,6 +10,7 @@ defmodule SwarmCodeCLI.Cli020.E5PanelAutoTest do
   alias SwarmCode.Settings.Registry
   alias SwarmCodeCLI.UI.Init.Preferences
   alias SwarmCodeCLI.UI.Layout
+  alias SwarmCodeCLI.UI.MainViewHelpers
   alias SwarmCodeCLI.UI.DataSource.DTO.PendingInteraction
   alias SwarmCodeCLI.UI.Projector.Panel
 
@@ -56,6 +57,20 @@ defmodule SwarmCodeCLI.Cli020.E5PanelAutoTest do
 
     narrow = fixture(:swarm, {100, 30}) |> auto()
     assert Map.has_key?(Layout.for_state(narrow).rects, :tabline)
+  end
+
+  test "two entries without agents draw the panel and, below 120 columns, the strip" do
+    runs = [MainViewHelpers.run("a", :chat, 1), MainViewHelpers.run("s", :swarm, 2)]
+    state = MainViewHelpers.open(runs, columns: 120) |> auto()
+    assert Panel.auto_shown?(state)
+    assert Panel.effective_mode(state) == :full
+    assert Map.has_key?(Layout.for_state(state).rects, :inspector)
+
+    narrow = MainViewHelpers.open(runs, columns: 100) |> auto()
+    assert Map.has_key?(Layout.for_state(narrow).rects, :tabline)
+
+    one = MainViewHelpers.open([hd(runs)], columns: 120) |> auto()
+    assert Panel.effective_mode(one) == :hidden
   end
 
   test "an approval opens the panel" do

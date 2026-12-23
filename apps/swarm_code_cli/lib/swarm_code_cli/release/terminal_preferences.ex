@@ -14,6 +14,7 @@ defmodule SwarmCodeCLI.Release.TerminalPreferences do
     `auto`, else `Capabilities.glyph_tier/4`;
   - wheel: `SWARM_MOUSE` > cli `mouse` > off (cli020 E26/D5: alternate scroll);
   - keymap: `SWARM_KEYMAP=vim` > cli `keymap` > standard;
+  - reduced motion: cli `reduced_motion` > on over SSH (`SSH_CONNECTION`), else off;
   - companion: `SWARM_COMPANION=0` > cli `companion` > on;
   - startup: a conversation flag or `SWARM_CONVERSATION` > cli
     `startup_conversation` > dashboard (Home over the latest conversation).
@@ -85,7 +86,7 @@ defmodule SwarmCodeCLI.Release.TerminalPreferences do
       ascii?: ascii?,
       glyph_tier: glyph_tier,
       ambiguous_width: ambiguous,
-      reduced_motion?: Map.get(prefs, "reduced_motion") == true,
+      reduced_motion?: reduced_motion?(env, prefs),
       accent: accent(prefs),
       companion?: companion?,
       startup_conversation: startup,
@@ -187,6 +188,15 @@ defmodule SwarmCodeCLI.Release.TerminalPreferences do
 
   defp ambiguous_width(prefs) do
     if Map.get(prefs, "ambiguous_width") == "wide", do: :wide, else: :narrow
+  end
+
+  # Every step of the light is bytes on the line, so a remote terminal has to
+  # ask for the motion.
+  defp reduced_motion?(env, prefs) do
+    case Map.get(prefs, "reduced_motion") do
+      value when is_boolean(value) -> value
+      _ -> env_value(env, "SSH_CONNECTION") != nil
+    end
   end
 
   defp glyphs(env, prefs, color_mode, ambiguous, acc) do

@@ -7,7 +7,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Layers do
   as usual (Esc closes the top layer, Ctrl-C interrupts).
   """
 
-  alias SwarmCodeCLI.UI.Keymap
+  alias SwarmCodeCLI.UI.{Keymap, MainView}
 
   @doc "The action for `code`/`mods` over the top layer, or `:pass`."
   @spec key(term(), [atom()], map()) :: {:ok, term()} | :ignore | :pass
@@ -15,8 +15,9 @@ defmodule SwarmCodeCLI.UI.Keymap.Layers do
   def key(code, mods, %{layers: [layer | _]}), do: layer_key(layer, code, mods)
 
   # fix round U7: Alt-← goes back from the composer too, while the draft is
-  # empty (a word move has nothing to move over then): the previous place, or
-  # from a run view that was opened first, the run's conversation.
+  # empty (a word move has nothing to move over then): out of an opened run of
+  # the conversation (`MainView`), else the previous place, or from a run view
+  # that was opened first, the run's conversation.
   def key(:left, [:alt], %{layers: []} = state) do
     with :composer <- Keymap.Context.of(state),
          "" <- String.trim(Keymap.draft_text(state)),
@@ -29,9 +30,15 @@ defmodule SwarmCodeCLI.UI.Keymap.Layers do
 
   def key(_code, _mods, _state), do: :pass
 
-  defp back_action(%{history: [_ | _]}), do: {:ok, :back}
+  defp back_action(state) do
+    if match?({:entry, _}, MainView.of(state)),
+      do: {:ok, {:main_view, :back}},
+      else: previous_place(state)
+  end
 
-  defp back_action(%{destination: {:run, id}} = state) do
+  defp previous_place(%{history: [_ | _]}), do: {:ok, :back}
+
+  defp previous_place(%{destination: {:run, id}} = state) do
     case Map.get(state.read_model.runs, id) do
       %{conversation_id: conversation} when is_binary(conversation) ->
         {:ok, {:navigate, {:conversation, conversation}}}
@@ -41,7 +48,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Layers do
     end
   end
 
-  defp back_action(_state), do: :error
+  defp previous_place(_state), do: :error
 
   # D10: the list of turns.
   defp layer_key({:rewind, _}, :up, []), do: Keymap.result({:rewind_move, -1})

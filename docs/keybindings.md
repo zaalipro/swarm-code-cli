@@ -34,10 +34,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 
 ### Act
 
@@ -53,7 +53,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
 | `Alt-L` / `Alt-Shift-L` / `Ctrl-Alt-L` / `Ctrl-Alt-Shift-L` | Widen the inspector dock (add Ctrl for a bigger step) |
@@ -70,7 +70,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `Ctrl-R` | Search your earlier prompts in this project |
 | `Ctrl-V` | Paste an image from the clipboard |
 | `Ctrl-X` | Edit the draft in $VISUAL or $EDITOR; saving and quitting brings it back |
-| `↑` | Up a line; on an empty draft, the previous prompt; up the slash list |
+| `↑` | Up a line; on an empty draft, the previous prompt or run; up the slash list |
 | `↓` | Down a line; back towards the draft in prompt history; down the slash list |
 | `Ctrl-A` | Move to the start of the line |
 | `Ctrl-E` | Move to the end of the line |
@@ -89,8 +89,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
-| `Esc` | Stop the turn that is streaming; the draft stays |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
+| `Esc` | Stop the turn that is streaming; with several runs, go back; the draft stays |
 | `Shift-Tab` | Cycle Ask (read-only) → Auto → Plan |
 | `Ctrl-L` | Repaint the whole screen |
 
@@ -156,10 +156,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 
@@ -177,7 +177,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
 | `Alt-L` / `Alt-Shift-L` / `Ctrl-Alt-L` / `Ctrl-Alt-Shift-L` | Widen the inspector dock (add Ctrl for a bigger step) |
@@ -196,7 +196,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
 ## Composer, vim VISUAL
@@ -242,10 +242,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 
@@ -263,7 +263,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
 | `Alt-L` / `Alt-Shift-L` / `Ctrl-Alt-L` / `Ctrl-Alt-Shift-L` | Widen the inspector dock (add Ctrl for a bigger step) |
@@ -274,7 +274,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
 ## Transcript (main)
@@ -314,10 +314,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 | `t` | Open the run inspector over this run |
@@ -343,7 +343,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-R` | Run palette; the same chord closes it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
@@ -357,7 +357,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 | `P` | Hand off to the plain presenter |
@@ -400,10 +400,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 | `t` | Open the run inspector over this run |
@@ -428,7 +428,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-R` | Run palette; the same chord closes it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
@@ -442,7 +442,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 | `P` | Hand off to the plain presenter |
@@ -476,10 +476,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
 | `t` | From the go-to popup, the next run tab |
 | `T` | From the go-to popup, the previous run tab |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 
 ### Act
 
@@ -493,7 +493,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-R` | Run palette; the same chord closes it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
@@ -505,7 +505,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
@@ -522,10 +522,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 
 ### Act
 
@@ -539,7 +539,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-R` | Run palette; the same chord closes it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
@@ -568,7 +568,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
 ## Dialogs
@@ -601,10 +601,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 
@@ -628,7 +628,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-R` | Run palette; the same chord closes it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
@@ -640,7 +640,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
@@ -652,6 +652,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `]` | The next agent in panel order, wrapping (types while the composer has text) |
 | `[` | The previous agent in panel order, wrapping |
+| `→` | The next agent, in a conversation with several runs (moves the caret over text) |
+| `←` | The previous agent, in a conversation with several runs |
 | `↓` | Next group of the activity |
 | `↑` | Previous group of the activity |
 | `PgDn` | Scroll the activity a page down |
@@ -670,10 +672,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `Ctrl-F` / `Ctrl-Space` | Hint mode: a letter opens an agent, a digit a run (not forward-char: Right moves the caret) |
 | `F3` | Pick any agent or sub-agent to inspect (Enter opens, [ and ] step) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 
 ### Act
 
@@ -691,7 +693,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
 | `Alt-L` / `Alt-Shift-L` / `Ctrl-Alt-L` / `Ctrl-Alt-Shift-L` | Widen the inspector dock (add Ctrl for a bigger step) |
@@ -718,7 +720,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
 | `Esc` | Back to the chat, at the same scroll and with the same draft |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 
 ## Hint mode (Ctrl-F)
 
@@ -730,10 +732,10 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `s` / `f` / `g` / `h` / `j` / `k` / `l` / `w` / `e` / `r` / `t` / `u` / `i` / `o` / `p` | Open the agent with this badge in the overlay (two letters past 15 agents) |
 | `1` / `2` / `3` / `4` / `5` / `6` / `7` / `8` / `9` | Show the run with this number in the chat |
 | `0` | The runs dashboard (as Ctrl-G) |
-| `Alt-1` | Switch to the first run tab as drawn |
-| `Alt-2` | Switch to the second run tab as drawn |
-| `Alt-3` | Switch to the third run tab as drawn |
-| `Alt-4` | Switch to the fourth run tab as drawn |
+| `Alt-1` | Switch to the first run, as the tabs or the side list show them |
+| `Alt-2` | Switch to the second run, as the tabs or the side list show them |
+| `Alt-3` | Switch to the third run, as the tabs or the side list show them |
+| `Alt-4` | Switch to the fourth run, as the tabs or the side list show them |
 | `]` | Next inspector tab while the inspector is visible |
 | `[` | Previous inspector tab while the inspector is visible |
 
@@ -748,7 +750,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `Ctrl-B` / `Alt-I` | Side panel: full, compact, hidden (strip or off under 120 columns) |
 | `Alt-H` / `Alt-Shift-H` / `Ctrl-Alt-H` / `Ctrl-Alt-Shift-H` | Narrow the inspector dock (add Ctrl for a bigger step) |
 | `Alt-L` / `Alt-Shift-L` / `Ctrl-Alt-L` / `Ctrl-Alt-Shift-L` | Widen the inspector dock (add Ctrl for a bigger step) |
@@ -761,7 +763,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
 | `Esc` | Leave hint mode; hint keys never answer a request |
 | `Backspace` | Take back the first letter of a two-letter badge |
-| `Ctrl-C` | Clear the draft, else stop the turn; twice with nothing to stop quits |
+| `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 
 # Settings
 
@@ -968,7 +970,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `F2` | Settings: every setting, provider, search engine, MCP server and key (also /settings) |
 
 ### Edit
@@ -1021,7 +1023,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `F2` | Settings: every setting, provider, search engine, MCP server and key (also /settings) |
 
 ### Session
@@ -1059,7 +1061,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `Ctrl-P` | Command palette; pressed again it keeps the palette and its query |
-| `Ctrl-G` | Runs dashboard; the same chord closes it |
+| `Ctrl-G` | Runs dashboard; the same chord closes it; in an opened run, the list of runs beside it |
 | `F2` | Settings: every setting, provider, search engine, MCP server and key (also /settings) |
 
 ### Session

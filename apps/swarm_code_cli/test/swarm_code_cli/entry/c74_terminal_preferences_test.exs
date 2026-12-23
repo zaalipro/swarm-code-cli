@@ -214,6 +214,17 @@ defmodule SwarmCodeCLI.Release.C74TerminalPreferencesTest do
       assert result.prefs == values
     end
 
+    test "reduced motion is on over SSH unless the file says otherwise" do
+      ssh = %{"SSH_CONNECTION" => "192.0.2.1 50000 192.0.2.2 22"}
+      reduced? = fn env, values -> TP.launch(env, cli(values), nil).reduced_motion? end
+
+      refute reduced?.(%{}, %{})
+      refute reduced?.(%{"SSH_CONNECTION" => ""}, %{})
+      assert reduced?.(ssh, %{})
+      refute reduced?.(ssh, %{"reduced_motion" => false})
+      assert reduced?.(ssh, %{"reduced_motion" => true})
+    end
+
     test "no file" do
       result = TP.launch(%{}, nil, nil)
       assert result.prefs == %{}

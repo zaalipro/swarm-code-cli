@@ -79,6 +79,7 @@ defmodule SwarmCodeCLI.UI.Action do
           | :open_companion
           | :nothing_waiting
           | :send_unavailable
+          | {:send_held, :loading | :starting | :images | :too_long}
           | {:open_interaction, binary()}
           | {:interrupt, :escape | :ctrl_c}
           | :select_mode
@@ -97,6 +98,7 @@ defmodule SwarmCodeCLI.UI.Action do
              | :trust
              | :panel
              | :diff
+             | :logs
              | :theme
              | :mouse
              | :home}
@@ -133,6 +135,7 @@ defmodule SwarmCodeCLI.UI.Action do
           | {:paste_image_slot, binary()}
           | {:paste_image_done, binary(), binary(), :ok | {:error, :no_image | :failed}}
           | {:show_diffs, boolean() | :toggle}
+          | {:tool_calls, :minimal | :medium | :verbose | :next}
           | {:theme_mode, :dark | :light | :toggle}
           | {:mouse, boolean() | :toggle}
           | {:approval_mode, :read_only | :auto | :full_access}
@@ -167,6 +170,13 @@ defmodule SwarmCodeCLI.UI.Action do
              | {:count, nil | pos_integer()}
              | {:edit_then, [Operation.t(), ...], Vim.mode()}}
           | {:run_tab, :next | :previous | 1 | 2 | 3 | 4}
+          # Runs in frames: All runs, its side list and an opened run.
+          | {:main_view,
+             {:move, :up | :down}
+             | :open
+             | {:open, SwarmCodeCLI.UI.MainView.key()}
+             | :back
+             | :side}
           | {:inspector_tab, :next | :previous}
           | {:resize, Size.t()}
           | {:terminal_capabilities, non_neg_integer(), Capabilities.t()}
@@ -238,6 +248,10 @@ defmodule SwarmCodeCLI.UI.Action do
            ],
       do: {:ok, action}
 
+  # Runs in frames: a message for a run's lead that cannot go now.
+  def validate({:send_held, reason} = action),
+    do: valid_action(action, reason in [:loading, :starting, :images, :too_long])
+
   def validate({:open_interaction, id} = action),
     do: valid_action(action, SwarmCodeCLI.UI.Intent.valid_id?(id))
 
@@ -279,6 +293,7 @@ defmodule SwarmCodeCLI.UI.Action do
           :trust,
           :panel,
           :diff,
+          :logs,
           :theme,
           :mouse,
           :settings,
@@ -380,6 +395,9 @@ defmodule SwarmCodeCLI.UI.Action do
 
   def validate({:show_diffs, value} = action),
     do: valid_action(action, is_boolean(value) or value == :toggle)
+
+  def validate({:tool_calls, value} = action),
+    do: valid_action(action, value in [:minimal, :medium, :verbose, :next])
 
   def validate({:theme_mode, value} = action),
     do: valid_action(action, value in [:dark, :light, :toggle])
@@ -534,6 +552,17 @@ defmodule SwarmCodeCLI.UI.Action do
   # that position, which is the only thing an Alt-digit accelerator can mean.
   def validate({:run_tab, target} = action),
     do: valid_action(action, target in [:next, :previous] or target in 1..4)
+
+  def validate({:main_view, operation} = action) when operation in [:open, :back, :side],
+    do: {:ok, action}
+
+  def validate({:main_view, {:move, direction}} = action),
+    do: valid_action(action, direction in [:up, :down])
+
+  def validate({:main_view, {:open, :assistant}} = action), do: {:ok, action}
+
+  def validate({:main_view, {:open, {kind, id}}} = action) when kind in [:run, :research],
+    do: valid_action(action, Intent.valid_id?(id))
 
   def validate({:inspector_tab, direction} = action),
     do: valid_action(action, direction in [:next, :previous])

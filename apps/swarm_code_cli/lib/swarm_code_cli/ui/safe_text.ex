@@ -22,6 +22,7 @@ defmodule SwarmCodeCLI.UI.SafeText do
   alias SwarmCodeCLI.UI.SafeText.{Limits, Variants}
   alias SwarmCodeCLI.UI.Width
   alias SwarmCodeCLI.UI.Width.Table
+  require Width
   @mark_regex ~r/^\p{M}$/u
   @derive {Inspect, only: []}
   @enforce_keys [:token]
@@ -1593,8 +1594,10 @@ defmodule SwarmCodeCLI.UI.SafeText do
   # Printable ASCII (0x20–0x7E) is its own sanitized form: one cell per
   # byte, no control, mark, join or invisible character. The fast path keeps
   # a full-screen repaint from walking every cell through the grapheme scan.
+  # So are the symbols frames, bars and columns are drawn with: rows of them
+  # fill a screen of runs, which repaints four times a second.
   defp sanitize(binary, limit, tabs, width) do
-    if byte_size(binary) <= limit and Width.printable_ascii?(binary) do
+    if byte_size(binary) <= limit and drawn?(binary) do
       {:ok, binary}
     else
       binary
@@ -1602,6 +1605,11 @@ defmodule SwarmCodeCLI.UI.SafeText do
       |> scan(limit, tabs, width, {0, []}, [])
     end
   end
+
+  defp drawn?(<<c, rest::binary>>) when c in 0x20..0x7E, do: drawn?(rest)
+  defp drawn?(<<c::utf8, rest::binary>>) when Width.is_drawing(c), do: drawn?(rest)
+  defp drawn?(<<>>), do: true
+  defp drawn?(_binary), do: false
 
   defp scan(<<>>, _remaining, _tabs, _width, _column, acc),
     do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}

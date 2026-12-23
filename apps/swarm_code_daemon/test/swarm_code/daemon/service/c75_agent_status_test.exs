@@ -439,6 +439,44 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       assert agents(backend, c.scope)[c.sub.id]["summary"] == nil
     end
 
+    # Runs in frames: the panel says what an agent writes now; the Summarizer
+    # does not read it, so it is asked no more often and about nothing else.
+    test "the text of an open model call starts no call and is in no notes", c do
+      call =
+        node!(%{
+          run_id: c.run.id,
+          parent_id: c.sub.id,
+          kind: "op",
+          op_type: "llm",
+          title: "thinking",
+          status: "running",
+          started_at: DateTime.add(DateTime.utc_now(), -2, :second)
+        })
+
+      backend = backend!(c, {:ok, "reading the repo"})
+      full!(backend)
+      assert_receive {:notes, notes}, 5_000
+      until!(backend, &(&1.agent_status.pending == %{}))
+      asked = full!(backend).agent_status
+
+      for text <- ["The build passes. The", "The build passes. The docs do not. No"] do
+        send(backend, {:nodes_patch, c.run.id, [{call.id, %{detail: text}}]})
+        until!(backend, &(not &1.refresh_pending))
+      end
+
+      assert agents(backend, c.scope)[c.sub.id]["now"] == "The docs do not."
+
+      assert Map.take(full!(backend).agent_status, [:keys, :seq, :calls]) ==
+               Map.take(asked, [:keys, :seq, :calls])
+
+      refute_receive {:notes, _}, 200
+
+      # Asked anew it reads what it read before.
+      :sys.replace_state(backend, &%{&1 | agent_status: %AgentStatus{}})
+      full!(backend)
+      assert_receive {:notes, ^notes}, 5_000
+    end
+
     # cli75 W review (W-1, W-6): a query's page is not the service's
     # projection, so it ends no call of an agent outside the page.
     test "a page query keeps the call in flight of an agent outside the page", c do

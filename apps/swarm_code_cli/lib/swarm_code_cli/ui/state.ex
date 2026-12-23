@@ -121,6 +121,9 @@ defmodule SwarmCodeCLI.UI.State do
     # pass73-K fields (published with the tag `p73-K-keyword`).
     # T1: tool rows show their diffs, previews and output tails (`/diff`).
     show_diffs: true,
+    # Runs in frames: how much of the tool calls the transcript shows
+    # (`/logs`, cli.json `tool_calls`): :minimal, :medium or :verbose.
+    tool_calls: :verbose,
     # pass75: AI status lines in the panel (cli.json agent_summaries).
     agent_summaries?: true,
     # pass75 interview: held answers per ask, node_id => UI.Question.interview()
@@ -233,7 +236,32 @@ defmodule SwarmCodeCLI.UI.State do
     deadline_ms: 30_000,
     timers: %{},
     # pass 89a: a client of `ncode serve`; a quit stops nothing there.
-    attached?: false
+    attached?: false,
+    # Runs in frames (`UI.MainView`): what the main area shows while the
+    # conversation has two or more entries. None of these is saved.
+    # :stream | :runs | {:entry, entry_key}
+    main_view: :stream,
+    # The conversation `Reducer.MainView` last chose a view for as it opened.
+    main_view_for: nil,
+    # The selected entry: its key, :all (the side list's first row), or nil
+    # for the first one.
+    runs_cursor: nil,
+    # The first drawn row of All runs or of an opened swarm.
+    runs_offset: 0,
+    # The run a message has just gone to: opened, a swarm keeps its last message
+    # on screen until the user moves (`Projector.AgentFrames.offset/3`).
+    runs_message: nil,
+    # The selected agent of an opened entry that is drawn agent by agent.
+    agent_cursor: nil,
+    # The side list has the arrows (Ctrl-G); read it through `MainView.side?/1`.
+    runs_side?: false,
+    # The deep researches the user started in this session, by the conversation
+    # they were started from: `%{research_id => conversation_id}`. Nothing
+    # else says where one belongs, so another conversation does not reset it.
+    own_researches: %{},
+    # The entries of the conversation on screen, held for one projection only
+    # (`MainView.with_entries/1`): two dozen readers a frame ask for them.
+    entries: nil
   ]
 
   @type t :: %__MODULE__{}

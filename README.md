@@ -107,18 +107,42 @@ TUI):
 | Ctrl-S | a message that names a *workflow* (the word is highlighted, outside backticks) goes as `/create-workflow <text>`; Ctrl-S sends that one as a plain message |
 | Ctrl-O, Ctrl-J, Shift-Enter | new line |
 | Ctrl-X | edit the draft in `$VISUAL` / `$EDITOR` (else `vi`) |
-| Esc | stop the turn that is streaming (or was just sent); close the top dialog or list first |
+| Esc | stop the turn that is streaming (or was just sent); close the top dialog or list first. With several runs it goes back to All runs and never stops one (see below) |
 | Ctrl-C | close a dialog, else clear the draft (Ctrl-Z brings it back), else stop the turn (also the one Enter has just sent); a press that did one of these never quits. With nothing left to do, twice in 1.5 s quits (it asks when runs are live; attached to ncode serve it asks only about unsent work) |
 | Tab | complete a `/command` or an `@path`; while a turn runs, queue the draft |
-| Up / Down on an empty draft | walk the prompts sent in this conversation |
+| Up / Down on an empty draft | walk the prompts sent in this conversation; in All runs choose a run, in an opened swarm or workflow choose an agent |
 | PgUp / PgDn, Ctrl-U / Ctrl-D (empty draft) | scroll the transcript |
 | Ctrl-T | select mode: `j`/`k` move, Enter opens, `y` copies, Esc or Ctrl-T back |
 | Ctrl-P | palette: conversations, runs, features, the model |
 | Ctrl-N | the next approval or question waiting |
+| Ctrl-G | with several runs, inside an opened one: move in the side panel's list of runs (Enter opens, Esc closes the list; without a side panel: back to All runs). Otherwise the runs dashboard |
 | Ctrl-F (or Ctrl-Space) | hint mode: a badge before every agent in the side panel; its letter opens that agent's overlay, a digit shows a run (`0` all runs), Ctrl-F again is Ctrl-N, Esc cancels. Hint keys never answer a request; Ctrl-F also works over an approval card, and the letter opens the overlay whose band answers it. Ctrl-F is not forward-char; Right moves the caret |
 | Ctrl-B | the side panel: full, compact, hidden (under 120 columns: the strip or off); `/panel full\|compact\|hidden` sets it, and the choice is kept in `cli.json` beside the database |
 | `y` `Y` `A` `d` `D` `n` | on an approval: once, this run, always this command family, deny, deny and stop, next |
 | mouse wheel | scrolls the pane under the pointer: the transcript, the side panel, the agent overlay, the pager (three lines a notch). Off by default (the wheel still scrolls through alternate scroll); `/mouse on` (kept in `cli.json`; `NCODE_MOUSE=0\|1` or `SWARM_MOUSE=0\|1` overrides it) sends wheel reports to ncode, and Shift-drag (Option-drag in Terminal.app and iTerm2) still selects text |
+
+**Several runs in one conversation.** While only the assistant works, its stream is the main
+screen. Once the conversation also has a swarm, a workflow, a goal or a research of its own, every
+run gets a frame in the colour of its kind, and the side panel lists the same runs in the same order
+with the same selection:
+
+- **All runs** shows a frame per run: a bar with one piece per plan step, agent, phase, turn or
+  round, a count, the tool calls of the last 5 minutes, and what the run says. Up and Down choose a
+  run, Enter opens it, Esc in an opened run comes back.
+- **An opened swarm or workflow** has a frame per agent (Up, Down, Enter opens the agent; Left and
+  Right step from agent to agent there). The opened assistant is the stream as always.
+- **A message goes to the run you look at**; the input line and the footer name it. A workflow being
+  written, a running swarm (its lead reads the message once its agents are done) and a goal take
+  messages; a research and an ended run take none, and the
+  input line says where the message goes instead.
+- **Ctrl-C stops the run you look at**, and only that one. Esc never stops a run here.
+- Starting a run shows All runs; a run the assistant starts by itself only says so in a notice.
+- `/logs minimal` hides the tool calls except the running and the failed ones and the files written,
+  so what the agents say stands out; `medium` draws a stretch of calls as one line with their count;
+  `verbose` (the default) draws every call.
+
+The light in the bar of a working run moves only while the terminal has the focus. `Reduced motion`
+in Settings holds it still, as an SSH session does unless `cli.json` says otherwise.
 
 The agent overlay (a badge letter, or Enter on an agent in select mode) shows
 one agent full screen: its request with the approval keys, its life on a time
@@ -143,9 +167,10 @@ answers some slash commands itself: `/new`
 (bare: a picker of the three, the current one checked; every change of the mode,
 from here or anywhere, is said in the chat as "Approvals: auto → full access"),
 `/panel full|compact|hidden`, `/diff [on|off]` (tool rows with or without their
-diffs and previews), `/theme [dark|light]` (switches at once; `NCODE_THEME` or `SWARM_THEME`
+diffs and previews), `/logs [minimal|medium|verbose]` (how much of the agents' tool
+calls the conversation shows; bare: the next level), `/theme [dark|light]` (switches at once; `NCODE_THEME` or `SWARM_THEME`
 still wins at the next launch), `/mouse [on|off]`, `/trust`, `/queue <text>`, `/help`
-and `/quit`; `/panel`, `/diff`, `/theme` and `/mouse` are kept in `cli.json`.
+and `/quit`; `/panel`, `/diff`, `/logs`, `/theme` and `/mouse` are kept in `cli.json`.
 Typing `/` lists every command above the composer. The project's approval mode is the desktop's and is always on
 the status line: a new project is read-only until `/trust`; in `auto`, edits and
 safe commands (`ls`, `git status`) run by themselves and other commands ask (an
@@ -389,8 +414,8 @@ Saved slash commands are parsed and dispatched through the typed service boundar
 `/consensus`, `/deep_research`, `/compact`, `/model`, `/cost`, `/search <words>`
 (this project's conversations), `/export [file]`, `/agents`, `/resume <id or title>`
 and `/resume-run` have daemon execution mappings; `/new` (`/clear`), `/resume`
-(the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/theme`,
-`/mouse`, `/help` and `/quit` are answered by the client.
+(the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/logs`,
+`/theme`, `/mouse`, `/help` and `/quit` are answered by the client.
 `/attach <image-path>` stages a confined project image for the next saved
 message; the attachment is consumed when that message starts. `ncode -p` refuses
 `/attach` as its prompt (also written `/ attach`, with blanks after the slash)

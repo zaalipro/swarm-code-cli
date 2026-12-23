@@ -68,6 +68,25 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
      }, effects}
   end
 
+  @doc "Closes `slot`'s watch, when it is open, and forgets its page and the rows only it covered."
+  def release(state, slot) do
+    {state, effects} = if state.watches[slot].scope, do: close(state, slot), else: {state, []}
+
+    {%{
+       state
+       | read_model: ReadModel.release(state.read_model, slot),
+         pages: Map.delete(state.pages, slot)
+     }, effects}
+  end
+
+  @doc "Whether a page of details or a run's inspector is open: the inspector's watch is theirs."
+  def paged?(state),
+    do:
+      Enum.any?(
+        state.layers,
+        &(match?({:detail, _, _}, &1) or match?({:run_inspector, _, _}, &1))
+      )
+
   def deliver(state, delivery) do
     slot =
       Enum.find([:shell, :workspace, :activity, :inspector], fn slot ->
@@ -150,7 +169,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
       }
 
       old = state.watches[slot]
-      candidate = install_snapshot(state, slot, delivery.body)
+      old_model = state.read_model
+      candidate = state |> step_back(slot, delivery.body) |> install_snapshot(slot, delivery.body)
 
       if ReadModel.bounded?(candidate.read_model) do
         superseded_page =
@@ -164,13 +184,24 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
             do: [{:cancel_request, superseded_page}],
             else: []
 
-        {%{
-           candidate
-           | watches: Map.put(candidate.watches, slot, watch),
-             requests: Map.drop(candidate.requests, [old.resync_request_id, superseded_page])
-         }, effects}
+        {state, asked} =
+          ask_waiting(
+            %{
+              candidate
+              | watches: Map.put(candidate.watches, slot, watch),
+                requests: Map.drop(candidate.requests, [old.resync_request_id, superseded_page])
+            },
+            slot
+          )
+
+        {state, caught_up} =
+          if slot == :inspector and ahead?(old_model, delivery.body),
+            do: refresh(state, :snapshot_required),
+            else: {state, []}
+
+        {state, effects ++ asked ++ caught_up}
       else
-        resync(state, slot, :unbounded)
+        crowded(state, slot, delivery)
       end
     end
   end
@@ -192,9 +223,16 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
         resync(state, slot, :gap)
 
       true ->
-        case ReadModel.delta(state.read_model, slot, delivery.body) do
+        case delta(state, slot, delivery.body) do
           {:error, :snapshot_required} ->
-            resync(state, slot, :snapshot_required)
+            if slot in [:workspace, :inspector] and state.watches.inspector.scope != nil and
+                 ReadModel.full?(state.read_model) and not paged?(state) do
+              {state, closed} = release(state, :inspector)
+              {state, asked} = refresh(state, :snapshot_required)
+              {state, closed ++ asked}
+            else
+              resync(state, slot, :snapshot_required)
+            end
 
           {:ok, model, changed, removed} ->
             old_ids = Map.get(state.read_model.order, slot, [])
@@ -251,6 +289,126 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
   end
 
   defp matching(state, _, _), do: {state, []}
+
+  # An opened run's words come over both watches, and the service joins the
+  # chunks that wait in each one's queue: the conversation's watch alone
+  # writes them into a row it covers, or they would stand there twice.
+  defp delta(state, :inspector, %{kind: :stream_append, entity_id: id} = body) do
+    model = state.read_model
+
+    if state.watches.workspace.status == :ready and
+         id in get_in(model.coverage, [Access.key(:workspace, %{}), Access.key(:transcript, [])]),
+       do: {:ok, model, [], []},
+       else: ReadModel.delta(model, :inspector, body)
+  end
+
+  defp delta(state, slot, body), do: ReadModel.delta(state.read_model, slot, body)
+
+  # Whether a run's snapshot has brought a message further than the
+  # conversation's watch is, which writes its words (`delta/3`). The next chunk
+  # there may be joined from words the message has now and words it has not:
+  # only a fresh snapshot tells them apart. Nothing streams into a node's row.
+  defp ahead?(model, %{transcript: %{items: rows}}) do
+    covered = get_in(model.coverage, [Access.key(:workspace, %{}), Access.key(:transcript, [])])
+
+    Enum.any?(rows, fn %{id: id, revision: revision} = row ->
+      id != row.node_id and
+        match?(%{^id => %{revision: held}} when held < revision, model.transcript) and
+        id in covered
+    end)
+  end
+
+  defp ahead?(_model, _body), do: false
+
+  # The same the other way round: while the conversation's watch waited, the
+  # run's wrote the words of a message. The conversation's queue brings them
+  # again, from its snapshot on, so the message starts from the snapshot's row.
+  defp step_back(state, :workspace, %{transcript: %{items: rows}}) do
+    further =
+      for %{id: id, revision: revision} = row <- rows,
+          id != row.node_id,
+          match?(%{^id => %{revision: held}} when held > revision, state.read_model.transcript),
+          do: id
+
+    update_in(state.read_model.transcript, &Map.drop(&1, further))
+  end
+
+  defp step_back(state, _slot, _body), do: state
+
+  # Runs in frames: an opened run is watched beside its conversation. Each
+  # snapshot keeps the rows the other slot covers, so a full table would never
+  # shrink again and both watches would stay `:resyncing`. The inspector's rows
+  # give way: the conversation's snapshot is then installed at once, and an
+  # inspector's one waits for a fresh one of the conversation
+  # (`Reducer.MainView` opens the run's watch again when that is ready). Two
+  # snapshots of 200 rows always fit, so only new rows can bring us back here.
+  defp crowded(state, :workspace, delivery) do
+    if Map.has_key?(state.read_model.coverage, :inspector) do
+      {state, closed} = give_way(state)
+      {state, effects} = matching(state, :workspace, delivery)
+      {state, closed ++ effects}
+    else
+      resync(state, :workspace, :unbounded)
+    end
+  end
+
+  defp crowded(state, :inspector, delivery) do
+    if state.watches.workspace.scope == nil and
+         Map.has_key?(state.read_model.coverage, :workspace) do
+      # No conversation is watched, so no snapshot of one is to come: it is the
+      # rows it left that give way.
+      {state, []} = release(state, :workspace)
+      matching(state, :inspector, delivery)
+    else
+      {state, closed} = give_way(state)
+      {state, asked} = refresh(state, :unbounded)
+      {state, closed ++ asked}
+    end
+  end
+
+  defp crowded(state, slot, _delivery), do: resync(state, slot, :unbounded)
+
+  # A page of details keeps its watch, which asks again after the conversation.
+  defp give_way(state) do
+    if paged?(state) do
+      watch = state.watches.inspector
+
+      waiting = %{
+        watch
+        | status: :resyncing,
+          resync_request_id: nil,
+          resync_reason: :unbounded
+      }
+
+      {%{
+         state
+         | read_model: ReadModel.release(state.read_model, :inspector),
+           watches: Map.put(state.watches, :inspector, waiting),
+           requests: Map.delete(state.requests, watch.resync_request_id)
+       }, []}
+    else
+      release(state, :inspector)
+    end
+  end
+
+  defp ask_waiting(state, :workspace) do
+    case state.watches.inspector do
+      %{status: :resyncing, resync_request_id: nil, resync_reason: :unbounded} ->
+        resync(state, :inspector, :unbounded)
+
+      _ ->
+        {state, []}
+    end
+  end
+
+  defp ask_waiting(state, _slot), do: {state, []}
+
+  # A fresh snapshot of the conversation, unless one is on its way.
+  defp refresh(state, reason) do
+    if state.watches.workspace.status == :ready,
+      do: resync(state, :workspace, reason),
+      else: {state, []}
+  end
 
   def install_snapshot(state, slot, body) do
     old_ids = Map.get(state.read_model.order, slot, [])

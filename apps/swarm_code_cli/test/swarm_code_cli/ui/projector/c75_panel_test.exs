@@ -333,6 +333,36 @@ defmodule SwarmCodeCLI.UI.Projector.C75PanelTest do
     end
   end
 
+  # Runs in frames: the one thing that may be filled is the selected frame.
+  test "with many entries only the selected frame has a background" do
+    st = SwarmCodeCLI.UI.MainViewHelpers.example(columns: 176, rows: 45)
+    st = %{st | capabilities: %{st.capabilities | color_mode: :truecolor, glyph_tier: :rich}}
+    rect = Layout.for_state(st).rects.inspector
+    tint = Theme.tone(:run_swarm, :tint, st.capabilities)
+    plain = Theme.style(:plain, st.capabilities).background
+
+    filled =
+      for {block, _target, _opts} <- Panel.plan(st, rect.width, rect.height) do
+        backgrounds = block.spans |> Enum.map(& &1.style.background) |> Enum.uniq()
+        # A chip, bold on its own colour, stands in a title row only.
+        chips = [
+          Theme.tone(:run_swarm, :full, st.capabilities),
+          Theme.tone(:run_assistant, :quiet, st.capabilities),
+          Theme.tone(:run_workflow, :quiet, st.capabilities)
+        ]
+
+        case backgrounds -- chips do
+          [^tint] -> :selected
+          [^plain] -> :plain
+        end
+      end
+
+    frame = Enum.find_index(filled, &(&1 == :selected))
+    # Its title, request, bar, note, three agents and bottom.
+    assert Enum.slice(filled, frame, 8) |> Enum.uniq() == [:selected]
+    assert Enum.count(filled, &(&1 == :selected)) == 8
+  end
+
   test "the ASCII tier draws o . v x # - S |" do
     st = state(:panel_owner19_band, 176, 45, ascii?: true, tier: :measured)
     rows = rows(st)
@@ -503,6 +533,21 @@ defmodule SwarmCodeCLI.UI.Projector.C75PanelTest do
 
     heavy = rows(state(:panel_heavy, 176, 45))
     refute Enum.any?(heavy, &(&1 =~ ~r/scan   plan|^ positions$|^ phases /))
+  end
+
+  test "a paused phase draws the paused mark, not the queued one" do
+    st = state(:panel_workflow, 176, 45)
+
+    runs =
+      Map.new(st.read_model.runs, fn {id, run} ->
+        phases =
+          Enum.map(run.phases, &if(&1.state == :running, do: %{&1 | state: :paused}, else: &1))
+
+        {id, %{run | phases: phases}}
+      end)
+
+    rows = rows(put_in(st.read_model.runs, runs))
+    assert "   ✓──────✓──────⏸───────────○────────○" in rows
   end
 
   # The rules behind the rows, value by value (tasks 141, 142, 147b): the

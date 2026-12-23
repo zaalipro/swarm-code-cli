@@ -13,7 +13,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.TranscriptItem do
       agent_id: nil,
       tokens_in: 0,
       tokens_out: 0,
-      at: 0
+      at: 0,
+      thought: false
     ],
     fields: [
       kind: {:enum, [:text, :thinking, :tool, :error, :system]},
@@ -22,6 +23,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.TranscriptItem do
       tokens_in: :count,
       tokens_out: :count,
       at: :count,
+      # Runs in frames: `text` is what the model thought, not what it said.
+      thought: :boolean,
       created_sequence: :revision,
       attachment_refs: {:list, :id},
       detail_ref: {:optional, {:dto, SwarmCodeCLI.UI.DataSource.DTO.DetailRef}},
@@ -62,6 +65,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.TranscriptItem do
       tokens_in: 0,
       tokens_out: 0,
       at: 0,
+      thought: false,
       created_sequence: 0,
       attachment_refs: [],
       detail_ref: nil,

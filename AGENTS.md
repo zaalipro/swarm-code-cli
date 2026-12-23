@@ -256,8 +256,9 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   that never answers starts normally. A bare Esc resolves after 40 ms.
 - Letters arrive as `{:text_fragment, …}`, only special keys as `{:key, …}`; keymap tests for
   bare letters must set `focus: "main"` or the letter is treated as typing.
-- The keyboard is composer-first (pass 70, D5): letters always type; Esc stops the streaming
-  turn or closes the top layer and never moves focus; Ctrl-C closes a layer, else clears the
+- The keyboard is composer-first (pass 70, D5; with several runs on screen Esc, Ctrl-C, Ctrl-G and
+  the arrows mean something else, see "Runs in frames facts"): letters always type; Esc stops the
+  streaming turn or closes the top layer and never moves focus; Ctrl-C closes a layer, else clears the
   draft (Ctrl-Z restores it), else stops the turn (also the turn Enter just sent, before it
   shows), and none of those arms the quit; two idle Ctrl-C presses within 1.5 s quit (pass71
   R1, asking "Stop N live runs and quit?" when runs are live in any conversation of the
@@ -291,6 +292,9 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   `Release.PersistedSession.start_preferences/3`); `/theme` switches it live
   (`{:terminal_preferences, …}` to the port owner, which also sends the port's tag-8 wheel
   command for `/mouse`). `/diff off` draws every tool row on one line.
+  `/logs minimal|medium|verbose` (cli.json `tool_calls`, `State.tool_calls`) says how much of the
+  tool calls the transcript and an opened run show; verbose is the default. `Turns.tool_shown?/2`
+  is the one rule, and heights follow because they are `length(rows(...))`.
 - To drive the real TUI end to end, do not sleep inside the Python pty harness: it stops draining
   the pty and the port dies with fake `:draw`/`:restoration` errors. Use GNU screen
   (`screen -dmS name …`, then `screen -S name -p 0 -X width -w 170 45`, `-X stuff`,
@@ -350,7 +354,7 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   snapshot that would not fit its byte limit falls back to 2 KB items (pass 71).
 - The plain launcher closes at stdin EOF, so hold stdin open to see a model reply.
 - Settings (pass 74, `docs/research/2026-09-25-cli74-settings-outcome.md`): the catalogue is
-  `SwarmCode.Settings.Registry` in core (198 entries: key, section, home layer
+  `SwarmCode.Settings.Registry` in core (199 entries: key, section, home layer
   `global|project|conversation|cli`, type, default, synonyms); a new setting is a registry entry
   plus its section's row, and `c74_acceptance_test.exs` (A3) fails until it is on its page once.
   The daemon side is `SwarmCode.Daemon.Service.Settings.*` (`Router`, one handler per area,
@@ -585,8 +589,8 @@ Projector, theme, settings (lane E):
   the bounded cache. Measure with `scripts/dev/bench_markdown.exs` on
   `UI.Fixtures.long_conversation/3`; `cli020/e31_markdown_cache_test.exs` is the golden
   equivalence test (empty, warm, half-evicted).
-- Settings registry counts (`c74_registry_test`): 198 entries, 158 scalar keys, 27 cli entries
-  after cli020 E and the desktop pass 90 re-sync (`desktop.keys.voice`); a new entry updates the counts, its section's key list and `docs/settings.md`
+- Settings registry counts (`c74_registry_test`): 199 entries, 159 scalar keys, 28 cli entries
+  after cli020 E, the desktop pass 90 re-sync (`desktop.keys.voice`), `terminal.tool_calls` and the desktop's 17 later keys; a new entry updates the counts, its section's key list and `docs/settings.md`
   (`mix swarm_code.settings --write` from `apps/swarm_code_cli`).
 - Lane-E test helpers: `test/support/cli020_e_helpers.ex` (`fixture/3`, `screen/1`,
   `put_workspace/2` which `Map.merge`s fields other lanes add, `cell_style/3`, `item/2`).
@@ -1016,3 +1020,55 @@ The first 1.0.0 Linux release has no such fence and must be stopped manually bef
   `apps/swarm_code_daemon/test/swarm_code/domain/pass90_synced_test.exs`.
 - Outside the sync: the rest of desktop pass 90 is desktop-only (`lib/swarm_code/desktop/voice/**`,
   the web layer, assets) or tests and docs.
+
+## Runs in frames facts
+
+The spec is `docs/superpowers/specs/2026-12-22-runs-frames/`. CLI only: no desktop change, no sync, no
+migration, `body_version` stays 1.
+
+- **Entries.** `UI.MainView.entries/1` folds a conversation's runs into entries (`:assistant`,
+  `{:run, id}`, `{:research, id}`): chat turns, judged turns and compactions are the one Assistant, a
+  workflow and the turn that wrote it are one, goal turns fold. One entry is today's stream with
+  today's keys; everything below needs two (`many?/1`). A research is an entry when it was started
+  here, else only beside two others. `entry.run` is nil for a research: check before reading it.
+- **The view** is `State.main_view` (`:stream | :runs | {:entry, key}`), read only through
+  `MainView.of/1`, `selected/1`, `opened/1`, `current/1` and `side?/1`. `Reducer.MainView` owns every
+  change of it. The view moves by itself only when a conversation opens with other live work, when a
+  run the user started appears, and after a send (it follows the message).
+- **`Support.run/1`** is the run of `current/1`, and nil for a research, so Stop, Pause and Retry never
+  touch a run that is not selected. Drawing code that needs some run of the conversation uses
+  `Panel.Model.in_chat/1`.
+- **Keys** (`MainView.keys?/1`, `choosing?/1`): Up and Down choose with an empty draft, Enter opens,
+  Esc goes back and never stops a run, Ctrl-C stops the run of `stop_target/1` only, Ctrl-G inside an
+  opened run enters the side list (without a side panel: back to All runs), a burst of arrows scrolls.
+  With one entry `main_view_keys_test.exs` checks that every key of the table answers as before.
+- **Where a message goes**: `MainView.target/1`, and `Keymap.composer_send/2` is the one answer to
+  Enter. A live swarm, a goal and a workflow being written get `run.steer`; everything else, `!cmd`
+  and `/` included, goes to the assistant.
+- **Drawing.** `Projector.RunFrame` (`frame/2`, `bar/3`, `columns/4`), `FrameList` (only the visible
+  frames are drawn), `AllRuns`, `AgentFrames`, `Panel.Entries`. A selected frame differs by its fill,
+  its thick left edge and its words, not by colour alone (ASCII, `NO_COLOR`). The kind hues are theme
+  roles (`:run_assistant`, `:run_swarm`, `:run_ultra`, `:run_workflow`, `:run_goal`,
+  `:run_research_frame`).
+- **Motion.** `UI.Motion.light?/1` decides whether the light in a live bar moves (focus, no layer, two
+  entries, no reduced motion); the runtime's clock then ticks every `step_ms/0` (250), else once a
+  second. Reduced motion is on over SSH unless `cli.json` says otherwise.
+- **Tool calls.** `terminal.tool_calls` (`minimal | medium | verbose`, `/logs`); verbose is what the
+  transcript always drew. `Turns.tool_shown?/2`, `tool_groups` and `agent_rows/3` decide.
+- **Wire** (all optional, left out when empty): `calls`, `calls_at` (tool calls per 5 seconds, base-36
+  digits) on agents and runs, `said`, `request`, `all_failed`, `thought` on a transcript item,
+  `staged_images`, and `researches` (shell snapshot and delta, `Service.Researches`). A client older
+  than these refuses a body that carries them, so update the terminal with the serve. A snapshot over
+  its byte limit gives up `said`, `calls` and the length of `request`, of ended work first
+  (`@snapshot_steps`): a new key joins `frame_facts/2`, or a long conversation is refused.
+- **What an agent writes now** (its `now` while a model call streams) is held in memory only:
+  `PersistedBackend`'s `live_text` keeps the whole sentences of the newest `{:nodes_patch, …}` text
+  (`PanelFacts.live_text/2`), at most 1,280 bytes for each of 512 calls, until the call or its run
+  ends. The rows `AgentStatus` summarizes never carry it, so it costs no call and no write, and a
+  chat turn's agents never show it: a conversation with only the assistant looks as before (a lone
+  swarm does show it).
+- **An opened run's rows** come from its own run watch beside the conversation's (at most 200
+  records; the agent view loads the rest); `ReadModel.release/2` drops them when it closes.
+- `scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS]` is a loopback OpenAI-compatible model
+  whose answers start sub-agents, ask for approvals, stay live and fail, for trying this by hand in a
+  scratch HOME.

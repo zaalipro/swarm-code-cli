@@ -14,8 +14,9 @@ defmodule SwarmCodeCLI.UI.Composer do
       message that names "workflow" and goes as `/create-workflow` (T5).
     * `:steer`: a plain message goes to this conversation's live chat turn
       (T3), paused or not started yet included (the daemon hands it to the
-      turn's root agent, which reads it when it goes on), or the agent
-      overlay's composer steers its agent.
+      turn's root agent, which reads it when it goes on), to the lead of the
+      run on screen (`MainView.target/1`), or the agent overlay's composer
+      steers its agent.
     * `:queue`: `/compact` waits for the running chat turn to end.
     * `:send`: a plain message starts a turn.
     * `:show_all`: the approval card is on top and the draft is blank: Enter
@@ -32,7 +33,8 @@ defmodule SwarmCodeCLI.UI.Composer do
   expected to steer, and the transcript shows what actually happened.
   """
 
-  alias SwarmCodeCLI.UI.{Drafts, Editor, Keymap, SlashPalette, State, WorkflowKeyword}
+  alias SwarmCodeCLI.UI.{Drafts, Editor, Keymap, MainView, SlashPalette, State, WorkflowKeyword}
+  alias SwarmCodeCLI.UI.Reducer.Remote
 
   @type enter_action ::
           :send
@@ -45,7 +47,7 @@ defmodule SwarmCodeCLI.UI.Composer do
           | :shell
           | :none
   @type esc_action ::
-          {:stop, map()} | :close_layer | :close_overlay | :dismiss_completion | :none
+          {:stop, map()} | :close_layer | :close_overlay | :dismiss_completion | :back | :none
 
   # The chat turn takes a steer while it is live. pass73 finisher (S's
   # request K2): a paused or not yet started turn is steered too, as the
@@ -88,7 +90,10 @@ defmodule SwarmCodeCLI.UI.Composer do
   @doc """
   What Esc does now: `{:stop, run}` stops the turn in view (the run summary,
   so a surface can name it), `:close_layer`/`:close_overlay` closes what is
-  on top, `:dismiss_completion` closes the `@path` list, `:none` nothing.
+  on top, `:dismiss_completion` closes the `@path` list, `:back` leaves an
+  opened run or the side list (with many entries, `UI.MainView`, Esc stops
+  no run), `:none` nothing. A `!` command that runs is stopped before Esc goes
+  back, so it is not `:back` meanwhile.
   """
   @spec esc_action(map()) :: esc_action()
   def esc_action(state) do
@@ -108,6 +113,9 @@ defmodule SwarmCodeCLI.UI.Composer do
 
       Map.get(state, :focus) in ["main", "inspector"] ->
         :none
+
+      MainView.many?(state) ->
+        if MainView.of(state) == :runs or shell_running?(state), do: :none, else: :back
 
       true ->
         case Keymap.live_turn(state) do
@@ -168,6 +176,31 @@ defmodule SwarmCodeCLI.UI.Composer do
   @spec shell?(map()) :: boolean()
   def shell?(state), do: String.starts_with?(draft_text(state), "!")
 
+  @doc """
+  Runs in frames: who gets what Enter sends, as the input line and the footer
+  name it: `MainView.target/1` for a message, also before one is typed. All else
+  goes to the conversation, whichever run gets the messages.
+  """
+  @spec addressee(map()) :: MainView.target()
+  def addressee(state) do
+    if String.trim(draft_text(state)) == "" or message?(state),
+      do: MainView.target(state),
+      else: MainView.assistant(state)
+  end
+
+  @doc """
+  Whether the draft is a message: no `!` command, no `/` command and nothing
+  that goes as `/create-workflow`.
+  """
+  @spec message?(map()) :: boolean()
+  def message?(state) do
+    text = draft_text(state)
+    trimmed = String.trim_leading(text)
+
+    trimmed != "" and not shell?(state) and not String.starts_with?(trimmed, "/") and
+      not WorkflowKeyword.routes?(text)
+  end
+
   @doc "The shell command of a `!` draft without its `!` (trimmed), or nil."
   @spec shell_command(map()) :: binary() | nil
   def shell_command(state) do
@@ -175,6 +208,24 @@ defmodule SwarmCodeCLI.UI.Composer do
       "!" <> rest -> String.trim(rest)
       _ -> nil
     end
+  end
+
+  @doc """
+  cli020 D7: whether a shell command of the conversation in view is running:
+  its `shell.run` is unanswered, or its transcript row (kind `:shell`, C15)
+  has no exit yet.
+  """
+  @spec shell_running?(map()) :: boolean()
+  def shell_running?(state) do
+    conversation = Remote.conversation(state)
+
+    Enum.any?(state.requests, fn {_, request} ->
+      match?({:shell_run, ^conversation, _}, request.kind)
+    end) or
+      Enum.any?(state.read_model.transcript, fn {_, item} ->
+        Map.get(item, :kind) == :shell and Map.get(item, :exit, :none) == nil and
+          Map.get(item, :conversation_id, conversation) == conversation
+      end)
   end
 
   defp composer_action(state, text) do
@@ -210,10 +261,9 @@ defmodule SwarmCodeCLI.UI.Composer do
   end
 
   defp message_action(state) do
-    case chat_turn(state) do
-      nil -> :send
-      _live -> :steer
-    end
+    if match?({:lead, _, _}, addressee(state).to) or chat_turn(state) != nil,
+      do: :steer,
+      else: :send
   end
 
   defp draft_text(state) do

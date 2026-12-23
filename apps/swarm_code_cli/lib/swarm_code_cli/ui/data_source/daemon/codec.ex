@@ -83,6 +83,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :queued_count,
       :queue_paused,
       :queue_revision,
+      :staged_images,
       :effort_effective,
       :effort_source,
       :effort_not_offered,
@@ -116,6 +117,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :queued_count,
       :queue_paused,
       :queue_revision,
+      :staged_images,
       :effort_effective,
       :effort_source,
       :effort_not_offered,
@@ -127,7 +129,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :local_zone,
       :slash_extras
     ],
-    DTO.ShellSnapshot => [:rate_limits, :vitals, :elsewhere],
+    DTO.ShellSnapshot => [:rate_limits, :vitals, :elsewhere, :researches],
     # cli020 C8/C9/C18: structured command answers.
     DTO.Feedback => [:subject, :rows],
     DTO.Approval => [
@@ -143,7 +145,16 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :approval_mode
     ],
     DTO.LibraryItem => [:matches],
-    DTO.TranscriptItem => [:kind, :tool, :agent_id, :tokens_in, :tokens_out, :at],
+    DTO.TranscriptItem => [
+      :kind,
+      :tool,
+      :agent_id,
+      :tokens_in,
+      :tokens_out,
+      :at,
+      # Runs in frames: sent only when set.
+      :thought
+    ],
     DTO.AgentSummary => [
       :name,
       :role,
@@ -180,7 +191,11 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :max_turns,
       :summary,
       :summary_rev,
-      :last_words
+      :last_words,
+      # Runs in frames: sent only when set.
+      :calls,
+      :calls_at,
+      :said
     ],
     DTO.RunSummary => [
       :tokens_in,
@@ -217,7 +232,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       # pass 89a (E36): sent only when set (an automatic compaction a send's
       # turn was chained onto, and that turn).
       :continues_run_id,
-      :chained
+      :chained,
+      # Runs in frames: sent only when set.
+      :calls,
+      :calls_at,
+      :request,
+      :all_failed
     ],
     DTO.ToolCall => [
       :title,
@@ -462,6 +482,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
               :desktop_running,
               :vitals,
               :elsewhere,
+              :researches,
               :home_stale
             ],
        do: true

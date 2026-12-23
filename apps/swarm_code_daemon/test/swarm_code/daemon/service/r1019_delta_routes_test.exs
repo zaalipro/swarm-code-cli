@@ -26,6 +26,7 @@ defmodule SwarmCode.Daemon.Service.R1019DeltaRoutesTest do
           "desktop_running",
           "vitals",
           "elsewhere",
+          "researches",
           "home_stale"
         ]
 
@@ -43,6 +44,7 @@ defmodule SwarmCode.Daemon.Service.R1019DeltaRoutesTest do
           "desktop_running",
           "vitals",
           "elsewhere",
+          "researches",
           "home_stale"
         ]
 
@@ -55,6 +57,7 @@ defmodule SwarmCode.Daemon.Service.R1019DeltaRoutesTest do
           "desktop_running",
           "vitals",
           "elsewhere",
+          "researches",
           "home_stale"
         ]
 
@@ -69,6 +72,7 @@ defmodule SwarmCode.Daemon.Service.R1019DeltaRoutesTest do
           "desktop_running",
           "vitals",
           "elsewhere",
+          "researches",
           "home_stale",
           "shell_upsert",
           "shell_remove"

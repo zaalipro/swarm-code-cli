@@ -438,6 +438,53 @@ defmodule SwarmCode.Daemon.Service.WireContractTest do
            |> Enum.reject(&(&1["kind"] in ["run_update", "node_upsert"])) == []
   end
 
+  # Runs in frames, stage 8: what the rows of a research become in the terminal.
+  test "the shell says the project's researches as the terminal reads them", c do
+    alias SwarmCode.Domain.Research
+
+    {:ok, row} =
+      Research.create(%{
+        "question" => "Which markdown editors work offline?",
+        "level" => "medium",
+        "project_id" => c.project.id
+      })
+
+    on_exit(fn -> Repo.delete(row) end)
+    {:ok, _} = Research.update(row, %{status: "running", step: 1, started_at: DateTime.utc_now()})
+    {:ok, _} = Research.upsert_step(row.id, 1, %{status: "running", tasks: [%{"title" => "One"}]})
+
+    global = %Scope{kind: :global, id: nil, generation: 0}
+
+    watch = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 5000,
+      params: %{
+        "watch_ref" => "shell",
+        "slot" => "shell",
+        "page_size" => 50,
+        "byte_limit" => 1_048_576
+      }
+    }
+
+    # The rows are read after the answer, so the first snapshot has none.
+    assert {:watch, 0, _, "shell_snapshot", body} =
+             GenServer.call(c.backend, {:service_watch, self(), "watch-shell", global, watch})
+
+    assert {:ok, %DTO.ShellSnapshot{researches: nil}} = DTO.ShellSnapshot.decode(body)
+    send(c.backend, {:service_ready, self(), "shell"})
+    assert_receive {:service_delta, _, "shell", %{"kind" => "researches"} = delta}, 2_000
+
+    id = Integer.to_string(row.id)
+    assert {:ok, %Delta{body: %DTO.Researches{list: [fact]}}} = Delta.decode(delta)
+    assert %DTO.ResearchFact{id: ^id, state: :running, planned: 1, reported: 0} = fact
+    assert is_integer(fact.started_at)
+
+    assert {:ok, %{"value" => shell}} = query(c.backend, global, "shell")
+
+    assert {:ok, %DTO.ShellSnapshot{researches: %DTO.Researches{list: [^fact]}}} =
+             DTO.ShellSnapshot.decode(shell)
+  end
+
   test "a judge without a parseable result has no verdict and non-file ops carry no files", c do
     {:ok, _} = Conversations.update_node(c.judge, %{result: "not json"})
 

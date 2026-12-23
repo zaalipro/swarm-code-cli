@@ -1,5 +1,6 @@
 defmodule SwarmCodeCLI.UI.Reducer.Pages do
   @moduledoc false
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
   alias SwarmCodeCLI.UI.{State, Scroll, ScrollMetrics, PageState}
   alias SwarmCodeCLI.UI.DataSource.Request
 
@@ -218,6 +219,58 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
   end
 
   defp drawn(ids, _state, _region, _current), do: ids
+
+  # Runs in frames: with fewer tool calls shown (`State.tool_calls`) the
+  # selected one can lose its row, when the level changes or when it ends. The
+  # selection goes to a row of its group, else to the nearest one drawn. The view
+  # stays, but where it stood on the lost row.
+  def keep_drawn(%{focus: "main", layers: [], tool_calls: level} = state, before)
+      when level != :verbose do
+    id = Map.get(state.selection, "main")
+
+    with true <- drawing(state) != drawing(before),
+         %{kind: :tool} <- Map.get(state.read_model.transcript, id),
+         height_for = ScrollMetrics.height_fun(state, :main),
+         0 <- height_for.(id),
+         other when other != nil <-
+           Enum.find(Turns.group_rows(state, id), &(height_for.(&1) > 0)) ||
+             nearest(state, id, height_for) do
+      scroll =
+        case Map.get(state.scrolls, :main, %Scroll{}) do
+          %{follow?: false, anchor: {^id, _, _}} = scroll ->
+            %{scroll | anchor: {other, 0, :top}}
+
+          scroll ->
+            scroll
+        end
+
+      %{
+        state
+        | selection: Map.put(state.selection, "main", other),
+          scrolls: Map.put(state.scrolls, :main, scroll)
+      }
+    else
+      _ -> state
+    end
+  end
+
+  def keep_drawn(state, _before), do: state
+
+  # What decides which rows are drawn and which one is selected.
+  defp drawing(state),
+    do:
+      {state.read_model.transcript, state.expansions, state.tool_calls, state.focus, state.layers,
+       state.selection}
+
+  defp nearest(state, id, height_for) do
+    ids = ScrollMetrics.order(state, :main, slot(state, :main))
+    at = Enum.find_index(ids, &(&1 == id))
+
+    ids
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {_id, index} -> abs(index - (at || 0)) end)
+    |> Enum.find_value(fn {other, _index} -> if height_for.(other) > 0, do: other end)
+  end
 
   def request(state, slot, direction) do
     page = Map.get(state.pages, slot, %PageState{})

@@ -36,7 +36,11 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       retry_detail: nil,
       plan: nil,
       continues_run_id: nil,
-      chained: false
+      chained: false,
+      calls: "",
+      calls_at: nil,
+      request: nil,
+      all_failed: false
     ],
     fields: [
       tokens_in: :count,
@@ -87,6 +91,14 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       # the chained turn, not the compaction, is the send's answer.
       continues_run_id: {:optional, :id},
       chained: :boolean,
+      # Runs in frames: its agents' `calls` summed (`AgentSummary`); what was
+      # asked, when `title` is the run's label and not the prompt; and whether
+      # the run ended with every agent it started failed (its `state` may
+      # still be `:done`).
+      calls: {:text, 64},
+      calls_at: {:optional, :count},
+      request: {:optional, {:text, 512}},
+      all_failed: :boolean,
       created_sequence: :revision,
       parent_run_id: {:optional, :id},
       seen_revision: :revision,
@@ -147,6 +159,10 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       plan: nil,
       continues_run_id: nil,
       chained: false,
+      calls: "",
+      calls_at: nil,
+      request: nil,
+      all_failed: false,
       created_sequence: 0,
       parent_run_id: nil,
       seen_revision: 0,

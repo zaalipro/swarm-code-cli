@@ -14,6 +14,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
   alias SwarmCodeCLI.UI.Draft.Pastes
   alias SwarmCodeCLI.UI.DataSource.DTO.Outcome
 
+  # The states of a run the service gives a message to.
+  @steerable [
+    :queued,
+    :running,
+    :streaming,
+    :retrying,
+    :waiting_question,
+    :waiting_approval,
+    :paused
+  ]
+
   def invoke(state, intent, id) do
     with false <- Map.has_key?(state.requests, id),
          false <-
@@ -335,9 +346,9 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
 
   defp resolve_context(state, {:steer, run_id, node_id, _, _}, base) do
     with {:ok, run} <- Map.fetch(state.read_model.runs, run_id),
-         {:ok, node} <- find_node(state, run_id, node_id),
+         {:ok, node} <- find_node(state, run, node_id),
          true <- node.conversation_id == run.conversation_id and scope_run?(base.scope, run),
-         true <- run.state in [:running, :streaming, :retrying],
+         true <- run.state in @steerable,
          key when not is_nil(key) <- State.current_draft_key(state),
          true <- elem(key, 0) == run.conversation_id,
          draft = Drafts.fetch(state.drafts, key),
@@ -468,13 +479,24 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
   defp seen_scope?(%{kind: :run, id: id}, :activity, subject), do: subject.run_id == id
   defp seen_scope?(_, _, _), do: false
 
-  defp find_node(state, run_id, id) do
-    case Enum.find(
-           Map.values(state.read_model.transcript),
-           &(&1.node_id == id and &1.run_id == run_id and &1.state != :superseded)
-         ) do
-      nil -> :error
-      node -> {:ok, node}
+  # Runs in frames: a run's lead can be steered before any of its transcript
+  # is loaded.
+  defp find_node(state, %{id: run_id} = run, id) do
+    item =
+      Enum.find(
+        Map.values(state.read_model.transcript),
+        &(&1.node_id == id and &1.run_id == run_id and &1.state != :superseded)
+      )
+
+    case {item, Map.get(state.read_model.agents, id)} do
+      {nil, %{run_id: ^run_id, state: state}} when state != :superseded ->
+        {:ok, %{node_id: id, run_id: run_id, conversation_id: run.conversation_id, state: state}}
+
+      {nil, _} ->
+        :error
+
+      {item, _} ->
+        {:ok, item}
     end
   end
 

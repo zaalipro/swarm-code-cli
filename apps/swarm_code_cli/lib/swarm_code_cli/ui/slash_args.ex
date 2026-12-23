@@ -4,8 +4,9 @@ defmodule SwarmCodeCLI.UI.SlashArgs do
   that opens when the draft is `/<command> ` (`SlashPalette`).
 
   Static ones are the command's own enumeration (`/panel full|compact|…`,
-  `/diff on|off`, `/approval read-only|auto|full`, `/theme dark|light|<palette>`,
-  `/mouse on|off`, `/ultra on|off`); dynamic ones come from data the client
+  `/diff on|off`, `/logs minimal|medium|verbose`,
+  `/approval read-only|auto|full`, `/theme dark|light|<palette>`, `/mouse on|off`,
+  `/ultra on|off`); dynamic ones come from data the client
   already holds: `default` and the levels of the model (`/effort`,
   `/worker_effort`), the
   models of the workspace snapshot (`/model`, `/worker_model`) and the
@@ -91,6 +92,16 @@ defmodule SwarmCodeCLI.UI.SlashArgs do
         "Show diffs, previews and output tails under tool rows",
         "Hide them"
       )
+
+  defp all(state, "logs") do
+    level = Map.get(state, :tool_calls)
+
+    [
+      pick("minimal", "What agents say and write, and what fails", level == :minimal),
+      pick("medium", "Minimal, plus one short count under each message", level == :medium),
+      pick("verbose", "Every tool call on its own row", level == :verbose)
+    ]
+  end
 
   defp all(state, "mouse"),
     do:

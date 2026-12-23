@@ -14,7 +14,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   so a rebind can never leave the row advertising a key that does something
   else. Nothing on this row is an id, a focus name or a cue prefix.
   """
-  alias SwarmCodeCLI.UI.{SafeText, SlashPalette, Width}
+  alias SwarmCodeCLI.UI.{MainView, SafeText, SlashPalette, Width}
   alias SwarmCodeCLI.UI.Keymap.{Bindings, Context}
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.Projector.{Composer, Density, KeyLabel, RunRow, Support}
@@ -44,9 +44,17 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     right =
       toast ||
         cond do
-          home? -> home_hints(state, context, if(class in [:xl, :wide, :medium], do: 4, else: 1))
-          select_mode?(state) -> select_hints(state)
-          true -> hints(state, context, budget)
+          home? ->
+            home_hints(state, context, if(class in [:xl, :wide, :medium], do: 4, else: 1))
+
+          select_mode?(state) ->
+            select_hints(state)
+
+          context in [:composer, :composer_normal] and MainView.keys?(state) ->
+            run_hint_spans(state, budget, width - lead_cells, parts)
+
+          true ->
+            hints(state, context, budget)
         end
 
     right = if right == [], do: [], else: right ++ [gap(" ", state)]
@@ -817,9 +825,12 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # keys follow only where they work: Tab while the slash palette is open,
   # Ctrl-F while the panel has something to open, Ctrl-C "clear" over a draft.
   defp hints(state, :composer, budget) do
-    state
-    |> composer_hints()
-    |> Enum.take(budget)
+    hints = composer_hints(state)
+    # Runs in frames: who gets the draft is said, also behind the way back.
+    named = Enum.find_index(hints, &match?({_, "send to " <> _}, &1)) || 0
+
+    hints
+    |> Enum.take(max(budget, named + 1))
     |> hint_spans(state)
   end
 
@@ -836,7 +847,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     typing? = SwarmCodeCLI.UI.Keymap.typing_under_card?(state)
 
     enter =
-      case enter_words(action) do
+      case enter_words(action, state) do
         nil -> []
         words -> [{:activate, words, :dialog}]
       end
@@ -1009,6 +1020,96 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   state. Pure; the status row takes as many as fit.
   """
   def composer_hints(state) do
+    if MainView.keys?(state),
+      do: for({_ids, key, words} <- run_hints(state), do: {key, words}),
+      else: draft_hints(state)
+  end
+
+  # Runs in frames: as many of the view's hints, in their order, as stand
+  # beside every fact, and never fewer than elsewhere; for those the facts
+  # give way, but for the ones that matter most. The way back always stays.
+  defp run_hint_spans(state, budget, width, parts) do
+    policy = state.capabilities.ambiguous_width
+    hints = run_hints(state)
+
+    take = fn count ->
+      hints
+      |> Enum.with_index()
+      |> Enum.filter(fn {{ids, _, _}, i} ->
+        i < count or ids in [[:interrupt_turn], [:escape]]
+      end)
+      |> Enum.map(fn {{_ids, key, words}, _i} -> {key, words} end)
+      |> hint_spans(state)
+    end
+
+    # The row's last cell and the two between the facts and the hints.
+    beside? = fn spans, parts ->
+      cells(render(parts, state), policy) + cells(spans, policy) + 3 <= width
+    end
+
+    all = length(hints)..budget//-1 |> Enum.map(take) |> Enum.find(&beside?.(&1, parts))
+    few = budget..0//-1 |> Enum.map(take)
+    all || Enum.find(few, &beside?.(&1, essential(parts))) || List.last(few)
+  end
+
+  # Runs in frames: over an empty draft of a conversation with many entries,
+  # what the keys do to the runs, as true at this moment as the others.
+  defp run_hints(state) do
+    overrides = SwarmCodeCLI.UI.Keymap.overrides(state)
+
+    # Vim's NORMAL has its own keys to choose and to go back; its letters read
+    # `j/k`, as in select mode.
+    {context, choose, back, apart?} =
+      if Context.of(state) == :composer_normal,
+        do: {:composer_normal, [:vim_down, :vim_up], [:escape], true},
+        else:
+          {:composer, [:composer_up, :composer_down], [:interrupt_turn],
+           state.capabilities.ascii?}
+
+    key = fn ids -> home_key_words(ids, context, overrides, apart?) end
+    stops = MainView.stoppable(state)
+    stop = if stops, do: "stop"
+    back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
+
+    # The binding ids of each hint and its words, none where the key does
+    # nothing: `{ids, key, words}`.
+    hints =
+      cond do
+        MainView.of(state) == :runs ->
+          [
+            {choose, "choose run"},
+            {[:send], "open"},
+            {[:interrupt], stops && "stop " <> stops.name}
+          ]
+
+        MainView.side?(state) ->
+          [
+            {choose, "choose run"},
+            {[:send], "open"},
+            {back, back? && "close list"}
+          ]
+
+        MainView.agents_body?(state) ->
+          [
+            {choose, "choose agent"},
+            {[:send], "open"},
+            {back, back? && "back"},
+            {[:runs_dashboard], "runs"},
+            {[:interrupt], stop}
+          ]
+
+        true ->
+          [
+            {back, back? && "back"},
+            {[:runs_dashboard], "runs"},
+            {[:interrupt], stop}
+          ]
+      end
+
+    for {ids, words} <- hints, words, label = key.(ids), do: {ids, label, words}
+  end
+
+  defp draft_hints(state) do
     ascii? = state.capabilities.ascii?
     text = SwarmCodeCLI.UI.Keymap.draft_text(state)
     key = fn id -> composer_key(id, ascii?, SwarmCodeCLI.UI.Keymap.overrides(state)) end
@@ -1020,7 +1121,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       end
 
     enter =
-      case enter_words(enter_action(state)) do
+      case enter_words(enter_action(state), state) do
         nil -> []
         _ when text == "" -> []
         words -> with(k when k != nil <- key.(:send), do: [{k, words}], else: (_ -> []))
@@ -1067,6 +1168,17 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   """
   def enter_action(state), do: SwarmCodeCLI.UI.Composer.enter_action(state)
 
+  # Runs in frames: a message another run than the assistant gets names it.
+  defp enter_words(action, state) do
+    with true <- action in [:send, :steer],
+         %{key: key, name: name} when key not in [nil, :assistant] <-
+           SwarmCodeCLI.UI.Composer.addressee(state) do
+      "send to " <> name
+    else
+      _ -> enter_words(action)
+    end
+  end
+
   @doc "The word the status row gives each Enter action; nil hides the hint."
   def enter_words(:send), do: "send"
   def enter_words(:steer), do: "steer"
@@ -1089,6 +1201,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       :dismiss_completion -> "close"
       :close_layer -> "close"
       :close_overlay -> "back"
+      :back -> "back"
       :none -> nil
     end
   end

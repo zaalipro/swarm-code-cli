@@ -208,6 +208,20 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
     end
   end
 
+  # Runs in frames: beside the swarm the turn is on screen once it is opened;
+  # what waits on the queue belongs to the assistant, or to the only turn.
+  defp opened_turn,
+    do: %{
+      Pass73Scenes.screenshot_11(160, 45)
+      | main_view: {:entry, {:run, Pass73Scenes.chat_id()}}
+    }
+
+  defp turn_alone do
+    state = Pass73Scenes.screenshot_11(160, 45)
+    {_swarm, state} = pop_in(state.read_model.runs[Pass73Scenes.swarm_id()])
+    state
+  end
+
   describe "T3/T8 where a send went" do
     defp chat_item(state, fields) do
       now = state.now
@@ -245,7 +259,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
 
     test "a message the running turn took in says → to the running turn" do
       state =
-        Pass73Scenes.screenshot_11(160, 45)
+        opened_turn()
         |> chat_item(
           text: "also check the admin plans",
           target_kind: :steer,
@@ -262,7 +276,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
     test "a steer inside the run stands apart: a blank row above it, one below its mark" do
       # Seen live: the steered message sat on the row under "! run sleep 1 …"
       # and the work after it began on the row under its mark.
-      state = Pass73Scenes.screenshot_11(160, 45)
+      state = opened_turn()
 
       state =
         state
@@ -299,7 +313,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
 
     test "K's delivery marked :steered marks the message before the wire says so" do
       state =
-        Pass73Scenes.screenshot_11(160, 45)
+        opened_turn()
         |> chat_item(text: "also check the admin plans")
         |> Map.put(:deliveries, [
           %{
@@ -319,7 +333,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
     end
 
     test "what waits on the queue shows after the live turn, never dropped" do
-      state = Pass73Scenes.screenshot_11(160, 45)
+      state = turn_alone()
 
       workspace =
         Map.put(state.read_model.snapshots.workspace, :queued_texts, [
@@ -350,7 +364,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
         reason: nil
       }
 
-      state = Pass73Scenes.screenshot_11(160, 45) |> Map.put(:deliveries, [delivery])
+      state = turn_alone() |> Map.put(:deliveries, [delivery])
       rows = main_rows(state)
       at = find(rows, ~r/▏ and the deploy plans$/)
       assert at && Enum.at(rows, at + 1) =~ "sending…"
@@ -363,7 +377,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73TranscriptTest do
 
   describe "T7 the policy notice" do
     test "every change of the approval policy prints Approvals: from → to" do
-      state = Pass73Scenes.screenshot_11(160, 45)
+      state = opened_turn()
       at = state.now - 20_000
 
       state =

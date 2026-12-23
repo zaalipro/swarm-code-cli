@@ -155,11 +155,16 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
       #   delete (x at a line end would otherwise join lines);
       #   the overlay's x stops its agent only when the projector keeps a stop
       #   action for it, and the fixture's table has none;
-      #   Up on a picker's first row stays there (cli020 D15).
+      #   Up on a picker's first row stays there (cli020 D15);
+      #   the overlay's Left and Right step to its agent's neighbours only in a
+      #   conversation with several entries, and the fixture has one
+      #   (main_view_keys_test.exs has the other case).
       assert Enum.sort(declining) ==
                Enum.sort(
                  [
                    {:activate, :field},
+                   {:agent_next, :overlay},
+                   {:agent_previous, :overlay},
                    {:close_or_quit, :picker},
                    {:composer_newline, :composer},
                    {:composer_newline, :field},

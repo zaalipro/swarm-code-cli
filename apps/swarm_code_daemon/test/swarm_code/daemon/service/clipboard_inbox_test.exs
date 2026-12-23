@@ -62,6 +62,34 @@ defmodule SwarmCode.Daemon.Service.ClipboardInboxTest do
     assert decoded.result.attachment.bytes == bytes
   end
 
+  # Runs in frames: such a message goes to the assistant only, so the terminal
+  # is told how many images wait for it.
+  test "the workspace says how many images wait, and nothing without one", c do
+    scope = scope(c.conversation)
+    refute Map.has_key?(workspace(c.backend, scope), "staged_images")
+    before = :sys.get_state(c.backend).revision
+
+    for n <- 1..2 do
+      %{"token" => token, "path" => path} = slot(c)
+      File.write!(path, @png)
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} = attach(c, token)
+      assert workspace(c.backend, scope)["staged_images"] == n
+    end
+
+    assert :sys.get_state(c.backend).revision > before
+
+    # A `-p` that ends unstages its own: the count goes with them.
+    ids = for id <- :sys.get_state(c.backend).attachment_ids, do: {c.conversation.id, id}
+    {client, ref} = {self(), make_ref()}
+
+    :sys.replace_state(c.backend, fn state ->
+      %{state | one_shot_staged: ids, clients: %{client => ref}}
+    end)
+
+    send(c.backend, {:DOWN, ref, :process, client, :normal})
+    refute Map.has_key?(workspace(c.backend, scope), "staged_images")
+  end
+
   test "a symlink, a JPEG, a foreign token and an oversized file are refused and removed", c do
     outside = Path.join(c.path, "outside.png")
     File.write!(outside, @png)

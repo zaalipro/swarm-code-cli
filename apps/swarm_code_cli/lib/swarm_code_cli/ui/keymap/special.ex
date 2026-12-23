@@ -18,6 +18,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     FieldEditors,
     Keymap,
     Layout,
+    MainView,
     Question,
     SlashPalette,
     State,
@@ -27,6 +28,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   alias SwarmCodeCLI.UI.Keymap.Bindings
   alias SwarmCodeCLI.UI.Reducer.PathCompletion
   alias SwarmCodeCLI.UI.Projector.RunsDashboard
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @type key :: {term(), [atom()]}
 
@@ -59,8 +61,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   def run(:help, _key, %{layers: [:help | _]}, _table), do: ok(:close_top_layer)
   def run(:help, _key, _state, _table), do: ok({:open_layer, :help})
 
-  def run(:runs_dashboard, _key, state, _table),
-    do: toggle_layer(state, :runs_dashboard)
+  # Runs in frames: inside an opened run the same chord moves to the side
+  # list, or to All runs where no side panel is drawn.
+  def run(:runs_dashboard, _key, state, _table) do
+    if State.surface(state) == :shell and match?({:entry, _}, MainView.of(state)),
+      do: ok({:main_view, if(MainView.side_drawn?(state), do: :side, else: :back)}),
+      else: toggle_layer(state, :runs_dashboard)
+  end
 
   def run(:run_palette, _key, state, _table),
     do: toggle_layer(state, :run_palette)
@@ -247,9 +254,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     selected = Map.get(state.selection, state.focus)
 
     # cli020 D17: `o` on a tool row opens its output, cut or not.
-    if Keymap.tool_row?(state, selected),
-      do: Keymap.tool_open(state, selected),
-      else: open_detail(state, table, run_id)
+    cond do
+      Turns.count_row?(state, selected) -> Keymap.expand_calls(state, selected)
+      Turns.hidden_call?(state, selected) -> :ignore
+      Keymap.tool_row?(state, selected) -> Keymap.tool_open(state, selected)
+      true -> open_detail(state, table, run_id)
+    end
   end
 
   # ------------------------------------------------------- selection, scroll
@@ -281,8 +291,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   def run(:toggle_expand, _key, state, _table) do
     case selected(state) do
-      id when is_binary(id) -> ok({:expand, id, not MapSet.member?(state.expansions, id)})
-      _ -> :ignore
+      id when is_binary(id) ->
+        if Turns.count_row?(state, id),
+          do: Keymap.expand_calls(state, id),
+          else: ok({:expand, id, not MapSet.member?(state.expansions, id)})
+
+      _ ->
+        :ignore
     end
   end
 
@@ -312,14 +327,9 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
         ok({:run_argument, text})
 
       nil ->
-        case Keymap.find_target(
-               state,
-               table,
-               &match?({:intent, {:dispatch, :send, _, _, _}}, &1)
-             ) do
-          :ignore -> unsent(state)
-          resolved -> resolved
-        end
+        if chooses?(state),
+          do: ok({:main_view, :open}),
+          else: Keymap.composer_send(state, fn -> send_draft(state, table) end)
     end
   end
 
@@ -490,6 +500,17 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   def run(:overlay_letter, _key, _state, _table), do: :ignore
 
+  # Runs in frames: Left and Right step to the neighbours of the agent on
+  # screen, until its own input has text to move in. With one entry they stay
+  # the caret's.
+  def run(:overlay_step, {code, _mods}, %{overlay: %{}} = state, _table) do
+    if Keymap.draft_text(state) == "" and MainView.many?(state),
+      do: ok({:overlay, {:step, if(code == :right, do: :next, else: :previous)}}),
+      else: :ignore
+  end
+
+  def run(:overlay_step, _key, _state, _table), do: :ignore
+
   # ---------------------------------------------------------------- fields
 
   def run(name, _key, state, _table) when name in [:field_left, :field_right] do
@@ -637,8 +658,18 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   defp expansion(state, expanded?) do
     case selected(state) do
-      id when is_binary(id) -> ok({:expand, id, expanded?})
+      id when is_binary(id) -> ok({:expand, expansion_key(state, id, expanded?), expanded?})
       _ -> :ignore
+    end
+  end
+
+  # Runs in frames: a row that counts tool calls opens them. On one of them `h`
+  # folds the call's own output, then the whole group.
+  defp expansion_key(state, id, expanded?) do
+    case Turns.tool_group(state, id) do
+      {:folded, key} -> key
+      {:open, key} when not expanded? -> if id in state.expansions, do: id, else: key
+      _ -> id
     end
   end
 
@@ -668,10 +699,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   # Up on an empty draft (and Up or Down while walking the history) reads
   # the prompts already sent in this conversation; otherwise the arrows move
-  # the caret, or the selection of an open slash list.
+  # the caret, or the selection of an open slash list. Where there are runs or
+  # agents to choose from (`MainView`), an empty draft's arrows choose.
   defp composer_line(state, direction, movement) do
     cond do
       SlashPalette.open?(state) or PathCompletion.open?(state) -> ok({:move, direction})
+      chooses?(state) -> ok({:main_view, {:move, movement}})
       history?(state, direction) -> ok({:history, direction})
       true -> Keymap.edit(state, {:move, movement})
     end
@@ -687,6 +720,8 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   defp history?(_state, _direction), do: false
 
+  defp chooses?(state), do: MainView.keys?(state) and MainView.choosing?(state)
+
   defp ok(action), do: Keymap.result(action)
 
   @doc false
@@ -695,6 +730,13 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
     case Enum.find(Bindings.jump_rows(), fn {id, _, _} -> id == focus end) do
       {_, _, action} -> action
       nil -> nil
+    end
+  end
+
+  defp send_draft(state, table) do
+    case Keymap.find_target(state, table, &match?({:intent, {:dispatch, :send, _, _, _}}, &1)) do
+      :ignore -> unsent(state)
+      resolved -> resolved
     end
   end
 
@@ -707,6 +749,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
       match?({:run, _}, state.destination) and String.trim(Keymap.draft_text(state)) != "" ->
         ok(:send_unavailable)
+
+      # Runs in frames: a draft on its way has no Send target; the reducer says
+      # that it waits for the answer.
+      MainView.many?(state) and
+          Map.has_key?(state.drafts.pending, State.current_draft_key(state)) ->
+        Keymap.draft_send(state)
 
       true ->
         :ignore

@@ -553,6 +553,10 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Commit do
   defp consume("show_diffs", {state, effects}, legacy),
     do: {%{state | show_diffs: legacy.show_diffs}, effects}
 
+  # `TerminalPrefs` follows a level that is there; this one also its removal.
+  defp consume("tool_calls", {state, effects}, legacy),
+    do: {%{state | tool_calls: legacy.tool_calls}, effects}
+
   defp consume("agent_summaries", {state, effects}, legacy),
     do: {%{state | agent_summaries?: legacy.agent_summaries?}, effects}
 

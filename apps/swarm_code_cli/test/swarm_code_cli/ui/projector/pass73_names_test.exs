@@ -193,13 +193,17 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73NamesTest do
     assert Model.request(ask) == "curl -s x | python3 -c \" import json print(1)\""
   end
 
-  test "the /create-workflow turn in chat is the Workflow author in the panel and the chat" do
-    state = Pass73Scenes.screenshot_11(160, 45)
+  test "the /create-workflow turn in chat is the Workflow author, and a Workflow in the side list" do
+    # Runs in frames: beside the swarm the turn is on screen once it is opened.
+    opened = {:entry, {:run, Pass73Scenes.chat_id()}}
+    state = %{Pass73Scenes.screenshot_11(160, 45) | main_view: opened}
     rows = screen(state)
     panel = state |> then(&region(rows, &1, :inspector)) |> Enum.join("\n")
     main = state |> then(&region(rows, &1, :main)) |> Enum.join("\n")
 
-    assert panel =~ "Workflow author"
+    # The side list names the entry; the turn's own name is the chat's.
+    assert panel =~ ~r/╭─ ⧉ Workflow ─+ working/u
+    assert panel =~ "being written"
     assert main =~ ~r/✳ Workflow author  deepseek-v4-pro/
     refute Enum.join(rows, "\n") =~ "Assistant"
   end
@@ -250,7 +254,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73NamesTest do
     assert second == "Angular plan"
     assert Enum.join(rows, "\n") =~ "Security plan wants to run a command"
     # The swarm's rows name the same agents.
-    assert panel =~ ~r/! Security plan +wants to run/, panel
+    assert panel =~ ~r/▌ ! Security plan .+ 1m 22s │/u, panel
 
     # With the swarm in view, the band still leads with it; V2 has no footer.
     state = %{state | destination: {:run, Pass73Scenes.swarm_id()}}

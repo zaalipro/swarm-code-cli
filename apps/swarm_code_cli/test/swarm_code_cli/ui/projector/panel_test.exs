@@ -104,6 +104,44 @@ defmodule SwarmCodeCLI.UI.Projector.PanelTest do
     end
   end
 
+  # Runs in frames: the side list, whatever form its entries take.
+  test "every row is exactly the pane's width with 2, 5 and 12 entries" do
+    for count <- [2, 5, 12],
+        rows <- [30, 45, 60],
+        width <- [38, 46, 56],
+        policy <- [:narrow, :wide],
+        panel <- [:full, :compact],
+        caps <- [
+          [glyph_tier: :rich, color_mode: :truecolor],
+          [glyph_tier: :measured, color_mode: :truecolor],
+          [ascii?: true, color_mode: :monochrome]
+        ],
+        hint? <- [false, true] do
+      st = SwarmCodeCLI.UI.MainViewHelpers.crowd(count, rows: rows)
+      caps = struct!(st.capabilities, [ambiguous_width: policy] ++ caps)
+      st = %{st | capabilities: caps, panel_mode: panel}
+
+      st =
+        if hint? do
+          plan = Panel.plan(st, width, rows - 2)
+          entries = plan |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1)
+          %{st | hint: %{labels: SwarmCodeCLI.UI.Hint.labels(entries), typed: ""}}
+        else
+          st
+        end
+
+      blocks = Panel.project(st, %{width: width, height: rows - 2}, :xl)
+      assert length(blocks) == rows - 2, "#{count} entries at #{width}x#{rows} #{panel}"
+
+      for block <- blocks do
+        text = row_text(block)
+
+        assert Width.cells(text, policy) == width,
+               "#{count} entries at #{width}x#{rows} #{policy} #{panel}: #{inspect(text)}"
+      end
+    end
+  end
+
   test "regression: nothing is painted past the panel's last content column" do
     for scene <- Scenes.scenes(), policy <- [:narrow, :wide] do
       st = state(scene, 160, 45, policy: policy, tier: :measured)

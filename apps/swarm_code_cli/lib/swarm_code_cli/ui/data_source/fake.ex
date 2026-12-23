@@ -567,6 +567,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake do
               :desktop_running,
               :vitals,
               :elsewhere,
+              :researches,
               :home_stale
             ],
        do: slot == :shell

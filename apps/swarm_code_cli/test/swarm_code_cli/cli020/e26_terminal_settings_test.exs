@@ -19,6 +19,7 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
     assert d.hint_letters == "sfghjklwertuiop"
     assert d.reduced_motion? == false
     assert d.exit_transcript == 3
+    assert d.tool_calls == :verbose
     assert Preferences.legacy(%{}) == d
   end
 
@@ -34,6 +35,7 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
       hint_letters: "sfghjklw",
       reduced_motion?: true,
       exit_transcript: 7,
+      tool_calls: :minimal,
       mouse?: true
     }
 
@@ -41,6 +43,7 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
     read = Preferences.read(path)
     assert Map.take(read, Map.keys(prefs)) == prefs
     assert Jason.decode!(File.read!(path))["notify"] == "osc9"
+    assert Jason.decode!(File.read!(path))["tool_calls"] == "minimal"
   end
 
   test "values out of range read as the defaults" do
@@ -52,7 +55,8 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
         "wheel_lines" => 0,
         "notice_seconds" => 99,
         "hint_letters" => "",
-        "exit_transcript" => -1
+        "exit_transcript" => -1,
+        "tool_calls" => "loud"
       })
 
     d = Preferences.defaults()
@@ -64,7 +68,8 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
           :wheel_lines,
           :notice_seconds,
           :hint_letters,
-          :exit_transcript
+          :exit_transcript,
+          :tool_calls
         ],
         do: assert(Map.fetch!(read, key) == Map.fetch!(d, key), inspect(key))
   end
@@ -79,5 +84,6 @@ defmodule SwarmCodeCLI.Cli020.E26TerminalSettingsTest do
     assert by_key.("terminal.exit_transcript").default == 3
     assert by_key.("terminal.wheel_lines").description == "Lines per wheel notch."
     assert by_key.("terminal.panel").default == "auto"
+    assert by_key.("terminal.tool_calls").default == "verbose"
   end
 end

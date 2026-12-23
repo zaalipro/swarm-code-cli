@@ -30,7 +30,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Vim do
   and macros. `cc` and `S` ignore a count.
   """
 
-  alias SwarmCodeCLI.UI.{Drafts, Editor, Keymap, State, Vim}
+  alias SwarmCodeCLI.UI.{Drafts, Editor, Keymap, MainView, State, Vim}
 
   @specials [
     :focus_composer,
@@ -200,6 +200,15 @@ defmodule SwarmCodeCLI.UI.Keymap.Vim do
   defp command(_code, _mods, _state), do: :ignore
 
   # --------------------------------------------------------------- motions
+
+  # A bare `j` or `k` over an empty draft chooses a run or an agent where
+  # there are any to choose from (`UI.MainView`).
+  defp motion(%{vim: %{mode: :normal, pending: nil, count: nil}} = state, movement)
+       when movement in [:down, :up] do
+    if MainView.keys?(state) and MainView.choosing?(state),
+      do: ok({:main_view, {:move, movement}}),
+      else: reach(state, movement)
+  end
 
   # A motion completes a pending operator, extends a VISUAL selection, or just
   # moves; a count multiplies whichever it is.

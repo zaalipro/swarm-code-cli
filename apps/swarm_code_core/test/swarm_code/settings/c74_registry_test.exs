@@ -25,7 +25,7 @@ defmodule SwarmCode.Settings.C74RegistryTest do
     appearance:
       ~w(terminal.theme terminal.palette terminal.colors terminal.glyphs terminal.ambiguous_width terminal.reduced_motion terminal.accent terminal.desktop_theme_link),
     layout:
-      ~w(terminal.panel terminal.composer_rows terminal.inspector_width terminal.show_diffs terminal.agent_summaries terminal.notice_seconds terminal.notify terminal.title terminal.paste_collapse_lines terminal.exit_transcript terminal.status_items terminal.diff_lines),
+      ~w(terminal.panel terminal.composer_rows terminal.inspector_width terminal.show_diffs terminal.tool_calls terminal.agent_summaries terminal.notice_seconds terminal.notify terminal.title terminal.paste_collapse_lines terminal.exit_transcript terminal.status_items terminal.diff_lines),
     keys:
       ~w(terminal.keymap terminal.mouse terminal.wheel_lines terminal.editor terminal.hint_letters terminal.keys terminal.terminal_facts),
     startup:
@@ -54,9 +54,9 @@ defmodule SwarmCode.Settings.C74RegistryTest do
 
   # 169 table rows + lsp.check, lsp.stop + cli020 E1's three validator rows, E26's four
   # terminal rows, E27's palette and E28's status items + desktop pass 90's voice key + the
-  # desktop's 17 window, view and navigation keys.
-  test "the registry holds 198 entries" do
-    assert length(Registry.all()) == 198
+  # desktop's 17 window, view and navigation keys + tool calls.
+  test "the registry holds 199 entries" do
+    assert length(Registry.all()) == 199
     all = Map.merge(@part1, @part2) |> Map.values() |> List.flatten()
     assert Enum.sort(all) == Enum.sort(Enum.map(Registry.all(), & &1.key))
   end
@@ -67,12 +67,13 @@ defmodule SwarmCode.Settings.C74RegistryTest do
     assert indexes == Enum.sort(indexes)
   end
 
-  test "scalar keys fit in one values.patch; cli entries are the 27 terminal keys" do
+  test "scalar keys fit in one values.patch; cli entries are the 28 terminal keys" do
     assert length(Registry.scalar_keys()) <= Registry.max_patch()
     # cli020 E26: notify, title, paste_collapse_lines, exit_transcript; E27: palette;
-    # E28: status_items; desktop pass 90: desktop.keys.voice; then 17 more desktop.keys.
-    assert length(Registry.scalar_keys()) == 158
-    assert length(Registry.cli_entries()) == 27
+    # E28: status_items; desktop pass 90: desktop.keys.voice; then 17 more desktop.keys;
+    # runs in frames: tool_calls.
+    assert length(Registry.scalar_keys()) == 159
+    assert length(Registry.cli_entries()) == 28
 
     for entry <- Registry.cli_entries() do
       assert {:cli, name} = entry.storage

@@ -42,6 +42,7 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
       args: "[on|off]",
       desc: "Show or hide diffs and file previews under tool rows; remembered"
     },
+    %{name: "logs", args: "[minimal|medium|verbose]", desc: "Show fewer or more tool calls"},
     # cli020 E27: a palette name sets `terminal.palette` (D's `/theme`).
     %{
       name: "theme",
@@ -95,7 +96,7 @@ defmodule SwarmCodeCLI.UI.SlashPalette do
 
   # pass73: commands whose meaning the client changed; their catalogue entry
   # (`diff` was "the files this conversation changed") lends no words.
-  @own_words ~w(diff theme mouse approval settings)
+  @own_words ~w(diff logs theme mouse approval settings)
 
   # cli74: the client's `/settings` answers these names too, so a custom
   # command of the same name is shadowed (Settings › Library says so).

@@ -134,6 +134,47 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelFactsTest do
       refute facts(agent(), [open, done])["now"] =~ ": 1."
     end
 
+    test "of the text of an open call its whole sentences are kept, once one says something" do
+      assert Facts.live_text("I read the stop pa", nil) == nil
+      # Whole only once a word follows it: "lib/app." can go on as "lib/app.ex".
+      assert Facts.live_text("I read the stop path in lib/app.", nil) == nil
+
+      kept = Facts.live_text("I read the stop path. Now I tra", nil)
+      assert kept == "I read the stop path."
+      assert Facts.live_text("I read the stop path. Ok. Now I tra", "x") =~ kept
+
+      # A new text, the answer after the reasoning, says nothing yet.
+      assert Facts.live_text("", kept) == kept
+      assert Facts.live_text("Good. I have enough information. The", kept) == kept
+    end
+
+    test "a text that slides past gives each of its sentences once, whole" do
+      sentences = [
+        "The first driver keeps one connection per process.",
+        "The second one shares a pool, and a caller waits in a queue until a connection is free, " <>
+          "which is the reason for the long tail in the numbers.",
+        "Both retry a lost connection.",
+        "Neither says so in its log."
+      ]
+
+      text = Enum.join(sentences, " ") <> " So"
+
+      kept =
+        for n <- 1..String.length(text), reduce: [nil] do
+          # What the engine sends: the last 160 characters.
+          [held | _] = kept ->
+            [Facts.live_text(String.slice(text, max(n - 160, 0), min(n, 160)), held) | kept]
+        end
+
+      think = &op("llm", "thinking", 40, nil, %{detail: &1 || ""})
+
+      assert kept
+             |> Enum.reverse()
+             |> Enum.map(&facts(agent(), [think.(&1)])["now"])
+             |> Enum.dedup() ==
+               ["thinking" | Enum.map(sentences, &Facts.clip(&1, 80))]
+    end
+
     test "a lead blocked on spawned agents waits, and counts them" do
       spawns =
         for {n, i} <- Enum.with_index(~w(data llm web)),
@@ -532,6 +573,178 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelFactsTest do
 
       assert [_, _, %{"state" => "waiting"} | _] = Facts.phases(wf, agents, "waiting_user")
       assert Facts.phases(%{phases: [], phase: nil}, agents, "running") == []
+    end
+
+    test "a finished phase whose agents all failed is failed; a mixed or running one is not" do
+      wf = %{phases: ~w(scan plan implement), phase: "implement"}
+
+      agents = [
+        %{phase: "scan", status: "failed"},
+        %{phase: "scan", status: "failed"},
+        %{phase: "plan", status: "failed"},
+        %{phase: "plan", status: "done"},
+        %{phase: "implement", status: "failed"}
+      ]
+
+      states = fn phases -> Enum.map(phases, & &1["state"]) end
+
+      assert states.(Facts.phases(wf, agents, "running")) == ~w(failed done running)
+      assert states.(Facts.phases(wf, agents, "done")) == ~w(failed done failed)
+      # Agents that were not read may have worked: nothing is concluded.
+      assert states.(Facts.phases(wf, agents, "done", false)) == ~w(done done done)
+      # A phase without agents did not fail.
+      assert states.(Facts.phases(wf, [], "done")) == ~w(done done done)
+    end
+  end
+
+  describe "tool calls" do
+    @slot 200_000_000
+
+    test "one slot is one digit that ends at calls_at" do
+      assert Facts.calls(%{}) == %{}
+      assert Facts.calls(%{@slot => 3}) == %{"calls" => "3", "calls_at" => (@slot + 1) * 5_000}
+    end
+
+    test "a gap is zeros, and a slot holds at most 35 calls" do
+      assert %{"calls" => "302"} = Facts.calls(%{@slot => 3, (@slot + 2) => 2})
+      assert %{"calls" => "az"} = Facts.calls(%{@slot => 10, (@slot + 1) => 40})
+    end
+
+    test "only the last 64 slots are sent, the newest last" do
+      facts = Facts.calls(Map.new(0..69, &{@slot + &1, if(&1 == 6, do: 2, else: 1)}))
+      assert facts["calls"] == "2" <> String.duplicate("1", 63)
+      assert facts["calls_at"] == (@slot + 70) * 5_000
+
+      assert %{"calls" => "1"} = Facts.calls(%{@slot => 9, (@slot + 64) => 1})
+    end
+
+    # `ops` are newest first; four of an agent are read.
+    defp follow(ops, held, oldest \\ nil), do: Facts.follow_calls(ops, held, 4, oldest)
+    defp slot(s), do: div(DateTime.to_unix(at(s)), 5)
+    defp greps(seconds, attrs \\ %{}), do: for(s <- seconds, do: op("grep", "", s, s, attrs))
+
+    test "a young run's calls are all among its newest operations" do
+      ops = [op("llm", "", 12, nil), op("grep", "", 11, 12), op("grep", "", 10, 11)]
+      assert follow(ops, nil) == {%{"a1" => %{slot(10) => 2}}, slot(12)}
+      assert follow([], nil) == {%{}, 0}
+    end
+
+    test "what the newest operations leave out was counted before" do
+      {_, _} = held = follow(greps([20, 10, 0]), nil)
+      assert {%{"a1" => slots}, newest} = follow(greps([41, 40, 20, 10]), held)
+      assert slots == %{slot(0) => 1, slot(10) => 1, slot(20) => 1, slot(40) => 2}
+      assert newest == slot(40)
+    end
+
+    test "a gap asks for the history, and the history closes it" do
+      assert follow(greps([40, 30, 20, 10]), nil) == nil
+      held = follow(greps([10, 0]), nil)
+      # The call at 15 s can be one of several that nobody counted.
+      assert follow(greps([40, 30, 20, 15]), held) == nil
+
+      history = %{"a1" => %{slot(0) => 1, slot(10) => 3, slot(15) => 2}}
+      assert {%{"a1" => slots}, _} = follow(greps([40, 30, 20, 15]), {history, :all})
+      assert slots[slot(15)] == 2 and slots[slot(10)] == 3 and slots[slot(40)] == 1
+    end
+
+    test "an agent that a cut list leaves out keeps its calls" do
+      [oldest] = greps([30])
+      held = {%{"a2" => %{slot(5) => 2}}, slot(35)}
+      ops = greps([50, 40, 30])
+      assert {%{"a1" => _, "a2" => own}, _} = follow(ops, held, oldest)
+      assert own == %{slot(5) => 2}
+      # Nobody knows what it did between the two lists.
+      assert follow(ops, {%{}, slot(30)}, oldest) == nil
+      assert follow(ops, nil, oldest) == nil
+    end
+
+    test "followed calls are the counted ones, whatever the pace" do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      # Runs of 40 reloads each; the lists of the second half are cut.
+      histories_read =
+        for limit <- [1_000, 14], _run <- 1..40 do
+          {_, _, read} = Enum.reduce(1..40, {[], nil, 0}, fn _, seen -> reload(seen, limit) end)
+          read
+        end
+
+      assert Enum.sum(histories_read) in 1..(80 * 40 - 1)
+    end
+
+    defp reload({all, held, read}, limit) do
+      all = Enum.reduce(1..:rand.uniform(14), all, fn _, all -> [any_op(all) | all] end)
+
+      ops =
+        all
+        |> Enum.group_by(& &1.parent_id)
+        |> Enum.flat_map(fn {_, own} -> Enum.take(own, 4) end)
+        |> Enum.sort_by(& &1.n, :desc)
+        |> Enum.take(limit)
+
+      oldest = if length(ops) == limit, do: List.last(ops)
+      counted = all_calls(all)
+      followed = follow(ops, held, oldest)
+      {calls, _} = held = followed || follow(ops, {counted, :all}, oldest)
+      for {id, slots} <- counted, do: assert(Facts.calls(calls[id]) == Facts.calls(slots))
+
+      {all, held, if(followed, do: read, else: read + 1)}
+    end
+
+    # The next operation of a run: one of five agents, up to 8 s after the last.
+    defp any_op(all) do
+      {n, s} = if all == [], do: {0, 0}, else: {hd(all).n, hd(all).s}
+      s = s + :rand.uniform() * 8
+      agent = "a#{:rand.uniform(5)}"
+      op(Enum.random(~w(grep read_file llm)), "", s, s, %{parent_id: agent, n: n + 1, s: s})
+    end
+
+    defp all_calls(ops) do
+      ops
+      |> Enum.group_by(& &1.parent_id)
+      |> Map.new(fn {id, own} ->
+        {id, Enum.frequencies(for(o <- own, o.op_type != "llm", do: slot(o.s)))}
+      end)
+    end
+  end
+
+  describe "said" do
+    test "the newest thing the agent said, on one line and without paths of its worktree" do
+      ops = [
+        op("llm", "thinking", 50, nil, %{said: nil}),
+        op("llm", "thinking", 40, 41, %{said: " \n "}),
+        op("llm", "thinking", 30, 31, %{
+          said: "I read\n\n  #{@worktree}/lib/app.ex,\tnow the tests."
+        }),
+        op("llm", "thinking", 10, 11, %{said: "I start with the domain."})
+      ]
+
+      assert facts(agent(), ops)["said"] == "I read lib/app.ex, now the tests."
+      assert facts(agent(), Enum.reverse(ops))["said"] == "I read lib/app.ex, now the tests."
+    end
+
+    test "it is cut to 200 bytes on a character boundary" do
+      said = facts(agent(), [op("llm", "", 1, 2, %{said: String.duplicate("é", 300)})])["said"]
+      assert byte_size(said) <= 200 and String.valid?(said)
+      assert String.starts_with?(said, String.duplicate("é", 90))
+    end
+
+    test "without operations it is the finding, else the last words, else absent" do
+      done = agent(%{status: "done", result_head: "The queue drops a job. More text."})
+      assert facts(done, [])["said"] == "The queue drops a job."
+
+      limited =
+        agent(%{
+          status: "done",
+          error_kind: "turn_budget",
+          max_turns: 30,
+          result_head: "Two of four are read. More text."
+        })
+
+      assert facts(limited, [])["finding"] == nil
+      assert facts(limited, [])["said"] == "Two of four are read."
+
+      refute Map.has_key?(facts(agent(%{status: "failed"}), []), "said")
+      refute Map.has_key?(facts(done, [op("grep", "grep a", 1, 2)]), "said")
     end
   end
 

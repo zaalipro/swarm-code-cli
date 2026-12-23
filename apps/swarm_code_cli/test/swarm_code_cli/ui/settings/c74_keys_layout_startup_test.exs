@@ -29,12 +29,19 @@ defmodule SwarmCodeCLI.UI.Settings.C74KeysLayoutStartupTest do
       {state, _fake} = opened(:layout)
 
       for key <- ~w(terminal.panel terminal.composer_rows terminal.inspector_width
-                    terminal.show_diffs terminal.notice_seconds terminal.diff_lines) do
+                    terminal.show_diffs terminal.tool_calls terminal.notice_seconds
+                    terminal.diff_lines) do
         assert key_row(state, key), key
       end
 
       assert line_words(key_row(state, "terminal.panel")) =~ "Ctrl-B cycles it"
       assert words(key_row(state, "terminal.diff_lines")) == "12"
+
+      levels = line_words(key_row(state, "terminal.tool_calls"))
+      assert levels =~ "minimal: What agents say, the files they write"
+      assert levels =~ "medium: Minimal, plus one short count under each message."
+      assert levels =~ "verbose: Every tool call on its own row"
+      assert levels =~ "/logs does the same."
     end
   end
 

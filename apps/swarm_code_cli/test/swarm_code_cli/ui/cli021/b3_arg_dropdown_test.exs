@@ -85,6 +85,14 @@ defmodule SwarmCodeCLI.UI.Cli021.B3ArgDropdownTest do
                Enum.filter(SlashPalette.entries(type(base(), "/mouse ")), & &1.current?)
     end
 
+    test "/logs lists the three levels, the one in force marked" do
+      assert texts(type(base(), "/logs ")) == ["logs minimal", "logs medium", "logs verbose"]
+      assert texts(type(base(), "/logs mi")) == ["logs minimal"]
+
+      state = type(%{base() | tool_calls: :medium}, "/logs ")
+      assert [%{text: "logs medium"}] = Enum.filter(SlashPalette.entries(state), & &1.current?)
+    end
+
     test "/theme offers dark, light and the palettes" do
       texts = texts(type(base(), "/theme "))
       assert ["theme dark", "theme light" | palettes] = texts

@@ -10,6 +10,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
   after they arrive; what is not known is left out, never invented (R5).
   """
   alias SwarmCodeCLI.UI.DataSource.Lane
+  alias SwarmCodeCLI.UI.MainView
   alias SwarmCodeCLI.UI.Projector.Support
   alias SwarmCodeCLI.UI.Projector.Panel.{Glyph, Name}
   alias SwarmCodeCLI.UI.Projector.Inspector.{Hive, Words}
@@ -33,8 +34,19 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
 
   # ------------------------------------------------------------------ runs
 
-  @doc "The run the transcript shows (R4), or `nil`."
-  def in_chat(state), do: Support.run(state)
+  @doc """
+  The run the transcript shows (R4), or `nil`. While a deep research is selected
+  there is no run to act on (`Support.run/1`), but what only shows one, the strip
+  and the palette's agents, stays on the conversation's newest.
+  """
+  def in_chat(state), do: Support.run(state) || newest(state)
+
+  defp newest(state) do
+    state
+    |> MainView.entries()
+    |> Enum.flat_map(& &1.runs)
+    |> Enum.max_by(&{&1.created_sequence, &1.id}, fn -> nil end)
+  end
 
   @doc """
   The runs the panel draws, in display order: the run in chat first, then the
@@ -233,6 +245,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       error: present(agent.error),
       retry_at: Map.get(agent, :retry_at),
       elapsed: Lane.elapsed_ms(agent, state.now) || elapsed(agent, state),
+      started_at: Map.get(agent, :started_at),
       finished_at: Map.get(agent, :finished_at),
       tokens: tokens_of(agent),
       cost: Map.get(agent, :cost_usd),
@@ -245,6 +258,12 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       summary_rev: Map.get(agent, :summary_rev),
       revision: Map.get(agent, :revision),
       lane_at: Map.get(agent, :lane_at),
+      # Runs in frames: whether its own copy of the project has changes, its
+      # tool calls (`Lane.calls_window/4`) and what it last said.
+      changes_stat: Map.get(agent, :changes_stat),
+      calls: Map.get(agent, :calls, ""),
+      calls_at: Map.get(agent, :calls_at),
+      said: Map.get(agent, :said),
       title?: Name.ai_title?(agent),
       figure: figure(agent, p3, state.now, state),
       attention: attention(p3, p3 in [:working, :thinking] and quiet?(agent, state.now))

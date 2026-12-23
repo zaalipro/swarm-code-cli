@@ -53,6 +53,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   alias SwarmCode.Daemon.Service.Elsewhere
   alias SwarmCode.Daemon.Service.Vitals
   alias SwarmCode.Daemon.Service.PanelFacts
+  alias SwarmCode.Daemon.Service.Researches
   alias SwarmCode.Daemon.Service.Settings.Deltas, as: SettingsDeltas
   alias SwarmCode.Daemon.Service.Settings.Jobs, as: SettingsJobs
   alias SwarmCode.Daemon.Service.Settings.Tasks, as: SettingsTasks
@@ -106,6 +107,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :mcp_failed,
     :agent_models,
     :agent_status,
+    :live_text,
     :background,
     :background_tick,
     :background_exits,
@@ -128,6 +130,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :vitals,
     :elsewhere,
     :elsewhere_timer,
+    :researches,
     :clipboard_slots,
     :shell,
     :shells,
@@ -1009,6 +1012,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         agent_models: %{},
         # pass75: the Summarizer's per-agent status lines (AgentStatus).
         agent_status: %AgentStatus{},
+        # Runs in frames: `%{op_id => text}`, the whole sentences an open model
+        # call wrote last (`hold_live_text/2`); its row has them once it ended.
+        live_text: %{},
         background: %{},
         background_tick: nil,
         # cli020 C10: the last exit seen per backgrounded run_command item
@@ -1068,6 +1074,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # timer (`:erlang.start_timer` ref) that recomputes them.
         elsewhere: nil,
         elsewhere_timer: nil,
+        # Runs in frames: the project's deep researches as the shell watch was
+        # last told them, the task reading them, the timer of the next read and
+        # when the last one began. Those that ended before `since` are not news.
+        researches: %{
+          facts: [],
+          since: ledger_started_at,
+          task: nil,
+          timer: nil,
+          read_at: nil,
+          again?: false
+        },
         # cli020 C3 (bugs-19): the ledger prune this backend started (owned
         # work under the job supervisor, never the init callback itself),
         # pass76: and the timer (`:erlang.start_timer` ref) of the next one.
@@ -1264,6 +1281,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> sync_vitals()
         |> track_client(connection)
 
+      state = if entry.slot == "shell", do: read_researches(state), else: state
       {:reply, {:watch, 0, revision, kind, body}, state}
     else
       _ -> {:reply, wire_error(:invalid_request), state}
@@ -1484,6 +1502,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   def handle_info({:git_timeout, _ref}, state), do: {:noreply, state}
+
+  # Runs in frames: the project's researches were read.
+  def handle_info({ref, facts}, %{researches: %{task: %Task{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, researches_read(state, facts)}
+  end
+
+  # The read failed: what is held stays, and they are read again even when that
+  # is nothing, since a research that runs already may send no event for long.
+  def handle_info({:DOWN, ref, :process, _, _}, %{researches: %{task: %Task{ref: ref}}} = state) do
+    researches = %{state.researches | task: nil, again?: false}
+    {:noreply, read_researches(%{state | researches: researches})}
+  end
 
   # cli020 C3: the ledger prune ended (its count is only logged).
   def handle_info({ref, pruned}, %{ledger_prune: %Task{ref: ref}} = state) do
@@ -1712,6 +1743,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   def handle_info({:timeout, _stale, :elsewhere_due}, state), do: {:noreply, state}
 
+  # Runs in frames: the next read of the project's researches is due.
+  def handle_info({:timeout, ref, :researches_due}, %{researches: %{timer: ref}} = state),
+    do: {:noreply, state |> put_in([Access.key(:researches), :timer], nil) |> read_researches()}
+
+  def handle_info({:timeout, _stale, :researches_due}, state), do: {:noreply, state}
+
   # orbit S5: the debounce ended; Home's shell watch hears one `home_stale`
   # with the new revision (an invalidation: the client reads `home.overview`).
   def handle_info(:home_stale_due, state) do
@@ -1737,9 +1774,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # itself is read on demand, so a changed workflow file needs no delta.
   # orbit int (lane S issue 6): the two run events are global (any
   # conversation's research or workflow run), so they are Home triggers too.
+  # Runs in frames: a research of the project may be one of the frames.
   def handle_info({event}, state)
-      when event in [:research_runs_changed, :workflow_runs_changed],
-      do: {:noreply, state |> arm_home_stale() |> schedule_refresh()}
+      when event in [:research_runs_changed, :workflow_runs_changed] do
+    state = if event == :research_runs_changed, do: read_researches(state), else: state
+    {:noreply, state |> arm_home_stale() |> schedule_refresh()}
+  end
 
   def handle_info({:workflows_changed}, state), do: {:noreply, schedule_refresh(state)}
 
@@ -1835,7 +1875,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           acc
       end)
 
-    {:noreply, schedule_partial(state, [run_id], ids, op_dirty)}
+    {:noreply, state |> hold_live_text(patches) |> schedule_partial([run_id], ids, op_dirty)}
   end
 
   # A token-only flush or a late label usage. The payload is cumulative, so
@@ -1951,6 +1991,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     cancel_facts_job(state.facts_job, state.task_supervisor)
     AgentStatus.cancel_all(state.agent_status, state.task_supervisor)
     cancel_elsewhere(state)
+    cancel_researches(state)
+    with %{task: %Task{} = task} <- state.researches, do: Task.shutdown(task, :brutal_kill)
 
     SwarmCode.Domain.PubSub.unsubscribe(
       SwarmCode.Domain.PubSub,
@@ -2711,7 +2753,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {accepted_result(id, [attachment_id], %{
                "kind" => "attachment",
                "attachment" => attachment
-             }), %{state | attachment_ids: Enum.uniq([attachment_id | state.attachment_ids])}}
+             }), staged(state, Enum.uniq([attachment_id | state.attachment_ids]))}
 
           {:error, _reason} ->
             {refuse(id, clipboard_refusal(:invalid_argument), "", "attachment.attach_slot"),
@@ -2938,7 +2980,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       {^shown, ids}, acc ->
         left = Enum.filter(ids, &(&1 in acc.attachment_ids))
         consume_staged(acc, shown, left)
-        %{acc | attachment_ids: acc.attachment_ids -- left}
+        staged(acc, acc.attachment_ids -- left)
 
       {left_behind, ids}, acc ->
         consume_staged(acc, left_behind, ids)
@@ -3508,7 +3550,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {accepted_result(id, [attachment_id], %{
            "kind" => "attachment",
            "attachment" => staged_body(attachment)
-         }), %{state | attachment_ids: Enum.uniq([attachment_id | state.attachment_ids])}}
+         }), staged(state, Enum.uniq([attachment_id | state.attachment_ids]))}
 
       # cli020 C16: /undo rewinds the newest turn here (the backend stages
       # the prompt's images again).
@@ -4345,7 +4387,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end)
 
       reload(%{
-        release_elsewhere(%{state | watches: watches})
+        release_shell(%{state | watches: watches})
         | opts: Keyword.put(state.opts, :conversation_id, id),
           watches: watches,
           runs: %{},
@@ -4524,6 +4566,45 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         }
     })
   end
+
+  @live_texts 512
+  @live_text_bytes 1_280
+
+  # Runs in frames: the engine stores what a model call wrote when the call ends,
+  # and until then only sends it. Which ids are open model calls is known at the
+  # next projection, which forgets the others (`open_live_text/2`).
+  defp hold_live_text(state, patches) do
+    held =
+      Enum.reduce(patches, state.live_text, fn
+        {id, %{detail: text}}, held
+        when is_binary(id) and is_binary(text) and byte_size(text) <= @live_text_bytes and
+               (is_map_key(held, id) or map_size(held) < @live_texts) ->
+          # A provider can cut a character in two; the regex would raise on it.
+          case String.valid?(text) && PanelFacts.live_text(text, held[id]) do
+            kept when is_binary(kept) -> Map.put(held, id, kept)
+            _ -> held
+          end
+
+        _, held ->
+          held
+      end)
+
+    %{state | live_text: held}
+  end
+
+  defp open_live_text(held, panel) do
+    open = for {_agent, ops} <- panel.ops, op <- ops, writes?(op), do: op.id
+    Map.take(held, open)
+  end
+
+  # Its column may still say what it waited for when it was asked again.
+  defp put_live_text(ops, held) do
+    Enum.map(ops, fn op ->
+      if writes?(op) and is_map_key(held, op.id), do: %{op | detail: held[op.id]}, else: op
+    end)
+  end
+
+  defp writes?(op), do: op.op_type == "llm" and op.status == "running"
 
   # pass75: a status timer fired: the decision runs again for its agent when
   # the last projection still holds it and its run.
@@ -4742,12 +4823,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp baseline_elsewhere(state, _slot), do: state
 
-  defp release_elsewhere(state) do
+  defp release_shell(state) do
     if shell_watch?(state) do
       state
     else
       cancel_elsewhere(state)
-      %{state | elsewhere: nil, elsewhere_timer: nil}
+      cancel_researches(state)
+
+      %{
+        state
+        | elsewhere: nil,
+          elsewhere_timer: nil,
+          researches: %{state.researches | timer: nil, again?: false}
+      }
     end
   end
 
@@ -4778,6 +4866,83 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "revision" => revision
     })
   end
+
+  # Runs in frames: the project's deep researches (`Researches`), read by one
+  # owned task at a time, at most every 2 s and only while a client is on the
+  # shell watch: when that watch opens, when a research of the VM changed, and
+  # again while one that is listed is live (a round moves without an event).
+  # The timer is this process's own; the last shell watch leaving and
+  # `terminate/2` cancel it.
+  @researches_ms 2_000
+
+  defp read_researches(%{researches: researches} = state) do
+    cond do
+      not shell_watch?(state) or researches.timer != nil ->
+        state
+
+      researches.task != nil ->
+        %{state | researches: %{researches | again?: true}}
+
+      true ->
+        now = System.monotonic_time(:millisecond)
+
+        case researches.read_at do
+          at when is_integer(at) and now - at < @researches_ms ->
+            timer = :erlang.start_timer(at + @researches_ms - now, self(), :researches_due)
+            %{state | researches: %{researches | timer: timer}}
+
+          _long_ago ->
+            read = state.work.researches
+            project_id = state.opts[:project_id]
+            since = researches.since
+
+            task =
+              Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+                read.(project_id, since)
+              end)
+
+            %{state | researches: %{researches | task: task, read_at: now}}
+        end
+    end
+  end
+
+  defp researches_read(%{researches: %{again?: again?} = researches} = state, facts) do
+    state = %{state | researches: %{researches | task: nil, again?: false}}
+    state = if facts == researches.facts, do: state, else: send_researches(state, facts)
+    if again? or Researches.live?(facts), do: read_researches(state), else: state
+  end
+
+  defp send_researches(state, facts) do
+    revision = state.revision + 1
+
+    broadcast(
+      %{state | revision: revision, researches: %{state.researches | facts: facts}},
+      %{
+        "kind" => "researches",
+        "entity_id" => nil,
+        "run_id" => nil,
+        "conversation_id" => nil,
+        "channel" => nil,
+        "attempt_id" => nil,
+        "text" => nil,
+        "body" => Researches.body(facts),
+        "sequence" => 0,
+        "revision" => revision
+      }
+    )
+  end
+
+  # Sent only while there are any: a terminal of an earlier version refuses a
+  # snapshot with a key it does not know.
+  defp put_researches(body, %{researches: %{facts: []}}), do: body
+
+  defp put_researches(body, %{researches: %{facts: facts}}),
+    do: Map.put(body, "researches", Researches.body(facts))
+
+  defp cancel_researches(%{researches: %{timer: timer}}) when is_reference(timer),
+    do: Process.cancel_timer(timer)
+
+  defp cancel_researches(_state), do: :ok
 
   defp conversation_title(id) do
     case Conversations.get(id) do
@@ -4910,7 +5075,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       Enum.split_with(state.attachment_ids, &match?({:ok, _, _}, Attachments.path(&1)))
 
     if gone != [], do: consume_staged(state, gone)
-    %{state | attachment_ids: present, staged_removed: gone != []}
+    %{staged(state, present) | staged_removed: gone != []}
   end
 
   defp removed_notice(%{staged_removed: true}),
@@ -5192,6 +5357,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         state
     end
   end
+
+  # Runs in frames: a message with images goes to the assistant only, so the
+  # terminal has to know how many wait for the next one.
+  defp staged(%{metadata: %{} = meta} = state, ids) do
+    state = %{state | attachment_ids: ids}
+
+    case staged_images(meta, ids) do
+      ^meta -> state
+      meta -> broadcast_metadata(%{state | metadata: meta, revision: state.revision + 1})
+    end
+  end
+
+  defp staged(state, ids), do: %{state | attachment_ids: ids}
+
+  # Sent only while there are any.
+  defp staged_images(metadata, []), do: Map.delete(metadata, "staged_images")
+  defp staged_images(metadata, ids), do: Map.put(metadata, "staged_images", length(ids))
 
   defp clipboard_refusal(:invalid_argument),
     do: {:invalid_argument, "That is not a PNG image pasted here; paste it again."}
@@ -6226,6 +6408,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           panel_inputs(state, rows)
       end
 
+    state =
+      if reload?,
+        do: %{state | live_text: open_live_text(state.live_text, panel)},
+        else: state
+
+    whole_since = whole_since(agents)
+
     runs =
       Map.new(rows, fn row ->
         rs = Map.get(grouped_records, row.id, [])
@@ -6247,6 +6436,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           # one until it is known)
           chained: row.kind == "compact" and MapSet.member?(chained, row.id),
           prompt: row.label || row.prompt || "",
+          # A label is a short name; the client needs what was asked, too.
+          request: if(present?(row.label), do: clip(row.prompt, 512)),
           status: runtime_status(row.status),
           created: stamp(row.inserted_at),
           revision: revision,
@@ -6296,7 +6487,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               tokens_in: r.tokens_in || 0,
               tokens_out: r.tokens_out || 0,
               at: ms(r.started_at) || ms(r.inserted_at) || 0,
-              steer: Map.get(r, :steer) in [1, true]
+              steer: Map.get(r, :steer) in [1, true],
+              thought: Map.get(r, :thought) in [1, true]
             }
 
             case state.streams[r.id] do
@@ -6328,7 +6520,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             true -> run.status
           end
 
-        run = panel_run(run, row, ns, interactions, panel, state)
+        # `agents/2` reads the newest agents only: were all of this run's read?
+        complete? = is_nil(whole_since) or DateTime.after?(row.inserted_at, whole_since)
+        run = panel_run(run, row, ns, interactions, panel, state, complete?)
         {row.id, %{run | interactions: interactions, approval: approval, status: status}}
       end)
 
@@ -6393,6 +6587,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           )
     }
     |> background_tick()
+  end
+
+  # When as many agents were read as `agents/2` reads at most, only a run that
+  # started after the oldest of them surely has them all; nil: every run has.
+  defp whole_since(agents) do
+    if length(agents) >= PersistedProjection.agents_limit(),
+      do: List.last(agents).inserted_at
   end
 
   # pass70 C6: what the projected runs left running (`Tools.BackgroundProcs`,
@@ -6932,7 +7133,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass71 F1 (review R1): a reply or prompt travels whole up to
   # `@reply_bytes` (the projection reads that much); a tool's output keeps the
   # 2 KB preview and opens through its detail. A snapshot that would not fit
-  # its byte limit falls back to 2 KB for every item (`snapshot/5`).
+  # its byte limit falls back to 2 KB for every item (`snapshot/4`).
   @reply_bytes 8192
 
   defp transcript(run, state, bound \\ @reply_bytes),
@@ -6956,6 +7157,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           "tokens_out" => row.tokens_out,
           "at" => row.at
         })
+        # Runs in frames: sent only when set, a text the model did not say.
+        |> then(&if(row.thought, do: Map.put(&1, "thought", true), else: &1))
         |> Map.put(
           "detail_ref",
           if(row.text_bytes > byte_size(preview(row.text, text_bound)),
@@ -6988,12 +7191,78 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       parents: Map.new(ops, &{&1.id, &1.parent_id}),
       files: PersistedProjection.files_changed(conv, ids),
       workflows: PersistedProjection.workflow_phases(workflows),
-      goals: PersistedProjection.goal_facts(rows)
+      goals: PersistedProjection.goal_facts(rows),
+      calls: panel_calls(state, conv, rows, live, ops)
     }
   end
 
+  # The encoded tool calls of each run and its agents. An ended run's never
+  # change, so a reload keeps the ones it read; a live run's are followed from its
+  # agents' newest operations. Its history is only read when the two leave a gap
+  # (it is seen for the first time, long after it started).
+  defp panel_calls(state, conv, rows, live, ops) do
+    cached = if state.inputs, do: state.inputs.panel.calls, else: %{}
+    ops_by_run = Enum.group_by(ops, & &1.run_id)
+    {per_agent, limit} = PersistedProjection.panel_ops_limits()
+    oldest = if length(ops) == limit, do: List.last(ops)
+
+    follow = fn id, held ->
+      PanelFacts.follow_calls(Map.get(ops_by_run, id, []), held, per_agent, oldest)
+    end
+
+    kept =
+      for row <- rows,
+          calls = kept_calls(row, cached[row.id], row.id in live, follow),
+          into: %{} do
+        {row.id, calls}
+      end
+
+    unread = for row <- rows, not is_map_key(kept, row.id), do: row
+    counts = PersistedProjection.tool_calls(conv, Enum.map(unread, & &1.id))
+    counts_by_run = Enum.group_by(counts, & &1.run_id)
+
+    for row <- unread, into: kept do
+      counted =
+        counts_by_run
+        |> Map.get(row.id, [])
+        |> Enum.group_by(& &1.agent_id, &{&1.slot, &1.count})
+        |> Map.new(fn {id, slots} -> {id, Map.new(slots)} end)
+
+      held = if row.id in live, do: follow.(row.id, {counted, :all})
+      {row.id, run_calls(row, if(held, do: elem(held, 0), else: counted), held)}
+    end
+  end
+
+  defp kept_calls(row, cached, true, follow) do
+    with {counted, _} = held <- follow.(row.id, cached && cached.held),
+         do: run_calls(row, counted, held)
+  end
+
+  defp kept_calls(%{finished_at: at}, %{finished_at: at} = cached, false, _) when at != nil,
+    do: cached
+
+  defp kept_calls(_row, _cached, _live?, _follow), do: nil
+
+  defp run_calls(row, counted, held) do
+    run = Enum.reduce(counted, %{}, fn {_, own}, all -> Map.merge(all, own, &add_calls/3) end)
+
+    %{
+      finished_at: row.finished_at,
+      held: held,
+      run: PanelFacts.calls(run),
+      agents: Map.new(counted, fn {id, own} -> {id, PanelFacts.calls(own)} end)
+    }
+  end
+
+  defp add_calls(_slot, a, b), do: a + b
+
   # The agents' panel facts (merged into their wire bodies) and the run's.
-  defp panel_run(run, row, ns, interactions, panel, state) do
+  # Only they read the live text: `panel.ops`, which AgentStatus decides by, is
+  # what the rows say. A chat turn's agents do not: a conversation that has
+  # nothing beside its assistant looks as it did before there were frames.
+  defp panel_run(run, row, ns, interactions, panel, state, complete?) do
+    calls = panel.calls[row.id]
+
     owner = fn i ->
       get_in(i, ["approval", "agent_id"]) || panel.parents[i["node_id"]] || i["node_id"]
     end
@@ -7001,17 +7270,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     waiting = Enum.group_by(interactions, owner)
     # Any agent's result may cite a sibling's worktree: strip them all.
     roots = Enum.map(ns, & &1.workspace_path) ++ state.roots
+    live_text = if row.kind == "chat", do: %{}, else: state.live_text
 
     agents =
       Enum.zip_with(ns, run.agents, fn n, body ->
         Map.merge(
           body,
-          PanelFacts.agent(n, Map.get(panel.ops, n.id, []),
+          PanelFacts.agent(n, panel.ops |> Map.get(n.id, []) |> put_live_text(live_text),
             interactions: Map.get(waiting, n.id, []),
             files_changed: Map.get(panel.files, n.id, 0),
             roots: roots
           )
         )
+        |> Map.merge(Map.get(calls.agents, n.id, %{}))
       end)
 
     subs = Enum.filter(ns, &(is_binary(&1.parent_id) and &1.id != row.root_node_id))
@@ -7029,7 +7300,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # Reported = came back with a result; a stopped or failed agent did not.
       "reported" => Enum.count(subs, &PanelFacts.reported?/1),
       "total" => length(subs),
-      "phases" => PanelFacts.phases(panel.workflows[row.id] || %{}, ns, row.status),
+      "phases" => PanelFacts.phases(panel.workflows[row.id] || %{}, ns, row.status, complete?),
       "phase" => panel.workflows[row.id] && clip(panel.workflows[row.id].phase, 120),
       "goal_iteration" => goal && goal.iteration,
       "goal_iterations" => goal && goal.iterations,
@@ -7039,7 +7310,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "verdict" => verdict && blank_nil(verdict["summary"])
     }
 
-    facts = put_pause_reason(facts, row, panel.workflows[row.id])
+    facts =
+      facts
+      |> put_pause_reason(row, panel.workflows[row.id])
+      |> put_all_failed(row, ns, complete?)
+      |> Map.merge(calls.run)
+
     %{run | agents: agents, panel: facts}
   end
 
@@ -7050,6 +7326,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
        do: Map.put(facts, "error", clip(message, 200))
 
   defp put_pause_reason(facts, _row, _workflow), do: facts
+
+  # An ended run none of whose agents worked. Its `state` and `error` stay as
+  # recorded: they drive retry and the exit codes.
+  defp put_all_failed(facts, %{status: status} = row, ns, true)
+       when status in ["done", "failed", "stopped", "interrupted"] do
+    others = Enum.reject(ns, &(&1.id == row.root_node_id))
+
+    if others != [] and Enum.all?(others, &(&1.status == "failed")),
+      do: Map.put(facts, "all_failed", true),
+      else: facts
+  end
+
+  defp put_all_failed(facts, _row, _ns, _complete?), do: facts
 
   # cli020 C5: the newest open op of an agent of this run that the provider
   # is being asked again for (`Operation` writes `retrying n/N · reason`).
@@ -7101,6 +7390,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       |> Map.merge(run.stop)
       |> Map.merge(Map.get(run, :panel, %{}))
       |> Map.merge(chain_facts(run))
+      |> put_request(run.request)
+
+  defp put_request(body, request) when is_binary(request) and request != "",
+    do: Map.put(body, "request", request)
+
+  defp put_request(body, _none), do: body
 
   # pass 89a (E36): sent only when set, so every other summary keeps its keys.
   defp chain_facts(run) do
@@ -7211,6 +7506,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
               "desktop_running" => ~w(shell),
               "vitals" => ~w(shell),
               "elsewhere" => ~w(shell),
+              "researches" => ~w(shell),
               "home_stale" => ~w(shell),
               "activity_upsert" => ~w(activity),
               "workspace_metadata" => ~w(workspace),
@@ -7242,13 +7538,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     kind = delta["kind"]
 
-    # The cheap checks (route, run scope) come before `member?/2`, which reads
-    # the database for a run-scoped watch.
+    # The cheap checks (route, run scope) come before `hears?/2`, which reads
+    # the database for the watch of a run that is not held here.
     relevant =
       for {key, entry} <- state.watches,
           routed?(entry.slot, kind),
           entry.scope.kind != :run or entry.scope.id == delta["run_id"],
-          member?(state, entry.scope),
+          hears?(state, entry.scope),
           do: {key, entry}
 
     case relevant do
@@ -7263,6 +7559,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         end)
     end
   end
+
+  # Runs in frames: an opened run is watched as long as it is on screen, and its
+  # every chunk comes by here. A run this process holds is its conversation's.
+  defp hears?(%{runs: runs}, %{kind: :run, id: id}) when is_map_key(runs, id), do: true
+  defp hears?(state, scope), do: member?(state, scope)
 
   defp deliver(acc, key, entry, delta, size) do
     # Coalesce complete entity replacements only. Stream events must retain
@@ -7396,7 +7697,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       {entry, watches} ->
         Process.demonitor(entry.monitor, [:flush])
-        sync_vitals(release_elsewhere(%{state | watches: watches}))
+        sync_vitals(release_shell(%{state | watches: watches}))
     end
   end
 
@@ -7409,15 +7710,24 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp sync_vitals(state), do: state
 
+  # A snapshot over its byte limit gives up in steps: the length of the messages,
+  # then what only the frames of the runs read, first that of ended work. The last
+  # step has none of it, so a conversation that opened without them opens still.
+  @snapshot_steps [{@reply_bytes, :all}, {2_048, :all}, {2_048, :live}, {2_048, :none}]
+
   defp snapshot(params, scope, request_id, state) do
-    case snapshot(params, scope, request_id, state, @reply_bytes) do
-      {:error, :capacity_exceeded} -> snapshot(params, scope, request_id, state, 2048)
-      other -> other
-    end
+    projected = query_projection(params, scope, state)
+
+    Enum.reduce_while(@snapshot_steps, nil, fn step, _over ->
+      case snapshot(params, scope, request_id, projected, step) do
+        {:error, :capacity_exceeded} = over -> {:cont, over}
+        other -> {:halt, other}
+      end
+    end)
   end
 
-  defp snapshot(params, scope, request_id, state, bound) do
-    with {:ok, state, before, after_cursor} <- query_projection(params, scope, state) do
+  defp snapshot(params, scope, request_id, projected, {bound, facts}) do
+    with {:ok, state, before, after_cursor} <- projected do
       runs =
         state.order |> Enum.map(&state.runs[&1]) |> Enum.filter(&run_member?(&1, scope, state))
 
@@ -7428,7 +7738,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> Enum.sort_by(&{&1["created_sequence"], &1["id"]})
 
       pending = Enum.flat_map(runs, & &1.interactions)
-      run_bodies = Enum.map(runs, &summary(&1, state))
+      run_bodies = Enum.map(runs, &(&1 |> summary(state) |> frame_facts(facts)))
+
+      agents =
+        Enum.flat_map(runs, & &1.agents) |> Enum.take(limit) |> Enum.map(&frame_facts(&1, facts))
+
       slot = params["slot"]
 
       source =
@@ -7477,6 +7791,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                 },
                 "counts" => counts(runs)
               })
+              |> put_researches(state)
 
             "workspace" ->
               Map.merge(base, %{
@@ -7491,7 +7806,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
                 "interactions" => Enum.take(pending, limit),
                 "changes" => changes_for(runs, state),
                 "verdicts" => verdicts_for(runs, state),
-                "agents" => Enum.flat_map(runs, & &1.agents) |> Enum.take(limit),
+                "agents" => agents,
                 "background" => background_for(runs, state),
                 "shells" =>
                   state.shells
@@ -7504,7 +7819,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             "inspector" ->
               Map.merge(base, %{
                 "run" => List.first(selected),
-                "agents" => Enum.flat_map(runs, & &1.agents) |> Enum.take(limit),
+                "agents" => agents,
                 "transcript" => transcript,
                 "tab" => "thread"
               })
@@ -7519,6 +7834,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         fit(kind, body, params["byte_limit"])
       end
     end
+  end
+
+  defp frame_facts(body, :all), do: body
+  defp frame_facts(body, :none), do: Map.drop(body, ~w(request said calls calls_at))
+  defp frame_facts(%{"finished_at" => nil} = body, :live), do: body
+
+  # The turns of a goal are told apart by their whole request.
+  defp frame_facts(body, :live) do
+    body = Map.drop(body, ~w(said calls calls_at))
+
+    if is_binary(body["request"]) and body["kind"] != "goal",
+      do: Map.update!(body, "request", &clip(&1, 120)),
+      else: body
   end
 
   defp fit(kind, body, bytes) do
@@ -7669,6 +7997,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # descriptions only) for the `/` popup and /help.
       "slash_extras" => slash_extras_items(state)
     }
+    |> staged_images(state.attachment_ids)
     |> managed_metadata(state.opts[:managed])
   end
 
@@ -8421,6 +8750,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # orbit S4: `project |> build.(options, month, revision)` answers
       # `{body, [{run_id, pid}]}` (DAEMON-F3: the registry rows it read).
       home_overview: &HomeOverview.build_watched/4,
+      # Runs in frames: `project_id |> read.(since)` answers the wire items.
+      researches: &Researches.facts/2,
       # pass 89a (A1): an idle holder's route (read in a switch refusal's
       # job) and the ledger write of a command a job answers (owned work).
       resume_route: &__MODULE__.resume_route/3,

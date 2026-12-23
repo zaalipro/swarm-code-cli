@@ -1714,6 +1714,83 @@ defmodule SwarmCode.Daemon.Service.PersistedBackendTest do
     assert text == Enum.join(tokens)
   end
 
+  # Runs in frames: an opened run is watched as long as it is on screen, so its
+  # every chunk passed a database read that only asked whose run it was.
+  test "a chunk of a watched run is sent without a database read", c do
+    {:ok, run} =
+      Conversations.create_run(%{
+        conversation_id: c.conversation.id,
+        kind: "chat",
+        started_at: DateTime.utc_now()
+      })
+
+    {:ok, message} =
+      Conversations.create_message(%{
+        conversation_id: c.conversation.id,
+        run_id: run.id,
+        role: "assistant",
+        content: ""
+      })
+
+    request = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 5000,
+      params: %{
+        "watch_ref" => "opened",
+        "slot" => "inspector",
+        "page_size" => 50,
+        "byte_limit" => 262_144
+      }
+    }
+
+    scope = %{c.scope | kind: :run, id: run.id}
+
+    assert {:watch, 0, _, "run_detail_snapshot", _} =
+             GenServer.call(c.backend, {:service_watch, self(), "opened", scope, request})
+
+    send(c.backend, {:service_ready, self(), "opened"})
+    :sys.get_state(c.backend)
+    handler = "run-reads-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:swarm_code, :domain, :repo, :query],
+      &__MODULE__.handle_run_read/4,
+      {self(), c.backend, run.id}
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    tokens = for i <- 1..20, do: "t#{i} "
+    for token <- tokens, do: send(c.backend, {:assistant_delta, message.id, token})
+    assert collect_appends(c.backend, "opened", message.id, "", 0) == Enum.join(tokens)
+    refute_received :run_read
+
+    # A request of the client is still looked up.
+    assert {:ok, _} = request(c.backend, "run-query", scope, inspector_query())
+    assert_received :run_read
+  end
+
+  # A read of the one run `id` by the backend itself.
+  def handle_run_read(_event, _measurements, meta, {test, backend, id}) do
+    if self() == backend and meta[:source] == "runs" and length(meta[:params]) == 1 and
+         inspect(meta[:params]) =~ id,
+       do: send(test, :run_read)
+  end
+
+  defp inspector_query do
+    %ServiceRequest{
+      operation: :query,
+      timeout_ms: 5000,
+      params: %{
+        "slot" => "inspector",
+        "cursor" => nil,
+        "direction" => "before",
+        "page_size" => 20,
+        "byte_limit" => 1_048_576
+      }
+    }
+  end
+
   defp collect_appends(backend, ref, id, text, acked) do
     receive do
       {:service_delta, _, ^ref, %{"sequence" => sequence} = delta} ->

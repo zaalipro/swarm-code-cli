@@ -24,10 +24,12 @@ defmodule SwarmCodeCLI.UI.Keymap do
 
   alias SwarmCodeCLI.UI.{
     Action,
+    Draft,
     Drafts,
     Editor,
     Input,
     Layout,
+    MainView,
     ModelPicker,
     Question,
     State,
@@ -36,6 +38,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
   }
 
   alias SwarmCodeCLI.UI.Keymap.{Bindings, Context, Special}
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
   alias SwarmCodeCLI.UI.Settings
 
   # cli74 U1-2: the settings layer's contexts (spec §3.9.1).
@@ -105,13 +108,78 @@ defmodule SwarmCodeCLI.UI.Keymap do
   def activate(target, state, table) do
     if Enum.any?(table, fn {_, current} -> current == target end) do
       case target do
-        {:intent, {:dispatch, :send, _, _, _}} -> send_target(target, state)
+        {:intent, {:dispatch, :send, _, _, _}} -> send_drawn(target, state)
         {:local, action} -> result(action)
         {:intent, _intent} -> invoke(target, state)
         _ -> :ignore
       end
     else
       :ignore
+    end
+  end
+
+  # The palette's Send sends the draft too, so it goes where Enter sends it.
+  defp send_drawn({:intent, {:dispatch, :send, text, _, _}} = target, state) do
+    if text == draft_text(state),
+      do: composer_send(state, fn -> send_target(target, state) end),
+      else: send_target(target, state)
+  end
+
+  @doc """
+  Runs in frames: what Enter does with the draft, decided here alone: a
+  message for the lead of the run on screen (`MainView.target/1`) steers it, or
+  says why it cannot go yet; a `!` command runs, under an approval card too, as
+  the input line says; everything else is the send of `otherwise`, which goes to
+  the conversation.
+  """
+  @spec composer_send(map(), (-> {:ok, Action.t()} | :ignore)) :: {:ok, Action.t()} | :ignore
+  def composer_send(state, otherwise) do
+    if state.overlay == nil and MainView.many?(state) and
+         SwarmCodeCLI.UI.Composer.shell?(state),
+       do: result(:shell_send),
+       else: message_send(state, otherwise)
+  end
+
+  defp message_send(state, otherwise) do
+    with true <- state.overlay == nil and SwarmCodeCLI.UI.Composer.message?(state),
+         %{to: {:lead, run_id, agent_id}} <- MainView.target(state) do
+      draft = Drafts.fetch(state.drafts, State.current_draft_key(state))
+      text = Editor.text(draft.editor)
+
+      result(
+        case held(state, draft, text, agent_id) do
+          nil ->
+            {:invoke, {:steer, run_id, agent_id, text, []},
+             elem(State.next_id(state, :request), 0)}
+
+          reason ->
+            {:send_held, reason}
+        end
+      )
+    else
+      _ -> otherwise.()
+    end
+  end
+
+  # What a run takes with one message; the service refuses more.
+  @steer_bytes 65_000
+
+  defp held(state, draft, text, agent_id) do
+    workspace = Map.get(state.read_model.snapshots, :workspace) || %{}
+
+    cond do
+      state.watches.workspace.status != :ready -> :loading
+      draft.attachments != [] or Map.get(workspace, :staged_images, 0) > 0 -> :images
+      agent_id == nil -> :starting
+      steer_too_long?(text, draft.pastes) -> :too_long
+      true -> nil
+    end
+  end
+
+  defp steer_too_long?(text, pastes) do
+    case Draft.Pastes.expanded_bytes(text, pastes) do
+      {:ok, bytes} -> bytes > @steer_bytes
+      {:error, :too_large} -> true
     end
   end
 
@@ -195,8 +263,8 @@ defmodule SwarmCodeCLI.UI.Keymap do
   @doc """
   The slash commands the client answers itself, from the draft's text: a bare
   `/help`, `/quit` (`/exit`), `/new` (`/clear`), `/resume`, `/conversations`, `/home`,
-  `/trust`, and `/queue`, `/approval`, `/panel`, `/diff`, `/theme` and
-  `/mouse` with or without their argument.
+  `/trust`, and `/queue`, `/approval`, `/panel`, `/diff`, `/logs`,
+  `/theme` and `/mouse` with or without their argument.
   """
   @spec local_command(binary()) :: atom() | {:effort, :chat | :swarm} | nil
   def local_command(text) when is_binary(text) do
@@ -216,6 +284,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
       command?(trimmed, "/approval") -> :approval
       command?(trimmed, "/panel") -> :panel
       command?(trimmed, "/diff") -> :diff
+      command?(trimmed, "/logs") -> :logs
       command?(trimmed, "/theme") -> :theme
       command?(trimmed, "/mouse") -> :mouse
       settings_command?(trimmed) -> :settings
@@ -619,7 +688,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
         result({:run_argument, text})
 
       nil ->
-        draft_send(state)
+        composer_send(state, fn -> draft_send(state) end)
     end
   end
 
@@ -950,6 +1019,14 @@ defmodule SwarmCodeCLI.UI.Keymap do
           resolved -> resolved
         end
 
+      # Runs in frames: Enter on a row that counts tool calls shows them.
+      Turns.count_row?(state, selected) ->
+        expand_calls(state, selected)
+
+      # One whose own row is not drawn has only the answer's: nothing to open.
+      Turns.hidden_call?(state, selected) ->
+        :ignore
+
       # cli020 D17 (ux-live-12): Enter on a tool row opens its full output
       # whether or not the row cut it; with no output to open it folds the
       # row open where one is drawn (pass70 Q9), else does nothing.
@@ -967,6 +1044,12 @@ defmodule SwarmCodeCLI.UI.Keymap do
       true ->
         find_target(state, table, &match?({:local, {:expand, ^selected, _}}, &1))
     end
+  end
+
+  @doc false
+  def expand_calls(state, selected) do
+    {:folded, key} = Turns.tool_group(state, selected)
+    result({:expand, key, true})
   end
 
   @doc false

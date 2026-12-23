@@ -238,7 +238,14 @@ defmodule SwarmCodeCLI.UI.Pass72OverlayKeysTest do
           }
         end
 
-      state = ready(runs: [run("r1", :running), run("r2", :running, title: "api")], items: items)
+      # Two turns of the chat, one entry: with several, a digit opens the run's
+      # own view (main_view_keys_test.exs).
+      runs = [
+        run("r1", :running, kind: :chat),
+        run("r2", :running, kind: :chat, title: "api")
+      ]
+
+      state = ready(runs: runs, items: items)
       state = press!(state, ctrl("f"))
       label = Enum.find_value(state.hint.labels, fn {l, t} -> if t == {:run, "r2"}, do: l end)
       shown = press!(state, letter(label))

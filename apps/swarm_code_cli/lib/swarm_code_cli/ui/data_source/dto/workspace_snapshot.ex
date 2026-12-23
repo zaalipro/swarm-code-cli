@@ -36,6 +36,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queued_count: 0,
       queue_paused: false,
       queue_revision: nil,
+      staged_images: 0,
       effort_effective: nil,
       effort_source: nil,
       effort_not_offered: nil,
@@ -91,6 +92,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queued_count: :count,
       queue_paused: :boolean,
       queue_revision: {:optional, {:text, 16}},
+      # Runs in frames: images attached to the next message for the assistant.
+      staged_images: :count,
       # cli022 F4: the level each slot sends (`effort`/`swarm_effort`
       # are the conversation's own, nil while it follows a default) and where
       # the asked level came from: the conversation, this session's NCODE_EFFORT (chat
@@ -162,6 +165,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.WorkspaceSnapshot do
       queued_count: 0,
       queue_paused: false,
       queue_revision: nil,
+      staged_images: 0,
       effort_effective: nil,
       effort_source: nil,
       effort_not_offered: nil,

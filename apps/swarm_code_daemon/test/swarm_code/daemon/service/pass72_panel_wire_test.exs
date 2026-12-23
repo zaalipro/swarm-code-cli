@@ -6,6 +6,7 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
   the CLI's DTOs decode them.
   """
   use ExUnit.Case, async: false
+  alias SwarmCode.Daemon.Service.PanelFacts
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Repo}
   alias SwarmCode.Domain.Checkpoints.Checkpoint
@@ -304,6 +305,392 @@ defmodule SwarmCode.Daemon.Service.Pass72PanelWireTest do
     assert {:ok, %{"value" => second}} = query(c.backend, c.scope, "workspace")
     assert first["agents"] == second["agents"]
     assert first["runs"] == second["runs"]
+  end
+
+  test "tool calls are counted per five seconds, for each agent and the run", c do
+    # The run's fixture operations: the lead's two spawns at 0 s; the
+    # reviewer's calls at 5, 10, 15 and 30 s and one llm op at 0 s.
+    op!(c.run, c.web, "compact", "compacting", DateTime.add(c.t0, 40), c.t0, "done")
+    op!(c.run, c.web, "llm", "thinking", DateTime.add(c.t0, 45), nil, "running")
+    t0 = DateTime.to_unix(c.t0, :millisecond)
+
+    {body, snapshot} = workspace!(c.backend, c.scope)
+    agents = Map.new(snapshot.agents, &{&1.id, &1})
+    run = Enum.find(snapshot.runs, &(&1.id == c.run.id))
+
+    assert {agents[c.lead.id].calls, agents[c.lead.id].calls_at} == {"2", t0 + 5_000}
+    assert {agents[c.web.id].calls, agents[c.web.id].calls_at} == {"111001", t0 + 35_000}
+    assert {run.calls, run.calls_at} == {"2111001", t0 + 35_000}
+
+    # No call, no key.
+    data = Enum.find(body["agents"], &(&1["id"] == c.data.id))
+    refute Map.has_key?(data, "calls") or Map.has_key?(data, "calls_at")
+    assert agents[c.data.id].calls == ""
+  end
+
+  test "an ended agent and an ended run keep their calls", c do
+    {run, [agent, _]} = ended_run!(c, ~w(done done))
+    op!(run, agent, "grep", "grep a", c.t0, DateTime.add(c.t0, 1), "done")
+    op!(run, agent, "read_file", "read a", DateTime.add(c.t0, 6), DateTime.add(c.t0, 7), "done")
+
+    {_, snapshot} = workspace!(c.backend, c.scope)
+    assert %{calls: "11"} = Enum.find(snapshot.agents, &(&1.id == agent.id))
+    assert %{calls: "11"} = Enum.find(snapshot.runs, &(&1.id == run.id))
+  end
+
+  test "an ended run's calls are read once", c do
+    {run, [agent, _]} = ended_run!(c, ~w(done done))
+    op!(run, agent, "grep", "grep a", c.t0, DateTime.add(c.t0, 1), "done")
+
+    handler = "pass-runs-calls-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:swarm_code, :domain, :repo, :query],
+      &__MODULE__.handle_query/4,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    full!(c.backend)
+    second = full!(c.backend)
+    :telemetry.detach(handler)
+
+    # The runs that work are followed from their operations.
+    ids = List.flatten(call_queries([]))
+    assert Enum.count(ids, &(&1 == run.id)) == 1
+    refute c.run.id in ids
+    assert second.runs[run.id].panel["calls"] == "1"
+  end
+
+  test "a run's calls are not read again however long it works", c do
+    calls = fn seconds ->
+      for s <- seconds,
+          do: op!(c.run, c.web, "grep", "grep a", DateTime.add(c.t0, s), nil, "done")
+    end
+
+    same_as_counted = fn state ->
+      for {body, agents} <- [
+            {agent_body(state, c.run.id, c.web.id), [c.web.id]},
+            {state.runs[c.run.id].panel, [c.lead.id, c.web.id]}
+          ],
+          do: assert(Map.take(body, ~w(calls calls_at)) == counted(c.run, agents))
+    end
+
+    # The service first sees it after two hours and 700 calls.
+    calls.(Enum.map(1..700, &(60 + 10 * &1 + rem(&1, 7))))
+    handler = "pass-runs-long-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:swarm_code, :domain, :repo, :query],
+      &__MODULE__.handle_query/4,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    c.backend |> full!() |> same_as_counted.()
+    reads = fn -> Enum.count(call_queries([]), &(c.run.id in &1)) end
+    assert reads.() == 1
+
+    # It goes on: a few calls between two reloads, then almost as many as are read.
+    for seconds <- [[7_100, 7_101, 7_130], Enum.map(1..60, &(7_140 + 3 * &1)), []] do
+      calls.(seconds)
+      c.backend |> full!() |> same_as_counted.()
+    end
+
+    assert reads.() == 0
+
+    # More calls than are read, and not one reload among them: its history is
+    # read once more, or the calls between would be missing.
+    calls.(Enum.map(1..90, &(7_400 + 3 * &1)))
+    c.backend |> full!() |> same_as_counted.()
+    c.backend |> full!() |> same_as_counted.()
+    assert reads.() == 1
+  end
+
+  test "an agent says its newest finished answer, an ended one its finding", c do
+    say = fn text, s, status ->
+      node!(%{
+        run_id: c.run.id,
+        parent_id: c.web.id,
+        kind: "op",
+        op_type: "llm",
+        status: status,
+        result: text,
+        started_at: DateTime.add(c.t0, s)
+      })
+    end
+
+    say.("I read the workspace first.", 21, "done")
+    say.("The timer is never stopped,\nI check the callers.", 22, "done")
+    say.("Not finished", 40, "running")
+
+    {_, snapshot} = workspace!(c.backend, c.scope)
+    agents = Map.new(snapshot.agents, &{&1.id, &1})
+    assert agents[c.web.id].said == "The timer is never stopped, I check the callers."
+    assert agents[c.data.id].said == agents[c.data.id].finding
+    assert agents[c.lead.id].said == nil
+  end
+
+  test "a model step that only called tools has its thinking as its text and says so", c do
+    step = fn attrs ->
+      node!(
+        Map.merge(
+          %{run_id: c.run.id, parent_id: c.web.id, kind: "op", op_type: "llm", status: "done"},
+          attrs
+        )
+      )
+    end
+
+    # The engine stores an empty answer beside the thinking.
+    thought = step.(%{result: "", detail: "I should look at the timer first."})
+    said = step.(%{result: "The timer leaks.", detail: "I should say it."})
+
+    {body, snapshot} = workspace!(c.backend, c.scope)
+    items = Map.new(snapshot.transcript.items, &{&1.id, &1})
+    assert %{thought: true, text: "I should look at the timer first."} = items[thought.id]
+    assert %{thought: false, text: "The timer leaks."} = items[said.id]
+
+    wire = Enum.find(body["transcript"]["items"], &(&1["id"] == said.id))
+    refute Map.has_key?(wire, "thought")
+  end
+
+  test "the request arrives for a run with a label and is absent for a chat turn", c do
+    {:ok, _} = Conversations.update_run_row(c.run, %{label: "Engine review"})
+
+    {body, snapshot} = workspace!(c.backend, c.scope)
+    swarm = Enum.find(snapshot.runs, &(&1.id == c.run.id))
+    assert {swarm.title, swarm.request} == {"Engine review", "Review the engine"}
+
+    chat = Enum.find(body["runs"], &(&1["id"] == c.goal_1.id))
+    assert chat["title"] == "iteration one"
+    refute Map.has_key?(chat, "request")
+  end
+
+  test "all_failed needs an ended run whose agents all failed", c do
+    {failed, _} = ended_run!(c, ~w(failed failed))
+    {mixed, _} = ended_run!(c, ~w(failed done))
+    {live, _} = ended_run!(c, ~w(failed failed), "running")
+    {alone, _} = ended_run!(c, [])
+
+    {body, snapshot} = workspace!(c.backend, c.scope)
+    runs = Map.new(snapshot.runs, &{&1.id, &1})
+    assert %{all_failed: true, state: :done, error: nil} = runs[failed.id]
+
+    for run <- [mixed, live, alone] do
+      assert runs[run.id].all_failed == false
+      refute Map.has_key?(Enum.find(body["runs"], &(&1["id"] == run.id)), "all_failed")
+    end
+  end
+
+  test "all_failed is not concluded from the newest 200 agents of a larger run", c do
+    {run, _} = ended_run!(c, ["done" | List.duplicate("failed", 200)])
+    {after_it, _} = ended_run!(c, ~w(failed))
+
+    {_, snapshot} = workspace!(c.backend, c.scope)
+    runs = Map.new(snapshot.runs, &{&1.id, &1})
+    assert runs[run.id].all_failed == false
+    # Every agent of the newer run was read.
+    assert runs[after_it.id].all_failed == true
+  end
+
+  test "a conversation of 200 long runs with 200 agents still opens", c do
+    {_, snapshot} = large!(c, fn _ -> "running" end)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+
+    assert Enum.all?(
+             snapshot.agents,
+             &(byte_size(&1.calls) == 64 and byte_size(&1.said) in 190..200)
+           )
+
+    assert Enum.all?(snapshot.runs, &(byte_size(&1.request) == 512))
+  end
+
+  # A tool row whose output is longer than the 2 KB a snapshot shows of it.
+  @long_row %{
+    op_type: "run_command",
+    title: "run: " <> String.duplicate("mix test apps/one/test/one_test.exs ", 5),
+    result: String.duplicate("one test failed in the queue\n", 100)
+  }
+
+  test "when its rows are long too, the frames of ended runs give up what only they read", c do
+    {body, snapshot} = large!(c, &if(&1 > 150, do: "running", else: "done"), @long_row)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+    {live, ended} = Enum.split_with(body["runs"], &(&1["finished_at"] == nil))
+    assert {length(live), length(ended)} == {50, 150}
+    assert Enum.all?(live, &(byte_size(&1["request"]) == 512 and is_binary(&1["calls"])))
+    assert Enum.all?(ended, &(byte_size(&1["request"]) in 110..120))
+
+    for body <- ended ++ Enum.filter(body["agents"], & &1["finished_at"]),
+        do: refute(Enum.any?(~w(said calls calls_at), &is_map_key(body, &1)))
+
+    for body <- body["agents"],
+        body["finished_at"] == nil,
+        do: assert(is_binary(body["said"]) and is_binary(body["calls"]))
+  end
+
+  test "when all of its long runs still work, it opens without what only the frames read", c do
+    {body, snapshot} = large!(c, fn _ -> "running" end, @long_row)
+    assert {length(snapshot.runs), length(snapshot.agents)} == {200, 200}
+
+    for body <- body["runs"] ++ body["agents"],
+        do: refute(Enum.any?(~w(request said calls calls_at), &is_map_key(body, &1)))
+
+    # What the panel read before is all there.
+    assert Enum.all?(snapshot.agents, &(&1.now != "" and &1.panel_state != nil))
+  end
+
+  # A conversation of 200 runs with one agent each, as its first watch opens it.
+  defp large!(c, status, row \\ %{}) do
+    {:ok, conv} = Conversations.create(c.project.id)
+
+    ops =
+      for i <- 1..200 do
+        status = status.(i)
+        ended = if status == "done", do: DateTime.add(c.t0, 320)
+
+        {:ok, run} =
+          Conversations.create_run(%{
+            conversation_id: conv.id,
+            kind: "swarm",
+            label: "Review part #{i}",
+            prompt: String.duplicate("Compare the queue libraries. ", 72),
+            status: status,
+            started_at: c.t0,
+            finished_at: ended
+          })
+
+        agent =
+          node!(%{
+            run_id: run.id,
+            kind: "agent",
+            role: "lead",
+            status: status,
+            result: ended && String.duplicate("One of the libraries is not maintained. ", 20),
+            started_at: c.t0,
+            finished_at: ended
+          })
+
+        op = %{run_id: run.id, parent_id: agent.id, kind: "op", status: "done", started_at: c.t0}
+
+        node!(
+          Map.merge(op, %{
+            op_type: "llm",
+            result: String.duplicate("One of the libraries is not maintained. ", 20)
+          })
+        )
+
+        op
+      end
+
+    # The newest 200 rows, the ones a snapshot shows, are all tool calls.
+    for s <- [0, 315], op <- ops do
+      grep = %{op_type: "grep", title: "grep a", started_at: DateTime.add(c.t0, s)}
+      op |> Map.merge(grep) |> Map.merge(row) |> node!()
+    end
+
+    backend =
+      start_supervised!(
+        {Backend,
+         mode: :persisted,
+         repo: Repo,
+         project_root: c.root,
+         project_id: c.project.id,
+         conversation_id: conv.id,
+         source_epoch: Ecto.UUID.generate()},
+        id: :large
+      )
+
+    Cache.clear()
+
+    request = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 5000,
+      params: %{
+        "watch_ref" => "workspace",
+        "slot" => "workspace",
+        "page_size" => 200,
+        "byte_limit" => 1_048_576
+      }
+    }
+
+    scope = %Scope{kind: :conversation, id: conv.id, generation: 1}
+
+    assert {:watch, 0, _, "workspace_snapshot", body} =
+             GenServer.call(backend, {:service_watch, self(), "watch", scope, request}, 30_000)
+
+    assert {:ok, snapshot} = DTO.WorkspaceSnapshot.decode(body)
+    {body, snapshot}
+  end
+
+  @doc false
+  def handle_query(_event, _measurements, meta, pid) do
+    if String.contains?(meta[:query] || "", "strftime"),
+      do: send(pid, {:calls_query, inspect(meta[:params], limit: :infinity)})
+  end
+
+  # The calls of these agents as the whole history has them.
+  defp counted(run, agents) do
+    for(
+      n <- Conversations.list_nodes(run.id),
+      n.parent_id in agents and n.kind == "op" and n.op_type not in ["llm", "compact"],
+      do: div(DateTime.to_unix(n.started_at), 5)
+    )
+    |> Enum.frequencies()
+    |> PanelFacts.calls()
+  end
+
+  # The parameters of every tool-call query that ran, oldest first.
+  defp call_queries(acc) do
+    receive do
+      {:calls_query, params} -> call_queries([params | acc])
+    after
+      0 ->
+        acc
+        |> Enum.reverse()
+        |> Enum.map(&Regex.scan(~r/[0-9a-f-]{36}/, &1))
+        |> Enum.map(&List.flatten/1)
+    end
+  end
+
+  defp workspace!(backend, scope) do
+    Cache.clear()
+    assert {:ok, %{"value" => body}} = query(backend, scope, "workspace")
+    assert {:ok, snapshot} = DTO.WorkspaceSnapshot.decode(body)
+    {body, snapshot}
+  end
+
+  # A run with a finished lead and one agent per status, oldest first.
+  defp ended_run!(c, statuses, status \\ "done") do
+    {:ok, run} =
+      Conversations.create_run(%{
+        conversation_id: c.run.conversation_id,
+        kind: "swarm",
+        prompt: "Compare the libraries",
+        status: status,
+        started_at: c.t0,
+        finished_at: if(status == "done", do: DateTime.add(c.t0, 60))
+      })
+
+    lead = node!(%{run_id: run.id, kind: "agent", role: "lead", status: "done", started_at: c.t0})
+    {:ok, run} = Conversations.update_run(run, %{root_node_id: lead.id})
+
+    agents =
+      for status <- statuses do
+        node!(%{
+          run_id: run.id,
+          parent_id: lead.id,
+          kind: "agent",
+          role: "sub",
+          status: status,
+          depth: 1,
+          started_at: c.t0,
+          finished_at: DateTime.add(c.t0, 30)
+        })
+      end
+
+    {run, agents}
   end
 
   defp turn_node!(c),

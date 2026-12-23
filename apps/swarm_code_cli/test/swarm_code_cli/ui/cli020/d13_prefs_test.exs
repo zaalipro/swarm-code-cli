@@ -33,6 +33,14 @@ defmodule SwarmCodeCLI.UI.Cli020.D13PrefsTest do
     assert written(ready(), %{"wheel_lines" => 40}).wheel_lines == 3
   end
 
+  test "tool_calls: the level at launch and when written; another word leaves it" do
+    assert launched(%{}).tool_calls == :verbose
+    state = launched(%{"tool_calls" => "minimal"})
+    assert state.tool_calls == :minimal
+    assert written(state, %{"tool_calls" => "medium"}).tool_calls == :medium
+    assert written(state, %{"tool_calls" => "loud"}).tool_calls == :minimal
+  end
+
   test "notice_seconds: the toast fades after that many seconds" do
     state = %{written(ready(), %{"notice_seconds" => 2}) | now: 10_000}
     state = %{state | notice: {:command_feedback, "x"}, notice_at: 10_000}
