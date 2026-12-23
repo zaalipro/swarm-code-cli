@@ -177,6 +177,29 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
       state = %{mine() | main_view: :runs, main_view_for: nil}
       assert update!(state, {:terminal_focus, :lost, 0}).main_view == :stream
     end
+
+    # Before the conversation's own snapshot is back, only its researches are
+    # known, which come with the project's.
+    test "leaving it and coming back selects none of them" do
+      runs = [run("a", :chat, 1), run("one", :swarm, 2), run("two", :swarm, 3)]
+      facts = [research("8"), research("7")]
+      state = put_researches(open(runs), facts, ["7", "8"])
+      state = %{state | main_view: :runs, main_view_for: "c", runs_cursor: {:run, "two"}}
+
+      {away, _} =
+        state
+        |> update!({:navigate, {:conversation, "d"}})
+        |> watch_ready([], %{conversation_id: "d"})
+
+      back = update!(away, :back)
+      assert back.runs_cursor == {:run, "two"}
+      assert elem(watch_ready(back, runs), 0).runs_cursor == {:run, "two"}
+
+      # Opened afresh, its first entry is the selected one.
+      fresh = update!(away, {:navigate, {:conversation, "c"}})
+      assert fresh.runs_cursor == nil
+      assert elem(watch_ready(fresh, runs), 0).runs_cursor == :assistant
+    end
   end
 
   describe "the frame" do

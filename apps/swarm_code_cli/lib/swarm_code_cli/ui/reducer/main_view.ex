@@ -358,15 +358,20 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
 
   # The entries change places when a run ends or the chat begins. What Ctrl-C and
   # a message go by is an entry from the first moment on, never "the first one",
-  # and the list a second run brought up stays when the chat begins.
-  defp selected_entry(state) do
-    if MainView.of(state) == :runs do
+  # and the list a second run brought up stays when the chat begins. Until the
+  # conversation's snapshot is there only its researches are known, and none of
+  # them takes the place of the selected run.
+  defp selected_entry(%{destination: {:conversation, id}} = state) do
+    with %{conversation_id: ^id} <- Map.get(state.read_model.snapshots, :workspace),
+         :runs <- MainView.of(state) do
       view = if state.main_view == :stream, do: :runs, else: state.main_view
       %{state | main_view: view, runs_cursor: MainView.selected(state).key}
     else
-      state
+      _ -> state
     end
   end
+
+  defp selected_entry(state), do: state
 
   # An opened run is drawn agent by agent from its first agent on: select mode
   # ends with the rows it selected.
