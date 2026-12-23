@@ -534,10 +534,11 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       match?({:ok, %Message{type: :response}}, request(socket, @lobby, unwatch("dropped")))
 
     assert expected?, "unexpected service reply"
-    # The client's own unwatch reaches the backend while that watch's worker
-    # still waits: its registration could follow this unwatch.
-    assert_receive {:unwatched, "dropped", true}, 2_000
-    workers = for pid <- [pending, dropped], do: {Process.monitor(pid), pid}
+    # The client's own unwatch reaches the backend once that watch's worker is
+    # gone: nothing can register the watch after it.
+    assert_receive {:unwatched, "dropped", false}, 2_000
+    refute Process.alive?(dropped)
+    monitor = Process.monitor(pending)
 
     # A request in flight.
     :ok = send_request(socket, @lobby, held_pending(10_000))
@@ -545,14 +546,13 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
 
     :ok = :gen_tcp.shutdown(socket, :write)
 
-    for {monitor, pid} <- workers, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _}, 2_000)
-    # Every watch is unwatched, the one the client had already dropped too
-    # (its registration may have reached the backend after the first
-    # unwatch), and each only once its worker is gone: nothing can register
-    # after these.
+    assert_receive {:DOWN, ^monitor, :process, ^pending, _}, 2_000
+    # Every watch the client still had is unwatched, and each only once its
+    # worker is gone: nothing can register after these. The one it had already
+    # dropped is not unwatched twice.
     assert_receive {:unwatched, "ready", false}, 2_000
     assert_receive {:unwatched, "pending", false}, 2_000
-    assert_receive {:unwatched, "dropped", false}, 2_000
+    refute_received {:unwatched, "dropped", _}
 
     send(backend, :release)
 
@@ -618,13 +618,16 @@ defmodule SwarmCode.Daemon.Service.Pass89aAdmitTest do
       match?({:ok, %Message{type: :response}}, request(socket, @session, unwatch("pending")))
 
     assert expected?, "unexpected service reply"
+    assert_receive {:unwatched, "pending", false}, 2_000
     assert_receive {:unwatched_from, "session", "pending"}, 2_000
 
-    # Its snapshot arrives after the unwatch: the connection unwatches it once
-    # more (`finish_watch`), to the session backend, and publishes nothing.
+    # Its snapshot arrives after the unwatch, when its worker is gone: the
+    # connection, which has answered another request since, publishes nothing.
     GenServer.reply(pending_from, {:watch, 1, 1, "shell_snapshot", %{}})
-    assert_receive {:unwatched_from, "session", "pending"}, 2_000
+    expected? = match?({:ok, %Message{type: :response}}, request(socket, @session, ack))
+    assert expected?, "unexpected service reply"
     refute_received {:ready_from, _, "pending"}
+    refute_received {:unwatched_from, "session", "pending"}
     refute_received {:watching_from, "lobby", _}
     refute_received {:unwatched_from, "lobby", _}
     refute_received {:ready_from, "lobby", _}

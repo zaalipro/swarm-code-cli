@@ -451,8 +451,8 @@ defmodule SwarmCode.Daemon.Service.Connection do
   # worker's registration and this connection's unwatch reach the backend from
   # two processes; once the worker is gone, nothing can register after the
   # unwatch. The unwatches cover every watch still listed and every pending
-  # watch request, also one the client already unwatched (its registration may
-  # have landed after that first unwatch).
+  # watch request; one the client already unwatched is neither
+  # (`cancel_pending_watch/2` stopped its worker the same way).
   defp start_drain(state) do
     if state.partial_timer, do: Process.cancel_timer(elem(state.partial_timer, 0))
 
@@ -677,8 +677,9 @@ defmodule SwarmCode.Daemon.Service.Connection do
     if Map.has_key?(state.watches, ref) do
       publish_watch(state, message, ref, sequence, revision, kind, body)
     else
-      # The request was unwatched while its backend snapshot was pending. Its
-      # registration may have happened after the first unwatch was delivered.
+      # The watch was dropped while its snapshot was on the way (an overflow:
+      # `require_snapshot/4`; the client's own unwatch stops the worker). Its
+      # registration may have followed that first unwatch.
       send(state.config.backend, {:service_unwatch, self(), ref})
       {:noreply, state}
     end

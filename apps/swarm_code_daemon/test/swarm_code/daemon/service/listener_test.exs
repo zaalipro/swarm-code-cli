@@ -297,7 +297,8 @@ defmodule SwarmCode.Daemon.Service.ListenerTest do
     send_frame(socket, hello(@nonce))
     assert %Message{type: :hello_ok} = receive_frame(socket)
     send_frame(socket, watch_request())
-    assert_receive {:"$gen_call", from, {:service_watch, connection, _, _, _}}, 1000
+    assert_receive {:"$gen_call", {worker, _} = from, {:service_watch, connection, _, _, _}}, 1000
+    monitor = Process.monitor(worker)
 
     send_frame(socket, %{
       query()
@@ -312,10 +313,16 @@ defmodule SwarmCode.Daemon.Service.ListenerTest do
     assert %Message{type: :response, body: %{"response_kind" => "acknowledged"}} =
              receive_frame(socket)
 
+    # The worker that asked for the watch is stopped before the unwatch is
+    # sent, so nothing can register the watch after it: one unwatch is enough.
     assert_receive {:service_unwatch, ^connection, "pending-watch"}, 1000
+    refute Process.alive?(worker)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1000
+
+    # A snapshot that comes too late reaches nobody.
     GenServer.reply(from, {:watch, 1, 1, "shell_snapshot", %{}})
-    assert_receive {:service_unwatch, ^connection, "pending-watch"}, 1000
     refute_receive {:service_ready, ^connection, "pending-watch"}, 20
+    refute_received {:service_unwatch, ^connection, "pending-watch"}
     assert {:error, :timeout} = :gen_tcp.recv(socket, 1, 20)
     :gen_tcp.close(socket)
   end
