@@ -171,7 +171,7 @@ defmodule SwarmCodeCLI.UI.Projector.Sessions do
 
     case lines do
       [] ->
-        words = Text.wrap(state, empty_words(page), max(grid.list - 6, 10))
+        words = Text.wrap(state, empty_words(state, page), max(grid.list - 6, 10))
 
         canvas =
           words
@@ -222,13 +222,33 @@ defmodule SwarmCodeCLI.UI.Projector.Sessions do
     end
   end
 
-  defp empty_words(page) do
+  defp empty_words(state, page) do
     cond do
-      page.error? -> "The sessions could not be read. Enter tries again."
-      Sessions.list(page) == nil -> "Reading the sessions…"
-      page.query != "" -> "Nothing matches “#{page.query}”. Esc clears the search."
-      page.tab == :archived -> "No archived sessions. Press a on a session to put it away."
-      true -> "No sessions yet. Press n to start one."
+      page.error? ->
+        "The sessions could not be read. Enter tries again."
+
+      Sessions.list(page) == nil ->
+        "Reading the sessions…"
+
+      page.query != "" ->
+        "Nothing matches “#{page.query}”. Esc clears the search."
+
+      page.tab == :archived ->
+        "No archived sessions." <>
+          press(state, :sessions_archive, &" Press #{&1} on a session to put it away.")
+
+      true ->
+        "No sessions yet." <> press(state, :sessions_new, &" Press #{&1} to start one.")
+    end
+  end
+
+  # With the key as it is now; a key that was taken away is not named.
+  defp press(state, id, words) do
+    overrides = Keymap.overrides(state)
+
+    case Status.home_key_words([id], :sessions, overrides, state.capabilities.ascii?) do
+      nil -> ""
+      key -> words.(key)
     end
   end
 

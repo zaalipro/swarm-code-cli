@@ -134,6 +134,13 @@ defmodule SwarmCodeCLI.UI.ReadModel do
     end)
   end
 
+  @doc """
+  Whether `item` belongs to no run the client knows: a message a fork copied, or one of
+  a run older than the runs on hand. Nothing about a run can be asked for it.
+  """
+  def runless?(model, item),
+    do: item.kind != :shell and not Map.has_key?(model.runs, item.run_id)
+
   def transcript_item(model, id) do
     case Map.get(model.transcript, id) do
       nil ->

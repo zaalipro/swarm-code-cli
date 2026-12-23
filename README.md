@@ -147,6 +147,25 @@ with the same selection:
 The light in the bar of a working run moves only while the terminal has the focus. `Reduced motion`
 in Settings holds it still, as an SSH session does unless `cli.json` says otherwise.
 
+**`/sessions`** opens a page with every session, in three tabs: This project, Archived, and
+All projects. Beside the list it shows the last messages of the selected one.
+
+| Key | On the page |
+| --- | --- |
+| Enter | open it; a session of another project gives the command that opens it there |
+| `r` `p` `f` `e` | rename, pin, fork (a copy of its messages), export as Markdown to Downloads |
+| `a` | archive it; in the Archived tab: bring it back |
+| `d` | delete it, after a question that says what goes with it |
+| Space, `A` | mark one, mark all; `a` `e` `p` `d` then act on the marked ones |
+| `/` | search the titles and your messages |
+| `n`, `y` | a new session; copy the command that resumes the selected one |
+| Tab, Esc | the next tab; one step back, then close the page |
+
+An **archived** session keeps everything and leaves the lists, here and in the ncode app. The
+search still finds it, `--resume ID` opens it, and a new message or run in it brings it back. The
+automatic clean-up never deletes it. A session with unfinished work or queued messages is neither
+archived nor deleted, and `/delete` in the chat is refused for the same reasons.
+
 The agent overlay (a badge letter, or Enter on an agent in select mode) shows
 one agent full screen: its request with the approval keys, its life on a time
 axis, its brief and findings, what it did grouped (`o` every raw operation),
@@ -166,7 +185,7 @@ card stays). The approval card is a framed card above the
 composer with the command in a code block of at most six lines; with the draft
 empty, Enter shows every line and Enter again folds them back. The client
 answers some slash commands itself: `/new`
-(`/clear`), `/resume` (pick a conversation), `/approval read-only|auto|full`
+(`/clear`), `/resume` (pick a conversation), `/sessions` (every session, see above), `/approval read-only|auto|full`
 (bare: a picker of the three, the current one checked; every change of the mode,
 from here or anywhere, is said in the chat as "Approvals: auto → full access"),
 `/panel full|compact|hidden`, `/diff [on|off]` (tool rows with or without their
@@ -236,6 +255,7 @@ ncode acp
 - With no flag ncode opens Home over the latest conversation (Esc continues
   it). `--new` starts a conversation, `--continue` (`-c`) opens the latest and
   skips Home, `--resume ID` a given one; `/resume` in the TUI picks one by title.
+  "Latest" is the newest one that is not archived.
 - `--model M` (or `provider/model`) answers with another model for this session
   only; nothing is written to the providers or the conversation. While ncode serve runs, an attached `--model` is refused (exit 2, `usage`); pick the model with `/model`.
 - `-p PROMPT` runs one turn in a new conversation (add `-c` or `--resume ID` to

@@ -1913,6 +1913,67 @@ defmodule SwarmCode.Daemon.Serve.ClaimTest do
     provider
   end
 
+  # -- the /sessions page on a serve ------------------------------------------
+
+  defp act!(backend, action, ids) do
+    assert {:ok, %{"value" => %{"status" => "accepted", "result" => result}}} =
+             call(backend, :conversations_act, %{
+               "action" => action,
+               "ids" => ids,
+               "title" => nil
+             })
+
+    result
+  end
+
+  defp held_rows(backend) do
+    assert {:ok, %{"value" => %{"items" => items}}} =
+             call(backend, :conversations_page, %{
+               "tab" => "project",
+               "query" => nil,
+               "cursor" => nil,
+               "page_size" => 50,
+               "byte_limit" => 100_000
+             })
+
+    for %{"held" => true, "id" => id} <- items, do: id
+  end
+
+  test "a session another terminal has open is held: archived, never deleted", c do
+    theirs = conversation!(c)
+    free = conversation!(c)
+    {:ok, mine} = start_backend(c, c.x)
+    {:ok, other} = start_backend(c, theirs)
+    assert held_rows(mine) == [theirs.id]
+
+    result = act!(mine, "delete", [theirs.id, free.id])
+    assert result["done"] == 1
+    assert result["refused"] == [%{"id" => theirs.id, "reason" => "held"}]
+    assert Repo.get(Conversation, theirs.id)
+    # The claim of a delete goes with its session.
+    refute Repo.get(Conversation, free.id)
+    assert Claim.holder(free.id) == nil
+
+    # Archiving stops nothing there.
+    assert act!(mine, "archive", [theirs.id])["done"] == 1
+    assert Claim.holder(theirs.id) == other
+    assert Process.alive?(other)
+  end
+
+  test "a session whose terminal left is not marked as held, and still not deleted", c do
+    theirs = conversation!(c)
+    idle = :ets.new(:idle, [:set, :public])
+    {:ok, mine} = start_backend(c, c.x, serve_idle: idle)
+    {:ok, other} = start_backend(c, theirs)
+    assert held_rows(mine) == [theirs.id]
+    :ets.insert(idle, {other, true})
+    assert held_rows(mine) == []
+
+    assert act!(mine, "delete", [theirs.id])["refused"] == [
+             %{"id" => theirs.id, "reason" => "held"}
+           ]
+  end
+
   # -- GB4 (B07): skip_held ---------------------------------------------------
 
   # Three conversations in `latest`'s order: newest, middle, oldest (`c.x`).

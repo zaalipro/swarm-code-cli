@@ -784,7 +784,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   defp open_detail(state, table, run_id) do
     # pass71 F2: the selected item's own detail when it has one.
     case Keymap.text_target(state, Map.get(state.selection, state.focus)) do
-      {:local, {:open_detail, ^run_id, _}} = own ->
+      {:local, {:open_detail, _, _}} = own ->
         case Keymap.find_target(state, table, &(&1 == own)) do
           :ignore ->
             Keymap.find_target(state, table, &match?({:local, {:open_detail, ^run_id, _}}, &1))

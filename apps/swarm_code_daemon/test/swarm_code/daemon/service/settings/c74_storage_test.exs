@@ -155,6 +155,31 @@ defmodule SwarmCode.Daemon.Service.Settings.C74StorageTest do
                task("storage.plan", c, attributes: %{"selection" => %{"flavour" => 1}})
     end
 
+    test "an archived session goes only when it was picked itself, from plan to run", c do
+      [spike, notes, _open] = c.olds
+      for conv <- [spike, notes], do: {:ok, _} = Conversations.set_archived(conv.id, true)
+      store = measure!(c)["sessions"]
+      assert Enum.count(store, & &1["archived"]) == 2
+      assert Enum.find(store, &(&1["id"] == spike.id))["reason"] == "archived"
+
+      by_date = planned(c, %{"older_than_days" => 30}, store)
+      assert by_date["plan"]["session_ids"] == []
+      assert %{"reason" => "archived", "count" => 2} in by_date["skipped"]
+
+      picked = planned(c, %{"session_ids" => [spike.id]}, store)
+      assert picked["plan"]["session_ids"] == [spike.id]
+
+      {:task, spec, _} =
+        Storage.command(
+          C74S2.command("storage.run", attributes: %{"plan_id" => "plan-1"}),
+          run_ctx(c, picked)
+        )
+
+      assert {:ok, %{"errors" => 0}} = C74S2.run_task(spec)
+      refute exists?(spike)
+      assert exists?(notes)
+    end
+
     test "run: subscribed first, progress reported, the sessions deleted", c do
       plan = planned(c, %{"older_than_days" => 30})
 

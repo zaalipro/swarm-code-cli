@@ -5,9 +5,10 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
   """
   use ExUnit.Case, async: true
 
-  import SwarmCodeCLI.OrbitHelpers, only: [ready_shell: 1, start: 0, start: 1, workspace_ready: 1]
+  import SwarmCodeCLI.OrbitHelpers,
+    only: [ready_shell: 1, run: 2, start: 0, start: 1, workspace_ready: 1, workspace_ready: 2]
 
-  alias SwarmCodeCLI.UI.{Reducer, Sessions, State}
+  alias SwarmCodeCLI.UI.{Input, Keymap, Reducer, Sessions, State}
   alias SwarmCodeCLI.UI.DataSource.{Delivery, DTO, Request}
 
   @open "1a2b3c4d-0000-4000-8000-000000000001"
@@ -360,6 +361,39 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
       assert words(answered(state, :conversations_act, result(1))) == "Renamed to “Session 2b”."
     end
 
+    test "a field stays open when its session leaves the list: letters never act on another" do
+      state = opened() |> keys([:down, :archive, :rename])
+      state = answered(state, :conversations_act, result(1))
+      state = answered(state, :conversations_page, body([row(1), row(3), row(4)]))
+      assert {:rename, _, %{text: "Session 2"}, nil} = state.sessions.mode
+      assert ids(state) == [@open, id(2), id(3), id(4)]
+      assert state.sessions.selected == id(2)
+
+      state = keys(state, [{:text, "d"}, {:text, "y"}])
+      assert {:rename, _, %{text: "Session 2dy"}, nil} = state.sessions.mode
+
+      wanted = [id(2)]
+
+      assert %{kind: {_, :rename, ^wanted, "Session 2dy"}} =
+               out(press(state, :enter), :conversations_act)
+
+      # Without a change, or with Esc, the list is read again and the row goes.
+      state = press(state, :escape)
+      assert state.sessions.mode == :browse
+      state = answered(state, :conversations_page, body([row(1), row(3), row(4)]))
+      assert ids(state) == [@open, id(3), id(4)]
+    end
+
+    test "a fork that arrives does not take the selection from a field" do
+      state = opened() |> keys([:down, :fork, :rename])
+      state = answered(state, :conversations_act, result(1, [], identifiers: [id(9)]))
+      page = body([row(9), row(1), row(2), row(3)])
+      state = answered(state, :conversations_page, page)
+      assert state.sessions.selected == id(2)
+      state = state |> press(:escape) |> answered(:conversations_page, page)
+      assert state.sessions.selected == id(9)
+    end
+
     test "a fork is selected when the list with it comes" do
       state = opened() |> press(:down) |> press(:fork)
       state = answered(state, :conversations_act, result(1, [], identifiers: [id(9)]))
@@ -378,6 +412,13 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
 
       assert words(answered(%{state | attached?: true}, :conversations_act, done)) =~
                "on the ncode serve machine."
+    end
+
+    test "an export to several folders names none of them" do
+      state = opened() |> keys([:down, :mark, :mark, :export])
+      kind = %DTO.CommandResult{kind: :conversations, done: 2, refused: [], path: nil}
+      state = answered(state, :conversations_act, outcome(result: kind))
+      assert words(state) == "Exported 2 to the folders of their projects."
     end
 
     test "at most 100 rows can be marked" do
@@ -449,6 +490,49 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
       assert length(sent) == 2
     end
 
+    test "what was asked about goes, also when the list left it out meanwhile" do
+      state = opened() |> keys([:down, :delete])
+      state = answered(state, :conversations_preview, preview(2, []))
+      state = put_in(state.read_model.home_revision, state.read_model.home_revision + 1)
+      {state, _} = Reducer.update(state, {:sessions, {:wheel, 0}})
+      state = answered(state, :conversations_page, body([row(1), row(3)]))
+      refute id(2) in ids(state)
+      wanted = [id(2)]
+      assert %{kind: {_, :delete, ^wanted, nil}} = out(press(state, :answer), :conversations_act)
+    end
+
+    test "its numbers come also when the list left it out before they did" do
+      state = opened() |> keys([:down, :delete])
+      state = put_in(state.read_model.home_revision, state.read_model.home_revision + 1)
+      {state, _} = Reducer.update(state, {:sessions, {:wheel, 0}})
+      state = answered(state, :conversations_page, body([row(1), row(3)]))
+      assert %{counting?: true} = question(state)
+      state = answered(state, :conversations_preview, preview(2, []))
+      assert %{counting?: false, lines: ["5 runs, 48 messages" <> _ | _]} = question(state)
+    end
+
+    test "the open session behind another view is opened first" do
+      state = opened()
+      state = answered(press(state, :delete), :conversations_preview, %{preview(1) | id: @open})
+      {state, effects} = act(%{state | destination: :activity}, :answer)
+      assert requests(effects) == []
+      assert words(state) == "Open it first (Enter), then delete it."
+    end
+
+    test "on a screen too small to send, the open session is not called not ready" do
+      state = opened([row(1), row(2)], size: {80, 14}) |> press(:delete)
+      state = answered(state, :conversations_preview, %{preview(1) | id: @open})
+      state = press(state, :answer)
+      assert words(state) =~ "too small to delete the open session"
+    end
+
+    test "the open session among the marked ones loses its mark: d on its row works then" do
+      state = opened() |> keys([:mark, :mark, :delete, :answer])
+      state = answered(state, :conversations_act, result(1, [{@open, :open}]))
+      assert words(state) =~ "Press d on its own row"
+      assert state.sessions.marks == %{}
+    end
+
     test "the open session goes as /delete does, and the page with it" do
       state = opened() |> press(:delete)
       state = answered(state, :conversations_preview, %{preview(1) | id: @open})
@@ -483,6 +567,78 @@ defmodule SwarmCodeCLI.UI.Sessions.ReducerTest do
       assert state.destination == {:conversation, id(2)}
       assert state.sessions == nil
       assert Enum.all?(Map.values(state.requests), &(elem(&1.origin, 0) != :sessions))
+    end
+
+    test "until it is there, letters do nothing: they are meant for the session" do
+      for leave <- [:enter, :new] do
+        state = opened() |> keys([:down, leave])
+
+        for verb <- [:archive, :pin, :new, :delete, :rename, :mark, :fork, :export, :enter] do
+          {same, effects} = act(state, verb)
+          assert {requests(effects), same.sessions.mode} == {[], :browse}
+          assert same.sessions.marks == %{}
+        end
+
+        assert press(state, :down).sessions.selected == id(3)
+        assert press(state, :escape).sessions == nil
+      end
+    end
+
+    test "an agent's overlay and the page are never open together" do
+      {state, _} = start(home?: false)
+      state = workspace_ready(state, runs: [run("r", :running)])
+      agent = %DTO.AgentSummary{id: "n", run_id: "r"}
+      state = %{state | read_model: %{state.read_model | agents: %{"n" => agent}}}
+      before = {state.focus, state.selection}
+
+      {state, _} = Reducer.update(state, {:overlay_open, "r", "n"})
+      assert state.overlay.node_id == "n"
+      {state, _} = Reducer.update(state, :open_sessions)
+      assert state.sessions != nil
+      assert {state.overlay, {state.focus, state.selection}} == {nil, before}
+
+      # Picked in Ctrl-P over the page: the page gives way.
+      {state, _} = Reducer.update(state, {:overlay_open, "r", "n"})
+      assert {state.sessions, state.overlay.node_id} == {nil, "n"}
+    end
+
+    test "/sessions typed before the conversation loaded opens the page once it has" do
+      for {words, surface} <- [{"/sessions", :sessions}, {"/home", :home}] do
+        {state, _} = start(home?: false)
+
+        inputs =
+          for(letter <- String.graphemes(words), do: Input.text_fragment(:press, letter, [])) ++
+            [Input.key(:press, :enter, [])]
+
+        state =
+          Enum.reduce(inputs, state, fn input, state ->
+            {:ok, action} = Keymap.resolve(input, state, %{})
+            state |> Reducer.update(action) |> elem(0)
+          end)
+
+        assert state.deferred_send != nil
+        assert state |> workspace_ready() |> State.surface() == surface
+      end
+    end
+
+    test "a message kept until the conversation loaded goes out under the page" do
+      {state, _} = start(home?: false)
+      state = %{state | focus: "composer"}
+
+      state =
+        for input <- [Input.text_fragment(:press, "h", []), Input.key(:press, :enter, [])],
+            reduce: state do
+          state ->
+            {:ok, action} = Keymap.resolve(input, state, %{})
+            state |> Reducer.update(action) |> elem(0)
+        end
+
+      assert state.deferred_send != nil
+      {state, _} = Reducer.update(state, :open_sessions)
+      state = workspace_ready(state)
+      assert state.deferred_send == nil
+      assert out(state, :dispatch) != nil
+      assert state.sessions != nil
     end
 
     test "the open one just closes the page" do

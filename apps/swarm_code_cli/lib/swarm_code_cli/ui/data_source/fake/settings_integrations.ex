@@ -41,7 +41,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
     "firecrawl" => "https://api.firecrawl.dev/v1"
   }
 
-  @session_fields ~w(id title project updated_at messages runs bytes running open pinned deletable reason)
+  @session_fields ~w(id title project updated_at messages runs bytes running open pinned archived deletable reason)
 
   @languages ~w(elixir erlang typescript javascript python rust go c cpp ruby java swift zig)
   @lsp_defaults %{
@@ -3245,8 +3245,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
 
     {go, kept} =
       Enum.split_with(candidates, fn s ->
-        s["deletable"] and
-          (not s["pinned"] or (include_pinned and MapSet.member?(picked, s["id"])))
+        goes?(s, picked, include_pinned)
       end)
 
     session_item =
@@ -3323,6 +3322,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
 
   defp kept_reason(%{"running" => true}), do: "still running"
   defp kept_reason(%{"open" => true}), do: "open in this terminal"
+  defp kept_reason(%{"archived" => true}), do: "archived — pick it in Sessions to include it"
   defp kept_reason(%{"pinned" => true}), do: "pinned — pick it in Sessions to include it"
   defp kept_reason(_), do: "cannot be deleted"
 
@@ -3334,9 +3334,16 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
 
     for s <- state.storage.sessions,
         MapSet.member?(picked, s["id"]) or (older != nil and s["age_days"] > older),
-        s["deletable"] and
-          (not s["pinned"] or (include_pinned and MapSet.member?(picked, s["id"]))),
+        goes?(s, picked, include_pinned),
         do: s["id"]
+  end
+
+  # As the service: an archived session goes only when it was picked itself.
+  defp goes?(s, picked, include_pinned) do
+    picked? = MapSet.member?(picked, s["id"])
+
+    s["deletable"] and (not s["archived"] or picked?) and
+      (not s["pinned"] or (include_pinned and picked?))
   end
 
   # files helpers
@@ -3880,7 +3887,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
       {"5e550000-0000-4000-8000-000000000001", "Refactor the parser (old)", "ailogic", 142,
        402_000_000, %{}},
       {"5e550000-0000-4000-8000-000000000002", "Try the new router", "notes", 98, 180_000_000,
-       %{}},
+       %{"archived" => true}},
       {"5e550000-0000-4000-8000-000000000003", "Refactor the parser", "ailogic", 0, 88_000_000,
        %{"open" => true, "deletable" => false, "reason" => "open in this terminal"}},
       {"5e550000-0000-4000-8000-000000000004", "Release checklist", "ailogic", 61, 30_000_000,
@@ -3915,6 +3922,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
           "running" => false,
           "open" => false,
           "pinned" => false,
+          "archived" => false,
           "deletable" => true,
           "reason" => nil
         },

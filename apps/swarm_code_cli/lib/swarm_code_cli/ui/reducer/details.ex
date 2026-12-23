@@ -1,6 +1,6 @@
 defmodule SwarmCodeCLI.UI.Reducer.Details do
   @moduledoc false
-  alias SwarmCodeCLI.UI.State
+  alias SwarmCodeCLI.UI.{ReadModel, State}
   alias SwarmCodeCLI.UI.Reducer.Watch
   alias SwarmCodeCLI.UI.DataSource.{Request, DTO}
 
@@ -13,9 +13,14 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
       )
 
     if ref && length(state.layers) < 32 do
-      {state, effects} = Watch.open(state, :inspector, :run, run_id)
+      # A message without a run is read as the conversation's: the inspector watches runs.
+      {slot, {state, effects}} =
+        if runless?(state, run_id, ref_id),
+          do: {:workspace, {state, []}},
+          else: {:inspector, Watch.open(state, :inspector, :run, run_id)}
 
       detail = %{
+        slot: slot,
         run_id: run_id,
         ref: ref,
         window: nil,
@@ -45,6 +50,16 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
     end
   end
 
+  defp runless?(state, run_id, ref_id) do
+    model = state.read_model
+
+    not Map.has_key?(model.runs, run_id) and
+      Enum.any?(Map.values(model.transcript), fn item ->
+        ReadModel.runless?(model, item) and
+          DTO.Details.find([item], run_id, ref_id) != nil
+      end)
+  end
+
   def page(%{detail: nil} = state, _), do: {state, []}
 
   def page(state, direction) do
@@ -70,7 +85,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
     {:query_detail, ref, offset, bytes} = request.kind
 
     cond do
-      detail.request_id != request.request_id or state.watches.inspector.scope != request.scope ->
+      detail.request_id != request.request_id or
+          state.watches[detail.slot].scope != request.scope ->
         {state, []}
 
       window.state == :error ->
@@ -111,7 +127,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
   def response(state, _, _), do: {state, []}
 
   defp request(state, offset, direction) do
-    watch = state.watches.inspector
+    watch = state.watches[state.detail.slot]
     {id, state} = State.next_id(state, :detail)
 
     request = %Request{

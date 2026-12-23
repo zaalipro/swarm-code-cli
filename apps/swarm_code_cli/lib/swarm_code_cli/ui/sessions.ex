@@ -50,7 +50,7 @@ defmodule SwarmCodeCLI.UI.Sessions do
           | {:confirm,
              %{
                confirm: Confirm.t(),
-               ids: [binary()],
+               rows: [row()],
                marked?: boolean(),
                numbers: binary() | nil
              }}
@@ -162,7 +162,9 @@ defmodule SwarmCodeCLI.UI.Sessions do
   """
   @spec settle(t()) :: t()
   def settle(page) do
-    arrived = page.arriving && place(page, page.arriving)
+    # A new fork is selected, but never while a name is typed into another row.
+    renaming? = match?({:rename, _, _, _}, page.mode)
+    arrived = not renaming? && page.arriving && place(page, page.arriving)
     held = place(page, page.selected)
 
     cond do

@@ -33,6 +33,6 @@ defmodule SwarmCodeCLI.Demo.Sessions do
       letter: "y"
     }
 
-    [mode: {:confirm, %{confirm: confirm, ids: ["x"], marked?: false, numbers: nil}}]
+    [mode: {:confirm, %{confirm: confirm, rows: [%{id: "x"}], marked?: false, numbers: nil}}]
   end
 end

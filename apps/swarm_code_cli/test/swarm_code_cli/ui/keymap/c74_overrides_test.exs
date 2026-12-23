@@ -158,6 +158,19 @@ defmodule SwarmCodeCLI.UI.Keymap.C74OverridesTest do
       assert Overrides.compile(source).errors == []
     end
 
+    test "a key is taken from what holds it in the same place, not from the first that has it" do
+      # `p` pauses a run in the chat and pins a session on the /sessions page.
+      assert [%{id: :sessions_pin}] = Overrides.taken_by(nil, :sessions_archive, "p")
+      assert {:ok, source} = Overrides.swap(nil, "sessions_archive", ["p"])
+      assert source == %{"sessions_archive" => ["p"], "sessions_pin" => ["a"]}
+      assert Overrides.compile(source).errors == []
+    end
+
+    test "the letter of a delete question is fixed: the question names it" do
+      assert Overrides.fixed?(:sessions_answer)
+      assert {:error, _} = Overrides.check(nil, "sessions_answer", ["x"])
+    end
+
     test "an invalid entry never breaks the others and is reported (AT14)" do
       ov = Overrides.compile(%{"command_palette" => ["F5"], "help" => ["F6"]})
       assert Overrides.keys_for(ov, :command_palette) == [{{:function, 5}, []}]

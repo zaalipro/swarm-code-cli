@@ -2005,7 +2005,8 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
   defp conversation_page(project_id, nil) do
     from(c in Conversation,
       where:
-        c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.scheduled_task_id),
+        c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.scheduled_task_id) and
+          is_nil(c.archived_at),
       order_by: [desc: c.updated_at, desc: c.id],
       limit: @skip_page,
       select: {c.id, c.updated_at}
@@ -2016,6 +2017,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     from(c in Conversation,
       where:
         c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.scheduled_task_id) and
+          is_nil(c.archived_at) and
           (c.updated_at < ^last_updated_at or
              (c.updated_at == ^last_updated_at and c.id < ^last_id)),
       order_by: [desc: c.updated_at, desc: c.id],

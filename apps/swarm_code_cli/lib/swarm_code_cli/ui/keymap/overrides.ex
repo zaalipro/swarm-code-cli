@@ -61,7 +61,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Overrides do
     {"s", [:control]}
   ]
 
-  @fixed_ids ~w[confirm_yes approve_run always_allow deny deny_stop confirm_no
+  @fixed_ids ~w[confirm_yes approve_run always_allow deny deny_stop confirm_no sessions_answer
                 hint_again hint_pick hint_run hint_runs_dashboard hint_cancel hint_backspace]a
 
   @doc "Compiles cli.json's `keys` value (nil or a map) into lookups."
@@ -186,6 +186,19 @@ defmodule SwarmCodeCLI.UI.Keymap.Overrides do
     |> Enum.sort_by(&context_rank/1)
   end
 
+  @doc """
+  The other bindings that hold the key where binding `id` works, in table order: those
+  `id` would have to take it from. What holds it elsewhere only is no conflict.
+  """
+  @spec taken_by(t() | nil, atom() | nil, String.t()) :: [Binding.t()]
+  def taken_by(overrides, id, name) do
+    mine = contexts(id)
+
+    for {binding, contexts} <- bindings_for_key(overrides, name),
+        binding.id != id and Enum.any?(contexts, &(&1 in mine)),
+        do: binding
+  end
+
   @doc "The binding with its effective keys."
   @spec effective_binding(t() | nil, atom()) :: Binding.t() | nil
   def effective_binding(overrides, id) do
@@ -226,8 +239,7 @@ defmodule SwarmCodeCLI.UI.Keymap.Overrides do
     with id when not is_nil(id) <- id(sid),
          [name | _] <- names,
          {:ok, keys} <- KeyName.keys(name),
-         [{other, _contexts} | _] <-
-           overrides |> bindings_for_key(name) |> Enum.reject(fn {b, _} -> b.id == id end) do
+         [other | _] <- taken_by(overrides, id, name) do
       other_sid = Atom.to_string(other.id)
       theirs = effective_keys(overrides, other.id) -- keys
       given = overrides |> effective_keys(id) |> Enum.take(1)

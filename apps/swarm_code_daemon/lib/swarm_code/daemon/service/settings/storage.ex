@@ -106,6 +106,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
       "running" => flag(row, "running"),
       "open" => flag(row, "open"),
       "pinned" => flag(row, "pinned"),
+      "archived" => flag(row, "archived"),
       "deletable" => flag(row, "deletable"),
       "reason" => row |> Kit.get("reason") |> reason()
     }
@@ -367,6 +368,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
         running?: running?,
         open?: open?,
         pinned?: pinned?,
+        archived?: flag(row, "archived"),
         deletable?: not running? and not open?
       }
     end
@@ -383,8 +385,10 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
 
   defp datetime(_other), do: DateTime.utc_now()
 
-  @plan_keys ~w(session_ids prune_days checkpoint_days journal_days research_ids total_count
-                total_bytes vacuum include_pinned)a
+  # `picked_ids` are the sessions the user picked one by one: of the archived ones, the
+  # domain deletes only these.
+  @plan_keys ~w(session_ids picked_ids prune_days checkpoint_days journal_days research_ids
+                total_count total_bytes vacuum include_pinned)a
 
   defp encode_plan(plan) do
     plan
@@ -400,6 +404,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
     base
     |> Map.merge(%{
       session_ids: base.session_ids || [],
+      picked_ids: base.picked_ids || [],
       research_ids: base.research_ids || [],
       total_count: base.total_count || 0,
       total_bytes: base.total_bytes || 0,

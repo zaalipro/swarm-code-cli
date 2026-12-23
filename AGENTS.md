@@ -118,7 +118,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `befc3d93` (desktop `main` after pass 90; before it `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `8f97fff2` (pass 91, archived sessions, desktop 1.2.0; before it `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -192,11 +192,11 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration); its schema contract is
-  `desktop-1be615c` (60 migrations, `apps/swarm_code_daemon/priv/schema/desktop-1be615c.json`),
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration); its schema contract is
+  `desktop-8f97fff` (62 migrations, `apps/swarm_code_daemon/priv/schema/desktop-8f97fff.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
-  `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329` and `20261125051910`
-  itself after the verified backup.
+  `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329`, `20261125051910`,
+  `20261222000000` and `20261223120000` itself after the verified backup.
   `mix swarm_code.provenance.drift` (in `mix precommit`; `--strict` in
   `scripts/dev/build_release.sh`, override `NCODE_ALLOW_DRIFT=1`) fails when the desktop's `main`
   has migrations the pin lacks: re-pin (sync, contract, manifest) before any release; the
@@ -1084,3 +1084,55 @@ migration, `body_version` stays 1.
 - `scripts/dev/fake_swarm_model.py PORT_FILE [SLOW_SECONDS]` is a loopback OpenAI-compatible model
   whose answers start sub-agents, ask for approvals, stay live and fail, for trying this by hand in a
   scratch HOME.
+
+## /sessions facts (ncode 1.2.0)
+
+The spec is `docs/superpowers/specs/2026-12-23-sessions-view-design.md`. `body_version` stays 1; an
+older `ncode serve` closes the connection on the new operations, so update the two together.
+
+- **Archive** is `conversations.archived_at`, a column of both apps (desktop pass 91, migration
+  `20261223120000`). `Conversations.set_archived/2` refuses a session with a running, paused or
+  waiting run and one with queued messages, in one UPDATE. Only a new run (`insert_run_row/1`) and a
+  resumed workflow clear it; opening, renaming and pinning do not.
+- **A new query of "the project's sessions"** leaves archived ones out. `SessionSelection`'s `:latest`,
+  `Serve.Sessions.conversation_page/2` and `Settings.Headless` share one rule: change them together,
+  or `ncode` opens different sessions alone and attached (`archived_lists_test.exs`). `/search`,
+  `/resume <words>`, Ctrl-R and an id still find them.
+- **Wire** (capability `home`, global scope, the target in the params): `conversations.page` and
+  `conversations.preview` are reads in replaced jobs (`Service.ConversationPages`);
+  `conversations.act` is a ledgered command in a job of its own (`Service.ConversationActs`), one
+  session after the other, each done or refused with a reason (`running queued held open gone
+  failed`). A switch does not cut an act short (`keep`), its deadline does, and then the outcome is
+  unknown and the page reads again. While a delete runs, `claim_switch/2` lets nothing open its
+  sessions.
+- **The cursor** holds the sort values and the id of the last row, so a page goes on after that row was
+  archived, deleted or used.
+- `Conversations.arrange/2`, `set_pinned/2` and `set_archived/2` write by id and leave `updated_at`
+  alone: arranging the list is not activity. They broadcast `{:projects_changed}`, which also marks
+  Home and the page stale in every backend.
+- **Client**: `UI.Sessions` (state and layout), `Reducer.Sessions`, `Projector.Sessions`,
+  `Keymap.SessionsBindings` (contexts `:sessions`, `:sessions_text`, `:sessions_confirm`). The page
+  ranks after Settings and before Home wherever that order is written (`State.surface/1`,
+  `Context.of/1`, `Keymap.editor_context/1`, `project_frame/1`, the wheel). Its rows never enter
+  `state.conversations`, which feeds Ctrl-P, `/resume` and Home.
+- **Letters on the page act, so they never act on the wrong thing**: a row being renamed stays in the
+  list until its field closes (`keep_renamed/2`), a delete goes to the rows it asked about, and after
+  Enter or `n` the page takes only movement and Esc until the service answered (`leaving?/1`).
+- A typed and a queued `/delete` are refused like a delete on the page (`delete_blocked/3`).
+- **The screen follows the service off a deleted session**: a `/delete` answers `navigate` /
+  `conversations` with the id, or, when its next session was not free, the notice titled `Conversation`
+  with another conversation's id and the words that say why (the wire refuses words in a `navigate`). A queued `/delete`
+  answers no request: its toast is followed, the only one with a `conversation_id` and no `run_id`
+  (`Reducer.deliver/2`).
+- **A fork's copied messages have no run.** `PersistedProjection.records/5` reads them as a third part of
+  its union (`copied: 1`: no run, not superseded, older than the conversation's first run) and the
+  backend keeps them in `state.copied` as turns: a prompt and the answer right after it share the
+  prompt's id as `run_id`, any later answer is a turn of its own. They are in no list of runs, so
+  `ReadModel.runless?/2` is the question to ask before anything about an item's run: their detail is
+  read with the conversation's scope, and they (`run_id == id`) make the Assistant's entry, with
+  `run: nil`, before it has a turn of its own.
+- **A watch the service refuses does not end the session**: the transport drops it. A `/delete` that
+  ran before any screen watched (a stored queue at start or after a switch) is told to the next shell
+  watch (`moved`).
+- A title is one line of at most 120 characters and 480 bytes everywhere
+  (`ServiceRequest.session_title?/1`).

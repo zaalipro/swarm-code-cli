@@ -21,7 +21,7 @@ defmodule SwarmCodeCLI.UI.ConversationsTest do
     Switcher
   }
 
-  alias SwarmCodeCLI.UI.DataSource.{AdmissionError, DTO, Delivery}
+  alias SwarmCodeCLI.UI.DataSource.{AdmissionError, DTO, Delivery, Delta}
 
   @a "11111111-1111-4111-8111-111111111111"
   @b "22222222-2222-4222-8222-222222222222"
@@ -271,6 +271,78 @@ defmodule SwarmCodeCLI.UI.ConversationsTest do
       {state, _} = respond(state, request, moved(request, [@b]))
       assert state.destination == {:conversation, @b}
       assert state.home == nil
+    end
+
+    test "why it is not the expected one is said once the view is there" do
+      {state, _} = send_draft(ready(), "/delete")
+      {state, effects} = send_draft(state, "/delete")
+      [request] = for {:command, request} <- effects, do: request
+      outcome = moved(request, [@b])
+      words = "Deleted. The conversation it would open is open in another ncode session."
+      feedback = %DTO.Feedback{kind: :notice, title: "Conversation", text: words}
+      outcome = %{outcome | feedback: feedback}
+
+      {state, _} = respond(state, request, outcome)
+      assert state.destination == {:conversation, @b}
+      assert state.notice == {:command_feedback, words}
+    end
+
+    test "/rename answers with the same title and moves nothing" do
+      {state, effects} = send_draft(ready(), "/rename Second look")
+      [request] = for {:command, request} <- effects, do: request
+      feedback = %DTO.Feedback{kind: :notice, title: "Conversation", text: "Renamed."}
+
+      {state, effects} =
+        respond(state, request, %{moved(request, [@a]) | feedback: feedback})
+
+      assert state.destination == {:conversation, @a}
+      assert for({:watch, watch} <- effects, do: watch) == []
+      assert state.notice == {:command_feedback, "Renamed."}
+    end
+
+    # A queued /delete answers no request: its toast names where the service went.
+    test "a queued /delete moves the view by its toast, and no other toast does" do
+      toast = %DTO.Toast{
+        id: "33333333-3333-4333-8333-333333333333",
+        level: :info,
+        title: "Conversation",
+        text: "Deleted by a queued /delete; this session moved to another conversation.",
+        conversation_id: @b,
+        at: 1,
+        revision: 1
+      }
+
+      finished = %{toast | title: "Finished", run_id: "r"}
+      assert toasted(ready(), finished).destination == {:conversation, @a}
+      assert toasted(ready(), %{toast | conversation_id: nil}).destination == {:conversation, @a}
+
+      state = toasted(ready(), toast)
+      assert state.destination == {:conversation, @b}
+      assert [%{text: "Deleted by" <> _}] = state.read_model.toasts
+    end
+
+    defp toasted(state, toast) do
+      watch = state.watches.shell
+
+      delivery = %Delivery{
+        kind: :delta,
+        watch_ref: watch.watch_ref,
+        request_id: nil,
+        scope: watch.scope,
+        generation: watch.generation,
+        revision: 1,
+        sequence: watch.sequence + 1,
+        body: %Delta{
+          kind: :toast,
+          entity_id: toast.id,
+          body: toast,
+          revision: 1,
+          sequence: watch.sequence + 1
+        }
+      }
+
+      {state, _} = Reducer.update(state, {:data, delivery})
+      state
     end
 
     test "without a conversation named it opens the list" do

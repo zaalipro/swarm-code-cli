@@ -12,13 +12,16 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
   One page request and one preview are out at a time. A page answer is used only
   when it is for the tab and the search in view, so a slow answer never shows up
   under another tab. What an act did is always the service's word: a session it
-  refused stays marked.
+  refused stays marked, except the open one, which goes from its own row. A row that
+  is being renamed stays in the list until the field closes, whatever became of its
+  session: letters typed into a field never act on another row.
   """
 
   alias SwarmCode.Protocol.ServiceRequest
-  alias SwarmCodeCLI.UI.{Home, Question, Reducer, Sessions, State}
+  alias SwarmCodeCLI.UI.{Home, Layout, Question, Reducer, Sessions, State}
   alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
   alias SwarmCodeCLI.UI.Home.{CopyCommand, View}
+  alias SwarmCodeCLI.UI.Reducer.Overlay
   alias SwarmCodeCLI.UI.Settings.{Buffer, Confirm}
 
   @page 50
@@ -35,10 +38,13 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
 
   # ---------------------------------------------------------- open and close
 
-  @doc "Opens the page over the shell or Home; a layer or Settings keeps the keys."
+  @doc """
+  Opens the page over the shell or Home; a layer or Settings keeps the keys. An agent's
+  overlay closes, as it does for going anywhere else.
+  """
   @spec open(State.t()) :: {State.t(), [term()]}
   def open(%{sessions: nil, settings: nil, layers: []} = state),
-    do: {%{state | sessions: Sessions.new()}, []}
+    do: {%{Overlay.close(state) | sessions: Sessions.new()}, []}
 
   def open(state), do: {state, []}
 
@@ -61,7 +67,23 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
   def handle(%{sessions: %{mode: {:confirm, _}}} = state, verb), do: confirm(state, verb)
   def handle(%{sessions: %{mode: {:rename, _, _, _}}} = state, verb), do: rename(state, verb)
   def handle(%{sessions: %{mode: {:search, _}}} = state, verb), do: search(state, verb)
-  def handle(state, verb), do: browse(state, verb)
+
+  # Enter and `n` leave the page once the service answered. What is typed meanwhile is
+  # meant for the session that opens, not for the rows still on screen.
+  def handle(state, verb) do
+    if leaving?(state) and not looks?(verb), do: {state, []}, else: browse(state, verb)
+  end
+
+  defp leaving?(state) do
+    Enum.any?(state.requests, fn {_id, request} ->
+      request.origin in [{:conversation, :open}, {:conversation, :new}]
+    end)
+  end
+
+  defp looks?({:wheel, _}), do: true
+
+  defp looks?(verb),
+    do: verb in @moves or verb in [:tab_next, :tab_previous, :escape, :close, :interrupt]
 
   defp browse(state, verb) when verb in @moves, do: {move(state, verb), []}
   defp browse(state, {:wheel, delta}), do: {wheel(state, delta), []}
@@ -209,7 +231,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
 
   # -------------------------------------------------------------- the rename
 
-  defp rename(state, :escape), do: {set_mode(state, :browse), []}
+  # The list is read again: it may have kept the row only for its field.
+  defp rename(state, :escape), do: {state |> set_mode(:browse) |> again(), []}
 
   defp rename(%{sessions: %{mode: {:rename, id, buffer, _}}} = state, :interrupt) do
     if buffer.text == "",
@@ -236,7 +259,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
 
     cond do
       row == nil or title == row.title ->
-        {set_mode(state, :browse), []}
+        {state |> set_mode(:browse) |> again(), []}
 
       ServiceRequest.session_title?(title) ->
         state |> set_mode(:browse) |> act(:rename, [row], title)
@@ -264,7 +287,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
       [row] ->
         confirm = %{
           confirm: %Confirm{title: "Delete “#{row.title}”?", danger: "Delete", letter: "y"},
-          ids: [row.id],
+          rows: [row],
           marked?: marked?,
           numbers: row.id
         }
@@ -286,22 +309,21 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
 
         set_mode(
           state,
-          {:confirm,
-           %{confirm: confirm, ids: Enum.map(rows, & &1.id), marked?: marked?, numbers: nil}}
+          {:confirm, %{confirm: confirm, rows: rows, marked?: marked?, numbers: nil}}
         )
     end
   end
 
-  # The numbers of the one session in question, once its preview is there.
+  # The numbers of the one session in question, once its preview is there. It is the
+  # row as it was asked about: a new list may have left it out.
   defp count_numbers(%{sessions: %{mode: {:confirm, %{numbers: id} = asked}} = page} = state)
        when is_binary(id) do
-    row = Enum.find(Sessions.rows(page) ++ Map.values(page.marks), &(&1.id == id))
-    answered? = row != nil and Sessions.preview_fresh?(page, row)
+    [row] = asked.rows
 
     {lines, counting?} =
       cond do
-        row != nil and not answered? -> {[], true}
-        preview = row && Sessions.preview(page, row) -> {delete_lines(preview), false}
+        not Sessions.preview_fresh?(page, row) -> {[], true}
+        preview = Sessions.preview(page, row) -> {delete_lines(preview), false}
         true -> {["Its numbers could not be read." | delete_lines(nil)], false}
       end
 
@@ -360,15 +382,21 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
   defp confirm(%{sessions: %{mode: {:confirm, %{confirm: %{counting?: true}}}}} = state, :answer),
     do: {state, []}
 
-  defp confirm(%{sessions: %{mode: {:confirm, asked}} = page} = state, :answer) do
+  # What was asked about is what goes, also when a new list left a row out meanwhile.
+  defp confirm(%{sessions: %{mode: {:confirm, asked}}} = state, :answer) do
     state = set_mode(state, :browse)
     current = Home.current_conversation_id(state)
 
-    if not asked.marked? and asked.ids == [current] do
-      delete_open(state)
-    else
-      rows = Enum.filter(Sessions.rows(page) ++ Map.values(page.marks), &(&1.id in asked.ids))
-      act(state, :delete, Enum.uniq_by(rows, & &1.id), nil)
+    case asked do
+      %{marked?: false, rows: [%{id: ^current}]} ->
+        delete_open(state)
+
+      # The service has it open, but another view (Activity) is in front of it.
+      %{marked?: false, rows: [%{current: true}]} ->
+        {note(state, "Open it first (Enter), then delete it."), []}
+
+      %{rows: rows} ->
+        act(state, :delete, rows, nil)
     end
   end
 
@@ -381,9 +409,15 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
     {left, home} = Reducer.Home.close(left, :opened)
 
     case Reducer.sessions_command(left, "/delete") do
-      {_, []} -> {note(state, "Not ready yet: try again in a moment."), []}
+      {_, []} -> {note(state, not_ready(state)), []}
       {left, sent} -> {left, closed ++ home ++ sent}
     end
+  end
+
+  defp not_ready(state) do
+    if Layout.for_state(state).mutations_visible?,
+      do: "Not ready yet: try again in a moment.",
+      else: "This terminal is too small to delete the open session: 16 rows are enough."
   end
 
   # ----------------------------------------------------- open, new, copy, need
@@ -525,6 +559,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
 
   defp listed(page, rows, body) do
     first? = map_size(page.lists) == 0
+    rows = keep_renamed(rows, page)
     list = %{query: page.query, rows: rows, next: body.next_cursor}
     page = %{page | lists: Map.put(page.lists, page.tab, list), error?: false}
 
@@ -534,7 +569,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
         do: %{page | selected: body.current_id},
         else: page
 
-    page |> remark(rows) |> Sessions.settle() |> keep_mode()
+    page |> remark(rows) |> Sessions.settle()
   end
 
   # A mark shows and pins by the row as it is now.
@@ -547,12 +582,18 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
     %{page | marks: marks}
   end
 
-  # A row that is being renamed and went away takes its field with it.
-  defp keep_mode(%{mode: {:rename, id, _, _}} = page) do
-    if Enum.any?(Sessions.rows(page), &(&1.id == id)), do: page, else: %{page | mode: :browse}
+  # A row that went away while it is being renamed keeps its place and its field. Enter
+  # still asks the service, which knows whether the session is there.
+  defp keep_renamed(rows, %{mode: {:rename, id, _, _}} = page) do
+    old = Sessions.rows(page)
+    at = Enum.find_index(old, &(&1.id == id))
+
+    if at == nil or Enum.any?(rows, &(&1.id == id)),
+      do: rows,
+      else: List.insert_at(rows, at, Enum.at(old, at))
   end
 
-  defp keep_mode(page), do: page
+  defp keep_renamed(rows, _page), do: rows
 
   defp preview_answer(%{sessions: %{preview: asked} = page} = state, body) do
     answer =
@@ -611,7 +652,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
   defp acted(%{sessions: page} = state, action, ids, %{result: result, identifiers: made}) do
     kept = for %{id: id, reason: reason} <- result.refused, reason != :gone, do: id
     done = ids -- kept
-    page = %{page | marks: Map.drop(page.marks, done), again?: true}
+    open = for %{id: id, reason: :open} <- result.refused, do: id
+    page = %{page | marks: Map.drop(page.marks, done ++ open), again?: true}
 
     page =
       cond do
@@ -629,7 +671,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
         page
 
       list ->
-        list = %{list | rows: Enum.reject(list.rows, &(&1.id in ids))}
+        rows = list.rows |> Enum.reject(&(&1.id in ids)) |> keep_renamed(page)
+        list = %{list | rows: rows}
         Sessions.settle(%{page | lists: Map.put(page.lists, page.tab, list)})
     end
   end
@@ -661,18 +704,22 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
       true ->
         what = if single? and name != nil, do: "“#{name}”", else: Integer.to_string(done)
 
-        "#{@done[action]} #{what}#{place(state, action, result.path)}." <>
+        "#{@done[action]} #{what}#{place(state, action, result.path, done)}." <>
           skipped_words(result.refused)
     end
   end
 
-  defp place(state, :export, path) when is_binary(path) do
-    " to " <>
-      CopyCommand.abbreviate(path, View.launch_fact(state, :home)) <>
-      if(Map.get(state, :attached?, false), do: " on the ncode serve machine", else: "")
-  end
+  defp place(state, :export, path, _done) when is_binary(path),
+    do: " to " <> CopyCommand.abbreviate(path, View.launch_fact(state, :home)) <> machine(state)
 
-  defp place(_state, _action, _path), do: ""
+  # Without a Downloads folder each file goes to its own project.
+  defp place(state, :export, nil, done) when done > 1,
+    do: " to the folders of their projects" <> machine(state)
+
+  defp place(_state, _action, _path, _done), do: ""
+
+  defp machine(state),
+    do: if(Map.get(state, :attached?, false), do: " on the ncode serve machine", else: "")
 
   defp skipped_words([]), do: ""
 
@@ -802,8 +849,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Sessions do
     end
   end
 
-  defp asked_numbers(%{mode: {:confirm, %{numbers: id}}} = page) when is_binary(id),
-    do: Enum.find(Sessions.rows(page) ++ Map.values(page.marks), &(&1.id == id))
+  defp asked_numbers(%{mode: {:confirm, %{numbers: id, rows: [row]}}}) when is_binary(id),
+    do: row
 
   defp asked_numbers(_page), do: nil
 

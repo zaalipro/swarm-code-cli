@@ -512,7 +512,26 @@ defmodule SwarmCode.Daemon.Service.OrbitBackendTest do
            source_epoch: "44444444-4444-4444-8444-444444444444"}
         )
 
-      for request <- [overview_request(), search_request("anything")] do
+      pages = [
+        %ServiceRequest{
+          operation: :conversations_page,
+          params: %{
+            "tab" => "all",
+            "query" => nil,
+            "cursor" => nil,
+            "page_size" => 5,
+            "byte_limit" => 9_000
+          },
+          timeout_ms: 5_000
+        },
+        %ServiceRequest{
+          operation: :conversations_preview,
+          params: %{"conversation_id" => conversation_id, "byte_limit" => 9_000},
+          timeout_ms: 5_000
+        }
+      ]
+
+      for request <- [overview_request(), search_request("anything")] ++ pages do
         assert {:error, %{"op" => "error", "code" => "not_allowed"}} =
                  request(backend, "live", global(), request)
       end

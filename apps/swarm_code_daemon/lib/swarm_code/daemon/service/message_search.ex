@@ -21,7 +21,7 @@ defmodule SwarmCode.Daemon.Service.MessageSearch do
       safe ->
         winners = """
         SELECT m.conversation_id, c.title, c.updated_at, messages_fts.rowid,
-               MIN(messages_fts.rank) AS r
+               c.archived_at IS NOT NULL, MIN(messages_fts.rank) AS r
         FROM messages_fts
         JOIN messages m ON m.rowid = messages_fts.rowid
         JOIN conversations c ON c.id = m.conversation_id
@@ -38,12 +38,13 @@ defmodule SwarmCode.Daemon.Service.MessageSearch do
           {:ok, %{rows: [_ | _] = rows}} ->
             snippets = snippets(safe, Enum.map(rows, &Enum.at(&1, 3)))
 
-            Enum.map(rows, fn [id, title, updated_at, rowid, _rank] ->
+            Enum.map(rows, fn [id, title, updated_at, rowid, archived, _rank] ->
               %{
                 conversation_id: id,
                 title: title || "Untitled",
                 snippet: Map.get(snippets, rowid) || "",
-                updated_at: updated_at
+                updated_at: updated_at,
+                archived?: archived == 1
               }
             end)
 

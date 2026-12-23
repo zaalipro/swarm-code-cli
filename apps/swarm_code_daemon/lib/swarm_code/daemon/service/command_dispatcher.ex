@@ -10,7 +10,6 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
 
   alias SwarmCode.Domain.{
     Agents,
-    AtomicFile,
     Conversations,
     Engine,
     Attachments,
@@ -23,7 +22,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
     Workflows
   }
 
-  alias SwarmCode.Domain.Conversations.{Conversation, Export, Run}
+  alias SwarmCode.Domain.Conversations.{Conversation, Run}
+  alias SwarmCode.Daemon.Service.ConversationExport
   alias SwarmCode.Daemon.Service.Rewind
   import Ecto.Query, only: [from: 2]
 
@@ -650,7 +650,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   defp execute(conv, %{action: :rename_conversation} = cmd, _) do
     title = cmd |> Map.get(:title, "") |> to_string() |> String.trim()
 
-    if title != "" and String.length(title) <= 200 do
+    if SwarmCode.Protocol.ServiceRequest.session_title?(title) do
       with {:ok, renamed} <- Conversations.rename(conv, title),
            do: result(conv, cmd.name, :renamed, %{title: renamed.title})
     else
@@ -823,7 +823,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
         %{
           conversation_id: hit.conversation_id,
           title: clip(hit.title),
-          snippet: clip(hit.snippet),
+          snippet: clip(if(hit.archived?, do: "archived · ", else: "") <> hit.snippet),
           at: search_at(hit.updated_at)
         }
       end)
@@ -832,8 +832,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   end
 
   defp execute(conv, %{action: :export} = cmd, _) do
-    with {:ok, root, path} <- export_target(conv, cmd.path),
-         :ok <- AtomicFile.replace(root, path, Export.to_markdown(conv.id)) do
+    with {:ok, path} <- ConversationExport.write(conv, cmd.path) do
       report(conv, cmd.name, "Exported", "Wrote this conversation to\n" <> path)
     else
       {:error, reason} when reason in @errors -> {:error, reason}
@@ -939,49 +938,6 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
       [{id, _}] -> {:ok, id}
       _ -> {:error, :ambiguous_conversation}
     end
-  end
-
-  # No file named: `~/Downloads` (or the `:export_dir` setting) when there is
-  # one, else the project root, as `<title>_<date>.md`, never over an existing
-  # file. A named file is inside the project.
-  defp export_target(conv, nil) do
-    downloads =
-      Application.get_env(:swarm_code_daemon, :export_dir) ||
-        if home = System.user_home(), do: Path.join(home, "Downloads")
-
-    root = if downloads && File.dir?(downloads), do: downloads, else: conv.project.root_path
-    {:ok, root, unique(Path.join(root, export_name(conv)))}
-  end
-
-  defp export_target(conv, path) do
-    root = conv.project.root_path
-    expanded = Path.expand(path, root)
-    expanded = if File.dir?(expanded), do: Path.join(expanded, export_name(conv)), else: expanded
-
-    if SwarmCode.Domain.Tools.Path.confined?(root, Path.dirname(expanded)) and
-         Path.extname(expanded) in [".md", ".markdown", ".txt"],
-       do: {:ok, root, unique(expanded)},
-       else: {:error, :invalid_argument}
-  end
-
-  defp export_name(conv) do
-    slug =
-      (conv.title || "untitled")
-      |> String.downcase()
-      |> String.replace(~r/[^\w]+/u, "-")
-      |> String.trim("-")
-      |> String.slice(0, 60)
-
-    "#{if slug == "", do: "conversation", else: slug}_#{Date.to_iso8601(Date.utc_today())}.md"
-  end
-
-  defp unique(path, n \\ 1) do
-    candidate =
-      if n == 1,
-        do: path,
-        else: Path.rootname(path) <> "-#{n}" <> Path.extname(path)
-
-    if File.exists?(candidate) and n < 100, do: unique(path, n + 1), else: candidate
   end
 
   defp mode_words("read_only"), do: "read-only"

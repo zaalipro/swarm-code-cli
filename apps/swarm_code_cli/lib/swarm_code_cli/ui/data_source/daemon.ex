@@ -549,6 +549,30 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
     end
   end
 
+  # A watch the service refuses (its session was deleted while the request was on its
+  # way) is over. The session goes on: what moved the service tells the screen where to.
+  defp receive_non_retired_reply(%Message{type: :error, request_id: id} = message, state) do
+    pending =
+      Enum.find(state.watches, fn {_ref, entry} ->
+        entry.wire_id == id and entry.phase == :pending
+      end)
+
+    with {ref, %{watch: watch, wire_ref: wire}} <- pending,
+         true <- message.nonce == state.nonce do
+      Logger.warning("SwarmCode: the daemon refused a #{watch.slot} watch")
+
+      {:ok,
+       %{
+         state
+         | watches: Map.delete(state.watches, ref),
+           wire_refs: Map.delete(state.wire_refs, wire),
+           retired_watches: remember(state.retired_watches, wire, @recent_watches)
+       }}
+    else
+      _ -> :error
+    end
+  end
+
   defp receive_non_retired_reply(_, _), do: :error
 
   defp receive_reply(message, frame_bytes, request, state) do

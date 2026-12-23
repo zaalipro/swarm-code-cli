@@ -123,13 +123,13 @@ defmodule SwarmCode.Daemon.Service.HomeOverview do
   end
 
   # The conversations the user made themselves: not research, not a scheduled
-  # task's, and not an empty one (D11: no run and no live user message, the
+  # task's, not an archived one, and not an empty one (D11: no run and no live user message, the
   # one `SessionSelection.open/2` gives a project nothing was said in; it is
   # the client's `Home.empty?/1`). `query` names its conversation binding `:c`.
   defp own_conversations(query) do
     from(c in query,
       where:
-        is_nil(c.research_id) and is_nil(c.scheduled_task_id) and
+        is_nil(c.research_id) and is_nil(c.scheduled_task_id) and is_nil(c.archived_at) and
           (exists(from(r in Run, where: r.conversation_id == parent_as(:c).id, select: 1)) or
              exists(
                from(m in Message,

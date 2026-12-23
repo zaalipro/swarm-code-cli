@@ -93,7 +93,42 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     m = from([m, r] in m, select: %{id: m.id, inserted_at: m.inserted_at})
     n = from([n, r] in n, select: %{id: n.id, inserted_at: n.inserted_at})
 
-    from(x in subquery(union_all(m, ^n)))
+    if scope && scope.kind == :run do
+      from(x in subquery(union_all(m, ^n)))
+    else
+      c = from(c in copied_query(conversation), select: %{id: c.id, inserted_at: c.inserted_at})
+      from(x in subquery(m |> union_all(^n) |> union_all(^c)))
+    end
+  end
+
+  # /sessions: a fork copies the messages of its conversation without their runs.
+  # They are the ones older than the conversation's first run; a later message
+  # without a run is still waiting for it.
+  defp copied_query(conversation) do
+    first_run =
+      from(r in Run,
+        where: r.conversation_id == ^conversation,
+        select: fragment("coalesce(min(?), '9999')", r.inserted_at)
+      )
+
+    from(c in Message,
+      where: c.conversation_id == ^conversation and is_nil(c.run_id),
+      where: is_nil(c.superseded_at) and c.role in ["user", "assistant", "swarm"],
+      where: c.inserted_at < subquery(first_run)
+    )
+  end
+
+  @doc "Which of the messages `ids` were rewound away: gone, not only out of a window."
+  def superseded_ids(_conversation, []), do: []
+
+  def superseded_ids(conversation, ids) do
+    Repo.all(
+      from(m in Message,
+        where:
+          m.conversation_id == ^conversation and m.id in ^ids and not is_nil(m.superseded_at),
+        select: m.id
+      )
+    )
   end
 
   @doc """
@@ -180,7 +215,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
               m.reply_to_run_id,
               m.run_id
             ),
-          thought: fragment("0")
+          thought: fragment("0"),
+          copied: fragment("0")
         }
       )
 
@@ -240,11 +276,65 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
               "case when ? = 'llm' and coalesce(?, '') = '' then 1 else 0 end",
               n.op_type,
               n.result
-            )
+            ),
+          copied: fragment("0")
         }
       )
 
-    from(x in subquery(union_all(m, ^n)))
+    if scope && scope.kind == :run do
+      from(x in subquery(union_all(m, ^n)))
+    else
+      c = copied_records_query(conversation, ids)
+      from(x in subquery(m |> union_all(^n) |> union_all(^c)))
+    end
+  end
+
+  # The copied messages as the message half lists its rows. A prompt and the answer
+  # right after it are one turn: with no run to name, `run_id` is the prompt's id. What
+  # came after that answer (a swarm's report, a next turn the engine started) had a run
+  # of its own and is a turn of its own.
+  defp copied_records_query(conversation, ids) do
+    c = copied_query(conversation)
+    c = if ids, do: from(c in c, where: c.id in ^ids), else: c
+
+    from(c in c,
+      select: %{
+        id: c.id,
+        run_id:
+          fragment(
+            "case when ? = 'user' then ? else coalesce((select case when p.role = 'user' then p.id end from messages p where p.conversation_id = ? and p.position < ? and p.role in ('user', 'assistant', 'swarm') and p.run_id is null and p.superseded_at is null order by p.position desc limit 1), ?) end",
+            c.role,
+            c.id,
+            c.conversation_id,
+            c.position,
+            c.id
+          ),
+        node_id: c.id,
+        role: c.role,
+        text: fragment("substr(coalesce(?, ''), 1, 8192)", c.content),
+        reasoning: fragment("substr(coalesce(?, ''), 1, 2048)", c.reasoning),
+        attachments: c.attachments,
+        status: fragment("'done'"),
+        inserted_at: c.inserted_at,
+        updated_at: c.updated_at,
+        text_bytes: fragment("coalesce(octet_length(?), 0)", c.content),
+        reasoning_bytes: fragment("coalesce(octet_length(?), 0)", c.reasoning),
+        source_kind: c.role,
+        op_type: fragment("null"),
+        title: fragment("null"),
+        detail: fragment("null"),
+        input: fragment("null"),
+        agent_id: fragment("null"),
+        started_at: c.inserted_at,
+        finished_at: c.inserted_at,
+        tokens_in: c.tokens_in,
+        tokens_out: c.tokens_out,
+        result_bytes: fragment("0"),
+        steer: fragment("0"),
+        thought: fragment("0"),
+        copied: fragment("1")
+      }
+    )
   end
 
   # Window eviction is not removal. Only retire nodes whose answer is now
@@ -807,13 +897,13 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   @doc """
   pass70 C3: a keyset page of the project's conversations, newest first
   (`updated_at`, then id). Research conversations are the research's, not the
-  user's, and stay out. `cursor` is the id of the last row of the previous
+  user's, and archived ones were put away: both stay out. `cursor` is the id of the last row of the previous
   page. Returns `{:ok, rows, more?}` or `{:error, :invalid_request}`.
   """
   def conversations(project_id, cursor, limit) do
     base =
       from(c in Conversation,
-        where: c.project_id == ^project_id and is_nil(c.research_id)
+        where: c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.archived_at)
       )
 
     boundary =
@@ -860,8 +950,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   @doc """
   orbit S3: the project's conversations whose title, or any user message that
   is not superseded, contains `query` (ASCII case-insensitive; `%`, `_` and `\\`
-  match themselves), newest first, at most `limit`. Research conversations stay
-  out, as in `conversations/3`, and the rows have the same shape. There is no
+  match themselves), newest first, at most `limit`. Research and archived
+  conversations stay out, as in `conversations/3`, and the rows have the same shape. There is no
   next page: the caller asks for what it wants to see.
   """
   @spec conversation_search(String.t(), String.t(), pos_integer()) :: {:ok, [map()], false}
@@ -873,7 +963,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
         from(c in Conversation,
           as: :c,
           where:
-            c.project_id == ^project_id and is_nil(c.research_id) and
+            c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.archived_at) and
               (fragment("lower(coalesce(?, '')) LIKE ? ESCAPE '\\'", c.title, ^pattern) or
                  exists(
                    from(m in Message,
@@ -899,11 +989,15 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     {:ok, decorate(rows), false}
   end
 
-  defp escape_like(text), do: String.replace(text, ["\\", "%", "_"], &("\\" <> &1))
+  @doc false
+  def escape_like(text), do: String.replace(text, ["\\", "%", "_"], &("\\" <> &1))
 
-  # Each page row with its run count and newest finish (`:stats`) and the first
-  # line of its newest prompt (`:last_prompt`), in two queries for the page.
-  defp decorate(page) do
+  @doc """
+  Each row of a page with its run count and newest finish (`:stats`) and the
+  first line of its newest prompt (`:last_prompt`), in two queries for the page.
+  """
+  @spec decorate([map()]) :: [map()]
+  def decorate(page) do
     ids = Enum.map(page, & &1.id)
 
     stats =
@@ -952,7 +1046,15 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
       )
     )
     |> Map.new(fn {id, text} ->
-      line = text |> String.split("\n", parts: 2) |> hd() |> String.trim() |> String.slice(0, 80)
+      # A prompt that starts with blank lines still has a first line to show.
+      line =
+        text
+        |> String.trim_leading()
+        |> String.split("\n", parts: 2)
+        |> hd()
+        |> String.trim()
+        |> String.slice(0, 80)
+
       {id, if(line == "", do: nil, else: line)}
     end)
   end

@@ -165,7 +165,23 @@ defmodule SwarmCodeCLI.UI.MainView do
     groups =
       if chat == [], do: groups, else: [%{group(:assistant, chat) | key: :assistant} | groups]
 
-    Enum.sort_by(groups, fn %{runs: [first | _]} -> {first.created_sequence, first.id} end)
+    groups =
+      Enum.sort_by(groups, fn %{runs: [first | _]} -> {first.created_sequence, first.id} end)
+
+    if chat == [], do: copied(state, id) ++ groups, else: groups
+  end
+
+  # /sessions: the messages a fork copied have no run and are the assistant's, also
+  # before it has a turn of its own here. A copied prompt stands for its turn: the
+  # turn's id is its own, which no run's item has.
+  defp copied(state, id) do
+    prompt =
+      state.read_model.transcript
+      |> Map.values()
+      |> Enum.filter(&(&1.conversation_id == id and &1.run_id == &1.id and &1.kind != :shell))
+      |> Enum.max_by(&{&1.role == :user, &1.created_sequence, &1.id}, fn -> nil end)
+
+    if prompt, do: [%{key: :assistant, look: :assistant, runs: [], prompt: prompt}], else: []
   end
 
   # A research is the project's. One the user started from this conversation
@@ -189,24 +205,22 @@ defmodule SwarmCodeCLI.UI.MainView do
   defp author?(run),
     do: run.kind == :chat and String.starts_with?(run.title, "/create-workflow")
 
-  defp entry(%{key: key, look: look, research: research}, state) do
-    {kind, role, name} = Map.fetch!(@looks, look)
-
+  defp entry(%{research: research} = group, state) do
     %{
-      key: key,
-      kind: kind,
-      role: role,
-      mark: Draw.mark(look, state),
-      name: name,
-      run: nil,
-      runs: [],
-      research: research,
-      state: if(ResearchFact.live?(research), do: :working, else: research.state),
-      request: Model.flat(research.title),
-      started_at: research.started_at,
-      finished_at: research.finished_at
+      without_run(group, state)
+      | research: research,
+        state: if(ResearchFact.live?(research), do: :working, else: research.state),
+        request: Model.flat(research.title),
+        started_at: research.started_at,
+        finished_at: research.finished_at
     }
   end
+
+  defp entry(%{prompt: prompt} = group, state),
+    do: %{
+      without_run(group, state)
+      | request: prompt.text |> String.slice(0, 512) |> Model.flat()
+    }
 
   defp entry(%{key: key, look: look, runs: [first | _] = runs}, state) do
     {kind, role, name} = Map.fetch!(@looks, look)
@@ -235,6 +249,25 @@ defmodule SwarmCodeCLI.UI.MainView do
       request: request(asked),
       started_at: begun.started_at,
       finished_at: run.finished_at
+    }
+  end
+
+  defp without_run(%{key: key, look: look}, state) do
+    {kind, role, name} = Map.fetch!(@looks, look)
+
+    %{
+      key: key,
+      kind: kind,
+      role: role,
+      mark: Draw.mark(look, state),
+      name: name,
+      run: nil,
+      runs: [],
+      research: nil,
+      state: :done,
+      request: "",
+      started_at: nil,
+      finished_at: nil
     }
   end
 

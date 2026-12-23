@@ -46,7 +46,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   alias SwarmCodeCLI.UI.Hint
   alias SwarmCodeCLI.UI.DataSource.DTO.Outcome
   alias SwarmCodeCLI.UI.Projector.{ApprovalCard, KeyLabel, RunPalette, RunsDashboard}
-  alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.{Delta, DTO, Request}
 
   # The query is drawn on the dashboard header line beside the counts, so it is
   # bounded rather than allowed to grow with every keystroke.
@@ -502,8 +502,15 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp transition(state, {:overlay_open, run, node}) do
     case Overlay.open(state, run, node) do
-      {:ok, next} -> Overlay.request_detail(next)
-      {:error, text} -> feedback(state, text)
+      {:ok, next} ->
+        # The overlay is the chat's: a page in front of the chat gives way to it.
+        {next, page} = Reducer.Sessions.close(next)
+        {next, home} = Reducer.Home.close(next, :opened)
+        {next, asked} = Overlay.request_detail(next)
+        {next, page ++ home ++ asked}
+
+      {:error, text} ->
+        feedback(state, text)
     end
   end
 
@@ -1919,14 +1926,14 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   # cli74: the settings layer follows its deltas and a resynced shell watch.
   defp transition(%{settings: %SwarmCodeCLI.UI.Settings.Layer{}} = state, {:data, delivery}) do
-    {state, effects} = Watch.deliver(state, delivery)
+    {state, effects} = deliver(state, delivery)
     {state, more} = SwarmCodeCLI.UI.Reducer.Settings.Responses.data(state, delivery)
     {state, effects ++ more}
   end
 
   # While the agent overlay is up, news about its run asks for a fresh detail.
   defp transition(%{overlay: %{run_id: run}} = state, {:data, delivery}) do
-    {state, effects} = Watch.deliver(state, delivery)
+    {state, effects} = deliver(state, delivery)
 
     case delivery do
       %{kind: :delta, body: %{run_id: ^run}} when state.overlay != nil ->
@@ -1938,7 +1945,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     end
   end
 
-  defp transition(state, {:data, delivery}), do: Watch.deliver(state, delivery)
+  defp transition(state, {:data, delivery}), do: deliver(state, delivery)
   defp transition(state, {:quit_requested, :detach}), do: exit_requested(state, :detach)
 
   defp transition(state, {:quit_requested, :daemon_shutdown}) do
@@ -1986,6 +1993,14 @@ defmodule SwarmCodeCLI.UI.Reducer do
       {:accepted, %{kind: :navigate, feature: :conversations}, {:draft, _}, _} ->
         {followed, more} = follow_service(settled, outcome.identifiers)
         {followed, effects ++ more}
+
+      # A `/delete` whose next session was not free moved to another one. The words
+      # say why; they are shown once the view is there. (`/rename` answers with this
+      # title too, and names the session it was typed in.)
+      {:accepted, %{kind: :notice, title: "Conversation", text: words}, {:draft, {from, _}}, _}
+      when outcome.identifiers != [] and hd(outcome.identifiers) != from ->
+        {followed, more} = follow_service(settled, outcome.identifiers)
+        {%{followed | notice: {:command_feedback, words}}, effects ++ more}
 
       {:accepted, %{kind: kind} = feedback, {:draft, {conversation, _}}, {conversation, _}}
       when feedback.conversation_id in [nil, conversation] ->
@@ -2081,6 +2096,25 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
     if words, do: {%{state | notice: {:command_feedback, words}}, []}, else: {state, []}
   end
+
+  # A queued `/delete` runs with no request of this screen to answer: the toast that
+  # says so names the conversation the service moved to, and the view follows it there.
+  # No other toast without a run names a conversation.
+  defp deliver(state, %{kind: :delta, body: %Delta{kind: :toast, body: toast}} = delivery)
+       when is_binary(toast.conversation_id) and is_nil(toast.run_id) do
+    known? = toast in state.read_model.toasts
+    {state, effects} = Watch.deliver(state, delivery)
+
+    if not known? and toast in state.read_model.toasts and
+         state.destination != {:conversation, toast.conversation_id} do
+      {state, more} = navigate_conversation(Overlay.close(state), toast.conversation_id)
+      {state, effects ++ more}
+    else
+      {state, effects}
+    end
+  end
+
+  defp deliver(state, delivery), do: Watch.deliver(state, delivery)
 
   defp follow_service(state, [id | _]), do: navigate_conversation(state, id)
   defp follow_service(state, _none), do: open_conversation_list(state)
@@ -3178,7 +3212,14 @@ defmodule SwarmCodeCLI.UI.Reducer do
         case Keymap.draft_send(view) do
           {:ok, action} ->
             {sent, more} = transition(view, action)
-            {%{sent | home: state.home}, effects ++ more}
+            # What was in front stays there; a kept `/sessions` or `/home` opens its page.
+            shown = %{
+              sent
+              | home: sent.home || state.home,
+                sessions: sent.sessions || state.sessions
+            }
+
+            {shown, effects ++ more}
 
           :ignore ->
             {%{state | deferred_send: nil, notice: view.notice}, effects}

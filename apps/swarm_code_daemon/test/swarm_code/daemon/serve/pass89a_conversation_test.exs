@@ -296,7 +296,8 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert outcome["status"] == "accepted", "the delete was answered #{outcome["status"]}"
     assert [fresh] = outcome["identifiers"]
     refute fresh in [a.id, b.id]
-    assert %{"kind" => "notice", "text" => words} = outcome["feedback"]
+    # The terminal follows a notice of this title to the conversation it names.
+    assert %{"kind" => "notice", "title" => "Conversation", "text" => words} = outcome["feedback"]
     assert words =~ "another ncode session"
 
     # Deleted, and nothing of it is held; the fresh one is this session's.
@@ -542,10 +543,10 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert Claim.holder(a) == backend
   end
 
-  # A deleted conversation keeps nothing: its `!cmd` (which could save its
-  # output nowhere and be stopped from nowhere) stops with it, so the
-  # conversation the session lands on runs, shows and stops its own at once.
-  test "B9: a !cmd whose conversation was deleted stops with it; the next !cmd and Esc work where it lands",
+  # A running `!cmd` keeps its conversation (/sessions spec: `/delete` asks as the page
+  # does); once it is stopped the conversation goes, and the one the session lands on
+  # runs, shows and stops its own at once.
+  test "B9: /delete waits for a running !cmd; the next !cmd and Esc work where it lands",
        c do
     b = conversation!(c)
     a = c.a.id
@@ -555,7 +556,7 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert Claim.holder(b.id) == backend
   end
 
-  test "B9 outside serve: /delete stops the deleted conversation's !cmd too", c do
+  test "B9 outside serve: /delete waits for a running !cmd too", c do
     b = conversation!(c)
     deleted_then_own_command!(c, standalone!(c), c.a.id, b.id)
   end
@@ -571,13 +572,18 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
       %{task: %Task{pid: shell_pid}} = :sys.get_state(backend).shell
       shell_monitor = Process.monitor(shell_pid)
 
+      refused = dispatch(backend, a, "/delete")
+      assert refused["status"] == "rejected"
+      assert refused["reason"]["text"] =~ "unfinished work"
+      assert Process.alive?(shell_pid) and Conversations.get(a) != nil
+
+      assert call(backend, :shell_stop, %{}, scope(a))["status"] == "accepted"
+      assert_receive {:DOWN, ^shell_monitor, :process, _, _}, 2_000
+      assert eventually(fn -> shell_idle?(backend) end, 400)
+
       assert dispatch(backend, a, "/delete")["status"] == "accepted"
       assert shown(backend) == b
       assert Conversations.get(a) == nil
-
-      # Its command stopped with it, while its release file is still absent.
-      assert_receive {:DOWN, ^shell_monitor, :process, _, _}, 2_000
-      assert shell_idle?(backend)
 
       # B runs its own `!cmd` at once, shows it running, and Esc stops it.
       assert shell!(backend, b, held_command(held, marker <> "-held"))["status"] == "accepted"

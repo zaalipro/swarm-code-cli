@@ -5,7 +5,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
   @palette_key SwarmCodeCLI.UI.Projector.KeyLabel.primary(
                  SwarmCodeCLI.UI.Keymap.Bindings.fetch(:command_palette)
                )
-  alias SwarmCodeCLI.UI.{MainView, SafeText, SlashPalette, Theme}
+  alias SwarmCodeCLI.UI.{MainView, ReadModel, SafeText, SlashPalette, Theme}
   alias SwarmCodeCLI.UI.Scene.{Block, Span}
   alias SwarmCodeCLI.UI.Paint.{Metrics, Options}
   alias SwarmCodeCLI.UI.Projector.{AgentFrames, AllRuns, ApprovalCard, Composer, Density}
@@ -538,7 +538,15 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
   defp urgency_rank(_), do: 3
 
   defp detail_actions(state) do
-    run = Support.run(state)
+    # pass71 F1/F2 (review R1/R2): the selected item's own text first, so
+    # Enter and `o` on a cut reply or a long command output open that item.
+    # A message without a run (a fork's copies) stands for itself.
+    chosen = Map.get(state.read_model.transcript, Map.get(state.selection, "main"))
+
+    run_id =
+      if chosen && ReadModel.runless?(state.read_model, chosen),
+        do: chosen.run_id,
+        else: Map.get(Support.run(state) || %{}, :id)
 
     # One action per kind of detail, for the newest item that has it, labelled
     # by what it opens: two anonymous "Full text" buttons told the user nothing.
@@ -546,14 +554,10 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
       state.read_model.transcript
       |> Enum.sort_by(&elem(&1, 0), :desc)
       |> Enum.map(&elem(&1, 1))
-      |> Enum.filter(&(run && &1.run_id == run.id))
-
-    # pass71 F1/F2 (review R1/R2): the selected item's own text first, so
-    # Enter and `o` on a cut reply or a long command output open that item.
-    chosen = Map.get(state.read_model.transcript, Map.get(state.selection, "main"))
+      |> Enum.filter(&(run_id && &1.run_id == run_id))
 
     chosen =
-      if (match?(%{detail_ref: %{id: _}}, chosen) and run) && chosen.run_id == run.id,
+      if match?(%{detail_ref: %{id: _}, run_id: ^run_id}, chosen),
         do: chosen,
         else: Enum.find(items, &(not is_nil(&1.detail_ref)))
 

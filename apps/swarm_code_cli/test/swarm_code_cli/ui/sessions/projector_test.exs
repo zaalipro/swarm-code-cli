@@ -8,6 +8,7 @@ defmodule SwarmCodeCLI.UI.Sessions.ProjectorTest do
 
   import SwarmCodeCLI.Cli020EHelpers, only: [screen: 1, screen_text: 1, plan: 1]
 
+  alias SwarmCodeCLI.UI.Keymap.Overrides
   alias SwarmCodeCLI.UI.{Capabilities, Fixtures, Projector, Sessions, Size}
   alias SwarmCodeCLI.UI.Settings.{Buffer, Confirm}
 
@@ -32,7 +33,7 @@ defmodule SwarmCodeCLI.UI.Sessions.ProjectorTest do
         extra
       )
 
-    {:confirm, %{confirm: confirm, ids: ["x"], marked?: false, numbers: nil}}
+    {:confirm, %{confirm: confirm, rows: [%{id: "x"}], marked?: false, numbers: nil}}
   end
 
   test "the list, the marks, the state words and the preview" do
@@ -99,6 +100,12 @@ defmodule SwarmCodeCLI.UI.Sessions.ProjectorTest do
   test "empty lists say what to do" do
     assert screen_text(page({80, 20}, tab: :archived, rows: [])) =~ "Press a on a session"
     assert screen_text(page({80, 20}, rows: [])) =~ "Press n to start one."
+
+    # The key is the one that works now; without one the sentence is left out.
+    remapped = fn keys -> %{page({80, 20}, rows: []) | key_overrides: Overrides.compile(keys)} end
+    assert screen_text(remapped.(%{"sessions_new" => ["w"]})) =~ "Press w to start one."
+    refute screen_text(remapped.(%{"sessions_new" => []})) =~ "to start one"
+
     none = screen_text(page({80, 20}, rows: [], query: "zzz"))
     assert none =~ "Nothing matches “zzz”. Esc clears the search."
     assert none =~ "/ zzz"

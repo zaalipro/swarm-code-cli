@@ -216,9 +216,8 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
     overrides = Map.get(ctx || %{}, :overrides)
     [name | _] = Enum.take(names, -1)
 
-    case Overrides.bindings_for_key(overrides, name)
-         |> Enum.reject(fn {b, _} -> Atom.to_string(b.id) == state.binding end) do
-      [{other, _contexts} | _] ->
+    case Overrides.taken_by(overrides, Overrides.id(state.binding), name) do
+      [other | _] ->
         other_sid = Atom.to_string(other.id)
         {:ok, [key]} = first_key(name)
         theirs = Overrides.effective_keys(overrides, other.id) -- [key]

@@ -41,7 +41,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :history_search,
     # orbit S4: Home's overview and the conversation search are reads (jobs).
     :home_overview,
-    :conversation_search
+    :conversation_search,
+    # The /sessions page: a tab of sessions and what one of them holds (jobs).
+    :conversations_page,
+    :conversations_preview
   ]
   # pass71 S2: slow reads run as jobs; this many at once, the rest are refused.
   @max_jobs 8
@@ -50,6 +53,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @stream_events [:assistant_delta, :assistant_reset, :reasoning_delta, :reasoning_reset]
   alias SwarmCode.Daemon.Service.AgentStatus
   alias SwarmCode.Daemon.Service.ContextWindow
+  alias SwarmCode.Daemon.Service.{ConversationActs, ConversationPages}
   alias SwarmCode.Daemon.Service.Elsewhere
   alias SwarmCode.Daemon.Service.Vitals
   alias SwarmCode.Daemon.Service.PanelFacts
@@ -83,6 +87,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :opts,
     :roots,
     :runs,
+    :copied,
     :order,
     :watches,
     :requests,
@@ -104,6 +109,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :verdicts,
     :waiting_seen,
     :first_run_notice,
+    :moved,
     :rate_limits,
     :mcp_failed,
     :agent_models,
@@ -190,6 +196,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "Deleted. The conversation it would open is open in another ncode session, " <>
         "so this is the newest one free here."
   }
+  @deleted_next_too "Deleted. The conversation it would open is being deleted too, " <>
+                      "so this is another one."
   @deleted_moved "Deleted; this session moved to another conversation."
   @deleted_queued "Deleted by a queued /delete; this session moved to another conversation."
   @deleted_closing "Deleted, but no other conversation could be opened here, so this session " <>
@@ -209,6 +217,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     queued:
       "That conversation has queued prompts that would run under this session's --approval; open it without --approval first."
   }
+
+  @being_deleted "That conversation is being deleted."
 
   # pass 89a (E31, E33): the two refusals an `ncode -p` send meets
   # (`foreign_turn?/2`, `enqueue_or_refuse/3`).
@@ -448,6 +458,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # by `settle_claim/2` once the switch is done.
   defp claim_switch(state, target) do
     cond do
+      # The /sessions page is deleting it: nothing moves into it any more.
+      being_deleted?(state, target) ->
+        {:busy, @being_deleted}
+
       not claims?(state) ->
         :ok
 
@@ -619,7 +633,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp switch_from_deleted(state, id, old, target) do
     case deleted_target(state, old, target) do
       {:ok, to, kind} ->
-        words = deleted_words(kind, target, @deleted_moved)
+        # The one notice of this title that names another conversation: the screen
+        # follows the service there, as after any `/delete`, and says why (a
+        # `navigate` answer has no words on the wire).
+        words = deleted_words(state, kind, target, @deleted_moved)
         {accepted(id, [to], notice("Conversation", words)), move_off_deleted(state, old, to)}
 
       :none ->
@@ -641,11 +658,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: state |> switch_conversation(to) |> forget_deleted(old)
 
   # The words of a move off a deleted conversation: why it is not the
-  # dispatcher's pick when another session holds that one, else `default`.
-  defp deleted_words(kind, target, _default) when kind in [:new, :free] and is_binary(target),
-    do: Map.fetch!(@deleted_words, kind)
+  # dispatcher's pick when another session holds that one, or the /sessions page
+  # is deleting it, else `default`.
+  defp deleted_words(state, kind, target, _default)
+       when kind in [:new, :free] and is_binary(target) do
+    if being_deleted?(state, target),
+      do: @deleted_next_too,
+      else: Map.fetch!(@deleted_words, kind)
+  end
 
-  defp deleted_words(_kind, _target, default), do: default
+  defp deleted_words(_state, _kind, _target, default), do: default
+
+  # A running `conversations.act` deletes it, or is about to.
+  defp being_deleted?(state, id),
+    do: Enum.any?(state.jobs, fn {_ref, job} -> id in job.deleting end)
 
   # A new conversation of the project, which no other session can hold yet
   # (a few tries: another session may take a new row it has just listed);
@@ -972,6 +998,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # recorded under whichever form the engine resolved against.
         roots: Enum.uniq([root, opts[:project_root], project_root]),
         runs: %{},
+        copied: [],
         order: [],
         watches: %{},
         requests: %{},
@@ -1299,7 +1326,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       entry ->
         state = flush(put_in(state.watches[key], %{entry | ready: true}), key)
-        {:noreply, first_run_toast(state, entry.slot)}
+        {:noreply, state |> first_run_toast(entry.slot) |> moved_toast(entry.slot)}
     end
   end
 
@@ -1797,11 +1824,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   def handle_info({:settings_updated, _}, state),
     do: {:noreply, mark_settings(state, {:settings_updated, nil})}
 
+  # A renamed, pinned, archived or deleted session of any project says so with
+  # `:projects_changed` alone: Home and the /sessions page of every terminal follow it.
+  def handle_info({:projects_changed} = message, state),
+    do: {:noreply, state |> mark_settings(message) |> arm_home_stale()}
+
   def handle_info({event} = message, state)
       when event in [
              :providers_changed,
              :search_providers_updated,
-             :projects_changed,
              :mcp_changed
            ],
       do: {:noreply, mark_settings(state, message)}
@@ -2500,6 +2531,48 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
 
     {{:job, %{key: :conversation_search, replace: true, work: work, finish: finish}}, state}
+  end
+
+  # The /sessions page (`conversations.page`, `conversations.preview`): reads of any
+  # session, in a job; a newer request replaces an older one of its kind.
+  defp execute(%{operation: :conversations_page, params: params}, _scope, id, state) do
+    reader = %{
+      backend: self(),
+      project_id: state.opts[:project_id],
+      current_id: state.opts[:conversation_id],
+      idle: state.opts[:serve_idle]
+    }
+
+    work = fn -> ConversationPages.page(reader, params) end
+    {read_job(:conversations_page, id, work), state}
+  end
+
+  defp execute(%{operation: :conversations_preview, params: params}, _scope, id, state) do
+    work = fn -> ConversationPages.preview(params["conversation_id"], params["byte_limit"]) end
+    {read_job(:conversations_preview, id, work), state}
+  end
+
+  # `conversations.act`: one change of up to a hundred sessions. It is not of the shown
+  # session, so a switch does not cut it short (`keep`), and no other act replaces it.
+  # Cut short all the same (its deadline, this backend's end), what it did is not known:
+  # the client reads the list again.
+  defp execute(%{operation: :conversations_act, params: params}, _scope, id, state) do
+    %{"action" => action, "ids" => ids, "title" => title} = params
+    facts = act_facts(state)
+    deleting = if action == "delete", do: ids, else: []
+    run = state.work.conversations_act
+
+    job = %{
+      key: {:conversations_act, id},
+      replace: false,
+      keep: true,
+      work: fn -> run.(action, ids, title, facts) end,
+      finish: fn result, next -> {act_answer(id, result), acted(next, result.deleted)} end,
+      fallback: fn -> unknown_outcome(id) end,
+      deleting: deleting
+    }
+
+    {{:job, job}, state}
   end
 
   # pass70 C2 (arch F12): the project's approval mode and trust, the
@@ -3508,7 +3581,31 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp resumed_mode(nil, %{approval_mode: mode}) when is_binary(mode), do: mode
   defp resumed_mode(_mode, _project), do: nil
 
+  # `/delete` is refused for the same reasons as a delete on the /sessions page: it used
+  # to end a paused workflow, stop a running `!cmd` and drop the queued messages unasked.
+  @delete_blocked %{
+    running:
+      "This conversation has unfinished work: running, paused or waiting for you. " <>
+        "Stop it first, then delete this conversation.",
+    queued: "This conversation has queued messages. Send or remove them first."
+  }
+
   defp dispatch_command(state, id, params) do
+    text = params["text"]
+
+    case delete_blocked(state, state.opts[:conversation_id], text) do
+      nil -> dispatch_unblocked(state, id, params)
+      words -> {refuse(id, {:busy, words}, text), state}
+    end
+  end
+
+  # Why `text`, when it is a `/delete` of that conversation, does not run now.
+  defp delete_blocked(state, conversation_id, text) do
+    if command_name(text) == "delete",
+      do: @delete_blocked[ConversationActs.blocked(conversation_id, act_facts(state))]
+  end
+
+  defp dispatch_unblocked(state, id, params) do
     text = params["text"]
 
     answer =
@@ -3639,7 +3736,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              |> settle_switched_from(old)}
 
           refusal ->
-            if claims?(state) and Conversations.get(old) == nil,
+            if Conversations.get(old) == nil,
               do: switch_from_deleted(state, id, old, target),
               else: {switch_refused(state, id, refusal, "dispatch"), state}
         end
@@ -3991,11 +4088,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     if conversation_id == state.opts[:conversation_id] do
       case deleted_target(state, conversation_id, target) do
         {:ok, to, kind} ->
-          words = deleted_words(kind, target, @deleted_queued)
+          words = deleted_words(state, kind, target, @deleted_queued)
 
-          state
-          |> toast("info", "Conversation", words, nil, to)
-          |> move_off_deleted(conversation_id, to)
+          # A queue also runs before the screen watches (a start, a switch): the
+          # next shell watch is told then.
+          if Enum.any?(state.watches, fn {_key, entry} -> entry.slot == "shell" end),
+            do:
+              state
+              |> toast("info", "Conversation", words, nil, to)
+              |> move_off_deleted(conversation_id, to),
+            else: %{move_off_deleted(state, conversation_id, to) | moved: {words, to}}
 
         :none ->
           strand(state, conversation_id)
@@ -4183,27 +4285,34 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # carries the session overlay (pass 77 C-BUG-12, `chat_turn_opts/2`).
   defp start_queued(conversation, text, state) do
     safe_start(fn ->
-      if command_name(text) != nil do
-        SessionConfiguration.on_behalf(conversation.id, fn ->
-          CommandDispatcher.dispatch(
-            conversation.id,
-            text,
-            [research_ids: [], attachments: []] ++ approval_opts(state) ++ extra_roots_opts(state)
-          )
-        end)
-      else
-        # A prompt is never dropped: any failure puts it back to be retried.
-        case Engine.start_chat_turn(
-               SessionConfiguration.overlay(conversation),
-               text,
-               [],
-               chat_turn_opts(state, [])
-             ) do
-          {:ok, _} = ok -> ok
-          {:error, _} -> {:error, :operation_failed}
-        end
-      end
+      # A queued `/delete` is refused as a typed one is; what waits behind it stays.
+      if words = delete_blocked(state, conversation.id, text),
+        do: {:error, {:busy, words}},
+        else: start_unblocked(conversation, text, state)
     end)
+  end
+
+  defp start_unblocked(conversation, text, state) do
+    if command_name(text) != nil do
+      SessionConfiguration.on_behalf(conversation.id, fn ->
+        CommandDispatcher.dispatch(
+          conversation.id,
+          text,
+          [research_ids: [], attachments: []] ++ approval_opts(state) ++ extra_roots_opts(state)
+        )
+      end)
+    else
+      # A prompt is never dropped: any failure puts it back to be retried.
+      case Engine.start_chat_turn(
+             SessionConfiguration.overlay(conversation),
+             text,
+             [],
+             chat_turn_opts(state, [])
+           ) do
+        {:ok, _} = ok -> ok
+        {:error, _} -> {:error, :operation_failed}
+      end
+    end
   end
 
   # pass 77 C-BUG-5: a queued item that raises (or exits) is a failed start
@@ -4385,7 +4494,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     else
       # pass71 S2: reads of the old conversation are answered as queries
       # against it are now: not allowed.
-      state = cancel_jobs(state, wire_error(:not_allowed))
+      # An act of the /sessions page is not of the old conversation: it goes on.
+      state = cancel_jobs(state, wire_error(:not_allowed), &(not &1.keep))
       Events.unsubscribe(state.opts[:conversation_id])
       Events.subscribe(id)
       # pass74 S1-10 (M3): the conversation shown now is the one kept back.
@@ -4410,6 +4520,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         | opts: Keyword.put(state.opts, :conversation_id, id),
           watches: watches,
           runs: %{},
+          copied: [],
           order: [],
           streams: %{},
           changes: %{},
@@ -4436,6 +4547,50 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       |> sync_vitals()
     end
   end
+
+  # A read of the /sessions page as a job: its body, or the error it answers.
+  defp read_job(kind, id, work) do
+    finish = fn
+      {:ok, body}, next ->
+        answer = Map.merge(body, %{"request_id" => id, "state" => "ready", "error" => nil})
+        {result(response_kind(kind), answer), next}
+
+      {:error, code}, next ->
+        {wire_error(code), next}
+    end
+
+    {:job, %{key: kind, replace: true, work: work, finish: finish}}
+  end
+
+  defp response_kind(:conversations_page), do: "conversations_page"
+  defp response_kind(:conversations_preview), do: "conversation_preview"
+
+  # What only this process knows of the sessions an act may delete.
+  defp act_facts(state) do
+    held = for {id, %{held: [_ | _]}} <- state.queues.entries, into: MapSet.new(), do: id
+
+    %{
+      current_id: state.opts[:conversation_id],
+      queued: held,
+      shell: state.shell && state.shell.conversation_id,
+      claims?: claims?(state)
+    }
+  end
+
+  defp act_answer(id, result) do
+    accepted_result(id, result.made, %{
+      "kind" => "conversations",
+      "done" => result.done,
+      "refused" =>
+        for({refused, reason} <- result.refused, do: %{"id" => refused, "reason" => "#{reason}"}),
+      "path" => result.path
+    })
+  end
+
+  # The rows an act deleted go from this process too, and every /sessions page and Home
+  # of this backend reads again.
+  defp acted(state, deleted),
+    do: deleted |> Enum.reduce(state, &forget_deleted(&2, &1)) |> arm_home_stale()
 
   defp conversation_list(rows, more?, cursor, id, state) do
     # The conversations with a running run: one registry select.
@@ -4534,6 +4689,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: toast(%{state | first_run_notice: nil}, "info", "First run", text, nil)
 
   defp first_run_toast(state, _slot), do: state
+
+  # The move off a deleted session that no screen was there to hear of
+  # (`queued_delete/3`), while the session it went to is still the shown one.
+  defp moved_toast(%{moved: {words, to}} = state, "shell") do
+    state = %{state | moved: nil}
+
+    if state.opts[:conversation_id] == to,
+      do: toast(state, "info", "Conversation", words, nil, to),
+      else: state
+  end
+
+  defp moved_toast(state, _slot), do: state
 
   # pass70 C1: a transient notice for the shell watch.
   defp toast(state, level, title, text, run_id, conversation_id \\ nil) do
@@ -6367,7 +6534,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     continues = chain_continues(state.chain_links)
     chained = chained_compactions(state.chain_links)
     pending = Questions.list(conv) |> Enum.take(200)
-    grouped_records = Enum.group_by(records, & &1.run_id)
+    {copied, run_records} = Enum.split_with(records, &(&1.copied == 1))
+    grouped_records = Enum.group_by(run_records, & &1.run_id)
     grouped_agents = Enum.group_by(agents, & &1.run_id)
 
     {ops, checkpoints, checkpoint_counts} =
@@ -6403,6 +6571,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     {background_states, background_exits} = background_states(records, state)
     op_facts = Map.put(op_facts, :background_states, background_states)
+    copied = copied_turns(copied, op_facts)
 
     panel =
       case mode do
@@ -6486,29 +6655,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
         rs =
           Enum.map(rs, fn r ->
-            r = settle_wait(r)
-
-            base = %{
-              id: r.id,
-              node_id: r.node_id,
-              role: message_role(r.role),
-              text: r.text,
-              reasoning: r.reasoning,
-              status: if(r.role == "user", do: "done", else: normalize_node_status(r.status)),
-              revision: stamp(r.updated_at),
-              created: stamp(r.inserted_at),
-              text_bytes: r.text_bytes,
-              reasoning_bytes: r.reasoning_bytes,
-              attachments: Map.get(r, :attachments, []),
-              kind: item_kind(r),
-              tool: tool_call(r, op_facts),
-              agent_id: r.agent_id,
-              tokens_in: r.tokens_in || 0,
-              tokens_out: r.tokens_out || 0,
-              at: ms(r.started_at) || ms(r.inserted_at) || 0,
-              steer: Map.get(r, :steer) in [1, true],
-              thought: Map.get(r, :thought) in [1, true]
-            }
+            base = record_item(r, op_facts)
 
             case state.streams[r.id] do
               stream when is_map(stream) and run.status not in @terminal ->
@@ -6567,6 +6714,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     %{
       state
       | runs: runs,
+        copied: copied,
         order: Enum.map(rows, & &1.id),
         streams: Map.take(state.streams, live_messages),
         revision: revision,
@@ -6606,6 +6754,48 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           )
     }
     |> background_tick()
+  end
+
+  defp record_item(r, op_facts) do
+    r = settle_wait(r)
+
+    %{
+      id: r.id,
+      node_id: r.node_id,
+      role: message_role(r.role),
+      text: r.text,
+      reasoning: r.reasoning,
+      status: if(r.role == "user", do: "done", else: normalize_node_status(r.status)),
+      revision: stamp(r.updated_at),
+      created: stamp(r.inserted_at),
+      text_bytes: r.text_bytes,
+      reasoning_bytes: r.reasoning_bytes,
+      attachments: Map.get(r, :attachments, []),
+      kind: item_kind(r),
+      tool: tool_call(r, op_facts),
+      agent_id: r.agent_id,
+      tokens_in: r.tokens_in || 0,
+      tokens_out: r.tokens_out || 0,
+      at: ms(r.started_at) || ms(r.inserted_at) || 0,
+      steer: Map.get(r, :steer) in [1, true],
+      thought: Map.get(r, :thought) in [1, true]
+    }
+  end
+
+  # /sessions: the turns a fork copied. They have no run, so they are in no list
+  # of runs; `transcript/3` reads them as it reads a run's records.
+  defp copied_turns(records, op_facts) do
+    records
+    |> Enum.chunk_by(& &1.run_id)
+    |> Enum.map(fn [first | _] = turn ->
+      %{
+        id: first.run_id,
+        node_id: first.run_id,
+        attempt_id: first.run_id,
+        created: stamp(first.inserted_at),
+        records: Enum.map(turn, fn r -> %{record_item(r, op_facts) | kind: "text"} end)
+      }
+    end)
   end
 
   # When as many agents were read as `agents/2` reads at most, only a run that
@@ -6708,7 +6898,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
            ) do
       metadata =
         if transcript_slot?,
-          do: PersistedProjection.run_metadata(conv, Enum.uniq(Enum.map(records, & &1.run_id))),
+          do:
+            PersistedProjection.run_metadata(
+              conv,
+              Enum.uniq(for r <- records, r.copied == 0, do: r.run_id)
+            ),
           else: rows
 
       agents = PersistedProjection.agents(conv, Enum.map(metadata, & &1.id))
@@ -6966,6 +7160,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     state = git_triggers(old, state)
     state = if old.metadata != state.metadata, do: broadcast_metadata(state), else: state
     state = publish_entities(old, state)
+    state = publish_copied(old, state)
 
     Enum.reduce(state.order, state, fn id, acc ->
       run = acc.runs[id]
@@ -7031,6 +7226,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           broadcast(a, delta("interaction_upsert", run, item["id"], item))
         end)
       end
+    end)
+  end
+
+  # /sessions: copied messages never change, but a rewind takes them away.
+  defp publish_copied(%{copied: copied}, %{copied: copied} = state), do: state
+
+  defp publish_copied(old, state) do
+    kept = for turn <- state.copied, r <- turn.records, into: MapSet.new(), do: r.id
+
+    gone =
+      for turn <- old.copied, r <- turn.records, r.id not in kept, into: %{}, do: {r.id, turn}
+
+    state.opts[:conversation_id]
+    |> PersistedProjection.superseded_ids(Map.keys(gone))
+    |> Enum.reduce(state, fn id, acc ->
+      run = %{id: gone[id].id, revision: acc.revision}
+      broadcast(acc, delta("transcript_remove", run, id, nil))
     end)
   end
 
@@ -7753,7 +7965,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       limit = params["page_size"]
 
       items =
-        Enum.flat_map(runs, &transcript(&1, state, bound))
+        Enum.flat_map(runs ++ state.copied, &transcript(&1, state, bound))
         |> Enum.sort_by(&{&1["created_sequence"], &1["id"]})
 
       pending = Enum.flat_map(runs, & &1.interactions)
@@ -8769,6 +8981,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # orbit S4: `project |> build.(options, month, revision)` answers
       # `{body, [{run_id, pid}]}` (DAEMON-F3: the registry rows it read).
       home_overview: &HomeOverview.build_watched/4,
+      # The /sessions page: `action |> run.(ids, title, facts)`.
+      conversations_act: &ConversationActs.run/4,
       # Runs in frames: `project_id |> read.(since)` answers the wire items.
       researches: &Researches.facts/2,
       # pass 89a (A1): an idle holder's route (read in a switch refusal's
@@ -8799,7 +9013,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         finish: job.finish,
         timer: timer,
         settle: Map.get(job, :settle),
-        fallback: Map.get(job, :fallback)
+        fallback: Map.get(job, :fallback),
+        keep: Map.get(job, :keep, false),
+        deleting: Map.get(job, :deleting, [])
       }
 
       {:noreply, %{state | jobs: Map.put(state.jobs, task.ref, entry)}}
@@ -8885,8 +9101,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end)
   end
 
-  defp cancel_jobs(state, response),
-    do: Enum.reduce(Map.keys(state.jobs), state, &cancel_job(&2, &1, response))
+  defp cancel_jobs(state, response, which \\ fn _job -> true end) do
+    refs = for {ref, job} <- state.jobs, which.(job), do: ref
+    Enum.reduce(refs, state, &cancel_job(&2, &1, response))
+  end
 
   defp cancel_job(state, ref, response) do
     case Map.pop(state.jobs, ref) do

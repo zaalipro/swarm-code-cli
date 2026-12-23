@@ -176,7 +176,7 @@ defmodule SwarmCode.Daemon.Service.SessionSelection do
            from(c in Conversation,
              where:
                c.project_id == ^project_id and is_nil(c.research_id) and
-                 is_nil(c.scheduled_task_id),
+                 is_nil(c.scheduled_task_id) and is_nil(c.archived_at),
              order_by: [desc: c.updated_at, desc: c.id],
              limit: 1
            )

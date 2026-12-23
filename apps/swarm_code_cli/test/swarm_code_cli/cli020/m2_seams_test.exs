@@ -81,5 +81,33 @@ defmodule SwarmCodeCLI.Cli020.M2SeamsTest do
     assert text =~ "exit 0"
   end
 
+  test "a command of the same millisecond as other messages stands where it was run" do
+    alias SwarmCodeCLI.UI.MainViewHelpers, as: H
+    alias SwarmCodeCLI.UI.Projector.ShellItems
+
+    # A fork writes its copies within one millisecond, a few microseconds apart.
+    state =
+      H.put_items(H.open([]), [
+        H.item("a1", "q1", 5, text: "first", created_sequence: 1_001),
+        H.item("q2", "q2", 5, role: :user, text: "second", created_sequence: 1_003)
+      ])
+
+    %{at: at} = state.read_model.transcript["a1"]
+
+    shell = %DTO.ShellItem{
+      id: "11111111-2222-4333-8444-555555555555",
+      conversation_id: conversation_of(state),
+      command: "ls",
+      output: "",
+      state: :done,
+      exit_code: 0,
+      at: at,
+      revision: 1_002
+    }
+
+    state = put_in(state.read_model.shells, %{shell.id => shell})
+    assert ["a1", _shell, "q2"] = ShellItems.merge(state).read_model.order.workspace
+  end
+
   defp conversation_of(%{destination: {:conversation, id}}), do: id
 end

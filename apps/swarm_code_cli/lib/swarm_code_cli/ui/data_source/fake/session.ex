@@ -154,7 +154,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
     is_map(session.conversations) and map_size(session.conversations) in 1..200 and
       Map.has_key?(session.conversations, session.current) and
       Enum.all?(session.conversations, fn {id, row} ->
-        Schema.valid?(:id, id) and row.id == id and Schema.valid?({:text, 256}, row.title) and
+        Schema.valid?(:id, id) and row.id == id and Schema.valid?({:text, 480}, row.title) and
           Schema.valid?(:count, row.created_at) and Schema.valid?(:count, row.updated_at)
       end) and session.approval_mode in @modes and is_boolean(session.trusted) and
       map_size(session.background) <= 200 and

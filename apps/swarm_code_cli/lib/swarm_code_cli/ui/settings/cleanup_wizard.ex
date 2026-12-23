@@ -4,7 +4,8 @@ defmodule SwarmCodeCLI.UI.Settings.CleanupWizard do
   running → done`. *Choose* has three tabs cycled with Tab/Shift-Tab (`:next_tab` /
   `:prev_tab`): **Quick** (the five measured presets; Enter goes straight to review),
   **Sessions** (the measured table: Space picks, `A` picks every deletable shown row, `s`
-  cycles the sort, `/` filters; locked rows say why; a pinned row can be picked and then
+  cycles the sort, `/` filters; locked rows say why; an archived row goes only when it is
+  picked itself, never by a date; a pinned row can be picked and then
   carries `include_pinned`), **Advanced** (the desktop's options; every change re-plans).
   *Review* shows the newest `storage.plan` only when it answers the draft's selection (a
   stale plan is dropped) and asks for the typed `delete N`; a vacuum-only plan needs Enter.
@@ -272,13 +273,15 @@ defmodule SwarmCodeCLI.UI.Settings.CleanupWizard do
     locked = R.field(s, "deletable") != true
     pinned = R.field(s, "pinned") == true
     tick = if picked, do: R.glyph(ctx, :ticked), else: R.glyph(ctx, :unticked)
-    title = if pinned, do: "pinned: #{R.field(s, "title")}", else: R.field(s, "title")
+    # What keeps it from a cleanup unless it is picked itself.
+    kept = kept_word(s)
+    title = if kept, do: "#{kept}: #{R.field(s, "title")}", else: R.field(s, "title")
 
     tag =
       cond do
         locked -> [{"locked · #{reason(s)}", :text_muted}]
-        pinned and picked -> [{"pinned — picked by you", :text_muted}]
-        pinned -> [{"pinned — Space picks it anyway", :text_faint}]
+        kept != nil and picked -> [{"#{kept} — picked by you", :text_muted}]
+        kept != nil -> [{"#{kept} — Space picks it anyway", :text_faint}]
         true -> []
       end
 
@@ -303,6 +306,14 @@ defmodule SwarmCodeCLI.UI.Settings.CleanupWizard do
       ],
       target: {:session, id, pinned, locked}
     )
+  end
+
+  defp kept_word(s) do
+    cond do
+      R.field(s, "archived") == true -> "archived"
+      R.field(s, "pinned") == true -> "pinned"
+      true -> nil
+    end
   end
 
   defp reason(s) do
@@ -798,7 +809,7 @@ defmodule SwarmCodeCLI.UI.Settings.CleanupWizard do
       for s <- R.items(ctx, "storage_sessions"),
           filter == nil or matches?(s, filter),
           R.field(s, "deletable") == true,
-          R.field(s, "pinned") != true,
+          kept_word(s) == nil,
           do: R.record_id(s)
 
     picks =

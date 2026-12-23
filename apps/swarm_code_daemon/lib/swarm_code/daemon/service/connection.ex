@@ -754,6 +754,8 @@ defmodule SwarmCode.Daemon.Service.Connection do
         :settings_query,
         :home_overview,
         :conversation_search,
+        :conversations_page,
+        :conversations_preview,
         :run_pending,
         nil
       ] ->

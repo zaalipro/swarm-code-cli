@@ -8,6 +8,7 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
   import SwarmCodeCLI.UI.MainViewHelpers
 
   alias SwarmCodeCLI.UI.DataSource.DTO.{NeedsYou, Phase, PlanItem}
+  alias SwarmCodeCLI.Cli020EHelpers
   alias SwarmCodeCLI.UI.{MainView, Pass73Helpers}
   alias SwarmCodeCLI.UI.Projector.{Panel, Support}
   alias SwarmCodeCLI.UI.Projector.Panel.Draw
@@ -76,6 +77,38 @@ defmodule SwarmCodeCLI.UI.MainViewTest do
 
       # The typed turns are no longer among the newest: its own words, as such.
       assert entry(open(Enum.drop(runs, 2)), :assistant).request == "It keeps its jobs. Results:"
+    end
+
+    test "the messages a fork copied are the assistant's, whatever else runs here" do
+      copied = [
+        item("q", "q", 90, role: :user, text: "how does the queue drain?", created_sequence: 1),
+        item("a", "q", 90, text: "One item at a time.", created_sequence: 2)
+      ]
+
+      fork = put_items(open([]), copied)
+      assert [%{key: :assistant, run: nil, state: :done} = entry] = MainView.entries(fork)
+      assert entry.request == "how does the queue drain?"
+      assert MainView.of(fork) == :stream and Support.run(fork) == nil
+      assert MainView.entries(open([])) == []
+
+      swarms = [run("one", :swarm, 3), run("two", :swarm, 4)]
+      state = put_items(open(swarms), copied)
+      assert keys(state) == [:assistant, {:run, "one"}, {:run, "two"}]
+
+      # Every view draws, and the opened assistant has them.
+      for view <- [:runs, {:entry, :assistant}, {:entry, {:run, "one"}}] do
+        text = Cli020EHelpers.screen_text(%{state | main_view: view})
+        assert text =~ "how does the queue drain?"
+        if view == {:entry, :assistant}, do: assert(text =~ "One item at a time.")
+      end
+
+      chosen = %{state | main_view: :runs, runs_cursor: :assistant}
+      assert MainView.stop_target(chosen) == nil
+      assert MainView.target(chosen).to == :assistant
+
+      # Its first own turn takes them over.
+      state = put_items(open([run("ask", :chat, 5) | swarms]), copied)
+      assert [%{key: :assistant, run: %{id: "ask"}} | _] = MainView.entries(state)
     end
 
     test "three judged turns alone are one entry" do

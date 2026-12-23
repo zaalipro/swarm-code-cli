@@ -92,7 +92,8 @@ defmodule SwarmCodeCLI.UI.Projector.ShellItems do
   defp state(_failed), do: :failed
 
   # Each shell entry goes before the first item that arrived after it (by
-  # `at`), so a command run between two turns reads between them.
+  # `at`), so a command run between two turns reads between them. A fork copies its
+  # messages within one millisecond: there the stamps in microseconds decide.
   defp insert(order, items, transcript) do
     Enum.reduce(items, order, fn item, order ->
       if item.id in order do
@@ -101,7 +102,8 @@ defmodule SwarmCodeCLI.UI.Projector.ShellItems do
         {before, rest} =
           Enum.split_while(order, fn id ->
             case Map.get(transcript, id) do
-              %{at: at} when is_integer(at) and at > item.at -> false
+              %{at: at} when is_integer(at) and at != item.at -> at < item.at
+              %{at: at, created_sequence: made} when is_integer(at) -> made < item.revision
               _ -> true
             end
           end)

@@ -93,7 +93,9 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
           :conversation_list,
           :agent_detail,
           :home_overview,
-          :conversation_search
+          :conversation_search,
+          :conversations_page,
+          :conversations_preview
         ]
 
     fingerprint = {scope, Map.get(request, :operation), Map.get(request, :params)}
@@ -430,7 +432,12 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
 
   # orbit S4: Home reads the saved database; the unsaved session has none.
   defp execute(%{operation: operation}, _scope, _id, state)
-       when operation in [:home_overview, :conversation_search],
+       when operation in [
+              :home_overview,
+              :conversation_search,
+              :conversations_page,
+              :conversations_preview
+            ],
        do: {wire_error(:not_allowed), state}
 
   # pass72 S: the unsaved runtime keeps no operation rows to detail.
