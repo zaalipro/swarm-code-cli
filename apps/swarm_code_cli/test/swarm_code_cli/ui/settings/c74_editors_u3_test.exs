@@ -171,6 +171,9 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
       assert bad.message == "invalid key combo"
     end
 
+    defp desktop,
+      do: elem(KeyCapture.init(row(), %{mode: :desktop, action: "prev_chat"}, ctx()), 1)
+
     test "combo?/1 is the desktop's grammar" do
       assert KeyCapture.combo?("meta+,")
       assert KeyCapture.combo?("shift+alt+ArrowRight")
@@ -178,7 +181,19 @@ defmodule SwarmCodeCLI.UI.Settings.C74EditorsU3Test do
       refute KeyCapture.combo?("p")
       refute KeyCapture.combo?("meta+Enter")
 
-      # desktop pass 90 (SwarmCode.Domain.Settings.Setting): space and F1-F12, an F-key alone
+      # The brackets and slashes some of the desktop's own defaults use.
+      for combo <- ["meta+[", "meta+]", "meta+/", "ctrl+shift+\\"] do
+        assert KeyCapture.combo?(combo), combo
+      end
+
+      refute KeyCapture.combo?("[")
+
+      assert {:commit, "alt+[", _} = KeyCapture.handle(desktop(), {:raw, {"[", [:alt]}}, ctx())
+
+      assert {:commit, "ctrl+/", _} =
+               KeyCapture.handle(desktop(), {:raw, {"/", [:control]}}, ctx())
+
+      # desktop pass 90's settings: space and F1-F12, an F-key alone
       assert KeyCapture.combo?("alt+space")
       assert KeyCapture.combo?("meta+shift+space")
       assert KeyCapture.combo?("f5")

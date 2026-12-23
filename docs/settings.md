@@ -198,16 +198,33 @@ Override: the environment variable or flag that wins over the stored value. The 
 | `desktop.focus_on_finish` | Bring the window to front when a run finishes | global | toggle | off | desktop | — |
 | `desktop.show_global_tasks` | Show global scheduled tasks | global | toggle | on | desktop | — |
 | `desktop.show_reasoning` | Expand activity & reasoning by default | global | toggle | off | desktop | — |
+| `desktop.keys.close_window` | Key · Close window | global | combo | default (meta+w) | desktop | — |
 | `desktop.keys.file_finder` | Key · File finder | global | combo | default (meta+p) | desktop | — |
+| `desktop.keys.focus_composer` | Key · Focus prompt composer | global | combo | default (meta+l) | desktop | — |
+| `desktop.keys.minimize_window` | Key · Minimize window | global | combo | default (meta+m) | desktop | — |
+| `desktop.keys.nav_chats` | Key · Go to Chats | global | combo | default (meta+1) | desktop | — |
+| `desktop.keys.nav_history` | Key · Go to History | global | combo | default (meta+5) | desktop | — |
+| `desktop.keys.nav_research` | Key · Go to Research | global | combo | default (meta+4) | desktop | — |
+| `desktop.keys.nav_scheduled` | Key · Go to Scheduled | global | combo | default (meta+2) | desktop | — |
+| `desktop.keys.nav_workflows` | Key · Go to Workflows | global | combo | default (meta+3) | desktop | — |
 | `desktop.keys.new` | Key · New chat | global | combo | default (meta+n) | desktop | — |
+| `desktop.keys.next_chat` | Key · Next conversation | global | combo | default (meta+]) | desktop | — |
 | `desktop.keys.nudge_left` | Key · Resize panes left | global | combo | default (shift+alt+ArrowLeft) | desktop | — |
 | `desktop.keys.nudge_right` | Key · Resize panes right | global | combo | default (shift+alt+ArrowRight) | desktop | — |
+| `desktop.keys.prev_chat` | Key · Previous conversation | global | combo | default (meta+[) | desktop | — |
 | `desktop.keys.quit` | Key · Quit | global | combo | default (meta+q) | desktop | — |
+| `desktop.keys.reload` | Key · Reload view | global | combo | default (meta+r) | desktop | — |
 | `desktop.keys.search` | Key · Search | global | combo | default (meta+k) | desktop | — |
 | `desktop.keys.settings` | Key · Settings | global | combo | default (meta+,) | desktop | — |
+| `desktop.keys.shortcuts` | Key · Keyboard shortcuts | global | combo | default (meta+/) | desktop | — |
 | `desktop.keys.side` | Key · Toggle side chat | global | combo | default (meta+shift+s) | desktop | — |
 | `desktop.keys.sidebar` | Key · Toggle panel | global | combo | default (meta+b) | desktop | — |
+| `desktop.keys.toggle_mode` | Key · Toggle dark / light mode | global | combo | default (meta+shift+d) | desktop | — |
+| `desktop.keys.toggle_pane` | Key · Toggle agent pane | global | combo | default (meta+shift+b) | desktop | — |
 | `desktop.keys.voice` | Key · Voice: talk | global | combo | default (alt+space) | desktop | — |
+| `desktop.keys.zoom_in` | Key · Zoom in | global | combo | default (meta+=) | desktop | — |
+| `desktop.keys.zoom_out` | Key · Zoom out | global | combo | default (meta+-) | desktop | — |
+| `desktop.keys.zoom_reset` | Key · Actual size (reset zoom) | global | combo | default (meta+0) | desktop | — |
 | `desktop.sidebar_collapsed` | Sidebar hidden | global | toggle | off | desktop | — |
 | `desktop.sidebar_width` | Sidebar width (px) | global | integer | 280 | desktop | — |
 | `desktop.sidebar_sections` | Folded sidebar groups | global | map_readonly | {} | desktop | — |

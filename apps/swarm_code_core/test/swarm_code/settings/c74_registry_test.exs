@@ -34,7 +34,7 @@ defmodule SwarmCode.Settings.C74RegistryTest do
       ~w(storage.retention_days storage.prune_days storage.last_sweep storage.measure storage.cleanup storage.vacuum storage.apply_retention),
     budget: ~w(budget.monthly_usd budget.month budget.by_model),
     desktop:
-      ~w(desktop.theme desktop.mode desktop.reduce_motion desktop.bench_layout desktop.consensus_layout desktop.focus_on_finish desktop.show_global_tasks desktop.show_reasoning desktop.keys.file_finder desktop.keys.new desktop.keys.nudge_left desktop.keys.nudge_right desktop.keys.quit desktop.keys.search desktop.keys.settings desktop.keys.side desktop.keys.sidebar desktop.keys.voice desktop.sidebar_collapsed desktop.sidebar_width desktop.sidebar_sections desktop.sidebar_scroll desktop.pane_view desktop.agents_view desktop.agents_density desktop.side_w_2col desktop.side_w_3col desktop.pane_w desktop.composer_h desktop.side_composer_h desktop.prompt_size),
+      ~w(desktop.theme desktop.mode desktop.reduce_motion desktop.bench_layout desktop.consensus_layout desktop.focus_on_finish desktop.show_global_tasks desktop.show_reasoning desktop.keys.close_window desktop.keys.file_finder desktop.keys.focus_composer desktop.keys.minimize_window desktop.keys.nav_chats desktop.keys.nav_history desktop.keys.nav_research desktop.keys.nav_scheduled desktop.keys.nav_workflows desktop.keys.new desktop.keys.next_chat desktop.keys.nudge_left desktop.keys.nudge_right desktop.keys.prev_chat desktop.keys.quit desktop.keys.reload desktop.keys.search desktop.keys.settings desktop.keys.shortcuts desktop.keys.side desktop.keys.sidebar desktop.keys.toggle_mode desktop.keys.toggle_pane desktop.keys.voice desktop.keys.zoom_in desktop.keys.zoom_out desktop.keys.zoom_reset desktop.sidebar_collapsed desktop.sidebar_width desktop.sidebar_sections desktop.sidebar_scroll desktop.pane_view desktop.agents_view desktop.agents_density desktop.side_w_2col desktop.side_w_3col desktop.pane_w desktop.composer_h desktop.side_composer_h desktop.prompt_size),
     files_env:
       ~w(files.cli_json files.database files.config_dir files.log files.project_dir files.research files.user_agents env.variables launch.summary terminal.this_terminal files.versions files.doctor),
     import_export: ~w(transfer.export transfer.import transfer.reset_everything)
@@ -52,8 +52,11 @@ defmodule SwarmCode.Settings.C74RegistryTest do
     end
   end
 
-  test "the registry holds #{length(Registry.all())} entries (181: 169 table rows + lsp.check, lsp.stop + cli020 E1's three validator rows + E26's four terminal rows + E27's palette + E28's status items + desktop pass 90's voice key)" do
-    assert length(Registry.all()) == 181
+  # 169 table rows + lsp.check, lsp.stop + cli020 E1's three validator rows, E26's four
+  # terminal rows, E27's palette and E28's status items + desktop pass 90's voice key + the
+  # desktop's 17 window, view and navigation keys.
+  test "the registry holds 198 entries" do
+    assert length(Registry.all()) == 198
     all = Map.merge(@part1, @part2) |> Map.values() |> List.flatten()
     assert Enum.sort(all) == Enum.sort(Enum.map(Registry.all(), & &1.key))
   end
@@ -67,8 +70,8 @@ defmodule SwarmCode.Settings.C74RegistryTest do
   test "scalar keys fit in one values.patch; cli entries are the 27 terminal keys" do
     assert length(Registry.scalar_keys()) <= Registry.max_patch()
     # cli020 E26: notify, title, paste_collapse_lines, exit_transcript; E27: palette;
-    # E28: status_items; desktop pass 90: desktop.keys.voice.
-    assert length(Registry.scalar_keys()) == 141
+    # E28: status_items; desktop pass 90: desktop.keys.voice; then 17 more desktop.keys.
+    assert length(Registry.scalar_keys()) == 158
     assert length(Registry.cli_entries()) == 27
 
     for entry <- Registry.cli_entries() do

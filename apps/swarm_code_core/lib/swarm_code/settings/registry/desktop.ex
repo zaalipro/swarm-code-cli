@@ -14,18 +14,37 @@ defmodule SwarmCode.Settings.Registry.Desktop do
     {"paper", "Paper", "#d9664a"}
   ]
 
+  # The actions, labels and defaults of the desktop's Settings → Keyboard, by action
+  # (`c74_registry_parity_test` compares the defaults with the domain's).
   @keys [
+    {"close_window", "Close window", "meta+w"},
     {"file_finder", "File finder", "meta+p"},
+    {"focus_composer", "Focus prompt composer", "meta+l"},
+    {"minimize_window", "Minimize window", "meta+m"},
+    {"nav_chats", "Go to Chats", "meta+1"},
+    {"nav_history", "Go to History", "meta+5"},
+    {"nav_research", "Go to Research", "meta+4"},
+    {"nav_scheduled", "Go to Scheduled", "meta+2"},
+    {"nav_workflows", "Go to Workflows", "meta+3"},
     {"new", "New chat", "meta+n"},
+    {"next_chat", "Next conversation", "meta+]"},
     {"nudge_left", "Resize panes left", "shift+alt+ArrowLeft"},
     {"nudge_right", "Resize panes right", "shift+alt+ArrowRight"},
+    {"prev_chat", "Previous conversation", "meta+["},
     {"quit", "Quit", "meta+q"},
+    {"reload", "Reload view", "meta+r"},
     {"search", "Search", "meta+k"},
     {"settings", "Settings", "meta+,"},
+    {"shortcuts", "Keyboard shortcuts", "meta+/"},
     {"side", "Toggle side chat", "meta+shift+s"},
     {"sidebar", "Toggle panel", "meta+b"},
+    {"toggle_mode", "Toggle dark / light mode", "meta+shift+d"},
+    {"toggle_pane", "Toggle agent pane", "meta+shift+b"},
     # desktop pass 90: hold or toggle voice (Settings → Voice picks the mode).
-    {"voice", "Voice: talk", "alt+space"}
+    {"voice", "Voice: talk", "alt+space"},
+    {"zoom_in", "Zoom in", "meta+="},
+    {"zoom_out", "Zoom out", "meta+-"},
+    {"zoom_reset", "Actual size (reset zoom)", "meta+0"}
   ]
 
   @doc false

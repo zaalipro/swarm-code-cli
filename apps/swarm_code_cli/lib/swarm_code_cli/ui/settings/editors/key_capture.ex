@@ -33,8 +33,9 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
   @double_esc_ms 1_500
   @max_keys 4
   # The desktop's grammar (`SwarmCode.Domain.Settings.Setting`, desktop pass 90): after
-  # the modifiers one character, `space`, F1-F12 or an arrow; an F-key also alone.
-  @combo ~r/\A(?:Escape|(?:(?:meta|ctrl|shift|alt)\+)*f(?:[1-9]|1[0-2])|(?:meta|ctrl|shift|alt)(?:\+(?:meta|ctrl|shift|alt))*\+(?:[a-zA-Z0-9,.;=\-]|space|Arrow(?:Left|Right|Up|Down)))\z/
+  # the modifiers a letter, a digit, one of `,.;=-[]/\`, `space`, F1-F12 or an arrow; an
+  # F-key also alone.
+  @combo ~r/\A(?:Escape|(?:(?:meta|ctrl|shift|alt)\+)*f(?:[1-9]|1[0-2])|(?:meta|ctrl|shift|alt)(?:\+(?:meta|ctrl|shift|alt))*\+(?:[a-zA-Z0-9,.;=\-\[\]\/\\]|space|Arrow(?:Left|Right|Up|Down)))\z/
 
   @type state :: %{
           mode: :binding | :desktop,

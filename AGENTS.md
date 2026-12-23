@@ -350,7 +350,7 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   snapshot that would not fit its byte limit falls back to 2 KB items (pass 71).
 - The plain launcher closes at stdin EOF, so hold stdin open to see a model reply.
 - Settings (pass 74, `docs/research/2026-09-25-cli74-settings-outcome.md`): the catalogue is
-  `SwarmCode.Settings.Registry` in core (181 entries: key, section, home layer
+  `SwarmCode.Settings.Registry` in core (198 entries: key, section, home layer
   `global|project|conversation|cli`, type, default, synonyms); a new setting is a registry entry
   plus its section's row, and `c74_acceptance_test.exs` (A3) fails until it is on its page once.
   The daemon side is `SwarmCode.Daemon.Service.Settings.*` (`Router`, one handler per area,
@@ -585,7 +585,7 @@ Projector, theme, settings (lane E):
   the bounded cache. Measure with `scripts/dev/bench_markdown.exs` on
   `UI.Fixtures.long_conversation/3`; `cli020/e31_markdown_cache_test.exs` is the golden
   equivalence test (empty, warm, half-evicted).
-- Settings registry counts (`c74_registry_test`): 181 entries, 141 scalar keys, 27 cli entries
+- Settings registry counts (`c74_registry_test`): 198 entries, 158 scalar keys, 27 cli entries
   after cli020 E and the desktop pass 90 re-sync (`desktop.keys.voice`); a new entry updates the counts, its section's key list and `docs/settings.md`
   (`mix swarm_code.settings --write` from `apps/swarm_code_cli`).
 - Lane-E test helpers: `test/support/cli020_e_helpers.ex` (`fixture/3`, `screen/1`,
@@ -1003,9 +1003,12 @@ The first 1.0.0 Linux release has no such fence and must be stopped manually bef
   names and a bare F-key; before this re-sync a CLI keybindings change or a settings import that
   held the desktop's `voice` binding was refused ("unknown action: voice"). The registry's
   desktop keys (`Registry.Desktop`) gained `desktop.keys.voice` ("Key · Voice: talk"), which
-  `c74_registry_parity_test` compares with the domain's defaults, so the registry holds 181
-  entries and 141 scalar keys and `docs/settings.md` has its row. The settings TUI's key capture
-  (`UI.Settings.Editors.KeyCapture`, `:desktop` mode) follows the same grammar: a captured Space
+  `c74_registry_parity_test` compares with the domain's defaults, and `docs/settings.md` has its
+  row. The desktop's later window, view and navigation keys (17, `close_window` to `zoom_reset`)
+  joined the same way: a new desktop key needs its row in `Registry.Desktop`, with the desktop's
+  own label, and the capture's grammar when it uses a new character (`[ ] / \` came with them).
+  The settings TUI's key capture (`UI.Settings.Editors.KeyCapture`, `:desktop` mode) follows the
+  same grammar: a captured Space
   is `space`, F1-F12 are `f1`-`f12`, and an F-key needs no modifier; the no-break space a macOS
   terminal sends for ⌥Space is `alt+space`, a key that carries Super or Hyper (a kitty-protocol
   terminal reports ⌘ as Super) is refused, never saved without it, and Meta counts as Alt.
