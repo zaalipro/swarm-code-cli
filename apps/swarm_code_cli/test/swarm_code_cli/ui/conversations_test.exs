@@ -225,6 +225,66 @@ defmodule SwarmCodeCLI.UI.ConversationsTest do
     assert state.destination == {:conversation, @b}
   end
 
+  # /fork, /delete and /resume <words> are the service's: it moves to the other
+  # conversation and answers its id. The view stayed on the old one, whose
+  # messages the service then refused.
+  describe "a command that moves the service to another conversation" do
+    defp moved(request, ids) do
+      %DTO.Outcome{
+        request_id: request.request_id,
+        status: :accepted,
+        identifiers: ids,
+        feedback: %DTO.Feedback{kind: :navigate, feature: :conversations}
+      }
+    end
+
+    for command <- ["/fork", "/resume second"] do
+      test "#{command} moves the view with it" do
+        {state, effects} = send_draft(ready(), unquote(command))
+        assert [request] = for({:command, request} <- effects, do: request)
+        assert {:dispatch, :send, unquote(command), _, _} = request.kind
+
+        {state, effects} = respond(state, request, moved(request, [@b]))
+
+        assert state.destination == {:conversation, @b}
+        assert state.focus == "composer"
+        assert Editor.text(Drafts.fetch(state.drafts, @key).editor) == ""
+        assert Enum.any?(effects, &match?({:watch, %{scope: %{kind: :conversation, id: @b}}}, &1))
+      end
+    end
+
+    test "a confirmed /delete moves the view with it" do
+      {state, _} = send_draft(ready(), "/delete")
+      {state, effects} = send_draft(state, "/delete")
+      assert [request] = for({:command, request} <- effects, do: request)
+
+      {state, _} = respond(state, request, moved(request, [@b]))
+      assert state.destination == {:conversation, @b}
+    end
+
+    test "also when another draft is in front by the time the answer comes" do
+      {state, effects} = send_draft(ready(), "/fork")
+      [request] = for {:command, request} <- effects, do: request
+      {state, _} = Reducer.update(state, :open_home)
+      assert state.home
+
+      {state, _} = respond(state, request, moved(request, [@b]))
+      assert state.destination == {:conversation, @b}
+      assert state.home == nil
+    end
+
+    test "without a conversation named it opens the list" do
+      {state, effects} = send_draft(ready(), "/fork")
+      [request] = for {:command, request} <- effects, do: request
+
+      {state, _} = respond(state, request, moved(request, []))
+      assert state.destination == {:conversation, @a}
+      assert [{:switcher, _} = layer | _] = state.layers
+      key = Switcher.field_key(layer)
+      assert Editor.text(SwarmCodeCLI.UI.FieldEditors.fetch(state.field_editors, key)) == "#"
+    end
+  end
+
   # pass 89a (Gate B B08): attached, ncode serve refuses a conversation
   # another session holds with its own sentence; the notice shows it, and the
   # generic words stay the fallback for a refusal without words.

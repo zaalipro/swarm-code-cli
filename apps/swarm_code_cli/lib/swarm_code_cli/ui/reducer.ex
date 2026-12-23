@@ -1958,6 +1958,13 @@ defmodule SwarmCodeCLI.UI.Reducer do
     settled = steer_refusal(settled, request, outcome)
 
     case {outcome.status, outcome.feedback, request.origin, State.current_draft_key(state)} do
+      # `/fork`, `/delete` and `/resume <words>` have moved the service to the
+      # conversation they name: the view follows whatever draft is in front,
+      # the service answers for no other conversation now.
+      {:accepted, %{kind: :navigate, feature: :conversations}, {:draft, _}, _} ->
+        {followed, more} = follow_service(settled, outcome.identifiers)
+        {followed, effects ++ more}
+
       {:accepted, %{kind: kind} = feedback, {:draft, {conversation, _}}, {conversation, _}}
       when feedback.conversation_id in [nil, conversation] ->
         {shown, extra} = show_feedback(settled, kind, feedback, request.request_id)
@@ -2051,6 +2058,23 @@ defmodule SwarmCodeCLI.UI.Reducer do
       end
 
     if words, do: {%{state | notice: {:command_feedback, words}}, []}, else: {state, []}
+  end
+
+  defp follow_service(state, [id | _]), do: navigate_conversation(state, id)
+  defp follow_service(state, _none), do: open_conversation_list(state)
+
+  # The palette on its conversation list (its query starts at "#").
+  defp open_conversation_list(state) do
+    layer = SwarmCodeCLI.UI.Switcher.open(state, state.focus)
+    {state, opened} = transition(state, {:open_layer, layer})
+
+    {state, typed} =
+      case SwarmCodeCLI.UI.Switcher.field_key(layer) do
+        nil -> {state, []}
+        key -> Editing.apply(state, :field_editor, key, {:insert, "#"})
+      end
+
+    {state, opened ++ typed}
   end
 
   defp navigate_conversation(state, id) do
@@ -3844,16 +3868,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # the query starts at "#", which keeps conversations and runs.
   defp slash_local(state, command) when command in [:resume, :conversations] do
     {state, cleared} = clear_command_draft(state)
-    layer = SwarmCodeCLI.UI.Switcher.open(state, state.focus)
-    {state, opened} = transition(state, {:open_layer, layer})
-
-    {state, typed} =
-      case SwarmCodeCLI.UI.Switcher.field_key(layer) do
-        nil -> {state, []}
-        key -> Editing.apply(state, :field_editor, key, {:insert, "#"})
-      end
-
-    {state, cleared ++ opened ++ typed}
+    {state, opened} = open_conversation_list(state)
+    {state, cleared ++ opened}
   end
 
   # /approval read-only | auto | full sets the project's approval mode, as
