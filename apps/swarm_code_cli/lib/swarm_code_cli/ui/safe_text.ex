@@ -940,7 +940,7 @@ defmodule SwarmCodeCLI.UI.SafeText do
     do: "◌"
 
   def value(%{__struct__: __MODULE__, token: :glyph_workflows} = text) when map_size(text) == 2,
-    do: "⧉"
+    do: "◫"
 
   def value(%{__struct__: __MODULE__, token: :glyph_research} = text) when map_size(text) == 2,
     do: "⌁"

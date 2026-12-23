@@ -116,9 +116,9 @@ defmodule SwarmCodeCLI.UI.Question do
   @doc """
   What the final Enter would send for `row`, or nil.
 
-  Single-select: non-blank "other" text replaces the pick; else the explicit pick, else the
-  focused option of the current step. Multi-select: the ticks (in option order) plus the
-  "other" text.
+  Single-select: the option the user went to from non-blank "other" text, else that text; with
+  none, the explicit pick, else the focused option of the current step. Multi-select: the
+  ticks (in option order) plus the "other" text.
   """
   @spec answer(map(), ask(), row()) :: %{option_ids: [binary()], custom_text: binary()} | nil
   def answer(state, ask, row) do
@@ -132,14 +132,27 @@ defmodule SwarmCodeCLI.UI.Question do
       if ticks == [] and blank?, do: nil, else: %{option_ids: ticks, custom_text: text}
     else
       pick =
-        Map.get(interview(state, ask.node_id).picks, row.id) || focused_option(state, ask, row)
+        if blank?,
+          do:
+            Map.get(interview(state, ask.node_id).picks, row.id) ||
+              focused_option(state, ask, row),
+          else: left_for(state, ask, row)
 
       cond do
+        not blank? and pick != nil -> %{option_ids: [pick], custom_text: ""}
         not blank? -> %{option_ids: [], custom_text: text}
         pick != nil -> %{option_ids: [pick], custom_text: ""}
         true -> nil
       end
     end
+  end
+
+  # The option that has the focus, or had it when the ask went to another
+  # question, although "other" has words.
+  defp left_for(state, ask, row) do
+    interview = interview(state, ask.node_id)
+    at = if current(ask, interview) == row, do: state.focus, else: interview.last_focus[row.id]
+    if Enum.any?(row.question.options, &(&1.id == at)), do: at
   end
 
   defp focused_option(state, ask, row) do

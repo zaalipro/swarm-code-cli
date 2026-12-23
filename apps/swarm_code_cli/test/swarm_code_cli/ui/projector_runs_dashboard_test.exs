@@ -537,7 +537,7 @@ defmodule SwarmCodeCLI.UI.ProjectorRunsDashboardTest do
       {:swarm, "Swarms", "⋔", "S", "S", "Swarm auth boundary"},
       {:consensus_judge, "Consensus", "⚖", "C", "C", "Auth review board"},
       {:research, "Deep research", "⌕", "/", "R", "Auth landscape"},
-      {:workflow, "Workflows", "⧉", "#", "W", "Release checklist"},
+      {:workflow, "Workflows", "◫", "#", "W", "Release checklist"},
       {:goal, "Goals", "◉", "*", "G", "Auth hardening"},
       {:assistant, "Assistant", "✳", "*", "A", "Assistant thread"}
     ]

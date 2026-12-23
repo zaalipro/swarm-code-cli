@@ -38,7 +38,10 @@ defmodule SwarmCodeCLI.UI.MainView do
 
   @typedoc "Where a message typed now goes; `key` is the entry it lands in."
   @type target :: %{
-          to: :assistant | {:lead, run_id :: binary(), agent_id :: binary() | nil},
+          to:
+            :assistant
+            | {:lead, run_id :: binary(), agent_id :: binary() | nil}
+            | {:about, run_id :: binary()},
           key: key() | nil,
           role: atom(),
           name: binary(),
@@ -412,17 +415,17 @@ defmodule SwarmCodeCLI.UI.MainView do
   # ---------------------------------------------------- where a message goes
 
   @doc """
-  Who gets the message Enter sends: the lead of `current/1` while it reads
-  messages, else the assistant. The input line shows the name, so it is the
-  one the message really goes to: the service gives a message for the
-  assistant to `steered_run/1` when there is one. The lead's agent is nil until
-  one of its run's agents is loaded.
+  Who gets the message Enter sends, always of `current/1`: its lead while that
+  reads messages; the assistant with the run as what the message is about
+  (`{:about, run_id}`) for any other run; the assistant for itself and for a
+  research, which has no run here. The input line shows the name. The lead's
+  agent is nil until one of its run's agents is loaded.
   """
   @spec target(State.t()) :: target()
   def target(state) do
     if many?(state) do
       entry = current(state)
-      lead(state, entry) || steered(state) || assistant(state, assistant_hint(entry))
+      lead(state, entry) || about(entry) || assistant(state, assistant_hint(entry))
     else
       assistant(state, @message_hint)
     end
@@ -436,54 +439,80 @@ defmodule SwarmCodeCLI.UI.MainView do
     %{to: :assistant, key: key, role: role, name: name, hint: hint}
   end
 
-  defp lead(state, %{kind: kind, state: entry_state, run: run} = entry)
-       when entry_state in @open and
-              (kind in [:swarm, :goal] or (kind == :workflow and run.kind == :chat)) do
-    agent = List.first(Hint.agents(state, run.id))
+  defp lead(state, entry) do
+    if run = led(entry) do
+      agent = List.first(Hint.agents(state, run.id))
 
-    hint =
-      case kind do
-        :goal -> "Message the goal's agent"
-        :workflow -> "Message the workflow author"
-        :swarm -> "Message the lead" <> if(agents(state, entry) == [], do: "", else: @reads_late)
-      end
+      hint =
+        case entry.kind do
+          :goal ->
+            "Message the goal's agent"
 
-    entry
-    |> Map.take([:key, :role, :name])
-    |> Map.merge(%{to: {:lead, run.id, agent && agent.id}, hint: hint})
-  end
+          :workflow ->
+            "Message the workflow author"
 
-  defp lead(_state, _entry), do: nil
-
-  defp steered(state) do
-    with %{id: id} <- steered_run(state),
-         %{key: key} = entry when key != :assistant <- entry_of(state, id) do
-      who = if entry.kind == :goal, do: "goal's agent", else: "workflow author"
+          :swarm ->
+            "Message the lead" <> if(agents(state, entry) == [], do: "", else: @reads_late)
+        end
 
       entry
       |> Map.take([:key, :role, :name])
-      |> Map.merge(%{to: :assistant, hint: "The #{who} reads this."})
-    else
-      _ -> nil
+      |> Map.merge(%{to: {:lead, run.id, agent && agent.id}, hint: hint})
     end
   end
+
+  # The run whose lead reads messages: a workflow's is the turn that writes it,
+  # also while the workflow it started already runs.
+  defp led(%{kind: :workflow, runs: runs}),
+    do: Enum.find(runs, &(&1.kind == :chat and &1.state in @live))
+
+  defp led(%{kind: kind, state: state, run: run}) when kind in [:swarm, :goal] and state in @open,
+    do: run
+
+  defp led(_entry), do: nil
+
+  defp about(%{kind: kind, name: name, run: run} = entry)
+       when kind in [:swarm, :workflow, :goal] do
+    entry
+    |> Map.take([:key, :role, :name])
+    |> Map.merge(%{to: {:about, run.id}, hint: "Ask about #{name}. The assistant answers."})
+  end
+
+  defp about(_entry), do: nil
 
   defp assistant_hint(%{key: :assistant}), do: @message_hint
   defp assistant_hint(%{name: name}), do: "#{name} takes no messages. This goes to the assistant."
 
   @doc """
-  The live run the service gives a message for the conversation to: the newest
-  one it keeps as a chat turn, which the turn that writes a workflow and a
-  goal's own turn are too. A swarm that works for a goal has a lead, and a
-  compaction takes no message.
+  The dispatch target of a message that no lead gets. The service gives a
+  message for the conversation (`:main`) to its newest live chat turn, which the
+  turn that writes a workflow and a goal's own turn are too: while one of those
+  runs, a message for the assistant says so (`:assistant`).
   """
-  @spec steered_run(State.t()) :: map() | nil
-  def steered_run(state) do
+  @spec dispatch_target(State.t()) :: :main | :assistant | {:reply, binary()}
+  def dispatch_target(state) do
+    case target(state).to do
+      {:about, run_id} -> {:reply, run_id}
+      _ -> if turns(state, &(&1.key != :assistant)) == [], do: :main, else: :assistant
+    end
+  end
+
+  @doc "The assistant's live turn, which a message for it joins, or nil."
+  @spec assistant_turn(State.t()) :: map() | nil
+  def assistant_turn(state) do
     state
-    |> groups()
-    |> Enum.flat_map(& &1.runs)
-    |> Enum.filter(&(&1.state in @live and chat_turn?(state, &1)))
+    |> turns(&(&1.key == :assistant))
     |> Enum.max_by(&{&1.started_at || 0, &1.created_sequence}, fn -> nil end)
+  end
+
+  # The live chat turns of the entries `of`. A swarm that works for a goal has a
+  # lead, and a compaction takes no message.
+  defp turns(state, of) do
+    for %{runs: runs} = group <- groups(state),
+        of.(group),
+        run <- runs,
+        run.state in @live and chat_turn?(state, run),
+        do: run
   end
 
   defp chat_turn?(state, %{kind: :goal, id: id}),

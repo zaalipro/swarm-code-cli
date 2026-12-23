@@ -208,11 +208,11 @@ defmodule SwarmCodeCLI.UI.Keymap do
   # picker, whichever surface pressed Send. The reducer clears the draft as
   # the layer opens. The session's own commands (/help, /quit, /new, /resume,
   # /queue …) never reach the daemon either.
-  defp send_target({:intent, {:dispatch, :send, text, :main, []}} = target, state)
+  defp send_target({:intent, {:dispatch, :send, text, _, []}} = target, state)
        when is_binary(text) do
     case {local_command(text), ModelPicker.opener(text)} do
       {command, _} when not is_nil(command) -> result({:slash_local, command})
-      {nil, nil} -> invoke(workflow_route(target), state)
+      {nil, nil} -> invoke(workflow_route(target, state), state)
       {nil, picker} -> result({:open_layer, ModelPicker.open(state, picker)})
     end
   end
@@ -221,10 +221,10 @@ defmodule SwarmCodeCLI.UI.Keymap do
 
   # pass73 T5: a message that names a workflow (`WorkflowKeyword`) goes as
   # `/create-workflow <text>`; the opt-out key (`:send_plain`) skips this.
-  defp workflow_route({:intent, {:dispatch, :send, text, :main, []}} = target) do
+  defp workflow_route({:intent, {:dispatch, :send, text, _, []}} = target, state) do
     routed = {:dispatch, :send, WorkflowKeyword.command(text), :main, []}
 
-    if WorkflowKeyword.routes?(text) and
+    if SwarmCodeCLI.UI.Composer.routes?(state) and
          match?({:ok, _}, SwarmCodeCLI.UI.Intent.validate(routed)),
        do: {:intent, routed},
        else: target
@@ -1313,13 +1313,26 @@ defmodule SwarmCodeCLI.UI.Keymap do
     end
   end
 
+  @doc "The text of the field that takes the typing, cut at its cursor."
+  @spec field_split(map()) :: {binary(), binary()}
+  def field_split(state) do
+    case editor_context(state) do
+      {:field_editor, key} ->
+        editor = SwarmCodeCLI.UI.FieldEditors.fetch(state.field_editors, key)
+        String.split_at(Editor.text(editor), Editor.cursor(editor))
+
+      _ ->
+        {"", ""}
+    end
+  end
+
   @doc "The current draft as a send or queue intent, invoked with a fresh request id."
   def draft_dispatch(state, operation) when operation in [:send, :queue] do
     with key when not is_nil(key) <- State.current_draft_key(state),
          draft = Drafts.fetch(state.drafts, key),
          text = Editor.text(draft.editor),
          true <- String.trim(text) != "" do
-      target = if draft.target == :none, do: :main, else: draft.target
+      target = dispatch_target(state, draft, operation)
       refs = Enum.map(draft.attachments, & &1.reference)
 
       result(
@@ -1330,6 +1343,23 @@ defmodule SwarmCodeCLI.UI.Keymap do
       _ -> :ignore
     end
   end
+
+  @doc """
+  Whom `draft` goes to when it is sent: its own target, else, for a message,
+  the one `MainView.dispatch_target/1` answers. Commands and the queue are the
+  conversation's.
+  """
+  @spec dispatch_target(map(), Draft.t(), :send | :queue) :: Intent.dispatch_target()
+  def dispatch_target(state, %{target: :none} = draft, :send) do
+    text = String.trim_leading(Editor.text(draft.editor))
+
+    if MainView.many?(state) and not String.starts_with?(text, ["/", "!"]),
+      do: MainView.dispatch_target(state),
+      else: :main
+  end
+
+  def dispatch_target(_state, %{target: :none}, _operation), do: :main
+  def dispatch_target(_state, %{target: target}, _operation), do: target
 
   defp destructive?({:run_control, :stop, _}), do: true
   defp destructive?({:stop_agent, _, _, _}), do: true

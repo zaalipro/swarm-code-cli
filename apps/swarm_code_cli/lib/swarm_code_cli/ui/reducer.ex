@@ -12,6 +12,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
     Layout,
     MainView,
     ModelPicker,
+    RunMode,
     SafeText,
     ScrollMetrics,
     FeatureForm,
@@ -44,7 +45,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
   alias SwarmCodeCLI.UI.WorkflowKeyword
   alias SwarmCodeCLI.UI.Hint
   alias SwarmCodeCLI.UI.DataSource.DTO.Outcome
-  alias SwarmCodeCLI.UI.Projector.{ApprovalCard, RunPalette, RunsDashboard}
+  alias SwarmCodeCLI.UI.Projector.{ApprovalCard, KeyLabel, RunPalette, RunsDashboard}
   alias SwarmCodeCLI.UI.DataSource.{DTO, Request}
 
   # The query is drawn on the dashboard header line beside the counts, so it is
@@ -273,6 +274,51 @@ defmodule SwarmCodeCLI.UI.Reducer do
         cycle_step(state, ["/plan"], nil, "Plan · read-only tools, a plan first · Shift-Tab: Ask")
     end
   end
+
+  # Ctrl-Y: the assistant's next run mode (`UI.RunMode`), as the slash command
+  # a user would type. Of a run that reads its own messages there is none.
+  defp transition(state, {:cycle_run_mode}) do
+    workspace = Map.get(state.read_model.snapshots, :workspace)
+
+    cond do
+      Enum.any?(state.mode_cycle, &Map.has_key?(state.requests, &1)) ->
+        {state, []}
+
+      workspace == nil ->
+        feedback(state, "The session is not connected yet.")
+
+      match?(%{to: {:lead, _, _}}, MainView.target(state)) ->
+        feedback(
+          state,
+          MainView.target(state).name <>
+            " has no run mode: open the assistant to change its mode."
+        )
+
+      true ->
+        {command, mode} = RunMode.next(Map.get(workspace, :mode))
+        {_command, after_that} = RunMode.next(mode)
+        words = RunMode.name(mode) <> " · " <> RunMode.words(mode)
+
+        words =
+          case Bindings.keys_for(:cycle_run_mode, state.key_overrides) do
+            [key | _] ->
+              label = KeyLabel.label(key, state.capabilities.ascii?)
+              words <> " · " <> label <> ": " <> RunMode.name(after_that)
+
+            [] ->
+              words
+          end
+
+        cycle_step(state, [command], nil, words)
+    end
+  end
+
+  # Ctrl-/: the keys window, the same key closes it (`Reducer.KeyWindow`).
+  defp transition(%{layers: [{:keys, _} | _]} = state, :key_window),
+    do: transition(state, :close_top_layer)
+
+  defp transition(state, :key_window), do: Reducer.KeyWindow.open(state)
+  defp transition(state, {:key_window, verb}), do: Reducer.KeyWindow.handle(state, verb)
 
   # pass73-K T7: a row of the /approval picker sets the project's mode; the
   # picker closes, and the change is announced once the project says so
@@ -2598,6 +2644,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp own_focus_layer?({:history_search, _}), do: true
   defp own_focus_layer?({:queue_list}), do: true
+  defp own_focus_layer?({:keys, _}), do: true
   defp own_focus_layer?(_layer), do: false
 
   defp push_layer_context(state),

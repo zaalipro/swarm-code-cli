@@ -161,13 +161,11 @@ defmodule SwarmCodeCLI.UI.Paint.ShellFormatTest do
 
     # The old row hinted "?" here, a key that types a question mark in the
     # composer; hints come from the binding table for the composer context.
-    test "narrow and small show the one strongest hint" do
+    test "narrow and small lead with the strongest hint" do
       for {size, y} <- [{{80, 24}, 23}, {{50, 16}, 15}] do
         state = fixture(:chat, size)
         status = row(paint(state), y)
-        [first, second | _] = hints(state)
-        assert status =~ first
-        refute status =~ second
+        assert status =~ "   " <> hd(hints(state))
         refute status =~ "?"
       end
     end

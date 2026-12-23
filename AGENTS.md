@@ -264,8 +264,8 @@ by `scripts/dev/sync_unicode_width.exs --check`, `sync_unicode_variants.py --che
   R1, asking "Stop N live runs and quit?" when runs are live in any conversation of the
   session, and saying how many are in other conversations); attached to ncode serve (`Init.attached?`) the quit asks only about unsent work; Enter before the conversation
   has loaded is kept and sent once it has (R2); `q` closes or quits only in select
-  mode (Ctrl-T), dialogs and pickers. Ctrl-J (the port decodes a bare LF as Ctrl-J) and Ctrl-O insert a
-  newline; Ctrl-X edits the draft in `$VISUAL`/`$EDITOR`. An approval card opens over the
+  mode (Ctrl-T), dialogs and pickers. Ctrl-J (the port decodes a bare LF as Ctrl-J) inserts a
+  newline, Ctrl-O takes the next log level; Ctrl-X edits the draft in `$VISUAL`/`$EDITOR`. An approval card opens over the
   conversation by itself with `y Y A d D n`; only the letters of the decisions it offers answer it,
   and only while the draft is empty, whether it opened by itself or was focused with Ctrl-N, `n` or
   a badge (pass73 G2; there is no `a`); a draft typed under it is the composer's (pass73 G1: its
@@ -1042,14 +1042,26 @@ migration, `body_version` stays 1.
   Esc goes back and never stops a run, Ctrl-C stops the run of `stop_target/1` only, Ctrl-G inside an
   opened run enters the side list (without a side panel: back to All runs), a burst of arrows scrolls.
   With one entry `main_view_keys_test.exs` checks that every key of the table answers as before.
-- **Where a message goes**: `MainView.target/1`, and `Keymap.composer_send/2` is the one answer to
-  Enter. A live swarm, a goal and a workflow being written get `run.steer`; everything else, `!cmd`
-  and `/` included, goes to the assistant.
+- **Where a message goes**: `MainView.target/1` names it, and `Keymap.composer_send/2` is the one
+  answer to Enter. A live swarm, a goal and a workflow being written get `run.steer`
+  (`{:lead, run, agent}`); a running workflow and an ended swarm, workflow or goal are asked about
+  (`{:about, run}`: a new assistant turn whose message has that `reply_to_run_id`); a chosen Assistant
+  gets its own messages, never the turn that writes a workflow or works for a goal. `!cmd` and `/`
+  commands go to the conversation. On the wire that is `dispatch`'s `target`: `main`, `assistant` or
+  `reply` with the run's id (`Service.FollowUp`); a serve older than these refuses the last two. The
+  name on the input line and the request must agree: `main_view_send_test.exs` has the property.
+- **Run mode, logs, keys window.** Ctrl-Y sends the next mode's own slash command (`UI.RunMode`),
+  Ctrl-O is `{:tool_calls, :next}`, Ctrl-/ opens the layer `{:keys, window}` (`UI.KeyWindow`,
+  `Reducer.KeyWindow`, `Projector.KeyWindow`). A new key goes through Settings'
+  `Editors.KeyCapture` and is saved as the `keys` preference; Ctrl-R gives a key back, and both keys
+  of a swap, since neither goes back alone. A terminal without the enhanced keys
+  sends Ctrl-/ as Ctrl-_, so both are bound.
 - **Drawing.** `Projector.RunFrame` (`frame/2`, `bar/3`, `columns/4`), `FrameList` (only the visible
   frames are drawn), `AllRuns`, `AgentFrames`, `Panel.Entries`. A selected frame differs by its fill,
-  its thick left edge and its words, not by colour alone (ASCII, `NO_COLOR`). The kind hues are theme
-  roles (`:run_assistant`, `:run_swarm`, `:run_ultra`, `:run_workflow`, `:run_goal`,
-  `:run_research_frame`).
+  its thick left edge and its words, not by colour alone (ASCII, `NO_COLOR`). A kind's mark must be
+  one cell in the user's font too (`⧉` is drawn 1.2 cells wide in Menlo; the workflow's is `◫`).
+  The kind hues are theme roles (`:run_assistant`, `:run_swarm`, `:run_ultra`, `:run_workflow`,
+  `:run_goal`, `:run_research_frame`).
 - **Motion.** `UI.Motion.light?/1` decides whether the light in a live bar moves (focus, no layer, two
   entries, no reduced motion); the runtime's clock then ticks every `step_ms/0` (250), else once a
   second. Reduced motion is on over SSH unless `cli.json` says otherwise.

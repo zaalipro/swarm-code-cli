@@ -216,7 +216,10 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
     test "the footer, a run's tab and a run's row do what they did" do
       state = one()
-      assert [{"Esc", "stop " <> _}, {_, "palette"} | _] = Status.composer_hints(state)
+
+      assert [{"Esc", "stop " <> _}, {_, "palette"} | _] =
+               Status.composer_hints(state)
+
       assert Composer.esc_action(state) == {:stop, state.read_model.runs["chat"]}
       assert press!(state, alt("1")).destination == {:run, "chat"}
       assert update!(state, {:navigate, {:run, "chat"}}).destination == {:run, "chat"}
@@ -569,7 +572,7 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
         assert [{:run, "two"}, {:run, "one"}] = Enum.map(MainView.entries(over), & &1.key)
         assert MainView.selected(over).key == {:run, "one"}
 
-        assert %{to: :assistant, hint: "Swarm 1 takes no messages." <> _} =
+        assert %{to: {:about, "one"}, name: "Swarm 1"} =
                  MainView.target(over)
 
         {quit, effects} = press(over, ctrl("c"))
@@ -971,22 +974,26 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
     test "says the keys of the view over an empty draft" do
       state = %{view(many(), :runs) | runs_cursor: @swarm}
 
+      keys = {"Ctrl-/", "keys"}
+      mode = {"Ctrl-Y", "mode"}
+
       assert Status.composer_hints(state) ==
-               [{"↑↓", "choose run"}, {"Enter", "open"}, {"Ctrl-C", "stop Swarm"}]
+               [{"↑↓", "choose run"}, {"Enter", "open"}, {"Ctrl-C", "stop Swarm"}, keys]
 
       assert Status.composer_hints(%{state | runs_cursor: :assistant}) ==
-               [{"↑↓", "choose run"}, {"Enter", "open"}]
+               [{"↑↓", "choose run"}, {"Enter", "open"}, mode, keys]
 
       assert Status.composer_hints(view(state, {:entry, @swarm})) == [
                {"↑↓", "choose agent"},
                {"Enter", "open"},
                {"Esc", "back"},
                {"Ctrl-G", "runs"},
-               {"Ctrl-C", "stop"}
+               {"Ctrl-C", "stop"},
+               keys
              ]
 
       assert Status.composer_hints(view(state, {:entry, :assistant})) ==
-               [{"Esc", "back"}, {"Ctrl-G", "runs"}]
+               [{"Esc", "back"}, {"Ctrl-G", "runs"}, mode, keys]
 
       side = state |> view({:entry, @swarm}) |> press!(ctrl("g"))
 
@@ -1001,13 +1008,26 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
       opened = view(normal, {:entry, @swarm})
 
       assert Status.composer_hints(normal) ==
-               [{"j/k", "choose run"}, {"Enter", "open"}, {"Ctrl-C", "stop Swarm"}]
+               [
+                 {"j/k", "choose run"},
+                 {"Enter", "open"},
+                 {"Ctrl-C", "stop Swarm"},
+                 {"Ctrl-/", "keys"}
+               ]
 
-      assert drawn(normal, 170) == ["j/k", "Enter", "Ctrl-C"]
-      assert drawn(opened, 170) == ["j/k", "Enter", "Esc", "Ctrl-G", "Ctrl-C"]
+      assert drawn(normal, 170) == ["j/k", "Enter", "Ctrl-C", "Ctrl-/"]
+      assert drawn(opened, 170) == ["j/k", "Enter", "Esc", "Ctrl-G", "Ctrl-C", "Ctrl-/"]
       assert drawn(opened, 60) == ["j/k", "Enter", "Esc"]
-      assert drawn(view(normal, {:entry, :assistant}), 170) == ["Esc", "Ctrl-G"]
-      assert drawn(%{state | vim: %Vim{mode: :insert}}, 170) == ["↑↓", "Enter", "Ctrl-C"]
+
+      assert drawn(view(normal, {:entry, :assistant}), 170) == [
+               "Esc",
+               "Ctrl-G",
+               "Ctrl-Y",
+               "Ctrl-/"
+             ]
+
+      assert drawn(%{state | vim: %Vim{mode: :insert}}, 170) ==
+               ["↑↓", "Enter", "Ctrl-C", "Ctrl-/"]
 
       # Each does what the row says.
       for key <- [@up, @down], do: assert(Keymap.resolve(key, normal, %{}) == :ignore)
@@ -1038,9 +1058,9 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
 
     test "draws as many of them as fit, in their order, and always the way back" do
       state = %{view(many(), {:entry, @swarm}) | runs_cursor: @swarm}
-      all = ["↑↓", "Enter", "Esc", "Ctrl-G", "Ctrl-C"]
+      all = ["↑↓", "Enter", "Esc", "Ctrl-G", "Ctrl-C", "Ctrl-/"]
       assert drawn(state, 170) == all
-      assert drawn(state, 80) == all
+      assert drawn(state, 80) == Enum.drop(all, -1)
       assert drawn(state, 60) == ["↑↓", "Enter", "Esc"]
       assert drawn(view(state, :runs), 60) == ["↑↓", "Enter", "Ctrl-C"]
       assert drawn(press!(state, ctrl("g")), 120) == ["↑↓", "Enter", "Esc"]
@@ -1050,7 +1070,7 @@ defmodule SwarmCodeCLI.UI.MainViewKeysTest do
         Map.put(state.read_model.snapshots.workspace, :chat_model, "a-model-with-a-long-name")
 
       state = put_in(state.read_model.snapshots[:workspace], long)
-      assert drawn(state, 110) == all
+      assert drawn(state, 110) == Enum.drop(all, -1)
       assert drawn(state, 100) == ["↑↓", "Enter", "Esc", "Ctrl-G"]
       assert drawn(state, 80) == ["↑↓", "Enter", "Esc"]
       assert drawn(state, 70) == ["↑↓", "Esc"]

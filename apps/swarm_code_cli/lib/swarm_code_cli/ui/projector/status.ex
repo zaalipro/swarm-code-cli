@@ -53,6 +53,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           context in [:composer, :composer_normal] and MainView.keys?(state) ->
             run_hint_spans(state, budget, width - lead_cells, parts)
 
+          context == :composer ->
+            draft_hint_spans(state, budget, width - lead_cells, parts)
+
           true ->
             hints(state, context, budget)
         end
@@ -824,15 +827,36 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # does something now, and names it ("Esc stop Workflow author"). The other
   # keys follow only where they work: Tab while the slash palette is open,
   # Ctrl-F while the panel has something to open, Ctrl-C "clear" over a draft.
-  defp hints(state, :composer, budget) do
+  #
+  # As many as `@draft_hints` of them where they stand beside every fact, and
+  # never fewer than `budget`: for those the facts give way.
+  @draft_hints 4
+
+  defp draft_hint_spans(state, budget, width, parts) do
     hints = composer_hints(state)
     # Runs in frames: who gets the draft is said, also behind the way back.
-    named = Enum.find_index(hints, &match?({_, "send to " <> _}, &1)) || 0
+    named =
+      Enum.find_index(hints, fn {_key, words} ->
+        String.starts_with?(words, ["send to ", "ask about "])
+      end) || 0
 
-    hints
-    |> Enum.take(max(budget, named + 1))
-    |> hint_spans(state)
+    least = max(budget, named + 1)
+
+    Enum.find_value(max(@draft_hints, least)..least//-1, fn count ->
+      spans = hints |> Enum.take(count) |> hint_spans(state)
+      if count == least or beside?(spans, parts, width, state), do: spans
+    end)
   end
+
+  # Whether hints and facts share a row `width` wide: its last cell and the two
+  # between them stay free.
+  defp beside?(spans, parts, width, state) do
+    policy = state.capabilities.ambiguous_width
+    cells(render(parts, state), policy) + cells(spans, policy) + 3 <= width
+  end
+
+  # The keys window says its own keys.
+  defp hints(%{layers: [{:keys, _} | _]}, :dialog, _budget), do: []
 
   # An approval or a question card: its own keys are on the card; the row
   # says what Esc does to it (sets it aside until ^N brings it back).
@@ -1029,7 +1053,6 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # beside every fact, and never fewer than elsewhere; for those the facts
   # give way, but for the ones that matter most. The way back always stays.
   defp run_hint_spans(state, budget, width, parts) do
-    policy = state.capabilities.ambiguous_width
     hints = run_hints(state)
 
     take = fn count ->
@@ -1042,14 +1065,13 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       |> hint_spans(state)
     end
 
-    # The row's last cell and the two between the facts and the hints.
-    beside? = fn spans, parts ->
-      cells(render(parts, state), policy) + cells(spans, policy) + 3 <= width
-    end
+    all =
+      length(hints)..budget//-1
+      |> Enum.map(take)
+      |> Enum.find(&beside?(&1, parts, width, state))
 
-    all = length(hints)..budget//-1 |> Enum.map(take) |> Enum.find(&beside?.(&1, parts))
     few = budget..0//-1 |> Enum.map(take)
-    all || Enum.find(few, &beside?.(&1, essential(parts))) || List.last(few)
+    all || Enum.find(few, &beside?(&1, essential(parts), width, state)) || List.last(few)
   end
 
   # Runs in frames: over an empty draft of a conversation with many entries,
@@ -1070,6 +1092,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     stops = MainView.stoppable(state)
     stop = if stops, do: "stop"
     back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
+    assistant? = not match?(%{to: {:lead, _, _}}, MainView.target(state))
 
     # The binding ids of each hint and its words, none where the key does
     # nothing: `{ids, key, words}`.
@@ -1079,7 +1102,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           [
             {choose, "choose run"},
             {[:send], "open"},
-            {[:interrupt], stops && "stop " <> stops.name}
+            {[:interrupt], stops && "stop " <> stops.name},
+            {[:cycle_run_mode], assistant? && "mode"},
+            {[:key_window], "keys"}
           ]
 
         MainView.side?(state) ->
@@ -1095,14 +1120,17 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
             {[:send], "open"},
             {back, back? && "back"},
             {[:runs_dashboard], "runs"},
-            {[:interrupt], stop}
+            {[:interrupt], stop},
+            {[:key_window], "keys"}
           ]
 
         true ->
           [
             {back, back? && "back"},
             {[:runs_dashboard], "runs"},
-            {[:interrupt], stop}
+            {[:interrupt], stop},
+            {[:cycle_run_mode], assistant? && "mode"},
+            {[:key_window], "keys"}
           ]
       end
 
@@ -1128,12 +1156,16 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
       end
 
     palette? = SlashPalette.open?(state)
+    # A run that reads its own messages has no mode.
+    assistant? = not match?({:lead, _, _}, SwarmCodeCLI.UI.Composer.addressee(state).to)
 
     rest =
       [
         {:next_need_chord, if(waiting_count(state) > 0, do: "waiting")},
         {:complete, if(palette? and enter_action(state) != :complete, do: "complete")},
         {:command_palette, "palette"},
+        {:cycle_run_mode, if(assistant?, do: "mode")},
+        {:key_window, "keys"},
         {:hint_mode, if(SwarmCodeCLI.UI.Reducer.Hint.open(state) != nil, do: "hints")},
         {:interrupt, if(text != "", do: "clear")},
         {:select_mode, "select"}
@@ -1171,9 +1203,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
   # Runs in frames: a message another run than the assistant gets names it.
   defp enter_words(action, state) do
     with true <- action in [:send, :steer],
-         %{key: key, name: name} when key not in [nil, :assistant] <-
+         %{key: key, name: name, to: to} when key not in [nil, :assistant] <-
            SwarmCodeCLI.UI.Composer.addressee(state) do
-      "send to " <> name
+      if match?({:about, _}, to), do: "ask about " <> name, else: "send to " <> name
     else
       _ -> enter_words(action)
     end

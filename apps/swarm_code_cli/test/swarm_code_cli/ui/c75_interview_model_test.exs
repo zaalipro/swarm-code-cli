@@ -107,8 +107,12 @@ defmodule SwarmCodeCLI.UI.C75InterviewModelTest do
     picked = %{state | interviews: interview(0, %{"b-format" => "csv"}), focus: "json"}
     assert Question.answer(picked, ask, format) == %{option_ids: ["csv"], custom_text: ""}
 
-    typed = other(picked, "b-format", "  my own ")
+    typed = %{other(picked, "b-format", "  my own ") | focus: "other"}
     assert Question.answer(typed, ask, format) == %{option_ids: [], custom_text: "  my own "}
+
+    # Back on an option, that one is the answer; the words are kept.
+    assert Question.answer(%{typed | focus: "json"}, ask, format) ==
+             %{option_ids: ["json"], custom_text: ""}
   end
 
   test "multi-select answers the ticks in option order plus the other text" do

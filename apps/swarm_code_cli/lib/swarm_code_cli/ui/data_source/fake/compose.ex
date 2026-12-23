@@ -145,7 +145,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Compose do
 
   defp conversation(_, _), do: {:error, :invalid_origin}
 
-  defp target(_, :main, _), do: {:ok, nil, :main, nil}
+  defp target(_, target, _) when target in [:main, :assistant], do: {:ok, nil, :main, nil}
 
   defp target(_, {:chip, kind, id}, _) when kind in [:command, :goal, :research],
     do: {:ok, nil, kind, id}

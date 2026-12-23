@@ -327,8 +327,20 @@ defmodule SwarmCode.Protocol.ServiceRequestTest do
     for action <- ["revise", "send_now", :send, :queue],
         do: invalid(Map.put(dispatch, "action", action), target_scope)
 
+    # A message for the assistant alone, or about one run (runs in frames);
+    # what waits on the queue keeps only its words.
+    for target <- [%{"kind" => "assistant", "id" => nil}, %{"kind" => "reply", "id" => @run}] do
+      body = Map.put(dispatch, "target", target)
+      assert {:ok, %{params: %{"target" => ^target}}} = ServiceRequest.decode(body, target_scope)
+      invalid(Map.put(body, "action", "queue"), target_scope)
+      invalid(put_in(body, ["target", "extra"], 1), target_scope)
+    end
+
     for target <- [
-          %{"kind" => "reply", "id" => @run},
+          %{"kind" => "reply", "id" => nil},
+          %{"kind" => "reply", "id" => "opaque"},
+          %{"kind" => "assistant", "id" => @run},
+          %{"kind" => "assistant"},
           %{"kind" => "thread", "id" => @run},
           %{"kind" => "revise", "id" => @run},
           %{"kind" => "main", "id" => @run},

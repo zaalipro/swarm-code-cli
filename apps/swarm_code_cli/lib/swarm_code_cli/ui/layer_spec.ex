@@ -26,6 +26,8 @@ defmodule SwarmCodeCLI.UI.LayerSpec do
           | {:rewind_confirm, map()}
           | {:history_search, %{query: binary(), rows: list(), selected: non_neg_integer()}}
           | {:queue_list}
+          # Ctrl-/: the keys of a place, and Enter to change one.
+          | {:keys, SwarmCodeCLI.UI.KeyWindow.window()}
 
   @spec help() :: t()
   def help, do: :help
@@ -119,6 +121,13 @@ defmodule SwarmCodeCLI.UI.LayerSpec do
       do: {:ok, layer}
 
   def validate({:queue_list} = layer), do: {:ok, layer}
+
+  def validate({:keys, window} = layer),
+    do:
+      if(SwarmCodeCLI.UI.KeyWindow.valid?(window),
+        do: {:ok, layer},
+        else: {:error, :invalid_layer_spec}
+      )
 
   def validate(_layer), do: {:error, :invalid_layer_spec}
 end

@@ -68,8 +68,26 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.CodecTest do
 
     assert queued.body["action"] == "queue"
 
+    # Runs in frames: the assistant alone, and the assistant about one run.
+    run = "44444444-4444-4444-8444-444444444444"
+
+    for {target, wire} <- [
+          {:assistant, %{"kind" => "assistant", "id" => nil}},
+          {{:reply, run}, %{"kind" => "reply", "id" => run}}
+        ] do
+      assert {:ok, message} =
+               Codec.request(
+                 %{request | kind: {:dispatch, :send, "Fix the test", target, []}},
+                 @wire,
+                 @nonce,
+                 1_000
+               )
+
+      assert message.body["target"] == wire
+    end
+
     for kind <- [
-          {:dispatch, :send, "Fix the test", {:reply, "node"}, []}
+          {:dispatch, :send, "Fix the test", {:thread, "node"}, []}
         ] do
       assert {:error, %AdmissionError{code: :not_allowed}} =
                Codec.request(%{request | kind: kind}, @wire, @nonce, 1_000)

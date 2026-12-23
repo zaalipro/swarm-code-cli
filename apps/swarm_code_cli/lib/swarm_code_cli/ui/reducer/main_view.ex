@@ -182,14 +182,13 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   defp landed(state, {:steer, run_id, _, _, _}), do: {MainView.key_of(state, run_id), run_id}
   defp landed(_state, {:shell_run, _, _}), do: {:assistant, nil}
 
-  defp landed(state, {:dispatch, operation, text, _, _}) do
-    turn = if operation == :send, do: MainView.steered_run(state)
+  defp landed(state, {:dispatch, operation, text, target, _}) do
+    turn =
+      if operation == :send and not match?({:reply, _}, target),
+        do: MainView.assistant_turn(state)
 
-    cond do
-      String.starts_with?(String.trim_leading(text), "/") -> nil
-      turn -> {MainView.key_of(state, turn.id), turn.id}
-      true -> {:assistant, nil}
-    end
+    if not String.starts_with?(String.trim_leading(text), "/"),
+      do: {:assistant, turn && turn.id}
   end
 
   defp landed(_state, _kind), do: nil

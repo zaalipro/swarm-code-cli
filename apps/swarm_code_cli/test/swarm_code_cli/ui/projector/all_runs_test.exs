@@ -159,7 +159,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     assert Enum.all?(rows, &(Width.cells(&1, :narrow) == 39))
     assert Enum.at(rows, 1) =~ ~r/^  ✳ Assistant  review the.* working$/
     assert Enum.at(rows, 2) =~ ~r/^▌ ⋔ Swarm  compare.* working$/
-    assert Enum.at(rows, 3) =~ ~r/^  ⧉ Workflow  find.* ✗ failed$/
+    assert Enum.at(rows, 3) =~ ~r/^  ◫ Workflow  find.* ✗ failed$/
   end
 
   # The spec's drawing of the main area: same structure, same widths.
@@ -187,7 +187,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     ▌                          Two of the four benchmarks are too old to use.                                                │
     ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────── Enter open ─╯
 
-    ╭─ ⧉ Workflow  find outdated packages ──────────────────────────────────────────────────────────────── ✗ failed  2m 05s ─╮
+    ╭─ ◫ Workflow  find outdated packages ──────────────────────────────────────────────────────────────── ✗ failed  2m 05s ─╮
     │ 🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋 🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋 🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋 🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋🬋  3 of 4 phases           ▃▂▁▃▅▆▄▃▂▂▁▁▁           │
     │ ✗ Baseline        ✗ Hunt            · Verify         ✗ Report                                                          │
     │ All 8 agents stopped on the same error: unknown provider for model x/y                                                 │
@@ -947,7 +947,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     test "is two rows at its place in time, and none of the run's own" do
       rows = example() |> rich() |> opened(:assistant) |> transcript()
       swarm = at(rows, ~r/^  ⋔ Swarm  compare three queue libraries  working  4m 06s$/)
-      workflow = at(rows, ~r/^  ⧉ Workflow  find outdated packages  ✗ failed  2m 05s$/)
+      workflow = at(rows, ~r/^  ◫ Workflow  find outdated packages  ✗ failed  2m 05s$/)
 
       assert swarm && workflow == swarm + 2, Enum.join(rows, "\n")
       assert Enum.at(rows, swarm - 1) == "" and Enum.at(rows, swarm + 1) == ""
@@ -969,7 +969,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
       answer = item("b-1", "b", 9, text: "Both are done.")
       rows = state |> put_items(example_items() ++ [answer]) |> transcript()
 
-      marker = at(rows, ~r/^  ⧉ Workflow  find outdated packages/)
+      marker = at(rows, ~r/^  ◫ Workflow  find outdated packages/)
       assert ["", "  ✳ Assistant" <> _, "    Both are done."] = Enum.drop(rows, marker + 1)
 
       # With one entry nothing stands between two turns, as before.
@@ -1003,7 +1003,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
         |> rich()
 
       rows = transcript(state)
-      assert at(rows, ~r/^  ⧉ Workflow 2  a nightly check  working/), Enum.join(rows, "\n")
+      assert at(rows, ~r/^  ◫ Workflow 2  a nightly check  working/), Enum.join(rows, "\n")
       refute Enum.any?(rows, &(&1 =~ "Read the schedule"))
 
       # With both loaded there is one marker, on the author's first row.
@@ -1047,7 +1047,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
 
       rows = transcript(state)
       swarm = at(rows, ~r/⋔ Swarm  compare/)
-      workflow = at(rows, ~r/⧉ Workflow  find/)
+      workflow = at(rows, ~r/◫ Workflow  find/)
       command = at(rows, ~r/^    \$ mix test +exit 0$/)
       notice = at(rows, ~r/^    Approvals: auto → full access$/)
       queued = at(rows, ~r/▏ then tidy up$/)

@@ -72,7 +72,7 @@ defmodule SwarmCodeCLI.UI.ThreeRunScenarioTest do
     b = {Script.id(:b), :main}
     action(runtime, {:focus_region, "composer"})
     key(runtime, "Review authentication")
-    SessionRuntime.input(runtime, {:text_fragment, :press, "o", [:control]})
+    SessionRuntime.input(runtime, {:text_fragment, :press, "j", [:control]})
     key(runtime, "and its tests")
     SessionRuntime.input(runtime, {:key, :press, :left, []})
     SessionRuntime.input(runtime, {:key, :press, :left, [:shift]})

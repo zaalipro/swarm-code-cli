@@ -28,10 +28,11 @@ defmodule SwarmCodeCLI.UI.Reducer.Deliveries do
   def sent(state, effects) do
     Enum.reduce(effects, state, fn
       {:command,
-       %{kind: {:dispatch, operation, text, _, _}, origin: {:draft, {conversation, _}}} = request},
+       %{kind: {:dispatch, operation, text, target, _}, origin: {:draft, {conversation, _}}} =
+           request},
       state
       when operation in [:send, :queue] ->
-        turn = Composer.chat_turn(state)
+        turn = if not match?({:reply, _}, target), do: Composer.message_turn(state)
 
         delivery = %{
           id: request.request_id,

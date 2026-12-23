@@ -406,13 +406,13 @@ defmodule SwarmCodeCLI.UI.Projector.PanelTest do
     assert text =~ ~r/^ ⚖ should runs own worktrees\? +03:10 *$/m
     # Every shown run's agents are in the one agents block.
     assert text =~ ~r/^ ⋔ ! Plug +wants to run *$/m
-    assert text =~ ~r/^ ⧉ ✗ Retry tests +tests failed/m
+    assert text =~ ~r/^ ◫ ✗ Retry tests +tests failed/m
     assert text =~ "! 2 need you · oldest first"
     assert text =~ ~r/│ ⋔ Plug wants to run *\n │   edit lib\/api\/plug.ex/
     assert text =~ ~r/│ ⋔ Plug wants to run(.|\n)*│ ⋔ Web ui desktop wants to run/
     assert text =~ ~r/^ ⋔ api hardening  0 of 3 in +05:02 *$/m
     assert text =~ ~r/^ ◉ suite green +11:40 *$/m
-    assert text =~ ~r/^ ⧉ ship retry +04:12 *$/m
+    assert text =~ ~r/^ ◫ ship retry +04:12 *$/m
   end
 
   # pass 75 (7.5): the chat's earlier runs are one worded row, no `×` rows.

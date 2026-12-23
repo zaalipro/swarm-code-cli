@@ -22,6 +22,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
     Density,
     Interview,
     KeyLabel,
+    KeyWindow,
     RunPalette,
     RunRow,
     RunsDashboard,
@@ -91,6 +92,9 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
 
         {:effort_picker, scope} ->
           effort_picker(scope, state, rect)
+
+        {:keys, window} ->
+          KeyWindow.contents(window, state, rect)
 
         _ ->
           {title, options, footer, focus} = contents(layer, state, rect, class)
@@ -179,9 +183,17 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
     message? = message_layer?(layer) and class != :compressed_small
 
     footer =
-      if message?,
-        do: [%Block.ActionDeck{actions: Enum.intersperse(footer, Support.text("   ", state, 3))}],
-        else: [overflow | footer]
+      cond do
+        message? ->
+          [%Block.ActionDeck{actions: Enum.intersperse(footer, Support.text("   ", state, 3))}]
+
+        # The keys window says its own keys, always on the same line.
+        match?({:keys, _}, layer) ->
+          footer
+
+        true ->
+          [overflow | footer]
+      end
 
     {measured_footer, _} = Support.finalize(footer, state.revision)
     diff? = diff_layer?(layer, state)
@@ -642,6 +654,8 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   # The key that does the same as a palette action, from the binding table.
   @entry_bindings %{
     {:local, {:open_layer, :help}} => :help,
+    {:local, :key_window} => :key_window,
+    {:local, {:cycle_run_mode}} => :cycle_run_mode,
     {:local, {:toggle_dock, :inspector}} => :toggle_inspector,
     {:local, {:panel_mode, :cycle}} => :toggle_inspector,
     {:local, {:presenter_handoff_requested, :plain}} => :presenter_handoff
@@ -2074,6 +2088,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   # terminal has, which is what lets it run two columns, and most of the
   # height, which is what keeps a context's whole grammar on one screen.
   defp rectangle(:help, size, _class), do: centred(size, 150, size.rows - 2)
+  defp rectangle({:keys, _}, size, _class), do: centred(size, 104, 30)
   defp rectangle(_layer, size, _class), do: centred(size, 80, 24)
 
   # pass72 F: with the side panel docked, a prompt is centred over the chat

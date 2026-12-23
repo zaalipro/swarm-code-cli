@@ -1435,9 +1435,9 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
             %{state | table: table, scene_failures: 0} |> cache_markdown(rows, streaming)
 
           _ ->
-            if state.scene_failures + 1 >= @max_scene_failures,
+            if state.scene_failures + 1 >= @max_scene_failures and not over_chat?(state.ui),
               do: explain_invalid_scene(scene, state.instruction_sink),
-              else: Logger.warning("ncode: " <> invalid_scene_words(scene))
+              else: Logger.warning("ncode: " <> invalid_scene_words(scene) <> in_front(state.ui))
 
             scene_failed(state)
         end
@@ -1486,21 +1486,61 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     error -> {:raised, Exception.format(:error, error, __STACKTRACE__) |> String.slice(0, 4_000)}
   end
 
+  # What is open over the conversation goes before the session does: a dialog
+  # or a settings page that cannot be drawn closes, one at a time, so only a
+  # conversation that cannot be drawn either ends the session.
   defp scene_failed(%{scene_failures: failures} = state)
-       when failures + 1 >= @max_scene_failures,
-       do: begin_shutdown(%{state | scene_failures: failures + 1}, :invalid_scene)
+       when failures + 1 >= @max_scene_failures do
+    if over_chat?(state.ui),
+      do: step_out(state),
+      else: begin_shutdown(%{state | scene_failures: failures + 1}, :invalid_scene)
+  end
 
   defp scene_failed(state) do
+    draw_again(
+      %{state | scene_failures: state.scene_failures + 1},
+      "A screen update failed; showing the last good one."
+    )
+  end
+
+  defp over_chat?(ui), do: ui.layers != [] or ui.settings != nil
+
+  defp step_out(state) do
+    Logger.error("ncode: closed what could not be drawn" <> in_front(state.ui))
+
+    {ui, emitted} =
+      case state.ui do
+        %{layers: [_ | _]} = ui -> Reducer.update(ui, :close_top_layer)
+        ui -> Reducer.Settings.close(ui)
+      end
+
+    next = %{state | ui: ui, scene_failures: 0}
+    effects(next, emitted)
+    draw_again(next, "This page could not be drawn, so it was closed. The cause is in cli.log.")
+  end
+
+  defp draw_again(state, words) do
     ui = %{
       state.ui
-      | notice: {:command_feedback, "A screen update failed; showing the last good one."},
+      | notice: {:command_feedback, words},
         notice_at: state.ui.now,
         revision: state.ui.revision + 1
     }
 
     send(self(), :reproject)
-    %{state | ui: ui, scene_failures: state.scene_failures + 1}
+    %{state | ui: ui}
   end
+
+  # What was in front, for the log: a layer's kind or the settings page.
+  defp in_front(%{layers: [layer | _]}) do
+    kind = if is_tuple(layer), do: elem(layer, 0), else: layer
+    " (in front: #{inspect(kind)})"
+  end
+
+  defp in_front(%{settings: %{} = layer}),
+    do: " (in front: settings #{inspect(SwarmCodeCLI.UI.Settings.Layer.section(layer))})"
+
+  defp in_front(_ui), do: ""
 
   # A close the user did not ask for is said in plain words; a session that
   # vanishes with exit 0 cannot be reported, let alone fixed. A launcher with

@@ -167,7 +167,7 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.Enum do
       |> Enum.map(fn {choice, index} ->
         cond do
           index == state.index -> {" " <> choice.label <> " ", {:on_accent, [:bold]}}
-          choice.value == state.original -> {choice.label, {:text_primary, [:underline]}}
+          choice.value == state.original -> {choice.label, {:text_primary, [:underlined]}}
           true -> {choice.label, :text_muted}
         end
       end)

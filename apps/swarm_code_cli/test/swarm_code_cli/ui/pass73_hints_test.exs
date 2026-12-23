@@ -5,7 +5,7 @@ defmodule SwarmCodeCLI.UI.Pass73HintsTest do
   only when the composer has text and says what Enter does (send, steer,
   queue, run, complete); Esc only when it does something, naming it. These are
   the six states of acceptance item 6, pinned as the painted right edge of the
-  status row at 170 columns (two hints).
+  status row at 170 columns (up to four hints; two are always there).
   """
   use ExUnit.Case, async: true
 
@@ -20,34 +20,34 @@ defmodule SwarmCodeCLI.UI.Pass73HintsTest do
     row = status(idle())
     refute row =~ "Enter"
     refute row =~ "Esc"
-    assert row =~ ~r/Ctrl-P palette   Ctrl-F hints\s*$/
+    assert row =~ ~r/Ctrl-P palette   Ctrl-Y mode   Ctrl-\/ keys   Ctrl-F hints\s*$/
   end
 
   test "2. a draft, nothing running: Enter sends" do
     row = status(typed(idle(), "explain the retry loop"))
     refute row =~ "Esc"
-    assert row =~ ~r/Enter send   Ctrl-P palette\s*$/
+    assert row =~ ~r/Enter send   Ctrl-P palette   Ctrl-Y mode   Ctrl-\/ keys\s*$/
   end
 
   test "3. empty composer while a turn runs: Esc stops it, by its agent's name" do
     row = status(live())
     refute row =~ "Enter"
-    assert row =~ ~r/Esc stop Workflow author   Ctrl-P palette\s*$/
+    assert row =~ ~r/Esc stop Workflow author   Ctrl-P palette   Ctrl-Y mode   Ctrl-\/ keys\s*$/
   end
 
   test "4. a draft while a turn runs: Esc stops it, Enter steers it" do
     row = status(typed(live(), "also cover the docs"))
-    assert row =~ ~r/Esc stop Workflow author   Enter steer\s*$/
+    assert row =~ ~r/Esc stop Workflow author   Enter steer   Ctrl-P palette   Ctrl-Y mode\s*$/
   end
 
   test "5. the slash palette open: Enter runs a bare command, completes one that takes an argument" do
     # /cost takes nothing: Enter runs it, Tab would leave "/cost ".
     row = status(typed(idle(), "/cos"))
-    assert row =~ ~r/Enter run   Tab complete\s*$/
+    assert row =~ ~r/Enter run   Tab complete   Ctrl-P palette   Ctrl-Y mode\s*$/
 
     # /search needs its words: Enter completes, the cursor waits.
     row = status(typed(idle(), "/sea"))
-    assert row =~ ~r/Enter complete   Ctrl-P palette\s*$/
+    assert row =~ ~r/Enter complete   Ctrl-P palette   Ctrl-Y mode   Ctrl-\/ keys\s*$/
     # Tab would do what Enter does: it is not hinted twice.
     refute row =~ "Tab complete"
   end

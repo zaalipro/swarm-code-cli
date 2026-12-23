@@ -214,7 +214,7 @@ defmodule SwarmCodeCLI.UI.Projector.SignalsTest do
       assert status =~ "openrouter limited · 42s"
       # pass73 T6: no turn streams and the composer is empty, so neither
       # Esc nor Enter is hinted; the keys that work now are.
-      assert status =~ ~r/Ctrl-P palette +Ctrl-F hints$/
+      assert status =~ ~r/Ctrl-P palette +Ctrl-Y mode$/
       refute status =~ "Esc"
       refute status =~ "Enter"
     end

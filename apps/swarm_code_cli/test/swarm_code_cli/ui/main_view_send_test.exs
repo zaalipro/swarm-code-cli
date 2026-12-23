@@ -473,11 +473,11 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
   end
 
   describe "a message for the assistant" do
-    test "from an ended swarm opens the assistant at its end" do
+    test "about an ended swarm names both, and opens the assistant at its end" do
       state = %{type(many(), "and now?") | runs_cursor: {:run, "old"}}
-      assert input_line(state) == "Assistant  and now?"
+      assert input_line(state) == "Swarm 2  and now?"
       {state, effects} = enter(state)
-      assert kinds(effects) == [{:dispatch, :send, "and now?", :main, []}]
+      assert kinds(effects) == [{:dispatch, :send, "and now?", {:reply, "old"}, []}]
       assert %{main_view: {:entry, :assistant}, runs_side?: false} = state
       assert state.scrolls.main.follow?
     end
@@ -489,7 +489,7 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
       assert %{main_view: {:entry, :assistant}, runs_side?: true, runs_cursor: :assistant} = next
     end
 
-    test "that a workflow author gets names it, and so does its own entry" do
+    test "leaves a workflow's author alone, whose own entry reaches it" do
       runs = [ended(run("chat", :chat, 1)), author("w", 2)]
       state = many(runs: runs, agents: [root("w")])
 
@@ -503,23 +503,39 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
       assert next.main_view == {:entry, {:run, "w"}}
 
       assistant = %{state | runs_cursor: :assistant}
-      assert input_line(assistant) == "Workflow  The workflow author reads this."
+      assert input_line(assistant) =~ ~r/^Assistant  Type a message/
       {next, effects} = assistant |> type("skip the archive") |> enter()
-      assert kinds(effects) == [{:dispatch, :send, "skip the archive", :main, []}]
-      assert next.main_view == {:entry, {:run, "w"}}
+      assert kinds(effects) == [{:dispatch, :send, "skip the archive", :assistant, []}]
+      assert next.main_view == {:entry, :assistant}
     end
 
-    test "that a goal gets names and opens the goal" do
+    test "leaves a goal's agent alone" do
       runs = [ended(run("chat", :chat, 1)), run("g", :goal, 2)]
       state = %{many(runs: runs, agents: [root("g")]) | runs_cursor: :assistant}
-      assert input_line(state) == "Goal  The goal's agent reads this."
+      assert input_line(state) =~ ~r/^Assistant  Type a message/
       state = type(state, "run them twice")
-      assert {"Enter", "send to Goal"} in Status.composer_hints(state)
+      assert {"Enter", "send"} in Status.composer_hints(state)
 
       {next, effects} = enter(state)
-      assert kinds(effects) == [{:dispatch, :send, "run them twice", :main, []}]
-      assert next.main_view == {:entry, {:run, "g"}}
-      assert next.scrolls.main == Scroll.new()
+      assert kinds(effects) == [{:dispatch, :send, "run them twice", :assistant, []}]
+      assert next.main_view == {:entry, :assistant}
+    end
+
+    test "about a workflow may name it: it is no `/create-workflow`" do
+      runs = [ended(run("chat", :chat, 1)), ended(author("w", 2)), ended(run("s", :swarm, 3))]
+      state = type(many(runs: runs), "why did this workflow stop?")
+
+      about = %{state | runs_cursor: {:run, "w"}}
+      assert {"Enter", "ask about Workflow"} in Status.composer_hints(about)
+      {_next, effects} = enter(about)
+
+      assert kinds(effects) ==
+               [{:dispatch, :send, "why did this workflow stop?", {:reply, "w"}, []}]
+
+      {_next, effects} = enter(%{state | runs_cursor: :assistant})
+
+      assert kinds(effects) ==
+               [{:dispatch, :send, "/create-workflow why did this workflow stop?", :main, []}]
     end
   end
 
@@ -591,7 +607,7 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
         deliver(refused("steer_finished", "x"), :run_update, ended(run("s", :swarm, 2)), "s")
 
       {_state, effects} = enter(state)
-      assert kinds(effects) == [{:dispatch, :send, "hello", :main, []}]
+      assert kinds(effects) == [{:dispatch, :send, "hello", {:reply, "s"}, []}]
     end
 
     test "of a run that is gone meanwhile says the service's words" do
@@ -617,7 +633,7 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
 
       assert [{"Enter", "send"} | _] = Status.composer_hints(%{state | runs_cursor: :assistant})
 
-      assert [{"Enter", "send"} | _] =
+      assert [{"Enter", "ask about Swarm 2"} | _] =
                Status.composer_hints(%{state | runs_cursor: {:run, "old"}})
 
       assert Composer.enter_action(state) == :steer
@@ -629,12 +645,15 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
     test "says it beside the way back at 80 columns too" do
       footer = fn state -> state |> screen() |> List.last() end
       state = many(columns: 80) |> view({:entry, @swarm}) |> type("hello")
-      assert footer.(state) =~ ~r/Esc back   Enter send to Swarm 1$/
-      # Never more than that.
-      assert footer.(%{state | main_view: :runs, runs_cursor: @swarm}) =~
-               ~r/  Enter send to Swarm 1$/
+      assert footer.(state) =~ "Esc back   Enter send to Swarm 1"
+      # The mode is the assistant's, so a run's footer has no key for it.
+      refute footer.(state) =~ "mode"
 
-      refute footer.(view(state, {:entry, {:run, "old"}})) =~ "Enter"
+      assert footer.(%{state | main_view: :runs, runs_cursor: @swarm}) =~
+               ~r/  Enter send to Swarm 1/
+
+      assert footer.(view(state, {:entry, {:run, "old"}})) =~
+               "Esc back   Enter ask about Swarm 2"
     end
 
     test "says today's words for a live chat turn" do
@@ -774,14 +793,25 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
   end
 
   # What a service holding exactly these runs does with a request: a steer goes
-  # to its run, a message to the newest live run it keeps as a chat, else it
-  # starts a turn or waits for the compaction. `held` is what it keeps each as.
+  # to its run, a message to the newest live run it keeps as a chat (one for the
+  # assistant to no author and no goal), else it starts a turn or waits for the
+  # compaction; one about a run starts a turn. `held` is what it keeps each as.
   defp delivered_to(%{"op" => "run.steer"} = body, _runs, _held), do: body["run_id"]
   defp delivered_to(%{"op" => "shell.run"}, _runs, _held), do: :assistant
 
-  defp delivered_to(%{"op" => "dispatch", "action" => "send"}, runs, held) do
+  defp delivered_to(%{"op" => "dispatch", "action" => "send", "target" => target}, runs, held) do
+    takes? =
+      case target["kind"] do
+        "main" -> fn _run -> true end
+        "assistant" -> &(&1.kind == :chat and not String.starts_with?(&1.title, "/create-"))
+        "reply" -> fn _run -> false end
+      end
+
     chats =
-      for run <- runs, held[run.id] == :chat, run.state not in [:done, :failed, :stopped], do: run
+      for run <- runs,
+          held[run.id] == :chat and takes?.(run),
+          run.state not in [:done, :failed, :stopped],
+          do: run
 
     case Enum.max_by(chats, &{&1.started_at, &1.created_sequence}, fn -> nil end) do
       nil -> :assistant
@@ -798,8 +828,8 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
   end
 
   # Every pair of entries, in every state, also under an approval card and for a
-  # `!` command: the name on the input line is the run the request reaches, and
-  # the one that opens.
+  # `!` command: the name on the input line is the run the request reaches or is
+  # about, and the one that gets it opens.
   test "the name on the input line is where the message goes" do
     states = [:queued, :running, :waiting_approval, :paused, :done, :failed]
 
@@ -831,7 +861,14 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
         state = if card, do: card(state, card), else: state
         state = type(%{state | main_view: :runs, runs_cursor: key}, draft)
 
-        send = {:intent, {:dispatch, :send, draft, :main, []}}
+        kept =
+          SwarmCodeCLI.UI.Drafts.fetch(
+            state.drafts,
+            SwarmCodeCLI.UI.State.current_draft_key(state)
+          )
+
+        target = Keymap.dispatch_target(state, kept, :send)
+        send = {:intent, {:dispatch, :send, draft, target, []}}
         {:ok, action} = Keymap.resolve(@enter, state, %{"send" => send})
         {next, effects} = Reducer.update(state, action)
         assert [request] = requests(effects)
@@ -839,11 +876,21 @@ defmodule SwarmCodeCLI.UI.MainViewSendTest do
         ids = Enum.map(runs ++ ones ++ twos, & &1.id)
         landed = request |> wire(ids) |> delivered_to(runs, held)
         landed = if landed == :assistant, do: landed, else: MainView.key_of(state, landed)
-        name = Enum.find(MainView.entries(state), &(&1.key == landed)).name
+
+        # A research has no run here and a `!` command is the conversation's.
+        entry = Enum.find(MainView.entries(state), &(&1.key == key))
+        named = if draft == "hello" and entry.kind != :research, do: key, else: :assistant
+        name = Enum.find(MainView.entries(state), &(&1.key == named)).name
 
         assert quick_line(state) == name <> "  " <> draft
+        assert Composer.addressee(state).key == named
         assert next.main_view == {:entry, landed}
-        assert Composer.addressee(state).key == landed
+
+        case request.kind do
+          {:dispatch, _, _, {:reply, run}, _} -> assert MainView.key_of(state, run) == key
+          _ -> assert landed == named
+        end
+
         landed
       end
 

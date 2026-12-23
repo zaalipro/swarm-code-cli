@@ -55,7 +55,7 @@ defmodule SwarmCodeCLI.UI.Settings.C75EditorsPopoverTest do
 
     [{_, text, spans}, {_, hint, hint_spans} | _] = band(state)
     assert styled?(spans, " Full access", :on_accent, :bold)
-    assert styled?(spans, "Auto", :text_primary, :underline)
+    assert styled?(spans, "Auto", :text_primary, :underlined)
     assert styled?(spans, "Read-only", :text_muted, nil)
     refute text =~ "‹"
     refute text =~ "›"

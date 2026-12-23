@@ -171,6 +171,9 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
                    {:composer_newline, :overlay},
                    # orbit: Home's composer is the same fixture draft.
                    {:composer_newline, :home_composer},
+                   # Only the interview's own answer gives the arrows back.
+                   {:field_down, :field},
+                   {:field_up, :field},
                    {:overlay_stop_agent, :overlay},
                    # cli020 D15: Up on a picker's first row stays put.
                    {:picker_previous, :picker},

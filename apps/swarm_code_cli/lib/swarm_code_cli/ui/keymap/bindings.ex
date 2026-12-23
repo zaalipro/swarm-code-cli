@@ -128,6 +128,36 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
         field: 1
       ]
     },
+    # The short way to the keys of where you are, one Enter away from another
+    # key. A terminal without the enhanced keys sends Ctrl-/ as Ctrl-_.
+    %Binding{
+      id: :key_window,
+      keys: [
+        {"/", [:control]},
+        {"?", [:control]},
+        {"_", [:control]},
+        {"/", [:control, :shift]},
+        {"?", [:control, :shift]},
+        {"_", [:control, :shift]}
+      ],
+      action: :key_window,
+      contexts: [:global],
+      group: :session,
+      label: "Keys",
+      help: "The keys that work here, and Enter to change one; the same key closes it",
+      hint: 0
+    },
+    # How much of the tool calls the transcript shows (`/logs`).
+    %Binding{
+      id: :cycle_tool_calls,
+      keys: [{"o", [:control]}],
+      action: {:tool_calls, :next},
+      contexts: [:global],
+      group: :session,
+      label: "Logs",
+      help: "Tool calls in the transcript: minimal, medium, verbose",
+      hint: 0
+    },
     %Binding{
       id: :command_palette,
       # Ctrl-P, the palette key of most editors. Ctrl-K was taken by the
@@ -503,8 +533,20 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       action: {:cycle_permission_mode},
       contexts: [:composer],
       group: :session,
-      label: "Mode",
-      help: "Cycle Ask (read-only) → Auto → Plan",
+      label: "Approvals",
+      help: "Next approval mode: Ask (read-only) → Auto → Plan",
+      hint: 0
+    },
+    # What the assistant does with the next message (`/plan`, `/ultra`,
+    # `/consensus`); Shift-Tab above says how much it may do unasked.
+    %Binding{
+      id: :cycle_run_mode,
+      keys: [{"y", [:control]}],
+      action: {:cycle_run_mode},
+      contexts: [:composer, :composer_normal, :composer_visual],
+      group: :session,
+      label: "Run mode",
+      help: "Next run mode of the assistant: Build → Plan → Ultra → Consensus",
       hint: 0
     },
     %Binding{
@@ -1318,12 +1360,12 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
     # ------------------------------------------------------------------
     %Binding{
       id: :composer_newline,
-      keys: [{"o", [:control]}, {"j", [:control]}, {:enter, [:shift]}],
+      keys: [{"j", [:control]}, {:enter, [:shift]}],
       action: {:special, :composer_newline},
       contexts: [:composer, :field, :overlay],
       group: :edit,
       label: "Newline",
-      help: "Insert a line break without sending (Ctrl-O or Ctrl-J)",
+      help: "Insert a line break without sending",
       hint: 7
     },
     # cli020 D19 (competitors-19): Ctrl-R in the composer searches the
@@ -1465,6 +1507,29 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
       group: :edit,
       label: "Del to start",
       help: "Delete back to the start of the line",
+      hint: 0,
+      repeat: true
+    },
+    # The interview's text field sits under its options: the arrows leave it.
+    %Binding{
+      id: :field_up,
+      keys: [{:up, []}],
+      action: {:special, :field_up},
+      contexts: [:field],
+      group: :edit,
+      label: "Up",
+      help: "Up a line; from a question's own answer, back to its options",
+      hint: 0,
+      repeat: true
+    },
+    %Binding{
+      id: :field_down,
+      keys: [{:down, []}],
+      action: {:special, :field_down},
+      contexts: [:field],
+      group: :edit,
+      label: "Down",
+      help: "Down a line; from a question's own answer, to its first option",
       hint: 0,
       repeat: true
     },

@@ -17,6 +17,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
   the mouse, tell the terminal's owner.
   """
 
+  alias SwarmCodeCLI.UI.Keymap.Bindings
+  alias SwarmCodeCLI.UI.Projector.KeyLabel
   alias SwarmCodeCLI.UI.SafeText
 
   @on ~w(on show shown yes true 1)
@@ -41,7 +43,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
 
   def set(state, :tool_calls, level) when level in [:minimal, :medium, :verbose],
     do:
-      changed(%{state | tool_calls: level}, "Tool calls: #{level}", [
+      changed(%{state | tool_calls: level}, "Tool calls: #{level}" <> logs_key(state), [
         {:save_preferences, %{tool_calls: level}}
       ])
 
@@ -102,6 +104,14 @@ defmodule SwarmCodeCLI.UI.Reducer.Display do
       {:terminal_preferences, %{mouse?: on?}},
       {:save_preferences, %{mouse?: on?}}
     ])
+  end
+
+  # The key that goes on to the next level, while it has one.
+  defp logs_key(state) do
+    case Bindings.keys_for(:cycle_tool_calls, state.key_overrides) do
+      [key | _] -> " · " <> KeyLabel.label(key, state.capabilities.ascii?) <> " switches"
+      [] -> ""
+    end
   end
 
   @doc """

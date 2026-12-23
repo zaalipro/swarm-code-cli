@@ -10,6 +10,7 @@ asks (the system prompt) and on words in the task:
     assistant   plain text; "slow": text for SLOW_SECONDS (default 40);
                 "plan": a plan, a file read and slow text;
                 "check": a command that needs an approval in auto mode;
+                "ask": two questions with options (`ask_user`);
                 /create-workflow: runs a small three-phase workflow
     lead        starts three sub-agents, then reports; with "check" one of
                 them asks for an approval, with "fail" all three fail
@@ -46,6 +47,16 @@ phase("Report")
 report = agent("[read] Write the report.", capability: :read_only, name: "report")
 complete(%{summary: to_string(report)})
 '''
+
+QUESTIONS = [
+    {"question": "Where should the queue keep its jobs?", "header": "Storage",
+     "options": [{"label": "In the database", "description": "No server of its own"},
+                 {"label": "In a file", "description": "Fast, one reader"},
+                 {"label": "In a queue server", "description": "One more thing to run"}]},
+    {"question": "Which checks should run?", "header": "Checks", "multi_select": True,
+     "options": [{"label": "Tests", "description": "All of them"},
+                 {"label": "Links", "description": "In the docs"}]},
+]
 
 SLOW_TEXT = (
     "I compare the notes one by one. The first library keeps its jobs in the "
@@ -101,6 +112,8 @@ def script(request):
                           call("list_dir", {"path": "."})]}
     if "check" in words and not after:
         return {"text": "I run the checks.", "calls": [call("run_command", {"command": "make check"})]}
+    if "ask" in words and not after:
+        return {"text": "Two things first.", "calls": [call("ask_user", {"questions": QUESTIONS})]}
     if "slow" in words or "plan" in words:
         return {"text": SLOW_TEXT, "slow": True}
     return {"text": "The checkout code is fine. One total is rounded twice; I would round it once at the end."}

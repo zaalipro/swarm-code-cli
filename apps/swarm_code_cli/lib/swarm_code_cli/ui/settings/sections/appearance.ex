@@ -201,7 +201,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.Appearance do
   end
 
   defp glyph_line(:ascii), do: "* S C * # /  * ~ . ! v x o #-"
-  defp glyph_line(_tier), do: "✳ ⋔ ⚖ ◉ ⧉ ⌕  ● ◐ ◌ ! ✓ ✗ ○ ▰▱"
+  defp glyph_line(_tier), do: "✳ ⋔ ⚖ ◉ ◫ ⌕  ● ◐ ◌ ! ✓ ✗ ○ ▰▱"
 
   # The cards' rounded frame (pass 75, E): `╭─ dark ───╮` … `╰───╯`, faint.
   defp top(tier, name),

@@ -438,6 +438,26 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   def run(:select_option, _key, _state, _table), do: :ignore
 
+  # The interview's own answer sits under the options: from its first line up
+  # and from its last line down the arrows go back to them, the words kept.
+  def run(name, _key, %{layers: [{:question, _} | _], focus: "other"} = state, _table)
+      when name in [:field_up, :field_down] do
+    {before, rest} = Keymap.field_split(state)
+
+    cond do
+      name == :field_up and not String.contains?(before, "\n") ->
+        ok({:focus_cycle, :previous})
+
+      name == :field_down and not String.contains?(rest, "\n") ->
+        ok({:focus_cycle, :next})
+
+      true ->
+        :ignore
+    end
+  end
+
+  def run(name, _key, _state, _table) when name in [:field_up, :field_down], do: :ignore
+
   # pass75 interview: ←/→ step between the questions of an ask (from the list;
   # in "other" they move the caret through the field context); anywhere else
   # they cycle the dialog's controls as before.

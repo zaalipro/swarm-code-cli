@@ -163,7 +163,7 @@ defmodule SwarmCodeCLI.UI.Pass73KeysTest do
       assert effects |> Enum.filter(&match?({:save_preferences, _}, &1)) |> length() == 1
       assert {:save_preferences, %{tool_calls: :minimal}} in effects
       assert requests(effects) == []
-      assert state.notice == {:command_feedback, "Tool calls: minimal"}
+      assert state.notice == {:command_feedback, "Tool calls: minimal · Ctrl-O switches"}
       assert text(state) == ""
 
       {state, _} = state |> paste("/logs") |> send()

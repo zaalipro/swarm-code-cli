@@ -147,6 +147,11 @@ defmodule SwarmCodeCLI.UI.Composer do
     end
   end
 
+  @doc "The live turn a message for the assistant joins, or nil."
+  @spec message_turn(map()) :: map() | nil
+  def message_turn(state),
+    do: if(MainView.many?(state), do: MainView.assistant_turn(state), else: chat_turn(state))
+
   @doc "Whether a slash command waits for the running chat turn (T3)."
   @spec after_turn_command?(binary()) :: boolean()
   def after_turn_command?(text) when is_binary(text) do
@@ -198,7 +203,18 @@ defmodule SwarmCodeCLI.UI.Composer do
     trimmed = String.trim_leading(text)
 
     trimmed != "" and not shell?(state) and not String.starts_with?(trimmed, "/") and
-      not WorkflowKeyword.routes?(text)
+      not routes?(state)
+  end
+
+  @doc """
+  Whether the draft goes as `/create-workflow` because it names a workflow
+  (`WorkflowKeyword`). Not while the message is about a workflow: that one
+  names it as a matter of course.
+  """
+  @spec routes?(map()) :: boolean()
+  def routes?(state) do
+    WorkflowKeyword.routes?(draft_text(state)) and
+      not match?(%{to: {:about, _}, role: :run_workflow}, MainView.target(state))
   end
 
   @doc "The shell command of a `!` draft without its `!` (trimmed), or nil."
@@ -234,7 +250,7 @@ defmodule SwarmCodeCLI.UI.Composer do
     cond do
       shell_command(state) not in [nil, ""] -> :shell
       String.starts_with?(trimmed, "/") -> slash_action(state, text)
-      WorkflowKeyword.routes?(text) -> :run_command
+      routes?(state) -> :run_command
       true -> message_action(state)
     end
   end
@@ -261,9 +277,14 @@ defmodule SwarmCodeCLI.UI.Composer do
   end
 
   defp message_action(state) do
-    if match?({:lead, _, _}, addressee(state).to) or chat_turn(state) != nil,
-      do: :steer,
-      else: :send
+    joins? =
+      case addressee(state).to do
+        {:lead, _, _} -> true
+        {:about, _} -> false
+        :assistant -> message_turn(state) != nil
+      end
+
+    if joins?, do: :steer, else: :send
   end
 
   defp draft_text(state) do

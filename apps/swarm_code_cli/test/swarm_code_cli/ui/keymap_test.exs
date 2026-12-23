@@ -554,7 +554,7 @@ defmodule SwarmCodeCLI.UI.KeymapTest do
           do: assert(:ignore == Keymap.resolve(Input.key(phase, :enter, []), state, table))
 
       assert {:ok, {:editor, _, :newline}} =
-               Keymap.resolve(letter("o", [:control]), state, table)
+               Keymap.resolve(letter("j", [:control]), state, table)
 
       assert :ignore = Keymap.resolve(Input.key(:enter, [:shift]), state, table)
       enhanced = %{state | capabilities: %{state.capabilities | enhanced_keys: :supported}}

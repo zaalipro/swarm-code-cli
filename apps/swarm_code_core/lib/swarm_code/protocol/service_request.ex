@@ -408,7 +408,7 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     # An explicit queue request that also refuses the queue says nothing.
     scope.kind == :conversation and params["action"] in ["send", "queue"] and
       text?(params["text"], 262_144) and
-      params["target"] == %{"kind" => "main", "id" => nil} and
+      dispatch_target?(params["target"], params["action"]) and
       attachment_refs?(params["attachment_refs"]) and
       params["queue"] in [nil, true, false] and
       not (params["action"] == "queue" and params["queue"] == false)
@@ -652,6 +652,20 @@ defmodule SwarmCode.Protocol.ServiceRequest do
 
   defp slot_scope?("inspector", %Scope{kind: :run}), do: true
   defp slot_scope?(_slot, _scope), do: false
+
+  # Whom a message is for: the conversation (its newest live chat turn, else a
+  # new one), the assistant alone (never a turn that writes a workflow or works
+  # for a goal), or the assistant about one run. The queue keeps only the words.
+  defp dispatch_target?(%{"kind" => "main", "id" => nil} = target, _action),
+    do: map_size(target) == 2
+
+  defp dispatch_target?(%{"kind" => "assistant", "id" => nil} = target, "send"),
+    do: map_size(target) == 2
+
+  defp dispatch_target?(%{"kind" => "reply", "id" => id} = target, "send"),
+    do: map_size(target) == 2 and uuid?(id)
+
+  defp dispatch_target?(_target, _action), do: false
 
   defp run_scope?(run_id, %Scope{kind: :conversation}), do: uuid?(run_id)
   defp run_scope?(run_id, %Scope{kind: :run, id: id}), do: uuid?(run_id) and run_id == id

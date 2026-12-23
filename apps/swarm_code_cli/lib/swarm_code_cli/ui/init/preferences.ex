@@ -49,7 +49,8 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
     reduced_motion?: "reduced_motion",
     exit_transcript: "exit_transcript",
     palette: "palette",
-    tool_calls: "tool_calls"
+    tool_calls: "tool_calls",
+    keys: "keys"
   }
 
   # C-ARCH-12: the registry's bounds and defaults, read from its entries
@@ -190,6 +191,14 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
   defp valid_value?(:palette, v), do: v in Map.values(@palettes)
   defp valid_value?(:tool_calls, v), do: v in Map.values(@tool_calls)
 
+  # The user's keys (`Keymap.Overrides`): binding ids and their key names.
+  defp valid_value?(:keys, v),
+    do:
+      is_map(v) and
+        Enum.all?(v, fn {id, names} ->
+          is_binary(id) and is_list(names) and Enum.all?(names, &is_binary/1)
+        end)
+
   defp valid_value?(key, v) when is_map_key(@ranges, key),
     do: is_integer(v) and v in Map.fetch!(@ranges, key)
 
@@ -205,7 +214,7 @@ defmodule SwarmCodeCLI.UI.Init.Preferences do
 
   defp encode(value) when is_boolean(value), do: value
   defp encode(value) when is_atom(value), do: Atom.to_string(value)
-  defp encode(value) when is_integer(value) or is_binary(value), do: value
+  defp encode(value) when is_integer(value) or is_binary(value) or is_map(value), do: value
 
   @doc """
   Writes the given preferences (any subset of `t()`) to `path`, keeping every

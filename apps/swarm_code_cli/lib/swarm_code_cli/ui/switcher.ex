@@ -72,6 +72,14 @@ defmodule SwarmCodeCLI.UI.Switcher do
     local = [
       entry("Activity", :action, {:local, {:navigate, :activity}}, true),
       entry("Help", :action, {:local, {:open_layer, :help}}, true),
+      %{
+        entry("Keys: see or change one", :action, {:local, :key_window}, true)
+        | search: "keys keybindings keyboard shortcuts bindings remap change"
+      },
+      %{
+        entry("Run mode: next", :action, {:local, {:cycle_run_mode}})
+        | search: "run mode build plan ultra consensus assistant next"
+      },
       entry("Quit", :action, {:local, {:quit_requested, :detach}}),
       entry("New conversation", :conversation, {:local, :new_conversation}),
       # pass 89a (Gate B B09): the plain presenter cannot attach to ncode serve.
@@ -551,7 +559,7 @@ defmodule SwarmCodeCLI.UI.Switcher do
             for op <- [:send, :queue],
                 do:
                   {:dispatch, op, Editor.text(draft.editor),
-                   if(draft.target == :none, do: :main, else: draft.target),
+                   SwarmCodeCLI.UI.Keymap.dispatch_target(state, draft, op),
                    Enum.map(draft.attachments, & &1.reference)}
           end
       end

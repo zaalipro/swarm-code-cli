@@ -138,6 +138,7 @@ defmodule SwarmCodeCLI.UI.Keymap.HomeBindings do
     Enum.map(@editor_rows, &{&1, [:home_composer]}) ++
       [
         {:help, @contexts},
+        {:key_window, @contexts},
         {:command_palette, @contexts},
         {:runs_dashboard, @contexts},
         {:settings_open, @contexts}

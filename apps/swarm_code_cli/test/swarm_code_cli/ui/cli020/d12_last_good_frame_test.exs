@@ -1,14 +1,15 @@
 defmodule SwarmCodeCLI.UI.Cli020.D12LastGoodFrameTest do
   @moduledoc """
   cli020 D12 (tui-code-8): a failed screen update keeps the last good scene
-  and says so; only five failures in a row close the session.
+  and says so; five failures in a row close what is open over the
+  conversation, and the session only when nothing is.
   """
   use ExUnit.Case, async: false
 
   @moduletag :capture_log
 
   alias SwarmCodeCLI.Test.Cli020Runtime
-  alias SwarmCodeCLI.UI.Projector
+  alias SwarmCodeCLI.UI.{Input, Projector, SessionRuntime}
 
   # Fails the calls whose numbers are in `failing` (counted from 1).
   defp projector(failing) do
@@ -62,6 +63,30 @@ defmodule SwarmCodeCLI.UI.Cli020.D12LastGoodFrameTest do
     state = wait(runtime, fn s -> s.phase != :running end)
     assert state.scene_failures == 5
     Process.demonitor(ref, [:flush])
+  end
+
+  # The owner's session ended on a settings page that could not be drawn.
+  test "a settings page or a dialog that cannot be drawn closes, the session goes on" do
+    over? = fn ui -> ui.settings != nil or ui.layers != [] end
+
+    fun = fn ui ->
+      if over?.(ui), do: raise("projector stub failure"), else: Projector.project(ui)
+    end
+
+    runtime = Cli020Runtime.start(projector: fun, os_type: {:unix, :linux}, env: %{})
+
+    for key <- [2, 1] do
+      SessionRuntime.input(runtime, Input.key({:function, key}))
+      state = wait(runtime, &(match?({_, "This page" <> _}, &1.ui.notice) and not over?.(&1.ui)))
+
+      assert {:command_feedback, "This page could not be drawn, so it was closed." <> _} =
+               state.ui.notice
+
+      state = wait(runtime, &(&1.scene_failures == 0))
+      assert state.phase == :running
+      refute over?.(state.ui)
+      :sys.replace_state(runtime, &put_in(&1.ui.notice, nil))
+    end
   end
 
   defp wait(runtime, fun, attempts \\ 200)

@@ -144,6 +144,51 @@ defmodule SwarmCodeCLI.UI.C75InterviewKeysTest do
     assert interview(state).step == 1
   end
 
+  test "↑ and ↓ leave the own answer for the options, and the option they reach is sent" do
+    state = opened([row("b-q0", 0, total: 1)]) |> press!(key(:tab)) |> type("hi")
+    assert state.focus == "other"
+
+    up = press!(state, key(:up))
+    assert up.focus == "o4-0"
+    assert press!(state, key(:down)).focus == "o1-0"
+    assert press!(up, key(:down)).focus == "other"
+    assert press!(up, key(:up)).focus == "o3-0"
+
+    # The words stay in the field.
+    ask = Question.ask(up, @node)
+    assert Question.other_text(up, hd(ask.rows)) == "hi"
+    assert Enum.join(screen(up)) =~ "hi"
+
+    {_sent, effects} = press(up, key(:enter))
+
+    assert Enum.map(requests(effects), & &1.kind) == [
+             {:answer_question, "r", @node, "b-q0", 4, %{option_ids: ["o4-0"], custom_text: ""}}
+           ]
+  end
+
+  test "in an own answer of several lines the arrows first move over its lines" do
+    state =
+      opened([row("b-q0", 0, total: 1)])
+      |> press!(key(:tab))
+      |> type("one")
+      |> press!(Input.text_fragment(:press, "j", [:control]))
+      |> type("two")
+
+    second = press!(state, key(:up))
+    assert second.focus == "other"
+    assert press!(second, key(:up)).focus == "o4-0"
+    assert press!(second, key(:down)).focus == "other"
+    assert press!(state, key(:down)).focus == "o1-0"
+  end
+
+  test "an option reached from the own answer of an earlier question is the one sent" do
+    state = opened(rows()) |> press!(key(:tab)) |> type("mine") |> press!(key(:up))
+    state = state |> press!(key(:enter)) |> press!(letter("1"))
+    ask = Question.ask(state, @node)
+
+    assert Question.answer(state, ask, hd(ask.rows)) == %{option_ids: ["o4-0"], custom_text: ""}
+  end
+
   test "the Enter words name what Enter does now" do
     one = opened([row("b-q0", 0, total: 1)])
     assert keys_row(one) =~ "Enter send to the Lead"

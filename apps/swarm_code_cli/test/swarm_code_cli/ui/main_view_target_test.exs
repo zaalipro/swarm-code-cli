@@ -70,15 +70,15 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
       assert %{to: {:lead, "s", nil}, name: "Swarm", hint: "Message the lead"} = target
     end
 
-    test "that has ended takes no messages" do
+    test "that has ended is what the message is about" do
       for state <- @ended do
         run = in_state(run("s", :swarm, 2), state)
 
         assert shown(MainView.target(choose([run], {:run, "s"}, [lead("s")]))) == %{
-                 to: :assistant,
-                 key: :assistant,
-                 name: "Assistant",
-                 hint: "Swarm takes no messages. This goes to the assistant."
+                 to: {:about, "s"},
+                 key: {:run, "s"},
+                 name: "Swarm",
+                 hint: "Ask about Swarm. The assistant answers."
                }
       end
     end
@@ -95,7 +95,7 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
     end
   end
 
-  test "a live goal has its agent, an ended one none" do
+  test "a live goal has its agent, an ended one is asked about" do
     for state <- @live do
       run = in_state(run("g", :goal, 2), state)
 
@@ -108,10 +108,12 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
     end
 
     ended = choose([ended(run("g", :goal, 2))], {:run, "g"}, [root("g")])
-    assert MainView.target(ended).hint == "Goal takes no messages. This goes to the assistant."
+
+    assert %{to: {:about, "g"}, name: "Goal", hint: "Ask about Goal." <> _} =
+             MainView.target(ended)
   end
 
-  test "a workflow being written has its author; one that runs has nobody" do
+  test "a workflow being written has its author; any other is asked about" do
     writing = choose([author("w", 2)], {:run, "w"}, [root("w")])
 
     assert shown(MainView.target(writing)) == %{
@@ -122,7 +124,6 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
            }
 
     child = run("x", :workflow, 3, parent_run_id: "w")
-    nobody = "Workflow takes no messages. This goes to the assistant."
 
     for runs <- [
           [ended(author("w", 2)), child],
@@ -131,16 +132,15 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
         ] do
       state = choose(runs, MainView.key_of(open(runs), List.last(runs).id), [root("w")])
 
-      assert %{to: :assistant, key: :assistant, name: "Assistant", hint: hint} =
-               MainView.target(state)
+      about = List.last(runs).id
 
-      assert hint == nobody
+      assert %{to: {:about, ^about}, name: "Workflow", hint: "Ask about Workflow." <> _} =
+               MainView.target(state)
     end
 
-    # It still writes while its workflow runs: a plain message reaches it.
+    # It still writes while its workflow runs.
     state = choose([author("w", 2), child], {:run, "w"}, [root("w")])
-    assert %{to: :assistant, name: "Workflow", key: {:run, "w"}} = MainView.target(state)
-    assert MainView.target(state).hint == "The workflow author reads this."
+    assert %{to: {:lead, "w", "root-w"}, name: "Workflow"} = MainView.target(state)
   end
 
   test "a research takes no messages" do
@@ -149,53 +149,49 @@ defmodule SwarmCodeCLI.UI.MainViewTargetTest do
     assert MainView.target(state).hint =~ "Research takes no messages."
   end
 
-  describe "the assistant's message that another run gets" do
-    test "goes to the newest live chat turn, goal turn or workflow author" do
+  describe "a message for the assistant" do
+    # The service gives a message for the conversation to its newest live chat
+    # turn, and a goal's turn and a workflow's author are two of them.
+    test "goes to no other run, whatever chat turn is the newest" do
       goal = run("g", :goal, 2)
-      state = choose([goal], :assistant, [root("g")])
-      assert MainView.steered_run(state).id == "g"
 
-      assert shown(MainView.target(state)) == %{
-               to: :assistant,
-               key: {:run, "g"},
-               name: "Goal",
-               hint: "The goal's agent reads this."
-             }
+      for runs <- [[goal], [author("w", 2)], [goal, author("w", 3)], [run("a", :chat, 2), goal]] do
+        state = choose(runs, :assistant, [root("g"), root("w"), root("a")])
 
-      state = choose([goal, author("w", 3)], :assistant, [root("g"), root("w")])
-      assert %{name: "Workflow", hint: "The workflow author reads this."} = MainView.target(state)
+        assert shown(MainView.target(state)) == %{
+                 to: :assistant,
+                 key: :assistant,
+                 name: "Assistant",
+                 hint: @today
+               }
 
-      # The newest by start, not by creation.
-      state = choose([%{goal | started_at: 9_000}, author("w", 3)], :assistant, [root("g")])
-      assert MainView.target(state).name == "Goal"
-
-      state = choose([goal, run("later", :chat, 3)], :assistant, [root("g")])
-      assert MainView.steered_run(state).id == "later"
-
-      assert shown(MainView.target(state)) == %{
-               to: :assistant,
-               key: :assistant,
-               name: "Assistant",
-               hint: @today
-             }
+        assert MainView.dispatch_target(state) == :assistant
+      end
     end
 
-    test "never goes to a swarm, one that works for a goal, or a compaction" do
+    test "says nothing of it while no other run could take it" do
       swarm = run("s", :swarm, 2)
-      goal = run("g", :goal, 3)
-      state = choose([swarm, goal], :assistant, [lead("s"), lead("g")])
-      assert MainView.steered_run(state) == nil
-      assert MainView.target(state).name == "Assistant"
+      goal_swarm = run("g", :goal, 3)
+
+      for runs <- [[swarm], [goal_swarm], [run("a", :chat, 3), swarm], [ended(author("w", 2))]] do
+        state = choose(runs, :assistant, [lead("s"), lead("g")])
+        assert MainView.dispatch_target(state) == :main
+      end
+    end
+
+    test "joins the assistant's own live turn, never a compaction" do
+      live = run("a", :chat, 2)
+      state = choose([live, author("w", 3)], :assistant, [root("w")])
+      assert MainView.assistant_turn(state).id == "a"
 
       compact = run("c", :chat, 4, title: "/compact keep the names")
       state = choose([author("w", 2), compact], :assistant, [root("w")])
-      assert MainView.steered_run(state).id == "w"
-      assert MainView.target(state).name == "Workflow"
+      assert MainView.assistant_turn(state) == nil
     end
+  end
 
-    test "holds from an ended run too" do
-      state = choose([ended(run("s", :swarm, 2)), author("w", 3)], {:run, "s"}, [root("w")])
-      assert %{to: :assistant, key: {:run, "w"}, name: "Workflow"} = MainView.target(state)
-    end
+  test "a message about a run names it to the service" do
+    state = choose([ended(run("s", :swarm, 2)), author("w", 3)], {:run, "s"}, [root("w")])
+    assert MainView.dispatch_target(state) == {:reply, "s"}
   end
 end

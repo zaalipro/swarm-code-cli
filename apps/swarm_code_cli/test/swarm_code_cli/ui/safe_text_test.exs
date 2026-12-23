@@ -240,7 +240,7 @@ defmodule SwarmCodeCLI.UI.SafeTextTest do
       {:runs_label, "RUNS"},
       {:glyph_selected, "◉"},
       {:glyph_inactive, "◌"},
-      {:glyph_workflows, "⧉"},
+      {:glyph_workflows, "◫"},
       {:glyph_research, "⌁"},
       {:glyph_memory, "⌘"},
       {:glyph_changes, "⬡"},
@@ -277,7 +277,7 @@ defmodule SwarmCodeCLI.UI.SafeTextTest do
     glyph_tokens = [
       {:glyph_selected, "◉"},
       {:glyph_inactive, "◌"},
-      {:glyph_workflows, "⧉"},
+      {:glyph_workflows, "◫"},
       {:glyph_research, "⌁"},
       {:glyph_memory, "⌘"},
       {:glyph_changes, "⬡"},

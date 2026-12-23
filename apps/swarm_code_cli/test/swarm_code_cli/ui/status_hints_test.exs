@@ -1,9 +1,10 @@
 defmodule SwarmCodeCLI.UI.StatusHintsTest do
   @moduledoc """
   The status row (ux M5) says what the session is set to on the left and, on
-  the right, the two keys worth a reminder in this context (one on narrow
-  rows), read off the binding table. It never overflows, never names a focus
-  and leads with the vim mode when vim is on.
+  the right, the keys worth a reminder in this context, read off the binding
+  table: at most four while they stand beside every fact, and always the two
+  strongest (one on narrow rows). It never overflows, never names a focus and
+  leads with the vim mode when vim is on.
   """
   use ExUnit.Case, async: true
 
@@ -37,8 +38,18 @@ defmodule SwarmCodeCLI.UI.StatusHintsTest do
         pairs = hint_pairs(state)
         row = paint_last_row(state)
 
-        for pair <- Enum.take(pairs, budget), do: assert(row =~ pair)
-        for pair <- Enum.drop(pairs, budget), do: refute(row =~ pair)
+        shown = Enum.count(pairs, &(row =~ &1))
+        hints = pairs |> Enum.take(shown) |> Enum.join("   ")
+        assert shown in budget..4
+        assert String.ends_with?(String.trim_trailing(row), "  " <> hints)
+
+        # Fewer than four only when the next one does not fit beside the facts.
+        if shown < 4 do
+          facts = row |> String.trim_trailing() |> String.trim_trailing(hints)
+          facts = String.length(String.trim_trailing(facts))
+          next = "   " <> Enum.at(pairs, shown)
+          assert facts + String.length(hints <> next) + 3 > state.size.columns
+        end
       end
     end
 
@@ -85,11 +96,11 @@ defmodule SwarmCodeCLI.UI.StatusHintsTest do
       refute paint_last_row(put_in(state.read_model.runs, unstoppable)) =~ "Esc"
     end
 
-    test "while a turn streams its Esc hint leads, even on a one-hint row (pass70 Q16)" do
-      assert paint_last_row(fixture({170, 40}, "composer")) =~ ~r/Esc stop the turn   \S/
-
-      narrow = paint_last_row(fixture({80, 24}, "composer"))
-      assert narrow =~ ~r/Esc stop the turn\s*$/
+    test "while a turn streams its Esc hint leads (pass70 Q16), the mode and the keys are named" do
+      for size <- [{170, 40}, {80, 24}] do
+        assert paint_last_row(fixture(size, "composer")) =~
+                 ~r/ {3}Esc stop the turn {3}Ctrl-P palette {3}Ctrl-Y mode {3}Ctrl-\/ keys\s*$/
+      end
     end
 
     test "Enter is hinted only when the composer has text (pass73 T6)" do

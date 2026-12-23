@@ -694,17 +694,19 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
             "custom_text" => custom
           }}
 
-  defp request_body({:dispatch, action, text, :main, attachments})
-       when action in [:send, :queue] and is_list(attachments),
-       do:
-         {:ok,
-          %{
-            "op" => "dispatch",
-            "action" => Atom.to_string(action),
-            "text" => text,
-            "target" => %{"kind" => "main", "id" => nil},
-            "attachment_refs" => attachments
-          }}
+  defp request_body({:dispatch, action, text, target, attachments})
+       when action in [:send, :queue] and is_list(attachments) do
+    with {:ok, target} <- dispatch_target(target) do
+      {:ok,
+       %{
+         "op" => "dispatch",
+         "action" => Atom.to_string(action),
+         "text" => text,
+         "target" => target,
+         "attachment_refs" => attachments
+       }}
+    end
+  end
 
   defp request_body({:run_control, action, run}) when action in [:pause, :continue, :stop],
     do: {:ok, %{"op" => "run.control", "action" => Atom.to_string(action), "run_id" => run}}
@@ -784,6 +786,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
        }}
 
   defp request_body(_), do: {:error, AdmissionError.new(:not_allowed)}
+
+  defp dispatch_target(target) when target in [:main, :assistant],
+    do: {:ok, %{"kind" => Atom.to_string(target), "id" => nil}}
+
+  defp dispatch_target({:reply, run_id}), do: {:ok, %{"kind" => "reply", "id" => run_id}}
+  defp dispatch_target(_target), do: {:error, AdmissionError.new(:not_allowed)}
 
   defp response_body(%Message{type: :error, body: %{"op" => "error"} = body}, _request)
        when map_size(body) == 3 do

@@ -37,6 +37,7 @@ defmodule SwarmCodeCLI.UI.Intent do
 
   @type dispatch_target ::
           :main
+          | :assistant
           | {:reply, binary()}
           | {:thread, binary()}
           | {:revise, binary()}
@@ -124,7 +125,7 @@ defmodule SwarmCodeCLI.UI.Intent do
     do: bounded_unique_list?(values, length(@permissions), &permission?/1)
 
   @spec valid_dispatch_target?(term()) :: boolean()
-  def valid_dispatch_target?(:main), do: true
+  def valid_dispatch_target?(target) when target in [:main, :assistant], do: true
   def valid_dispatch_target?({:reply, id}), do: valid_id?(id)
   def valid_dispatch_target?({:thread, id}), do: valid_id?(id)
   def valid_dispatch_target?({:revise, id}), do: valid_id?(id)

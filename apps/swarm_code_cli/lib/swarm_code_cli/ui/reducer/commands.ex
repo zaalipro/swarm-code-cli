@@ -4,6 +4,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
     State,
     Drafts,
     Editor,
+    Keymap,
     RequestResolver,
     MutationState,
     Scroll,
@@ -295,7 +296,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
     end
   end
 
-  defp resolve_context(state, {:dispatch, _, _, _, _}, base) do
+  defp resolve_context(state, {:dispatch, operation, text, _, _}, base) do
     case State.current_draft_key(state) do
       nil ->
         {:error, :invalid_origin}
@@ -307,7 +308,13 @@ defmodule SwarmCodeCLI.UI.Reducer.Commands do
 
         if Enum.all?(draft.attachments, &(&1.status == :ready)) and
              not match?({:invalid, _}, draft.staged_validation) do
-          {:ok, draft_context(base, draft, key, permissions)}
+          # What goes as `/create-workflow` is a command: the conversation's.
+          target =
+            if text == Editor.text(draft.editor),
+              do: Keymap.dispatch_target(state, draft, operation),
+              else: :main
+
+          {:ok, %{draft_context(base, draft, key, permissions) | dispatch_target: target}}
         else
           {:error, :not_allowed}
         end

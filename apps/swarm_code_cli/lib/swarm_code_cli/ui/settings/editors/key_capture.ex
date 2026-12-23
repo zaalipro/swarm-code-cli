@@ -106,7 +106,11 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
 
   def handle(%{phase: phase} = state, event, _ctx) when phase in [:taken, :refused] do
     case letter(event) do
-      "s" when phase == :taken and not is_nil(state.proposal) ->
+      # A swap the other action cannot take (it reaches places where this key is
+      # someone else's) is not offered, so `s` is no answer then.
+      "s"
+      when phase == :taken and is_map_key(state.proposal, :swap) and
+             not is_nil(state.proposal.swap) ->
         {:commit, state.proposal.swap, state}
 
       "r" when phase == :taken and not is_nil(state.proposal) ->
@@ -159,7 +163,24 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
     end
   end
 
-  defp captured(state, key, ctx) do
+  # A terminal that reports ⌘ (Super) sends it beside the key; the name has no
+  # word for it, so saving one would bind the key alone.
+  defp captured(state, {_code, mods} = key, ctx) do
+    if Enum.any?(mods, &(&1 in [:super, :hyper])),
+      do:
+        {:cont,
+         %{
+           state
+           | phase: :refused,
+             pressed: pressed_name(key),
+             message: "⌘ is the terminal's own: use Ctrl, Alt or an F-key",
+             proposal: nil,
+             last_esc: nil
+         }},
+      else: named(state, key, ctx)
+  end
+
+  defp named(state, key, ctx) do
     name = KeyName.name(key)
     overrides = Map.get(ctx || %{}, :overrides)
     current = current_keys(state, ctx)
@@ -338,7 +359,11 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
   end
 
   defp binding_display(state, ctx, tier) do
-    now = current_keys(state, ctx) |> Enum.map_join(", ", &KeyName.format(&1, tier))
+    # Shift-Tab is two codes and one key.
+    now =
+      state |> current_keys(ctx) |> Enum.map(&KeyName.format(&1, tier)) |> Enum.uniq()
+
+    now = Enum.join(now, ", ")
     now = if now == "", do: "unbound", else: now
     head = [[{"new keys for #{state.label} · now #{now}", :text_faint}]]
 
@@ -359,10 +384,11 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
 
           options =
             if p do
-              [
-                [{"  s ", :key}, {"swap: \"#{p.other}\" takes #{now}", :text_faint}],
-                [{"  r ", :key}, {"replace: \"#{p.other}\" keeps #{keeps(p)}", :text_faint}]
-              ]
+              if(p.swap,
+                do: [[{"  s ", :key}, {"swap: \"#{p.other}\" takes #{now}", :text_faint}]],
+                else: []
+              ) ++
+                [[{"  r ", :key}, {"replace: \"#{p.other}\" keeps #{keeps(p)}", :text_faint}]]
             else
               []
             end
@@ -373,7 +399,8 @@ defmodule SwarmCodeCLI.UI.Settings.Editors.KeyCapture do
                [{"  k ", :key}, {"press another key", :text_faint}],
                [{"  Esc ", :key}, {"keep #{now}", :text_faint}]
              ],
-           [{"s", "swap"}, {"r", "replace"}, {"k", "press another key"}, {"Esc", "keep #{now}"}],
+           if(p && p.swap, do: [{"s", "swap"}], else: []) ++
+             [{"r", "replace"}, {"k", "press another key"}, {"Esc", "keep #{now}"}],
            :settings_popover}
 
         :refused ->

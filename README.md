@@ -97,7 +97,7 @@ desktop or incompatible database. On macOS, quit the desktop before starting
 saved mode and exit the CLI before reopening the desktop; they share storage.
 
 Conversation sessions open with the composer ready for typing, and the keys
-stay with the composer (the full table is `docs/keybindings.md`, `?` in the
+stay with the composer (the full table is `docs/keybindings.md`, Ctrl-/ or F1 in the
 TUI):
 
 | Key | In the composer |
@@ -105,7 +105,10 @@ TUI):
 | letters | always type |
 | Enter | send; pressed while the conversation loads, it sends once it has loaded (unless the draft changed). While this conversation's chat turn runs, a message goes to that turn (marked "→ to the running turn") or waits behind it ("queued"); a `/swarm`, `/plan`, `/consensus` or workflow starts at once beside it. On the `/` list Enter takes the highlighted command like Tab: one without an argument runs (`/com` Enter runs `/compact`), one that needs text waits after `/<name> ` (`/consens` Enter) |
 | Ctrl-S | a message that names a *workflow* (the word is highlighted, outside backticks) goes as `/create-workflow <text>`; Ctrl-S sends that one as a plain message |
-| Ctrl-O, Ctrl-J, Shift-Enter | new line |
+| Ctrl-J, Shift-Enter | new line |
+| Ctrl-/ (the `?` key; Ctrl-? works too) | the keys window: the keys that work where you are. Typing searches it, Enter changes the chosen key (press the new one; a key another action has is offered as a swap or taken), Ctrl-R resets it, Esc closes. Saved in `cli.json`; Settings › Key bindings lists the keys of every place |
+| Ctrl-Y | the next run mode of the assistant: Build → Plan → Ultra → Consensus. The mode stands in the status line and, with several runs, beside the assistant's name. Shift-Tab still changes how much may run unasked |
+| Ctrl-O | the next log level: minimal, medium, verbose (as `/logs`) |
 | Ctrl-X | edit the draft in `$VISUAL` / `$EDITOR` (else `vi`) |
 | Esc | stop the turn that is streaming (or was just sent); close the top dialog or list first. With several runs it goes back to All runs and never stops one (see below) |
 | Ctrl-C | close a dialog, else clear the draft (Ctrl-Z brings it back), else stop the turn (also the one Enter has just sent); a press that did one of these never quits. With nothing left to do, twice in 1.5 s quits (it asks when runs are live; attached to ncode serve it asks only about unsent work) |
@@ -132,9 +135,9 @@ with the same selection:
 - **An opened swarm or workflow** has a frame per agent (Up, Down, Enter opens the agent; Left and
   Right step from agent to agent there). The opened assistant is the stream as always.
 - **A message goes to the run you look at**; the input line and the footer name it. A workflow being
-  written, a running swarm (its lead reads the message once its agents are done) and a goal take
-  messages; a research and an ended run take none, and the
-  input line says where the message goes instead.
+  written, a running swarm (its lead reads the message once its agents are done) and a goal read it
+  themselves. At a running workflow, or a swarm, workflow or goal that has ended, the message asks
+  the assistant about that run. With the assistant chosen it always goes to the assistant.
 - **Ctrl-C stops the run you look at**, and only that one. Esc never stops a run here.
 - Starting a run shows All runs; a run the assistant starts by itself only says so in a notice.
 - `/logs minimal` hides the tool calls except the running and the failed ones and the files written,

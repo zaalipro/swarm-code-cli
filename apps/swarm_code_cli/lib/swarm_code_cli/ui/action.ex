@@ -73,6 +73,13 @@ defmodule SwarmCodeCLI.UI.Action do
           | {:goto, binary(), 0..3}
           | {:confirm, binary()}
 
+  @type key_window_verb ::
+          {:move, integer() | :first | :last}
+          | {:query, :backspace | {:append, binary()}}
+          | :change
+          | :reset
+          | {:raw, {atom() | binary() | {:function, 1..12}, [atom()]}}
+
   @type t ::
           :boot
           | :editor_detach_notice
@@ -115,6 +122,9 @@ defmodule SwarmCodeCLI.UI.Action do
           | :open_home
           | {:home, SwarmCodeCLI.UI.Home.verb()}
           | {:cycle_permission_mode}
+          | {:cycle_run_mode}
+          | :key_window
+          | {:key_window, key_window_verb()}
           | :shell_send
           | {:paste_image}
           | :redraw_screen
@@ -378,6 +388,29 @@ defmodule SwarmCodeCLI.UI.Action do
 
   # cli020 D6: Shift-Tab in the composer cycles Ask → Auto → Plan.
   def validate({:cycle_permission_mode} = action), do: {:ok, action}
+  # Ctrl-Y: the assistant's next run mode (`UI.RunMode`).
+  def validate({:cycle_run_mode} = action), do: {:ok, action}
+
+  # Ctrl-/: the keys window opens or closes, and its own keys.
+  def validate(:key_window), do: {:ok, :key_window}
+
+  def validate({:key_window, verb} = action) when verb in [:change, :reset, {:query, :backspace}],
+    do: {:ok, action}
+
+  def validate({:key_window, {:move, to}} = action),
+    do: valid_action(action, to in [:first, :last] or to in -100..100)
+
+  def validate({:key_window, {:query, {:append, text}}} = action),
+    do: valid_action(action, is_binary(text) and byte_size(text) <= 64 and String.valid?(text))
+
+  def validate({:key_window, {:raw, {code, mods}}} = action),
+    do:
+      valid_action(
+        action,
+        (is_atom(code) or match?({:function, n} when n in 1..12, code) or
+           (is_binary(code) and byte_size(code) <= 64 and String.valid?(code))) and
+          is_list(mods) and Enum.all?(mods, &is_atom/1)
+      )
 
   # cli74 U1-2: the settings layer's keys and results, and the ways to open it
   # (F2, `/settings [ARG]`, a palette row).

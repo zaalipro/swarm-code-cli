@@ -92,7 +92,6 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
 
     if draft && class not in [:compressed_small, :too_small] do
       text = Editor.text(draft.editor)
-      target = if draft.target == :none, do: :main, else: draft.target
       refs = Enum.map(draft.attachments, & &1.reference)
 
       ready =
@@ -104,6 +103,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
       dispatch =
         for operation <- [:send, :queue],
             operation in allowed_actions,
+            target = SwarmCodeCLI.UI.Keymap.dispatch_target(state, draft, operation),
             intent = {:dispatch, operation, text, target, refs},
             ready and Intent.valid?(intent),
             not Map.has_key?(state.drafts.pending, draft.key),
@@ -138,7 +138,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
         |> Enum.flat_map(fn {_, node} ->
           intent = {:steer, node.run_id, node.node_id, text, refs}
 
-          if ready and target == :main and Intent.valid?(intent) and
+          if ready and draft.target in [:none, :main] and Intent.valid?(intent) and
                not Map.has_key?(state.drafts.pending, draft.key),
              do: [Support.action(SafeText.chrome(:steer), {:intent, intent})],
              else: []
@@ -266,7 +266,7 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
 
     with true <- text != "",
          :run_command <- SwarmCodeCLI.UI.Composer.enter_action(state),
-         true <- WorkflowKeyword.routes?(text),
+         true <- SwarmCodeCLI.UI.Composer.routes?(state),
          %{} = binding <- Bindings.fetch(:send_plain),
          key when key != nil <-
            Bindings.key_in_context(binding, :composer, SwarmCodeCLI.UI.Keymap.overrides(state)) do
@@ -534,10 +534,22 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
   defp name(state, width) do
     with true <- MainView.many?(state),
          %{name: name, role: role} = SwarmCodeCLI.UI.Composer.addressee(state),
-         name = [{name, tint(role, state, [:bold])}, {"  ", tint(role, state)}],
+         name =
+           [{name, tint(role, state, [:bold])}] ++
+             mode_chip(state) ++ [{"  ", tint(role, state)}],
          cells = Enum.sum_by(name, &Width.cells(elem(&1, 0), state.capabilities.ambiguous_width)),
          true <- width - cells >= @least_editor do
       name
+    else
+      _ -> []
+    end
+  end
+
+  # The run mode beside the assistant's own name, when it is not the usual one.
+  defp mode_chip(state) do
+    with :assistant <- SwarmCodeCLI.UI.Composer.addressee(state).to,
+         label when label != "Build" <- mode_label(state) do
+      [{" · " <> label, tint(:text_muted, state)}]
     else
       _ -> []
     end
@@ -556,7 +568,12 @@ defmodule SwarmCodeCLI.UI.Projector.Composer do
     plain = tint(:text_primary, state)
     keyword = tint(:run_workflow, state, [:bold])
     visible = lines |> Enum.drop(first) |> Enum.take(height)
-    flags = keyword_flags(Editor.text(draft.editor), slice)
+
+    flags =
+      if SwarmCodeCLI.UI.Composer.routes?(state),
+        do: keyword_flags(Editor.text(draft.editor), slice),
+        else: []
+
     count = fn some -> Enum.reduce(some, 0, &(&2 + length(Regex.scan(@letters, &1)))) end
 
     faint = tint(:text_faint, state)

@@ -65,6 +65,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     CommandDispatcher,
     ShellEscape,
     CommandLedger,
+    FollowUp,
     HomeOverview,
     LiveRuns,
     PersistedProjection,
@@ -2908,15 +2909,33 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         send_command(state, id, params)
 
       true ->
-        # pass 89a gate C (GCS7): the chat runs are read once, here, and the
-        # steer is given what was read; a turn that ends after this read
-        # answers the steer `{:error, :not_running}`, which is handled.
-        case chat_runs(conversation_id) do
-          [] -> without_chat(state, id, params)
-          runs -> steer_or_queue(state, id, params, runs)
-        end
+        send_message(state, id, params)
     end
   end
+
+  # A message about one run starts a turn of its own beside whatever runs; its
+  # user message names the run it follows.
+  defp send_message(state, id, params) do
+    case FollowUp.options(state.opts[:conversation_id], params["target"]) do
+      :none -> message_or_steer(state, id, params)
+      {:ok, options} -> start_turn(state, id, params, options)
+      {:error, reason} -> {refuse(id, reason, params["text"]), state}
+    end
+  end
+
+  defp message_or_steer(state, id, params) do
+    # pass 89a gate C (GCS7): the chat runs are read once, here, and the
+    # steer is given what was read; a turn that ends after this read
+    # answers the steer `{:error, :not_running}`, which is handled.
+    case state.opts[:conversation_id] |> chat_runs() |> FollowUp.open_to(params["target"]) do
+      [] -> without_chat(state, id, params)
+      runs -> steer_or_queue(state, id, params, runs)
+    end
+  end
+
+  # The turns a message waits behind when none takes it.
+  defp turns_before(state, params),
+    do: state.opts[:conversation_id] |> turn_runs() |> FollowUp.open_to(params["target"])
 
   # A message with no chat turn running: it starts one, unless a compaction
   # (or its chain) runs, where it waits for the summary. With images it
@@ -2924,7 +2943,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass 89a gate C (GCS1): not a send that asked never to wait (`ncode -p`,
   # `"queue" => false`), which is refused there with or without images.
   defp without_chat(state, id, params) do
-    if turn_runs(state.opts[:conversation_id]) != [] and
+    if turns_before(state, params) != [] and
          (params["queue"] == false or
             (params["attachment_refs"] == [] and state.attachment_ids == [])),
        do: enqueue_or_refuse(state, id, params),
@@ -3099,7 +3118,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           # The turn finished between the check and the steer: the message
           # waits for the turn's end, or (with images, which cannot wait)
           # starts its own turn; never `ncode -p`'s behind a compaction.
-          if turn_runs(conversation_id) != [] and (refs == [] or params["queue"] == false),
+          if turns_before(state, params) != [] and (refs == [] or params["queue"] == false),
             do: enqueue_or_refuse(state, id, params),
             else: start_turn(state, id, params)
       end
@@ -3331,7 +3350,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         do: {chat, compact}
       )
 
-  defp start_turn(state, id, params) do
+  defp start_turn(state, id, params, options \\ []) do
     text = params["text"]
 
     answer =
@@ -3342,7 +3361,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           turn_overlay(state).(Conversations.get!(state.opts[:conversation_id])),
           text,
           attachments,
-          chat_turn_opts(state, research_ids: state.research_ids)
+          chat_turn_opts(state, options ++ [research_ids: state.research_ids])
         )
       end
 

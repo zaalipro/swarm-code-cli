@@ -435,7 +435,7 @@ defmodule SwarmCodeCLI.UI.MainViewResearchTest do
 
     test "the footer offers to open it and to stop nothing" do
       hints = Status.composer_hints(chosen(mine()))
-      assert Enum.map(hints, &elem(&1, 1)) == ["choose run", "open"]
+      assert Enum.map(hints, &elem(&1, 1)) == ["choose run", "open", "mode", "keys"]
       last = mine() |> chosen() |> screen() |> List.last()
       assert last =~ "Enter open" and not (last =~ "stop")
     end

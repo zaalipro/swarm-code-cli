@@ -10,7 +10,7 @@ defmodule SwarmCodeCLI.UI.ThemeTest do
     {:assistant, :assistant_mark, "✳", "*"},
     {:goal, :glyph_selected, "◉", "*"},
     {:swarm, :kind_swarm_mark, "⋔", "S"},
-    {:workflow, :glyph_workflows, "⧉", "#"},
+    {:workflow, :glyph_workflows, "◫", "#"},
     {:research, :search_mark, "⌕", "/"},
     {:consensus_judge, :kind_consensus_mark, "⚖", "C"},
     {:ultra, :effort_mark, "◕", "e"}

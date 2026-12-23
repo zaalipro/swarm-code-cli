@@ -2,6 +2,13 @@
 
 `ui/` = `apps/swarm_code_cli/lib/swarm_code_cli/ui/`.
 
+**Changed 2026-12-23**, after the owner used it. A running workflow and an ended swarm, workflow or
+goal no longer say `takes no messages`: the message asks the assistant about that run
+(`{:about, run_id}`, hint `Ask about <name>. The assistant answers.`), and the input line keeps the
+run's name. The chosen Assistant always gets its own message, also beside a live workflow author or
+goal: the exception below and `steered_run/1` are gone, the request names its target instead
+(`dispatch`'s `assistant` and `reply`). A research still sends to the assistant.
+
 ## 6.1 The target
 
 `ui/main_view.ex`:

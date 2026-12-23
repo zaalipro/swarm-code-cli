@@ -7,6 +7,7 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
   outcome names where the send went (`disposition`) and decodes on the client.
   """
   use ExUnit.Case, async: false
+  alias SwarmCode.Daemon.Service.FollowUp
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Providers, Repo}
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
@@ -137,7 +138,7 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
     end)
   end
 
-  defp start_turn(c, command) do
+  defp start_turn(c, command, text \\ "Run the marker command") do
     server = command_server(command)
     on_exit(fn -> HTTP.stop(server) end)
 
@@ -154,7 +155,7 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
       Conversations.update(c.conversation, %{chat_provider_id: provider.id, chat_model: "fixture"})
 
     assert {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [run]}}} =
-             request(c, "first", send_request("Run the marker command"))
+             request(c, "first", send_request(text))
 
     assert eventually(fn -> pending(c) != [] end)
     [approval] = pending(c)
@@ -188,6 +189,81 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
     assert {:ok, _} = resolve(c, run, approval, "approve")
     assert_receive {:http_request, 2, next_call}, 10_000
     assert next_call.body =~ "Also count the lines"
+  end
+
+  # Runs in frames: the assistant on screen is not the turn that writes a
+  # workflow, nor the one that works for a goal.
+  test "a message for the assistant does not join the turn that writes a workflow", c do
+    {author, _approval} =
+      start_turn(c, "touch owner-target.txt", "/create-workflow check every link")
+
+    assert {:ok, %{"value" => %{"disposition" => "steered", "identifiers" => [^author]}}} =
+             request(c, "main", send_request("Skip the archive"))
+
+    assert {:ok, %{"value" => value}} =
+             request(c, "own", send_request("What is a link?", "assistant"))
+
+    assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [run]} = value
+    refute run == author
+
+    assert Enum.any?(
+             Conversations.list_messages(c.conversation.id),
+             &(&1.content == "What is a link?" and &1.run_id == run and is_nil(&1.reply_to_run_id))
+           )
+  end
+
+  test "nor the turn that works for a goal", c do
+    {:ok, goal} = Conversations.add_goal(c.conversation, "every link works", "chat")
+    row = %{conversation_id: c.conversation.id, kind: "chat", started_at: DateTime.utc_now()}
+    {:ok, plain} = Conversations.create_run(Map.put(row, :prompt, "hello"))
+    {:ok, for_goal} = Conversations.create_run(Map.put(row, :prompt, "/goal every link works"))
+    Repo.update!(Ecto.Changeset.change(for_goal, goal_id: goal.id))
+    runs = [{plain.id, self()}, {for_goal.id, self()}]
+
+    assert FollowUp.open_to(runs, %{"kind" => "assistant"}) == [{plain.id, self()}]
+    assert FollowUp.open_to(runs, %{"kind" => "main"}) == runs
+  end
+
+  test "a message for the assistant joins the assistant's own live turn", c do
+    {run, _approval} = start_turn(c, "touch owner-own.txt")
+
+    assert {:ok, %{"value" => %{"disposition" => "steered", "identifiers" => [^run]}}} =
+             request(c, "own", send_request("Also count the lines", "assistant"))
+  end
+
+  test "a message about a run starts a turn that names the run", c do
+    {about, _approval} = start_turn(c, "touch owner-about.txt")
+
+    assert {:ok, %{"value" => %{"disposition" => "started", "identifiers" => [run]}}} =
+             request(c, "about", send_request("What did it change?", "reply", about))
+
+    refute run == about
+
+    assert Enum.any?(
+             Conversations.list_messages(c.conversation.id),
+             &(&1.content == "What did it change?" and &1.reply_to_run_id == about)
+           )
+  end
+
+  test "a message about a run of another conversation is refused and starts nothing", c do
+    {:ok, other} = Conversations.create(c.project.id)
+
+    {:ok, elsewhere} =
+      Conversations.create_run(%{
+        conversation_id: other.id,
+        kind: "chat",
+        prompt: "x",
+        started_at: DateTime.utc_now()
+      })
+
+    for id <- [elsewhere.id, Ecto.UUID.generate()] do
+      assert {:ok, %{"value" => %{"status" => "rejected", "reason" => reason}}} =
+               request(c, "about", send_request("What did it change?", "reply", id))
+
+      assert reason["text"] == "That run is not in this conversation any more."
+    end
+
+    assert Conversations.list_runs(c.conversation.id) == []
   end
 
   test "/compact while the chat turn runs waits on the queue, then runs", c do
@@ -395,14 +471,14 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
     })
   end
 
-  defp send_request(text),
+  defp send_request(text, kind \\ "main", id \\ nil),
     do: %ServiceRequest{
       operation: :dispatch_send,
       timeout_ms: 5000,
       params: %{
         "action" => "send",
         "text" => text,
-        "target" => %{"kind" => "main", "id" => nil},
+        "target" => %{"kind" => kind, "id" => id},
         "attachment_refs" => []
       }
     }

@@ -78,7 +78,7 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
              "▌ ✓ Broadway report           ▃▃▃▂▂   3m 02s │",
              "▌ ● Exq report                ▃▂▃▃▂▃  3m 38s │",
              "╰────────────────────────────────────────────╯",
-             "╭─ ⧉ Workflow ──────────── ✗ failed  2m 05s ─╮",
+             "╭─ ◫ Workflow ──────────── ✗ failed  2m 05s ─╮",
              "│ find outdated packages              ▂▅▂▁   │",
              "│ #{bar.([6, 6, 6, 6])}  3 of 4 phases │",
              "│ all 8 agents failed                        │",
@@ -366,7 +366,7 @@ defmodule SwarmCodeCLI.UI.Projector.PanelEntriesTest do
     assert Enum.slice(rows(example(), 12), 3, 3) == [
              "  ✳ Assistant  review the checko… 1/5  5m 19s",
              "▌ ⋔ Swarm  compare three queue l… 2/3  4m 06s",
-             "  ⧉ Workflow  find outdated… ✗ failed  2m 05s"
+             "  ◫ Workflow  find outdated… ✗ failed  2m 05s"
            ]
 
     compact = %{rich(example()) | panel_mode: :compact}

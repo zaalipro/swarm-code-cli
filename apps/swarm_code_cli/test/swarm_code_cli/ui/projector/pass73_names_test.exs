@@ -202,7 +202,7 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73NamesTest do
     main = state |> then(&region(rows, &1, :main)) |> Enum.join("\n")
 
     # The side list names the entry; the turn's own name is the chat's.
-    assert panel =~ ~r/╭─ ⧉ Workflow ─+ working/u
+    assert panel =~ ~r/╭─ ◫ Workflow ─+ working/u
     assert panel =~ "being written"
     assert main =~ ~r/✳ Workflow author  deepseek-v4-pro/
     refute Enum.join(rows, "\n") =~ "Assistant"

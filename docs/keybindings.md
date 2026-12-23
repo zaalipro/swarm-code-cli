@@ -66,7 +66,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `Tab` | Complete a slash command; while a turn runs, queue the draft behind it |
-| `Ctrl-O` / `Ctrl-J` / `Shift-Enter` | Insert a line break without sending (Ctrl-O or Ctrl-J) |
+| `Ctrl-J` / `Shift-Enter` | Insert a line break without sending |
 | `Ctrl-R` | Search your earlier prompts in this project |
 | `Ctrl-V` | Paste an image from the clipboard |
 | `Ctrl-X` | Edit the draft in $VISUAL or $EDITOR; saving and quitting brings it back |
@@ -89,9 +89,12 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Stop the turn that is streaming; with several runs, go back; the draft stays |
-| `Shift-Tab` | Cycle Ask (read-only) → Auto → Plan |
+| `Shift-Tab` | Next approval mode: Ask (read-only) → Auto → Plan |
+| `Ctrl-Y` | Next run mode of the assistant: Build → Plan → Ultra → Consensus |
 | `Ctrl-L` | Repaint the whole screen |
 
 ## Composer, vim NORMAL
@@ -196,8 +199,11 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
+| `Ctrl-Y` | Next run mode of the assistant: Build → Plan → Ultra → Consensus |
 
 ## Composer, vim VISUAL
 
@@ -274,8 +280,11 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
+| `Ctrl-Y` | Next run mode of the assistant: Build → Plan → Ultra → Consensus |
 
 ## Transcript (main)
 
@@ -357,6 +366,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
@@ -442,6 +453,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
@@ -505,6 +518,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
@@ -552,7 +567,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 |---|---|
 | `←` | Move the cursor left, or pick the previous choice |
 | `→` | Move the cursor right, or pick the next choice |
-| `Ctrl-O` / `Ctrl-J` / `Shift-Enter` | Insert a line break without sending (Ctrl-O or Ctrl-J) |
+| `Ctrl-J` / `Shift-Enter` | Insert a line break without sending |
 | `Ctrl-A` | Move to the start of the line |
 | `Ctrl-E` | Move to the end of the line |
 | `Ctrl-W` | Delete the word before the cursor |
@@ -560,6 +575,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `Alt-→` / `Ctrl-→` / `Alt-F` | Word left/right (Option-←/→, Ctrl-←/→, Alt-b/f) |
 | `Alt-D` / `Alt-Del` | Delete the word after the cursor (Option-Delete, Alt-d) |
 | `Ctrl-U` | Delete back to the start of the line |
+| `↑` | Up a line; from a question's own answer, back to its options |
+| `↓` | Down a line; from a question's own answer, to its first option |
 | `Ctrl-Z` | Undo the last edit |
 | `Ctrl-Shift-Z` | Redo (needs a terminal that reports Ctrl-Shift) |
 
@@ -568,6 +585,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
 
@@ -640,6 +659,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 | `q` | Close the top layer; in select mode with none open, quit |
 | `Esc` | Close the top layer, end a vim mode, or leave select mode |
@@ -703,7 +724,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `Ctrl-O` / `Ctrl-J` / `Shift-Enter` | Insert a line break without sending (Ctrl-O or Ctrl-J) |
+| `Ctrl-J` / `Shift-Enter` | Insert a line break without sending |
 | `Ctrl-X` | Edit the draft in $VISUAL or $EDITOR; saving and quitting brings it back |
 | `Ctrl-A` | Move to the start of the line |
 | `Ctrl-E` | Move to the end of the line |
@@ -719,6 +740,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Esc` | Back to the chat, at the same scroll and with the same draft |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
 
@@ -761,6 +784,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
+| `Ctrl-O` | Tool calls in the transcript: minimal, medium, verbose |
 | `Esc` | Leave hint mode; hint keys never answer a request |
 | `Backspace` | Take back the first letter of a two-letter badge |
 | `Ctrl-C` | Clear the draft, else stop the turn (or selected run); twice with nothing to stop quits |
@@ -977,7 +1002,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 
 | Keys | Does |
 |---|---|
-| `Ctrl-O` / `Ctrl-J` / `Shift-Enter` | Insert a line break without sending (Ctrl-O or Ctrl-J) |
+| `Ctrl-J` / `Shift-Enter` | Insert a line break without sending |
 | `Ctrl-A` | Move to the start of the line |
 | `Ctrl-E` | Move to the end of the line |
 | `Ctrl-W` | Delete the word before the cursor |
@@ -992,6 +1017,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
 | `Ctrl-L` | Repaint the whole screen |
 
 ### Home
@@ -1031,6 +1057,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
 
 ### Home
 
@@ -1069,6 +1096,7 @@ session. Alt-1…9 open the numbered rows; `Ctrl-N` goes to what waits for you.
 | Keys | Does |
 |---|---|
 | `?` / `F1` | The keyboard help sheet; the same key closes it |
+| `Ctrl-/` / `Ctrl-?` / `Ctrl-_` / `Ctrl-Shift-/` / `Ctrl-Shift-?` / `Ctrl-Shift-_` | The keys that work here, and Enter to change one; the same key closes it |
 
 ### Home
 

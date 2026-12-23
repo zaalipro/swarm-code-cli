@@ -317,14 +317,14 @@ defmodule SwarmCodeCLI.UI.VimTest do
 
   defp type(state, text), do: Enum.reduce(String.graphemes(text), state, &press(&2, &1))
 
-  # Lines typed in INSERT, separated by Ctrl-O, the composer's newline.
+  # Lines typed in INSERT, separated by Ctrl-J, the composer's newline.
   defp lines(state, lines) do
     lines
     |> Enum.map(&{:line, &1})
     |> Enum.intersperse(:newline)
     |> Enum.reduce(state, fn
       {:line, line}, state -> type(state, line)
-      :newline, state -> press(state, {:ctrl, "o"})
+      :newline, state -> press(state, {:ctrl, "j"})
     end)
   end
 
