@@ -614,6 +614,43 @@ defmodule SwarmCodeCLI.UI.DataSource.DaemonTest do
     assert :ok = DataSource.close(client)
   end
 
+  test "a refused watch is told to its owner, and the connection goes on" do
+    path = socket_path!()
+    {listener, server} = socket_server(path, self())
+    on_exit(fn -> close_socket(listener, path) end)
+    {:ok, client} = daemon(path)
+    assert {:ok, "bind-1"} = DataSource.bind_owner(client, self(), "bind-1")
+
+    watch = %Watch{
+      watch_ref: "refuse-me",
+      slot: :workspace,
+      scope: @scope,
+      generation: 0,
+      page_size: 5,
+      byte_limit: 65_536
+    }
+
+    assert :ok = DataSource.watch(client, watch)
+    assert_receive {:refuse, ^server, refuse}
+    refuse.()
+
+    assert_receive {:swarm_code_ui_data, @epoch, receipt,
+                    %Delivery{kind: :error, watch_ref: "refuse-me", scope: @scope}}
+
+    assert :ok = DataSource.consume(client, receipt, :applied)
+
+    # One that was given up before the refusal came is nobody's news.
+    assert :ok = DataSource.watch(client, %{watch | watch_ref: "refuse-late"})
+    assert_receive {:refuse, ^server, refuse}
+    assert :ok = DataSource.unwatch(client, "refuse-late")
+    refuse.()
+
+    assert :ok = DataSource.watch(client, %{watch | watch_ref: "workspace-1"})
+    assert_receive {:swarm_code_ui_data, @epoch, _receipt, %Delivery{watch_ref: ref}}
+    assert ref == "workspace-1"
+    assert :ok = DataSource.close(client)
+  end
+
   test "a resync query re-opens its watch and answers with the next watch_ready" do
     path = socket_path!()
     {listener, server} = socket_server(path, self())
@@ -871,6 +908,20 @@ defmodule SwarmCodeCLI.UI.DataSource.DaemonTest do
 
         Enum.each(messages, fn message ->
           case message.body["op"] do
+            "watch"
+            when :erlang.map_get("watch_ref", message.body) in ["refuse-me", "refuse-late"] ->
+              refusal = %{
+                message
+                | type: :error,
+                  body: %{
+                    "op" => "error",
+                    "code" => "invalid_request",
+                    "message" => "request is invalid"
+                  }
+              }
+
+              send(test, {:refuse, self(), fn -> send_frame(socket, refusal) end})
+
             "hello" ->
               send(test, {:hello, self(), message})
               send_frame(socket, hello_ok(message.request_id, message.nonce, epoch))

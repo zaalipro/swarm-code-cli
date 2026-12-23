@@ -1131,8 +1131,8 @@ older `ncode serve` closes the connection on the new operations, so update the t
   `ReadModel.runless?/2` is the question to ask before anything about an item's run: their detail is
   read with the conversation's scope, and they (`run_id == id`) make the Assistant's entry, with
   `run: nil`, before it has a turn of its own.
-- **A watch the service refuses does not end the session**: the transport drops it. A `/delete` that
-  ran before any screen watched (a stored queue at start or after a switch) is told to the next shell
-  watch (`moved`).
+- **A watch the service refuses does not end the connection**: the transport drops it and tells its
+  owner (a `Delivery` of kind `:error`; `-p` and `--plain` end on it). Where a queued `/delete` moved
+  the session is told to the next shell watch (`moved`): the switch ends every watch there was.
 - A title is one line of at most 120 characters and 480 bytes everywhere
   (`ServiceRequest.session_title?/1`).

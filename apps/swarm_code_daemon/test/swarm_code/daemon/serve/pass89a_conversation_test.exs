@@ -371,12 +371,13 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     fresh = shown(backend)
     refute fresh in [a.id, b.id]
 
-    # The shell watch heard where the session went, and why, before the
-    # switch asked it to look again.
+    # The switch asked the shell watch to look again; as soon as it does it
+    # hears where the session went, and why.
+    assert_receive {:service_resync, ^backend, "shell"}
+    watch_shell!(backend)
     toast = toast_until!(backend, "Conversation")
     assert toast["conversation_id"] == fresh
     assert toast["text"] =~ "another ncode session"
-    assert_receive {:service_resync, ^backend, "shell"}
     project_id = c.project.id
     assert %{project_id: ^project_id} = Conversations.get(fresh)
     assert Claim.holder(fresh) == backend

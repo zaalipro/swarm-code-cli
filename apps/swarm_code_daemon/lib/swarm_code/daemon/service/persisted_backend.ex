@@ -4076,8 +4076,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # `/delete`. Its stored queue went with it; this process keeps nothing of
   # it (`forget_deleted/2`). When it was the shown one, the session moves
   # on as a typed `/delete` does (`deleted_target/3`), saying where in a
-  # toast sent before the switch re-scopes the watches that carry it, or
-  # ends with nowhere to go (`strand/2`, the drain's `continue/1`).
+  # toast (`moved_toast/2`), or ends with nowhere to go (`strand/2`, the
+  # drain's `continue/1`).
   defp queued_delete(state, conversation_id, answer) do
     target =
       case answer do
@@ -4090,14 +4090,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {:ok, to, kind} ->
           words = deleted_words(state, kind, target, @deleted_queued)
 
-          # A queue also runs before the screen watches (a start, a switch): the
-          # next shell watch is told then.
-          if Enum.any?(state.watches, fn {_key, entry} -> entry.slot == "shell" end),
-            do:
-              state
-              |> toast("info", "Conversation", words, nil, to)
-              |> move_off_deleted(conversation_id, to),
-            else: %{move_off_deleted(state, conversation_id, to) | moved: {words, to}}
+          # The move ends every shell watch with what it had queued, and a queue also
+          # runs before a screen watches: the next shell watch is told (`moved_toast/2`).
+          %{move_off_deleted(state, conversation_id, to) | moved: {words, to}}
 
         :none ->
           strand(state, conversation_id)
@@ -4578,13 +4573,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp act_answer(id, result) do
-    accepted_result(id, result.made, %{
-      "kind" => "conversations",
-      "done" => result.done,
-      "refused" =>
-        for({refused, reason} <- result.refused, do: %{"id" => refused, "reason" => "#{reason}"}),
-      "path" => result.path
-    })
+    accepted_result(id, result.made, ConversationActs.body(result))
   end
 
   # The rows an act deleted go from this process too, and every /sessions page and Home
@@ -4690,8 +4679,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp first_run_toast(state, _slot), do: state
 
-  # The move off a deleted session that no screen was there to hear of
-  # (`queued_delete/3`), while the session it went to is still the shown one.
+  # The move off a session its queued `/delete` deleted (`queued_delete/3`), told
+  # once, while the session it went to is still the shown one.
   defp moved_toast(%{moved: {words, to}} = state, "shell") do
     state = %{state | moved: nil}
 

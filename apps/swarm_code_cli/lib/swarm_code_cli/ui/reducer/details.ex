@@ -53,7 +53,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
   defp runless?(state, run_id, ref_id) do
     model = state.read_model
 
-    not Map.has_key?(model.runs, run_id) and
+    state.watches.workspace.scope != nil and not Map.has_key?(model.runs, run_id) and
       Enum.any?(Map.values(model.transcript), fn item ->
         ReadModel.runless?(model, item) and
           DTO.Details.find([item], run_id, ref_id) != nil

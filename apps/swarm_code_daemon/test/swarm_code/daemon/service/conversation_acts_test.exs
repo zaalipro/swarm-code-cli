@@ -408,29 +408,24 @@ defmodule SwarmCode.Daemon.Service.ConversationActsTest do
       assert eventually(fn -> stored(session.id) == nil end)
       assert :sys.get_state(backend).opts[:conversation_id] == c.open.id
 
-      request = %ServiceRequest{
-        operation: :watch,
-        timeout_ms: 1_000,
-        params: %{
-          "watch_ref" => "s",
-          "slot" => "shell",
-          "page_size" => 20,
-          "byte_limit" => 262_144
-        }
-      }
-
-      {:watch, 0, _, _, _} =
-        GenServer.call(backend, {:service_watch, self(), "watch", @global, request})
-
+      watch_shell(backend, "s")
       send(backend, {:service_ready, self(), "s"})
-      open = c.open.id
-
-      assert_receive {:service_delta, ^backend, "s",
-                      %{"kind" => "toast", "body" => %{"conversation_id" => ^open}}},
-                     2_000
-
+      assert_moved(backend, "s", c.open.id)
       # Once.
       assert :sys.get_state(backend).moved == nil
+    end
+
+    test "queued, a screen whose watch is not ready yet hears of it on its next one", c do
+      session = conversation!(c.project, "Deletes itself")
+      backend = start_backend(c.world, session)
+      watch_shell(backend, "early")
+      {:ok, _} = Conversations.append_queued(session.id, "/delete")
+      send(backend, {:drain_queue, session.id})
+      assert eventually(fn -> stored(session.id) == nil end)
+
+      watch_shell(backend, "next")
+      send(backend, {:service_ready, self(), "next"})
+      assert_moved(backend, "next", c.open.id)
     end
 
     test "never stays on a deleted session when the next one is being deleted", c do
@@ -468,6 +463,28 @@ defmodule SwarmCode.Daemon.Service.ConversationActsTest do
       assert next == c.open.id
       assert stored(session.id) == nil
     end
+  end
+
+  defp watch_shell(backend, ref) do
+    request = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 1_000,
+      params: %{
+        "watch_ref" => ref,
+        "slot" => "shell",
+        "page_size" => 20,
+        "byte_limit" => 262_144
+      }
+    }
+
+    assert {:watch, 0, _, _, _} =
+             GenServer.call(backend, {:service_watch, self(), "watch-" <> ref, @global, request})
+  end
+
+  defp assert_moved(backend, ref, to) do
+    assert_receive {:service_delta, ^backend, ^ref,
+                    %{"kind" => "toast", "body" => %{"conversation_id" => ^to}}},
+                   2_000
   end
 
   defp now, do: DateTime.utc_now()

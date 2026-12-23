@@ -58,6 +58,17 @@ defmodule SwarmCode.Daemon.Service.ConversationActs do
     }
   end
 
+  @doc "What the outcome of `conversations.act` says of `result`."
+  @spec body(result()) :: map()
+  def body(result),
+    do: %{
+      "kind" => "conversations",
+      "done" => result.done,
+      "refused" =>
+        for({id, reason} <- result.refused, do: %{"id" => id, "reason" => "#{reason}"}),
+      "path" => result.path
+    }
+
   defp place([file]), do: file
 
   defp place(files) do

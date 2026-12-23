@@ -26,7 +26,9 @@ defmodule SwarmCodeCLI.UI.ReducerDetailTest do
       detail_ref: ref
     }
 
-    state = %{state | read_model: %{state.read_model | transcript: %{"item" => item}}}
+    run = %DTO.RunSummary{id: "run", conversation_id: "c"}
+    model = %{state.read_model | transcript: %{"item" => item}, runs: %{"run" => run}}
+    state = %{state | read_model: model}
     assert Reducer.update(state, {:open_detail, "wrong", "detail"}) == {state, []}
     assert Reducer.update(state, {:open_detail, "run", "unknown"}) == {state, []}
 
@@ -74,6 +76,56 @@ defmodule SwarmCodeCLI.UI.ReducerDetailTest do
     assert closing.detail == nil
   end
 
+  test "the detail of a message without a run is the conversation's, and no watch moves" do
+    size = %Size{columns: 150, rows: 40}
+
+    {state, _} =
+      Reducer.init(%Init{
+        size: size,
+        capabilities: %Capabilities{size: size},
+        source_epoch: "e",
+        destination: {:conversation, "c"}
+      })
+
+    ref = %DTO.DetailRef{id: "copied:text", total_bytes: 9}
+
+    item = %DTO.TranscriptItem{
+      id: "copied",
+      node_id: "copied",
+      conversation_id: "c",
+      run_id: "copied",
+      attempt_id: "copied",
+      text: "preview",
+      detail_ref: ref
+    }
+
+    state = %{state | read_model: %{state.read_model | transcript: %{"copied" => item}}}
+
+    {opened, [{:query, request}]} =
+      Reducer.update(state, {:open_detail, "copied", "copied:text"})
+
+    assert %{kind: :conversation, id: "c"} = request.scope
+    page = %DTO.DetailWindow{detail_ref: ref, request_id: request.request_id, text: "the whole"}
+
+    delivery = %Delivery{
+      kind: :response,
+      watch_ref: nil,
+      request_id: request.request_id,
+      scope: request.scope,
+      generation: request.generation,
+      revision: nil,
+      sequence: nil,
+      body: page
+    }
+
+    {loaded, []} = Reducer.update(opened, {:data, delivery})
+    assert loaded.detail.window == page
+    {closed, effects} = Reducer.update(loaded, :close_top_layer)
+    assert closed.detail == nil
+    assert closed.watches.workspace == state.watches.workspace
+    refute Enum.any?(effects, &match?({:unwatch, _}, &1))
+  end
+
   test "closing detail nested over an inspector restores the underlying watch and focus" do
     size = %Size{columns: 150, rows: 40}
 
@@ -95,7 +147,9 @@ defmodule SwarmCodeCLI.UI.ReducerDetailTest do
       detail_ref: ref
     }
 
-    state = %{state | read_model: %{state.read_model | transcript: %{"item" => item}}}
+    run = %DTO.RunSummary{id: "run", conversation_id: "c"}
+    model = %{state.read_model | transcript: %{"item" => item}, runs: %{"run" => run}}
+    state = %{state | read_model: model}
     {detail, _} = Reducer.update(state, {:open_detail, "run", "detail"})
     {back, effects} = Reducer.update(detail, :close_top_layer)
     assert [{:run_inspector, "older", :agents}] == back.layers

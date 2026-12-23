@@ -70,6 +70,7 @@ defmodule SwarmCode.Daemon.R1019AppBoundaryTest do
     "swarm_code_cli/entry/r1019_detach_runs_test.exs",
     "swarm_code_cli/entry/reasons_test.exs",
     "swarm_code_cli/entry/resume_selection_test.exs",
+    "swarm_code_cli/entry/sessions_e2e_test.exs",
     "swarm_code_cli/entry/signals_close_test.exs",
     "swarm_code_cli/entry/signals_test.exs",
     "swarm_code_cli/persisted_session_release_test.exs",

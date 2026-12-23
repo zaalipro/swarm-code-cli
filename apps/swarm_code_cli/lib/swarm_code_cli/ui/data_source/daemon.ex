@@ -229,7 +229,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
           {:ok, next} ->
             {:reply, :ok,
              %{
-               next
+               retire_pending(next, entry)
                | watches: Map.delete(next.watches, ref),
                  wire_refs: Map.delete(next.wire_refs, entry.wire_ref),
                  retired_watches: remember(next.retired_watches, entry.wire_ref, @recent_watches)
@@ -550,7 +550,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   end
 
   # A watch the service refuses (its session was deleted while the request was on its
-  # way) is over. The session goes on: what moved the service tells the screen where to.
+  # way) is over, and its owner is told so. The connection goes on: what moved the
+  # service tells the screen where to.
   defp receive_non_retired_reply(%Message{type: :error, request_id: id} = message, state) do
     pending =
       Enum.find(state.watches, fn {_ref, entry} ->
@@ -561,13 +562,27 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
          true <- message.nonce == state.nonce do
       Logger.warning("SwarmCode: the daemon refused a #{watch.slot} watch")
 
-      {:ok,
-       %{
-         state
-         | watches: Map.delete(state.watches, ref),
-           wire_refs: Map.delete(state.wire_refs, wire),
-           retired_watches: remember(state.retired_watches, wire, @recent_watches)
-       }}
+      refused = %Delivery{
+        kind: :error,
+        watch_ref: ref,
+        request_id: nil,
+        scope: watch.scope,
+        generation: watch.generation,
+        revision: nil,
+        sequence: nil,
+        body: AdmissionError.new(:invalid_request)
+      }
+
+      queue_delivery(
+        %{
+          state
+          | watches: Map.delete(state.watches, ref),
+            wire_refs: Map.delete(state.wire_refs, wire),
+            retired_watches: remember(state.retired_watches, wire, @recent_watches)
+        },
+        refused,
+        0
+      )
     else
       _ -> :error
     end
@@ -617,7 +632,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
   defp dispatch_next(%{phase: phase, receipt: nil} = state) when phase in [:bound, :closed] do
     case :queue.out(state.queue) do
       {{:value, item}, queue} ->
-        if item.delivery.kind == :response or Map.has_key?(state.watches, item.delivery.watch_ref) do
+        if item.delivery.kind in [:response, :error] or
+             Map.has_key?(state.watches, item.delivery.watch_ref) do
           token = make_ref()
           receipt = %{token: token, item: item, deadline: now(state) + state.timeout}
           next = %{state | queue: queue, receipt: receipt}
@@ -729,7 +745,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
 
       {:ok,
        %{
-         state
+         retire_pending(state, old)
          | watches: Map.put(state.watches, ref, entry),
            wire_refs: state.wire_refs |> Map.delete(old.wire_ref) |> Map.put(wire, ref),
            retired_watches: remember(state.retired_watches, old.wire_ref, @recent_watches),
@@ -739,6 +755,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
       _ -> :error
     end
   end
+
+  # The service may already have refused a watch that is given up before its answer.
+  defp retire_pending(state, %{phase: :pending, wire_id: id}),
+    do: %{state | retired_requests: remember(state.retired_requests, id, @recent_requests)}
+
+  defp retire_pending(state, _entry), do: state
 
   defp resyncing(watch),
     do: %Delivery{

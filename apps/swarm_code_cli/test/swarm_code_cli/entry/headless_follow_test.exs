@@ -117,6 +117,15 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
 
   # The stack `with_saved_session` and `Headless` build: backend, service
   # socket, daemon client, then the one-shot on top.
+  test "a session that deletes itself before the prompt is sent ends the command", c do
+    {:ok, _} = Conversations.append_queued(c.conversation.id, "/delete")
+    {code, json, stderr} = one_shot(c)
+    assert code == 1
+    assert json["state"] != "done"
+    assert stderr =~ "could not be opened"
+    assert Conversations.get(c.conversation.id) == nil
+  end
+
   defp one_shot(c, backend_options \\ [], format \\ :json) do
     c |> start_one_shot(backend_options, format) |> finish_one_shot()
   end
