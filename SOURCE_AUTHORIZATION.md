@@ -404,3 +404,13 @@ The CLI pins `488189e437687733826ee9cd0bcbd27a7d1331ca`, desktop `main` after al
 upstream changes since `c365d484` are `lib/swarm_code/engine/policy.ex`,
 `lib/swarm_code/engine/operation.ex`, and `test/swarm_code/engine/policy_test.exs`; the 60
 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commit 8f97fff2 (pass 91, archived sessions, 2026-12-23)
+
+The CLI pins `8f97fff2e21023be95251d8df7b05d680474dac0`, the desktop's pass 91 (archived
+sessions, version 1.2.0), from the same project and owner. It adds one migration,
+`20261223120000_conversation_archived_at.exs` (a nullable `conversations.archived_at` and its
+partial index), so there are 62. The mapped upstream changes since `d243360c` are
+`lib/swarm_code/conversations.ex`, `conversations/conversation.ex`, `conversations/run.ex`,
+`scheduled.ex`, `storage.ex`, `workflows.ex`, and the version in `mcp/client.ex` and
+`lsp/client.ex`. The recorded copyright, MIT license and NOTICE terms remain in place.

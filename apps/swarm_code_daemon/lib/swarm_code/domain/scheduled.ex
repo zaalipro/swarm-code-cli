@@ -118,24 +118,65 @@ defmodule SwarmCode.Domain.Scheduled do
     task_ids
     |> Enum.uniq()
     |> Enum.chunk_every(200)
-    |> Enum.flat_map(&newest_runs(&1, limit))
-    |> Enum.group_by(& &1.task_id, &Map.delete(&1, :task_id))
+    |> Enum.flat_map(fn ids -> ids |> Enum.map(&newest_runs(&1, limit)) |> run_rows() end)
+    |> Enum.group_by(& &1.task_id, &Map.drop(&1, [:task_id, :archived?]))
   end
 
-  defp newest_runs(task_ids, limit) do
-    newest =
-      task_ids
-      |> Enum.map(fn id ->
-        branch =
-          from(r in Run,
-            where: r.task_id == ^id,
-            order_by: [desc: r.scheduled_for],
-            limit: ^limit,
-            select: %{id: r.id}
-          )
+  @doc """
+  What the chat sidebar draws under its tasks, from one read: `{shown, newest}`, both in the
+  shape of `recent_runs_by_task/2` (pass 91).
 
-        from(x in subquery(branch), select: x.id)
+  `shown` is the newest `limit` runs of each task whose session is not archived. `newest` is
+  each task's newest run whatever became of its session, for `statuses/2`: archiving a session
+  does not change how its task did.
+  """
+  @spec sidebar_runs([binary()], pos_integer()) ::
+          {%{binary() => [map()]}, %{binary() => [map()]}}
+  def sidebar_runs([], _limit), do: {%{}, %{}}
+
+  def sidebar_runs(task_ids, limit) when is_list(task_ids) do
+    by_task =
+      task_ids
+      |> Enum.uniq()
+      # Two terms per task of the 500 a compound SELECT may have.
+      |> Enum.chunk_every(200)
+      |> Enum.flat_map(fn ids ->
+        ids |> Enum.flat_map(&[newest_runs(&1, 1), listed_runs(&1, limit)]) |> run_rows()
       end)
+      |> Enum.group_by(& &1.task_id, &Map.delete(&1, :task_id))
+
+    shown =
+      Map.new(by_task, fn {id, rows} ->
+        {id, for(row <- rows, not row.archived?, do: Map.delete(row, :archived?))}
+      end)
+
+    newest = Map.new(by_task, fn {id, [row | _]} -> {id, [Map.delete(row, :archived?)]} end)
+    {shown, newest}
+  end
+
+  # The newest `limit` runs of one task, and those of them whose session is in the lists (an
+  # occurrence that has no session yet counts as one).
+  defp newest_runs(task_id, limit) do
+    from(r in Run,
+      where: r.task_id == ^task_id,
+      order_by: [desc: r.scheduled_for],
+      limit: ^limit,
+      select: %{id: r.id}
+    )
+  end
+
+  defp listed_runs(task_id, limit) do
+    from(r in newest_runs(task_id, limit),
+      left_join: c in Conversation,
+      on: c.id == r.conversation_id,
+      where: is_nil(c.archived_at)
+    )
+  end
+
+  defp run_rows(branches) do
+    newest =
+      branches
+      |> Enum.map(fn branch -> from(x in subquery(branch), select: x.id) end)
       |> Enum.reduce(fn branch, acc -> union_all(acc, ^branch) end)
 
     from(r in Run,
@@ -148,6 +189,7 @@ defmodule SwarmCode.Domain.Scheduled do
         run_id: r.run_id,
         conversation_id: r.conversation_id,
         title: c.title,
+        archived?: not is_nil(c.archived_at),
         status: r.status,
         scheduled_for: r.scheduled_for,
         started_at: r.started_at

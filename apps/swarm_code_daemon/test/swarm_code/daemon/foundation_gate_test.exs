@@ -10,10 +10,10 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
 
   @app_version Application.spec(:swarm_code_daemon, :vsn) |> to_string()
   @backup_operation_id "5cebddf0-68ee-4f79-9129-b17f1ca2d6de"
-  @manifest_sha256 "533f76a37b457b7d833b56993739b67b0ebf3a70370860f8bf162c0ebd9d311a"
-  @newest_migration 20_261_222_000_000
-  # The installed desktop at pass 63: 53 migrations, eight behind the pin
-  # (desktop main d243360c, 61), all eight forward compatible.
+  @manifest_sha256 "a9f0563239c2199bab69a5d2743d05a97a1f0c714a3113d891da098ae08c2262"
+  @newest_migration 20_261_223_120_000
+  # The installed desktop at pass 63: 53 migrations, nine behind the pin
+  # (desktop pass 91, 62), all nine forward compatible.
   @desktop_53 20_261_015_000_003
   @now ~U[2026-09-01 12:00:00Z]
 
@@ -87,7 +87,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
     assert ready.identity == identity(root)
     assert ready.schema.status == :ready
     assert ready.backup == nil
-    assert length(ready.schema.applied) == 61
+    assert length(ready.schema.applied) == 62
     assert List.last(ready.schema.applied) == @newest_migration
     owner = CrossAppLease.owner(ready.lease)
     assert owner.schema_epoch == 0
@@ -672,7 +672,8 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
              20_261_018_000_001,
              20_261_124_143_329,
              20_261_125_051_910,
-             20_261_222_000_000
+             20_261_222_000_000,
+             20_261_223_120_000
            ]
 
     opts = test_opts(fixture, fn -> :none end)
@@ -1060,7 +1061,7 @@ defmodule SwarmCode.Daemon.FoundationGateTest do
     :swarm_code_daemon
     |> :code.priv_dir()
     |> to_string()
-    |> Path.join("schema/desktop-d243360.json")
+    |> Path.join("schema/desktop-8f97fff.json")
   end
 
   defp private_tmp!(label) do

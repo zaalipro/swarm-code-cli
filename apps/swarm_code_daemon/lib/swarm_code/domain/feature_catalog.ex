@@ -750,7 +750,7 @@ defmodule SwarmCode.Domain.FeatureCatalog do
     conversations =
       if ctx.conversation,
         do: [ctx.conversation],
-        else: Conversations.list_for_project(ctx.project.id)
+        else: Repo.all(used_conversations(ctx.project.id))
 
     runs = Enum.flat_map(conversations, &Conversations.list_runs(&1.id))
 
@@ -1156,6 +1156,15 @@ defmodule SwarmCode.Domain.FeatureCatalog do
 
   defp schedule(t), do: project_fields(t, @schedule_fields ++ ~w(next_run_at last_run_at)a)
   defp project_fields(row, keys), do: row |> Map.take(keys) |> plain()
+
+  # What a project used counts its archived sessions too; the lists leave them out.
+  defp used_conversations(project_id) do
+    from(c in Conversation,
+      where: c.project_id == ^project_id and is_nil(c.research_id),
+      order_by: [desc: c.updated_at]
+    )
+  end
+
   defp plain(%DateTime{} = value), do: DateTime.to_iso8601(value)
   defp plain(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
   defp plain(%_{}), do: nil

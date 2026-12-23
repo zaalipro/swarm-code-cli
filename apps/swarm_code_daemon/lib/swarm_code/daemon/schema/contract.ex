@@ -166,7 +166,7 @@ defmodule SwarmCode.Daemon.Schema.Contract do
 
   # Desktop Wave 3 perf indexes (main d243360c). Adds/replaces indexes only
   # (additive, reversible), so it joins `forward_compatible`.
-  @current %{
+  @desktop_d243360 %{
     commit: "d243360c760c136c705010209603d3590ee249e6",
     name: "desktop-d243360",
     migration_count: 61,
@@ -205,6 +205,49 @@ defmodule SwarmCode.Daemon.Schema.Contract do
     ]
   }
 
+  # Desktop pass 91 (archived sessions). One nullable column (`conversations.archived_at`)
+  # and its partial index, so it joins `forward_compatible`.
+  @current %{
+    commit: "8f97fff2e21023be95251d8df7b05d680474dac0",
+    name: "desktop-8f97fff",
+    migration_count: 62,
+    migration_set_sha256: "a9f0563239c2199bab69a5d2743d05a97a1f0c714a3113d891da098ae08c2262",
+    final_schema_sha256: "d6a341d46904b996bf00b87e389fc21b818493c6aa4260f3b001b48916a82c2f",
+    lineage_sha256: "04c99b537e8b3c2b9239bc1f2342a5684498a2261f54c04f6d6877177087f300",
+    last_version: 20_261_223_120_000,
+    last_filename: "20261223120000_conversation_archived_at.exs",
+    last_source_sha256: "61023ab0fb6b58da0059460bcf31736b696ddab7cc30d992902d9dae95219bab",
+    snapshot_versions: [
+      20_260_923_000_000,
+      20_260_924_000_000,
+      20_260_926_000_000,
+      20_260_927_000_000,
+      20_260_928_000_000,
+      20_260_929_000_000,
+      20_261_015_000_003,
+      20_261_015_000_004,
+      20_261_016_000_001,
+      20_261_016_000_002,
+      20_261_017_000_004,
+      20_261_018_000_001,
+      20_261_124_143_329,
+      20_261_125_051_910,
+      20_261_222_000_000,
+      20_261_223_120_000
+    ],
+    forward_compatible: [
+      20_261_015_000_004,
+      20_261_016_000_001,
+      20_261_016_000_002,
+      20_261_017_000_004,
+      20_261_018_000_001,
+      20_261_124_143_329,
+      20_261_125_051_910,
+      20_261_222_000_000,
+      20_261_223_120_000
+    ]
+  }
+
   @spec current() :: map()
   def current, do: @current
 
@@ -215,7 +258,8 @@ defmodule SwarmCode.Daemon.Schema.Contract do
   def fetch("6dd8d82ef29f9a6608b942259e1801846bb87ed9"), do: {:ok, @desktop_6dd8d82}
   def fetch("4c7c577aa909274b009dc1bf0f216e5179acddc9"), do: {:ok, @desktop_4c7c577}
   def fetch("1be615c94b26b011b80fb1702c39799226eaf4c8"), do: {:ok, @desktop_1be615c}
-  def fetch("d243360c760c136c705010209603d3590ee249e6"), do: {:ok, @current}
+  def fetch("d243360c760c136c705010209603d3590ee249e6"), do: {:ok, @desktop_d243360}
+  def fetch("8f97fff2e21023be95251d8df7b05d680474dac0"), do: {:ok, @current}
   def fetch(_), do: :error
 
   @spec maximum_migrations() :: pos_integer()

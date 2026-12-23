@@ -58,6 +58,9 @@ defmodule SwarmCode.Domain.Conversations.Run do
     # spec 67 T30 (G42): why a failed run failed, as an atom-shaped string —
     # `SwarmCode.Domain.LLM.Error.kinds/0`. nil on every row written before pass 63.
     field(:error_kind, :string)
+    # Pass 91: true only on the struct `Conversations.insert_run_row/1` returns for a run that
+    # brought its archived session back; `Conversations.broadcast_run_created/1` reads it.
+    field(:unarchived, :boolean, virtual: true, default: false)
 
     belongs_to(:conversation, SwarmCode.Domain.Conversations.Conversation)
 

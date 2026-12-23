@@ -1400,6 +1400,9 @@ defmodule SwarmCode.Domain.Workflows do
       # pass 79 (SAFE-1 / FLOW-1): the override the run was launched with,
       # checked against the project as it is now (`resume_override/2`).
       override = resume_override(wf.approval_override, project)
+      # Pass 91: the run was claimed as running before this, so from here on nothing archives
+      # the session; one that is archived comes back, and every window is told.
+      _ = Conversations.set_archived(conversation.id, false)
 
       case start_run(run, wf, conversation, project, settings, definition, args, answer, override) do
         {:ok, _pid} ->

@@ -26,6 +26,10 @@ defmodule SwarmCode.Domain.Conversations.Conversation do
     # Spec 21 §4: null means unpinned; when set it is also the sort key of the
     # sidebar's Pinned section.
     field(:pinned_at, :utc_datetime_usec)
+    # Pass 91: null means it is in the lists; when set, the session is put away and this is the
+    # sort key of the archived list. Never cast: only `Conversations.arrange/2`,
+    # `Conversations.set_archived/2` and the start of new work write it.
+    field(:archived_at, :utc_datetime_usec)
     field(:ultra, :boolean, default: false)
     field(:authoring_workflow, :boolean, default: false)
     # Spec 37 §1: consensus mode — a second model judges the plan.

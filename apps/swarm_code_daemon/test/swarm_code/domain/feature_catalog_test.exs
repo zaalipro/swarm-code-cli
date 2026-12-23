@@ -57,6 +57,22 @@ defmodule SwarmCode.Domain.FeatureCatalogTest do
     }
   end
 
+  test "a project's usage counts its archived sessions", c do
+    {:ok, run} =
+      Repo.insert(%SwarmCode.Domain.Conversations.Run{
+        conversation_id: c.conversation.id,
+        kind: "chat",
+        status: "done",
+        started_at: DateTime.utc_now(),
+        tokens_in: 7
+      })
+
+    {:ok, _} = Conversations.set_archived(c.conversation.id, true)
+    scope = %Scope{kind: :project, id: c.project.id, generation: 0}
+    assert {:ok, %{items: [%{id: id}]}} = FeatureCatalog.query(:usage, scope)
+    assert id == run.id
+  end
+
   test "invalid scopes, IDs and limits do not reach database APIs" do
     assert {:error, :invalid_options} =
              FeatureCatalog.query(:schedules, %Scope{kind: :global, id: nil, generation: 0},

@@ -36,11 +36,11 @@ defmodule SwarmCode.Domain.Conversations do
   # WorkspaceLive's conv_map_and_loose and reload_sidebar). `inserted_at` is
   # left out on purpose: a nil there marks a projected row, which `update/2`
   # re-reads before it writes and broadcasts.
-  @sidebar_row_fields ~w(id project_id title pinned_at scheduled_task_id updated_at last_seen_at queued research_id)a
+  @sidebar_row_fields ~w(id project_id title pinned_at archived_at scheduled_task_id updated_at last_seen_at queued research_id)a
 
   # spec 74 EFFICIENCY-14: the columns the sidebar renders or filters on. A
   # write that changes one of them re-lists every window's sidebar.
-  @nav_fields ~w(title project_id pinned_at research_id scheduled_task_id queued)a
+  @nav_fields ~w(title project_id pinned_at archived_at research_id scheduled_task_id queued)a
 
   # spec 74 UX-12: per-conversation settings. A write that changes only these
   # keeps `updated_at` and sends no list broadcast.
@@ -55,6 +55,12 @@ defmodule SwarmCode.Domain.Conversations do
   # 26–28 ms against 20 ms for the one query, and one query is what every
   # sidebar below the cliff runs today.
   @id_chunk 30_000
+
+  # Pass 91: a run in one of these keeps its session from being archived.
+  @unfinished_statuses ~w(running paused waiting_user)
+
+  # Pass 91: the most rows one page of `archived/1` returns.
+  @archived_page 50
   @title_scan_page 1_000
 
   @history_fields ~w(id conversation_id role content run_id reply_to_run_id position attachments research_ids superseded_at inserted_at updated_at)a
@@ -120,7 +126,7 @@ defmodule SwarmCode.Domain.Conversations do
   def list_for_project(project_id) do
     Repo.all(
       from(c in Conversation,
-        where: c.project_id == ^project_id and is_nil(c.research_id),
+        where: c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: :updated_at]
       )
     )
@@ -138,7 +144,7 @@ defmodule SwarmCode.Domain.Conversations do
   def list_visible do
     Repo.all(
       from(c in Conversation,
-        where: is_nil(c.research_id),
+        where: is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: :updated_at],
         select: struct(c, ^@sidebar_row_fields)
       )
@@ -160,6 +166,8 @@ defmodule SwarmCode.Domain.Conversations do
     * `totals` — per project how many tree rows it has, for the node headers and
       the "Show more" arithmetic;
     * `loose` and `pinned` — the sections that render in full;
+    * an archived session is in none of them, unless it is the `:current` one: that one is
+      listed in its project or in `loose`, never in `pinned` nor in `totals` (pass 91);
     * `statuses`, `unread` and `running_project_ids` — the markers of exactly
       those rows.
 
@@ -179,7 +187,7 @@ defmodule SwarmCode.Domain.Conversations do
       |> Enum.uniq()
 
     {windowed, totals} = sidebar_window(project_ids, current)
-    {loose, pinned, interrupted, always_rows} = sidebar_sections(always, project_ids)
+    {loose, pinned, interrupted, always_rows} = sidebar_sections(always, project_ids, current)
 
     by_project =
       (windowed ++ always_rows)
@@ -210,8 +218,11 @@ defmodule SwarmCode.Domain.Conversations do
   # render in full (the scratch project's rows, the pinned ones), the rows that
   # are always visible (`always`: a live run, a wait, the open conversation, and
   # every live interrupted marker, flagged by the joined subquery) — returned as
-  # `{loose, pinned, interrupted_ids, tree_rows}`.
-  defp sidebar_sections(always, project_ids) do
+  # `{loose, pinned, interrupted_ids, tree_rows}`. Pass 91: nothing but being the open
+  # conversation keeps an archived one here.
+  defp sidebar_sections(always, project_ids, current) do
+    current = current || ""
+
     rows =
       Repo.all(
         from(c in Conversation,
@@ -220,7 +231,7 @@ defmodule SwarmCode.Domain.Conversations do
             i in subquery(from(r in interrupted_base(), select: %{id: r.conversation_id})),
           on: i.id == c.id,
           where:
-            is_nil(c.research_id) and
+            is_nil(c.research_id) and (is_nil(c.archived_at) or c.id == ^current) and
               (c.id in ^always or not is_nil(c.pinned_at) or p.scratch == true or
                  not is_nil(i.id)),
           preload: [project: p],
@@ -233,7 +244,7 @@ defmodule SwarmCode.Domain.Conversations do
       |> Enum.sort_by(& &1.updated_at, &newer_or_same?/2)
 
     pinned =
-      for({c, _} <- rows, c.pinned_at, do: c)
+      for({c, _} <- rows, c.pinned_at, is_nil(c.archived_at), do: c)
       |> Enum.sort_by(& &1.pinned_at, &newer_or_same?/2)
 
     interrupted = for {c, true} <- rows, into: MapSet.new(), do: c.id
@@ -257,6 +268,8 @@ defmodule SwarmCode.Domain.Conversations do
 
   # One query: the cap newest tree rows of each project, each carrying its
   # project's whole count (the window function counts before the cap cuts).
+  # Pass 91: an archived row is never here, the open one included: that one comes
+  # from `sidebar_sections/3`, and a project's count is of the rows it lists.
   defp sidebar_window([], _current), do: {[], %{}}
 
   defp sidebar_window(project_ids, current) do
@@ -265,8 +278,8 @@ defmodule SwarmCode.Domain.Conversations do
     ranked =
       from(c in Conversation,
         where:
-          c.project_id in ^project_ids and is_nil(c.research_id) and is_nil(c.pinned_at) and
-            (is_nil(c.scheduled_task_id) or c.id == ^current),
+          c.project_id in ^project_ids and is_nil(c.research_id) and is_nil(c.archived_at) and
+            is_nil(c.pinned_at) and (is_nil(c.scheduled_task_id) or c.id == ^current),
         select: %{
           id: c.id,
           rn:
@@ -299,7 +312,10 @@ defmodule SwarmCode.Domain.Conversations do
     {Enum.map(rows, &elem(&1, 0)), totals}
   end
 
-  @doc "The sidebar's columns of the listed (non-research) conversations among `ids`."
+  @doc """
+  The sidebar's columns of the non-research conversations among `ids`, archived ones included
+  (a search finds them; the row says so with `archived_at`).
+  """
   @spec rows_by_ids([String.t()]) :: [Conversation.t()]
   def rows_by_ids([]), do: []
 
@@ -324,6 +340,7 @@ defmodule SwarmCode.Domain.Conversations do
   the matches is kept. The match is `String.downcase/1` + `String.contains?/2`,
   which SQLite's ASCII-only `LIKE`/`lower()` cannot reproduce for non-ASCII
   titles, so it runs here. Callers must run this off the LiveView process.
+  Archived conversations match like any other.
   """
   @spec title_matches(String.t(), pos_integer()) :: {[String.t()], boolean()}
   def title_matches(q, limit \\ 200)
@@ -649,7 +666,7 @@ defmodule SwarmCode.Domain.Conversations do
               "(SELECT r2.id FROM runs AS r2 WHERE r2.conversation_id = ? ORDER BY r2.started_at DESC, r2.id DESC LIMIT 1)",
               c.id
             ),
-        where: is_nil(c.research_id),
+        where: is_nil(c.research_id) and is_nil(c.archived_at),
         select:
           {c.id,
            fragment(
@@ -761,7 +778,7 @@ defmodule SwarmCode.Domain.Conversations do
   def list_recent(limit \\ 12) do
     Repo.all(
       from(c in Conversation,
-        where: is_nil(c.research_id),
+        where: is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: :updated_at],
         limit: ^limit
       )
@@ -773,7 +790,7 @@ defmodule SwarmCode.Domain.Conversations do
   def latest_for_project(project_id) do
     Repo.one(
       from(c in Conversation,
-        where: c.project_id == ^project_id and is_nil(c.research_id),
+        where: c.project_id == ^project_id and is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: :updated_at],
         limit: 1
       )
@@ -831,7 +848,7 @@ defmodule SwarmCode.Domain.Conversations do
     Repo.all(
       from(c in Conversation,
         join: p in assoc(c, :project),
-        where: p.scratch == true and is_nil(c.research_id),
+        where: p.scratch == true and is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: c.updated_at],
         preload: [project: p]
       )
@@ -842,7 +859,7 @@ defmodule SwarmCode.Domain.Conversations do
   def list_pinned do
     Repo.all(
       from(c in Conversation,
-        where: not is_nil(c.pinned_at) and is_nil(c.research_id),
+        where: not is_nil(c.pinned_at) and is_nil(c.research_id) and is_nil(c.archived_at),
         order_by: [desc: c.pinned_at],
         preload: [:project]
       )
@@ -851,12 +868,200 @@ defmodule SwarmCode.Domain.Conversations do
 
   @doc "Pins an unpinned conversation, unpins a pinned one (spec 21 §4.6)."
   def toggle_pin(%Conversation{} = conversation),
-    do:
-      update(conversation, %{
-        pinned_at: if(conversation.pinned_at, do: nil, else: DateTime.utc_now())
-      })
+    do: set_pinned(conversation.id, is_nil(conversation.pinned_at))
 
   def toggle_pin(id) when is_binary(id), do: id |> get!() |> toggle_pin()
+
+  @doc "Pins or unpins a conversation. One that is pinned already keeps its place."
+  @spec set_pinned(String.t(), boolean()) :: {:ok, Conversation.t()} | {:error, :not_found}
+  def set_pinned(id, pinned?) when is_binary(id) and is_boolean(pinned?) do
+    case get(id) do
+      nil -> {:error, :not_found}
+      %Conversation{pinned_at: at} = conv when is_nil(at) != pinned? -> {:ok, conv}
+      _conv -> arrange(id, %{pinned_at: if(pinned?, do: now())})
+    end
+  end
+
+  @doc """
+  Writes where and under which name the lists show a conversation: `:title`, `:pinned_at` and
+  `:archived_at`, nothing else (pass 91).
+
+  Arranging the lists is not activity, so `updated_at` stays, and the write is by id: the row
+  decides, not a struct a window has held for a while. A changed row is broadcast with its
+  project loaded, and every window re-lists. An `:archived_at` given here is written as it
+  comes; `set_archived/2` is the one that asks whether the session may go.
+  """
+  @spec arrange(String.t(), map() | keyword()) ::
+          {:ok, Conversation.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def arrange(id, changes) when is_binary(id) do
+    {changes, other} = changes |> Map.new() |> Map.split([:title, :pinned_at, :archived_at])
+    if other != %{}, do: raise(ArgumentError, "arrange/2 does not write #{inspect(other)}")
+
+    with %Conversation{} = conversation <- get(id),
+         {:ok, changes} <- arranged_title(conversation, changes) do
+      case for({key, value} <- changes, Map.fetch!(conversation, key) != value, do: {key, value}) do
+        [] -> {:ok, conversation}
+        set -> write_listing(conversation.id, set)
+      end
+    else
+      nil -> {:error, :not_found}
+      {:error, %Ecto.Changeset{}} = refused -> refused
+    end
+  end
+
+  # The title as the changeset accepts it. A blank one is refused here: `cast/3` would read it
+  # as the schema's default.
+  defp arranged_title(conversation, %{title: title} = changes) do
+    trimmed = title |> to_string() |> String.trim()
+    changeset = Conversation.changeset(conversation, %{title: trimmed})
+
+    changeset =
+      if trimmed == "",
+        do: Ecto.Changeset.add_error(changeset, :title, "can't be blank", validation: :required),
+        else: changeset
+
+    if changeset.valid?,
+      do: {:ok, %{changes | title: trimmed}},
+      else: {:error, changeset}
+  end
+
+  defp arranged_title(_conversation, changes), do: {:ok, changes}
+
+  defp write_listing(id, set) do
+    case Repo.update_all(from(c in Conversation, where: c.id == ^id), set: set) do
+      {1, _} -> announce_listing(id)
+      {0, _} -> {:error, :not_found}
+    end
+  end
+
+  # The row as it is now, to the windows that show it and to every list.
+  defp announce_listing(id) do
+    case get(id) do
+      nil ->
+        {:error, :not_found}
+
+      conversation ->
+        broadcast(id, {:conversation_updated, conversation})
+        Projects.broadcast_list()
+        {:ok, conversation}
+    end
+  end
+
+  @doc """
+  Puts a conversation away, or brings it back (pass 91). Its `updated_at` and its pin stay.
+
+  Archiving is refused while a run of it is running, paused or waiting for the user
+  (`:running`) and while messages are queued (`:queued`). Both are conditions of the UPDATE
+  itself, and `insert_run_row/1` clears the date after it inserted its row, so of an archive
+  and a run that start at the same moment the run always wins. Archiving an archived one
+  changes nothing and keeps its first date.
+  """
+  @spec set_archived(String.t(), boolean()) ::
+          {:ok, Conversation.t()} | {:error, :running | :queued | :not_found}
+  def set_archived(id, archived?) when is_binary(id) and is_boolean(archived?) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> id |> write_archived(archived?) |> archived_result(id)
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp archived_result(:changed, id), do: announce_listing(id)
+
+  defp archived_result(:unchanged, id) do
+    case get(id) do
+      nil -> {:error, :not_found}
+      conversation -> {:ok, conversation}
+    end
+  end
+
+  defp archived_result(refused, _id), do: {:error, refused}
+
+  defp write_archived(id, false), do: if(clear_archived(id), do: :changed, else: :unchanged)
+
+  # One transaction, so the read that names the refusal sees what the UPDATE saw.
+  defp write_archived(id, true) do
+    unfinished =
+      from(r in Run, where: r.conversation_id == ^id and r.status in @unfinished_statuses)
+
+    free =
+      from(c in Conversation,
+        where: c.id == ^id and is_nil(c.archived_at),
+        # An empty queue is `[]`, and no queue is NULL or the JSON `null`.
+        where: fragment("coalesce(json_array_length(?), 0) = 0", c.queued),
+        where: not exists(unfinished)
+      )
+
+    {:ok, outcome} =
+      Repo.transaction(
+        fn ->
+          with {0, _} <- Repo.update_all(free, set: [archived_at: now()]),
+               %Conversation{archived_at: nil} <- Repo.get(Conversation, id) do
+            if Repo.exists?(unfinished), do: :running, else: :queued
+          else
+            {1, _} -> :changed
+            %Conversation{} -> :unchanged
+            nil -> :not_found
+          end
+        end,
+        mode: :immediate
+      )
+
+    outcome
+  end
+
+  # Silent; true when it was archived.
+  defp clear_archived(id) do
+    archived =
+      from(c in Conversation, where: c.id == ^id and fragment("? IS NOT NULL", c.archived_at))
+
+    match?({1, _}, Repo.update_all(archived, set: [archived_at: nil]))
+  end
+
+  @doc """
+  One page of the archived conversations, the last archived first, and whether more follow
+  (pass 91).
+
+  Options: `limit:` (at most and by default #{@archived_page}) and `before:`, the
+  `{archived_at, id}` of the last row shown; that row need not be archived any more.
+  """
+  @spec archived(keyword()) :: {[Conversation.t()], boolean()}
+  def archived(opts \\ []) do
+    limit = opts |> Keyword.get(:limit, @archived_page) |> max(1) |> min(@archived_page)
+
+    query =
+      from(c in archived_query(),
+        order_by: [desc: c.archived_at, desc: c.id],
+        limit: ^(limit + 1),
+        preload: [:project]
+      )
+
+    query =
+      case Keyword.get(opts, :before) do
+        {at, id} ->
+          from(c in query,
+            where: c.archived_at < ^at or (c.archived_at == ^at and c.id < ^id)
+          )
+
+        nil ->
+          query
+      end
+
+    {page, rest} = query |> Repo.all() |> Enum.split(limit)
+    {page, rest != []}
+  end
+
+  @doc "How many conversations are archived."
+  @spec archived_count() :: non_neg_integer()
+  def archived_count, do: Repo.aggregate(archived_query(), :count)
+
+  # Written so that SQLite reads the partial index and not every conversation: it does not
+  # take Ecto's `NOT (… IS NULL)` for the index's `IS NOT NULL`, and it would rather seek the
+  # NULLs of the `research_id` index, which are nearly all rows (the `+` rules that index out).
+  defp archived_query do
+    from(c in Conversation,
+      where: fragment("? IS NOT NULL", c.archived_at) and fragment("+? IS NULL", c.research_id)
+    )
+  end
 
   @doc """
   Moves a conversation to another project (spec 21 §3.3). Refused while a run of
@@ -937,12 +1142,12 @@ defmodule SwarmCode.Domain.Conversations do
 
   @doc """
   Renames a conversation (the inline rename of spec 06 §10). A blank title
-  leaves the old one in place.
+  leaves the old one in place. Its place in the lists stays too (`arrange/2`).
   """
   def rename(%Conversation{} = conversation, title) do
     case title |> to_string() |> String.trim() do
       "" -> {:ok, conversation}
-      trimmed -> update(conversation, %{title: trimmed})
+      trimmed -> arrange(conversation.id, %{title: trimmed})
     end
   end
 
@@ -2364,7 +2569,7 @@ defmodule SwarmCode.Domain.Conversations do
   def fork(%Conversation{} = conversation, before_position) do
     attrs = %{
       project_id: conversation.project_id,
-      title: "Fork: " <> String.replace_prefix(to_string(conversation.title), "Fork: ", ""),
+      title: fork_title(conversation.title),
       goal: conversation.goal,
       mode: conversation.mode,
       chat_provider_id: conversation.chat_provider_id,
@@ -2434,6 +2639,13 @@ defmodule SwarmCode.Domain.Conversations do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Pass 91: the prefix made a title of more than 114 characters longer than the changeset
+  # allows (120), and the fork failed. `String.slice/3` cuts between characters.
+  defp fork_title(title) do
+    "Fork: " <>
+      (title |> to_string() |> String.replace_prefix("Fork: ", "") |> String.slice(0, 114))
   end
 
   # Spec 52 §3: what a fork copies — a user, assistant or swarm row before the
@@ -2850,14 +3062,30 @@ defmodule SwarmCode.Domain.Conversations do
   creates several rows in one transaction broadcasts with
   `broadcast_run_created/1` once the transaction has committed, so nothing in
   the UI ever sees a run that a rollback took away again.
+
+  Pass 91: new work brings an archived session back. The date is cleared here, after the
+  insert and in its transaction (the caller's, when there is one), and the run says so in its
+  virtual `unarchived`; the announcement is `broadcast_run_created/1`'s too.
   """
   @spec insert_run_row(map()) :: {:ok, Run.t()} | {:error, Ecto.Changeset.t()}
-  def insert_run_row(attrs), do: %Run{} |> Run.changeset(attrs) |> Repo.insert()
+  def insert_run_row(attrs) do
+    {:ok, inserted} =
+      Repo.transaction(
+        fn ->
+          with {:ok, run} <- %Run{} |> Run.changeset(attrs) |> Repo.insert(),
+               do: {:ok, %{run | unarchived: clear_archived(run.conversation_id)}}
+        end,
+        mode: :immediate
+      )
 
-  @doc "Announces a run that `insert_run_row/1` created."
+    inserted
+  end
+
+  @doc "Announces a run that `insert_run_row/1` created, and the session it brought back."
   def broadcast_run_created(%Run{} = run) do
     broadcast(run.conversation_id, {:run_created, run})
     broadcast_run(run)
+    if run.unarchived, do: announce_listing(run.conversation_id)
     :ok
   end
 
@@ -3685,7 +3913,7 @@ defmodule SwarmCode.Domain.Conversations do
       where:
         r.interrupted == true and is_nil(r.superseded_at) and
           r.status in ["stopped", "interrupted"] and r.kind in ["chat", "swarm", "workflow"] and
-          is_nil(c.research_id)
+          is_nil(c.research_id) and is_nil(c.archived_at)
     )
   end
 
@@ -3833,6 +4061,7 @@ defmodule SwarmCode.Domain.Conversations do
   Full-text search over message content. Returns conversations whose
   messages match `query`, best match first, one entry per conversation, with a
   snippet of its best-matching message. Limited to `limit` results (default 20).
+  Archived conversations are found too, with the date they were archived.
   """
   # spec 70 D5
   @spec search(String.t(), keyword()) :: [
@@ -3840,7 +4069,8 @@ defmodule SwarmCode.Domain.Conversations do
             conversation_id: String.t(),
             title: String.t(),
             snippet: String.t(),
-            updated_at: String.t() | nil
+            updated_at: String.t() | nil,
+            archived_at: String.t() | nil
           }
         ]
   def search(query, opts \\ []) do
@@ -3856,7 +4086,7 @@ defmodule SwarmCode.Domain.Conversations do
       # list, `messages_fts.rowid` comes from the best-ranked row of the group.
       # spec 73 T38: an edited-and-resent turn is superseded and excluded.
       winners_sql = """
-      SELECT m.conversation_id, c.title, c.updated_at, messages_fts.rowid,
+      SELECT m.conversation_id, c.title, c.updated_at, c.archived_at, messages_fts.rowid,
              MIN(messages_fts.rank) AS r
       FROM messages_fts
       JOIN messages m ON m.rowid = messages_fts.rowid
@@ -3870,14 +4100,15 @@ defmodule SwarmCode.Domain.Conversations do
       """
 
       with {:ok, %{rows: [_ | _] = rows}} <- Repo.query(winners_sql, [safe_q, limit]) do
-        snippets = search_snippets(safe_q, Enum.map(rows, &Enum.at(&1, 3)))
+        snippets = search_snippets(safe_q, Enum.map(rows, &Enum.at(&1, 4)))
 
-        Enum.map(rows, fn [id, title, updated_at, rowid, _rank] ->
+        Enum.map(rows, fn [id, title, updated_at, archived_at, rowid, _rank] ->
           %{
             conversation_id: id,
             title: title || "Untitled",
             snippet: Map.get(snippets, rowid) || "",
-            updated_at: updated_at
+            updated_at: updated_at,
+            archived_at: archived_at
           }
         end)
       else

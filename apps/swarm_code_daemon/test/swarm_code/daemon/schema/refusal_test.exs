@@ -12,7 +12,7 @@ defmodule SwarmCode.Daemon.Schema.RefusalTest do
     vsn = Application.spec(:swarm_code_daemon, :vsn) |> to_string()
 
     # A version stamp changes this pin with `version_test.exs`.
-    assert vsn == "1.1.0"
+    assert vsn == "1.2.0"
     assert error.code == :schema_incompatible
     refute error.retryable
     assert error.message =~ "newer ncode app"
@@ -21,7 +21,7 @@ defmodule SwarmCode.Daemon.Schema.RefusalTest do
              "Run: ncode update (then run ncode again). This ncode is " <>
                vsn <> "; the database was not changed."
 
-    assert error.action =~ "1.1.0"
+    assert error.action =~ "1.2.0"
   end
 
   # cli020 fix S4

@@ -402,6 +402,7 @@ defmodule SwarmCode.Domain.Storage do
       running? = MapSet.member?(running, c.id)
       open? = MapSet.member?(open, c.id)
       pinned? = c.pinned_at != nil
+      archived? = c.archived_at != nil
 
       %{
         id: c.id,
@@ -417,17 +418,19 @@ defmodule SwarmCode.Domain.Storage do
         running?: running?,
         open?: open?,
         pinned?: pinned?,
+        archived?: archived?,
         deletable?: not running? and not open?,
-        reason: reason(running?, open?, pinned?)
+        reason: reason(running?, open?, archived?, pinned?)
       }
     end)
     |> sort_sessions(opts[:sort] || :bytes)
   end
 
-  defp reason(true, _open, _pinned), do: :running
-  defp reason(_running, true, _pinned), do: :open
-  defp reason(_running, _open, true), do: :pinned
-  defp reason(_running, _open, _pinned), do: nil
+  defp reason(true, _open, _archived, _pinned), do: :running
+  defp reason(_running, true, _archived, _pinned), do: :open
+  defp reason(_running, _open, true, _pinned), do: :archived
+  defp reason(_running, _open, _archived, true), do: :pinned
+  defp reason(_running, _open, _archived, _pinned), do: nil
 
   defp sort_sessions(sessions, :date),
     do: Enum.sort_by(sessions, & &1.updated_at, {:desc, DateTime})
@@ -555,6 +558,9 @@ defmodule SwarmCode.Domain.Storage do
       items: items,
       skipped: skipped,
       session_ids: ids,
+      # Pass 91: the sessions the user picked one by one. Only these may be archived ones, and
+      # the execution checks that again.
+      picked_ids: picked_ids(selection),
       prune_days: prune_days,
       checkpoint_days: checkpoint_days,
       journal_days: journal_days,
@@ -583,19 +589,33 @@ defmodule SwarmCode.Domain.Storage do
 
   defp cutoff(days, now), do: DateTime.add(now, -days * 86_400, :second)
 
+  defp picked_ids(selection), do: selection[:session_ids] |> List.wrap() |> Enum.uniq()
+
   # Spec 49 §4: running, open and (unless explicitly ticked) pinned sessions are
   # never in a plan. The reason travels with the row so the review can say it.
+  # Pass 91: an archived one is in it only when the user picked that very session.
   defp resolve_sessions(selection, sessions, now) do
     include_pinned? = selection[:include_pinned] == true
+    picked = MapSet.new(picked_ids(selection))
 
     selection
     |> candidates(sessions, now)
     |> Enum.reduce({[], []}, fn session, {ids, skipped} ->
       cond do
-        session.running? -> {ids, [skip(session, :running) | skipped]}
-        session.open? -> {ids, [skip(session, :open) | skipped]}
-        session.pinned? and not include_pinned? -> {ids, [skip(session, :pinned) | skipped]}
-        true -> {[session.id | ids], skipped}
+        session.running? ->
+          {ids, [skip(session, :running) | skipped]}
+
+        session.open? ->
+          {ids, [skip(session, :open) | skipped]}
+
+        session.archived? and session.id not in picked ->
+          {ids, [skip(session, :archived) | skipped]}
+
+        session.pinned? and not include_pinned? ->
+          {ids, [skip(session, :pinned) | skipped]}
+
+        true ->
+          {[session.id | ids], skipped}
       end
     end)
     |> then(fn {ids, skipped} -> {Enum.reverse(ids), Enum.reverse(skipped)} end)
@@ -605,7 +625,7 @@ defmodule SwarmCode.Domain.Storage do
     do: %{id: session.id, title: session.title, bytes: session.bytes, reason: reason}
 
   defp candidates(selection, sessions, now) do
-    explicit = MapSet.new(List.wrap(selection[:session_ids]))
+    explicit = MapSet.new(picked_ids(selection))
     older = day_opt(selection[:older_than_days])
     empty? = selection[:empty_sessions] == true
 
@@ -1029,32 +1049,45 @@ defmodule SwarmCode.Domain.Storage do
     # the preview stays.
     open = MapSet.new(open_conversation_ids())
     include_pinned? = Map.get(plan, :include_pinned, false)
+    # Pass 91: and "archived", unless the user picked it.
+    picked = MapSet.new(Map.get(plan, :picked_ids, []))
 
-    {targets, skipped} =
-      Enum.reduce(plan.session_ids, {[], []}, fn id, {targets, skipped} ->
-        with false <- MapSet.member?(live, id) or MapSet.member?(open, id),
-             conversation when not is_nil(conversation) <- Conversations.get(id),
-             false <- conversation.pinned_at != nil and not include_pinned? do
-          {[conversation | targets], skipped}
-        else
-          _ -> {targets, [id | skipped]}
-        end
+    targets =
+      Enum.filter(plan.session_ids, fn id ->
+        not MapSet.member?(live, id) and not MapSet.member?(open, id) and
+          deletable(id, picked, include_pinned?) != nil
       end)
 
-    skipped_set = MapSet.new(skipped)
-    targets_by_id = Map.new(targets, &{&1.id, &1})
-    bytes_by_id = targets |> Enum.map(& &1.id) |> sessions_bytes()
+    bytes_by_id = sessions_bytes(targets)
 
     plan.session_ids
     |> Enum.reduce(state, fn id, state ->
-      if MapSet.member?(skipped_set, id) do
-        Logger.info("swarm_code storage: skipped session #{id} (live, open or pinned)")
-        state
+      # Pass 91: the row is read again at its own turn. The ones before it take time, and one
+      # that was archived, pinned or deleted meanwhile is no longer this clean-up's to delete.
+      with {:ok, bytes} <- Map.fetch(bytes_by_id, id),
+           %{} = conversation <- deletable(id, picked, include_pinned?) do
+        delete_one(state, conversation, bytes)
       else
-        delete_one(state, Map.fetch!(targets_by_id, id), Map.get(bytes_by_id, id, 0))
+        _ ->
+          Logger.info(
+            "swarm_code storage: skipped session #{id} (live, open, archived, pinned or gone)"
+          )
+
+          state
       end
     end)
     |> log("sessions")
+  end
+
+  # The session's row as it is now, or nil when a clean-up must leave it.
+  defp deletable(id, picked, include_pinned?) do
+    with %{} = conversation <- Conversations.get(id),
+         false <- conversation.archived_at != nil and id not in picked,
+         false <- conversation.pinned_at != nil and not include_pinned? do
+      conversation
+    else
+      _ -> nil
+    end
   end
 
   defp delete_one(state, conversation, bytes) do
@@ -1194,7 +1227,7 @@ defmodule SwarmCode.Domain.Storage do
 
   Returns `:skipped` unless a policy is set and the last sweep is more than a
   day old. It never vacuums — reclaiming disk is always the user's explicit act
-  — and it never deletes a pinned, open or running session.
+  — and it never deletes a pinned, archived, open or running session.
   """
   @spec apply_retention(DateTime.t()) :: :ok | :skipped
   def apply_retention(now \\ DateTime.utc_now()) do

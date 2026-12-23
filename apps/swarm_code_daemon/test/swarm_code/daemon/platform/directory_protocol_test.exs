@@ -133,11 +133,11 @@ defmodule SwarmCode.Daemon.Platform.DirectoryProtocolTest do
              )
   end
 
-  test "the current migration probe crosses the closed protocol but a 62nd row rejects" do
+  test "the current migration probe crosses the closed protocol but a 63rd row rejects" do
     versions =
       SwarmCode.Daemon.Schema.MigrationManifest.load!().migrations |> Enum.map(& &1.version)
 
-    assert length(versions) == 61
+    assert length(versions) == 62
     probe = %{valid_probe() | migration_versions: versions}
     request = {:verify_database, ".backup.sqlite3", probe}
     assert {:ok, frame} = DirectoryProtocol.encode_request(request)

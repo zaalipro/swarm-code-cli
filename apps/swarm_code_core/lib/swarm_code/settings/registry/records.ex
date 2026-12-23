@@ -338,6 +338,7 @@ defmodule SwarmCode.Settings.Registry.Records do
         f("running", :bool),
         f("open", :bool),
         f("pinned", :bool),
+        f("archived", :bool),
         f("deletable", :bool),
         f("reason", :string)
       ]),

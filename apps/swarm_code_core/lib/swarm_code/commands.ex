@@ -399,7 +399,7 @@ defmodule SwarmCode.Commands do
   defp parse_known(%{name: "rename"}, "", _), do: error(:missing_argument)
 
   defp parse_known(%{name: "rename"} = item, title, _) do
-    if valid_text?(title, @max_label) and not Regex.match?(~r/\p{Cc}/u, title),
+    if SwarmCode.Protocol.ServiceRequest.session_title?(title),
       do: ok(item, :rename_conversation, %{title: title}),
       else: error(:invalid_argument)
   end
