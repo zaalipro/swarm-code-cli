@@ -467,6 +467,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake do
       :home_overview ->
         struct!(DTO.HomeOverview, attrs)
 
+      :conversations_page ->
+        struct!(DTO.ConversationsPage, attrs)
+
+      :conversation_preview ->
+        struct!(DTO.ConversationPreview, attrs)
+
       :library_snapshot ->
         struct!(DTO.LibrarySnapshot, attrs ++ [feature: elem(req.kind, 1)])
 
@@ -646,6 +652,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake do
         Enum.all?(page.agents ++ page.transcript.items, &scoped_item?(scope, &1))
 
   defp scoped_body?(_scope, %DTO.ConversationList{}), do: true
+  defp scoped_body?(_scope, %DTO.ConversationsPage{}), do: true
   defp scoped_body?(_scope, %DTO.LibrarySnapshot{}), do: true
   defp scoped_body?(scope, %{items: items}), do: Enum.all?(items, &scoped_item?(scope, &1))
   defp scoped_body?(_, _), do: true
@@ -695,6 +702,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake do
   defp response?(:pending_interactions, body), do: match?(%DTO.PendingInteractionWindow{}, body)
   defp response?(:conversation_list, body), do: match?(%DTO.ConversationList{}, body)
   defp response?(:home_overview, body), do: match?(%DTO.HomeOverview{}, body)
+  defp response?(:conversations_page, body), do: match?(%DTO.ConversationsPage{}, body)
+  defp response?(:conversation_preview, body), do: match?(%DTO.ConversationPreview{}, body)
   defp response?(:library_snapshot, body), do: match?(%DTO.LibrarySnapshot{}, body)
   defp response?(:agent_detail, body), do: match?(%DTO.AgentDetail{}, body)
 

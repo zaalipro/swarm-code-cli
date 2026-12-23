@@ -28,6 +28,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
           | :library_snapshot
           | :conversation_list
           | :home_overview
+          | :conversations_page
+          | :conversation_preview
           | :agent_detail
           | :settings_snapshot
           | :settings_result
@@ -56,6 +58,10 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
           | {:conversation_list, binary() | nil, 1..200, 1..1_048_576}
           | {:home_overview, 1..8, 1..24, 1..1_048_576}
           | {:conversation_search, binary(), 1..50, 1..1_048_576}
+          | {:conversations_page, :project | :archived | :all, binary() | nil, binary() | nil,
+             1..200, 1..1_048_576}
+          | {:conversations_preview, binary(), 1..1_048_576}
+          | {:conversations_act, act(), [binary()], binary() | nil}
           | {:conversation_new}
           | {:conversation_open, binary()}
           | {:project_update, :read_only | :auto | :full_access | nil, true | nil}
@@ -73,6 +79,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
   only from atoms, integers and bounded strings (tuples/lists of them, depth ≤ 3).
   """
   @type settings_origin :: {:settings, pos_integer(), term()}
+  @typedoc "What the /sessions page does to sessions, by id."
+  @type act :: :rename | :pin | :unpin | :archive | :unarchive | :fork | :export | :delete
+
   @typedoc """
   pass70 C1: `:approve` once, `:approve_run` every call of this tool in this
   run (`:always_allow` is its legacy name), `:always_prefix` the command
@@ -93,6 +102,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
             | {:query, :detail}
             | {:conversation, :list | :new | :open}
             | {:home, :overview | :search}
+            | {:sessions, :page | :preview | :act}
             | {:project, :update}
             | settings_origin(),
           deadline: integer(),
@@ -349,6 +359,28 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
       search_query?(query) and is_integer(limit) and limit in 1..50 and is_integer(bytes) and
         bytes in 1..1_048_576
 
+  # The /sessions page (origins `{:sessions, :page | :preview | :act}`), with the
+  # bounds the service decodes with.
+  defp valid_kind?({:conversations_page, tab, query, cursor, size, bytes}),
+    do:
+      tab in [:project, :archived, :all] and (is_nil(query) or search_query?(query)) and
+        (is_nil(cursor) or Intent.valid_id?(cursor)) and is_integer(size) and size in 1..200 and
+        is_integer(bytes) and bytes in 1..1_048_576
+
+  defp valid_kind?({:conversations_preview, id, bytes}),
+    do: uuid?(id) and is_integer(bytes) and bytes in 1..1_048_576
+
+  defp valid_kind?({:conversations_act, action, ids, title}) when is_list(ids) do
+    most = if action in [:rename, :fork], do: 1, else: 100
+
+    action in [:rename, :pin, :unpin, :archive, :unarchive, :fork, :export, :delete] and
+      length(ids) in 1..most and Enum.all?(ids, &uuid?/1) and Enum.uniq(ids) == ids and
+      if(action == :rename,
+        do: SwarmCode.Protocol.ServiceRequest.session_title?(title),
+        else: is_nil(title)
+      )
+  end
+
   # pass72 S: one agent's detail for the overlay (origin `{:query, :agent_detail}`).
   defp valid_kind?({:agent_detail, run_id, node_id}), do: uuid?(run_id) and uuid?(node_id)
 
@@ -417,6 +449,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
 
   defp valid_origin?({:project, :update}), do: true
   defp valid_origin?({:home, kind}) when kind in [:overview, :search], do: true
+  defp valid_origin?({:sessions, kind}) when kind in [:page, :preview, :act], do: true
 
   defp valid_origin?({:settings, generation, purpose})
        when is_integer(generation) and generation > 0,
@@ -439,6 +472,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
 
   defp valid_response?({:conversation_search, _, _, _}, response),
     do: response == :conversation_list
+
+  defp valid_response?({:conversations_page, _, _, _, _, _}, response),
+    do: response == :conversations_page
+
+  defp valid_response?({:conversations_preview, _, _}, response),
+    do: response == :conversation_preview
 
   defp valid_response?({:settings_query, _}, response), do: response == :settings_snapshot
   defp valid_response?({:settings_command, _}, response), do: response == :settings_result
@@ -471,6 +510,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Request do
 
   defp correlated_kind_origin?({:home_overview, _, _, _}, {:home, :overview}), do: true
   defp correlated_kind_origin?({:conversation_search, _, _, _}, {:home, :search}), do: true
+  defp correlated_kind_origin?({:conversations_page, _, _, _, _, _}, {:sessions, :page}), do: true
+  defp correlated_kind_origin?({:conversations_preview, _, _}, {:sessions, :preview}), do: true
+  defp correlated_kind_origin?({:conversations_act, _, _, _}, {:sessions, :act}), do: true
   defp correlated_kind_origin?({:conversation_new}, {:conversation, :new}), do: true
   defp correlated_kind_origin?({:conversation_open, _}, {:conversation, :open}), do: true
   defp correlated_kind_origin?({:project_update, _, _}, {:project, :update}), do: true

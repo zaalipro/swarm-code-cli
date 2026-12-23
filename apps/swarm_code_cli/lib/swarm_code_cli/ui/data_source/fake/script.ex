@@ -1014,6 +1014,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Script do
        when elem(kind, 0) in [:conversation_new, :conversation_open, :project_update],
        do: Session.prepare(script, request)
 
+  defp prepare_command(script, %{kind: {:conversations_act, _, _, _}} = request),
+    do: SwarmCodeCLI.UI.DataSource.Fake.Sessions.prepare(script, request)
+
   # cli020 C: the conversation commands (queue, shell, rewind, attachments).
   @conversation_commands ~w(history_search rewind_apply rewind_turns shell_stop shell_run attach_slot attachment_slot queue_resume queue_edit)a
 

@@ -17,6 +17,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
     "conversation_list" => {:conversation_list, DTO.ConversationList},
     # orbit §3.1.1: Home's overview.
     "home_overview" => {:home_overview, DTO.HomeOverview},
+    # the /sessions page.
+    "conversations_page" => {:conversations_page, DTO.ConversationsPage},
+    "conversation_preview" => {:conversation_preview, DTO.ConversationPreview},
     "agent_detail" => {:agent_detail, DTO.AgentDetail}
   }
 
@@ -47,7 +50,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :restored,
       :skipped,
       :turns,
-      :rows
+      :rows,
+      :done,
+      :refused
     ],
     DTO.HistoryRow => [:detail_ref],
     DTO.StagedAttachment => [:bytes],
@@ -635,6 +640,32 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
          "byte_limit" => bytes
        }}
 
+  # The /sessions page: a session is named by id, whatever the one shown.
+  defp request_body({:conversations_page, tab, query, cursor, size, bytes}),
+    do:
+      {:ok,
+       %{
+         "op" => "conversations.page",
+         "tab" => Atom.to_string(tab),
+         "query" => query,
+         "cursor" => cursor,
+         "page_size" => size,
+         "byte_limit" => bytes
+       }}
+
+  defp request_body({:conversations_preview, id, bytes}),
+    do: {:ok, %{"op" => "conversations.preview", "conversation_id" => id, "byte_limit" => bytes}}
+
+  defp request_body({:conversations_act, action, ids, title}),
+    do:
+      {:ok,
+       %{
+         "op" => "conversations.act",
+         "action" => Atom.to_string(action),
+         "ids" => ids,
+         "title" => title
+       }}
+
   defp request_body({:conversation_new}), do: {:ok, %{"op" => "conversation.new"}}
 
   defp request_body({:conversation_open, id}),
@@ -1017,6 +1048,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
   defp scoped_body?(_scope, %DTO.LibrarySnapshot{}), do: true
   # The project's conversations: membership is the service's to resolve.
   defp scoped_body?(_scope, %DTO.ConversationList{}), do: true
+  defp scoped_body?(_scope, %DTO.ConversationsPage{}), do: true
+  defp scoped_body?(_scope, %DTO.ConversationPreview{}), do: true
   defp scoped_body?(scope, %{items: items}), do: Enum.all?(items, &scoped_item?(scope, &1))
   defp scoped_body?(_, _), do: true
   defp scoped_item?(%{kind: :global}, _), do: true

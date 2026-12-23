@@ -51,8 +51,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
   # orbit: `home` is the optional scripted extra of Home's overview: nil, or a map
   # with any of `:projects` (other projects' `DTO.HomeProject`, at most 7),
   # `:month`, `:next_scheduled`, `:live_runs`, `:live_overflow`, `:waiting_total`.
+  # `others`: sessions of other projects, for the /sessions page (`Fake.Sessions`).
   defstruct @enforce_keys ++
-              [toasts: 0, effort: nil, swarm_effort: nil, vitals: nil, home: nil]
+              [toasts: 0, effort: nil, swarm_effort: nil, vitals: nil, home: nil, others: %{}]
 
   @type t :: %__MODULE__{
           conversations: %{binary() => map()},
@@ -63,7 +64,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
           rate_limits: %{binary() => DTO.RateLimit.t()},
           toasts: non_neg_integer(),
           vitals: DTO.Vitals.t() | nil,
-          home: map() | nil
+          home: map() | nil,
+          others: %{binary() => map()}
         }
 
   @doc "The provider id of the synthetic rate-limit window."
@@ -284,9 +286,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
     session = script.session
 
     rows =
-      session.conversations
-      |> Map.values()
-      |> Enum.sort_by(&{-&1.updated_at, &1.id})
+      session
+      |> listed()
       |> Enum.map(&summary(script, &1))
 
     start =
@@ -320,6 +321,14 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
     end
   end
 
+  # Newest first, without the archived ones, as every list of the service.
+  defp listed(session) do
+    session.conversations
+    |> Map.values()
+    |> Enum.reject(&Map.get(&1, :archived_at))
+    |> Enum.sort_by(&{-&1.updated_at, &1.id})
+  end
+
   @project "00000000-0000-4000-8000-00000000f0a0"
   @live_states [:running, :streaming, :retrying, :waiting_approval]
 
@@ -339,9 +348,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
     needle = String.downcase(query)
 
     rows =
-      session.conversations
-      |> Map.values()
-      |> Enum.sort_by(&{-&1.updated_at, &1.id})
+      session
+      |> listed()
       |> Enum.map(&summary(script, &1))
       |> Enum.filter(fn row ->
         String.contains?(String.downcase(row.title), needle) or
@@ -383,10 +391,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
 
     live = live_runs(script)
 
-    conversations =
-      session.conversations
-      |> Map.values()
-      |> Enum.sort_by(&{-&1.updated_at, &1.id})
+    conversations = listed(session)
 
     here =
       %DTO.HomeProject{
@@ -1087,7 +1092,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Session do
     |> Float.round(4)
   end
 
-  defp uuid(seed) do
+  @doc false
+  def uuid(seed) do
     <<a::32, b::16, _::4, c::12, _::2, d::14, e::48, _::binary>> = :crypto.hash(:sha256, seed)
 
     [hex(a, 8), hex(b, 4), "4" <> hex(c, 3), hex(Bitwise.bor(d, 0x8000), 4), hex(e, 12)]

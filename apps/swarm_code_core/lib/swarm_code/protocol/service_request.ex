@@ -49,6 +49,10 @@ defmodule SwarmCode.Protocol.ServiceRequest do
           | :attachment_slot
           | :home_overview
           | :conversation_search
+          # the /sessions page: any session, by id.
+          | :conversations_page
+          | :conversations_preview
+          | :conversations_act
           # pass 89a: `ncode serve`'s lobby.
           | :session_open
           | :profile
@@ -68,6 +72,8 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   @features ~w(workflows research schedules settings usage changes checkpoints mcp memory files)
   @request_keys [:__struct__, :operation, :params, :timeout_ms]
   @scope_keys [:__struct__, :kind, :id, :generation]
+  @title_characters 120
+  @title_bytes 480
 
   # C-ARCH-9: the capability each operation needs, in one place. The daemon's
   # connection checks it against the grants of the connection; the terminal
@@ -94,6 +100,10 @@ defmodule SwarmCode.Protocol.ServiceRequest do
     # orbit S4: Home's overview and the conversation search.
     home_overview: :home,
     conversation_search: :home,
+    # the /sessions page; an older serve does not know them.
+    conversations_page: :home,
+    conversations_preview: :home,
+    conversations_act: :home,
     # pass 89a: `ncode serve`'s lobby (the only capability a lobby has).
     session_open: :session,
     profile: :session,
@@ -238,6 +248,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   # conversation search (both reads, capability `home`).
   defp decode_operation("home.overview"), do: :home_overview
   defp decode_operation("conversation.search"), do: :conversation_search
+  defp decode_operation("conversations.page"), do: :conversations_page
+  defp decode_operation("conversations.preview"), do: :conversations_preview
+  defp decode_operation("conversations.act"), do: :conversations_act
   # pass 89a: `ncode serve`'s lobby (capability `session`).
   defp decode_operation("session.open"), do: :session_open
   defp decode_operation("profile.v1"), do: :profile
@@ -278,6 +291,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp encode_operation(:history_search), do: "history.search"
   defp encode_operation(:home_overview), do: "home.overview"
   defp encode_operation(:conversation_search), do: "conversation.search"
+  defp encode_operation(:conversations_page), do: "conversations.page"
+  defp encode_operation(:conversations_preview), do: "conversations.preview"
+  defp encode_operation(:conversations_act), do: "conversations.act"
   defp encode_operation(:session_open), do: "session.open"
   defp encode_operation(:profile), do: "profile.v1"
   defp encode_operation(:run_pending), do: "run.pending"
@@ -330,6 +346,9 @@ defmodule SwarmCode.Protocol.ServiceRequest do
   defp param_keys(:history_search), do: ~w(query)
   defp param_keys(:home_overview), do: ~w(projects per_project byte_limit)
   defp param_keys(:conversation_search), do: ~w(query limit byte_limit)
+  defp param_keys(:conversations_page), do: ~w(tab query cursor page_size byte_limit)
+  defp param_keys(:conversations_preview), do: ~w(conversation_id byte_limit)
+  defp param_keys(:conversations_act), do: ~w(action ids title)
 
   defp param_keys(:session_open),
     do: ~w(project_root conversation approval_mode extra_read_roots interactive effort)
@@ -526,6 +545,28 @@ defmodule SwarmCode.Protocol.ServiceRequest do
       bounded_integer?(params["byte_limit"], 1, 1_048_576)
   end
 
+  # The /sessions page reads and changes any session, so the target travels in
+  # the params: the conversation scope admits only the shown one.
+  defp valid_params?(:conversations_page, params, scope) do
+    scope.kind in [:global, :project, :conversation] and
+      params["tab"] in ["project", "archived", "all"] and
+      (params["query"] == nil or search_query?(params["query"])) and
+      optional_reference?(params["cursor"]) and page_bounds?(params)
+  end
+
+  defp valid_params?(:conversations_preview, params, scope) do
+    scope.kind in [:global, :project, :conversation] and uuid?(params["conversation_id"]) and
+      bounded_integer?(params["byte_limit"], 1, 1_048_576)
+  end
+
+  defp valid_params?(:conversations_act, params, scope) do
+    scope.kind in [:global, :project, :conversation] and act_ids?(params["action"], params["ids"]) and
+      if(params["action"] == "rename",
+        do: session_title?(params["title"]),
+        else: params["title"] == nil
+      )
+  end
+
   # pass 89a: `session.open` names the project folder (absolute), the
   # conversation (`latest`, `new`, an id, a title or an id prefix; a title is
   # at most 120 graphemes, any number of bytes up to 4 KiB), the approval mode
@@ -607,6 +648,28 @@ defmodule SwarmCode.Protocol.ServiceRequest do
           control_free?(s["model"]) and is_binary(s["effort"]) and effort_key?(s["effort"])
       end)
   end
+
+  @one_act ~w(rename fork)
+  @many_acts ~w(pin unpin archive unarchive export delete)
+
+  defp act_ids?(action, ids) when is_list(ids) do
+    most = if action in @one_act, do: 1, else: 100
+
+    (action in @one_act or action in @many_acts) and length(ids) in 1..most and
+      Enum.all?(ids, &uuid?/1) and Enum.uniq(ids) == ids
+  end
+
+  defp act_ids?(_action, _ids), do: false
+
+  @doc """
+  A session's title as every side takes it: one line of 1 to 120 characters, the
+  database's own limit, and at most 480 bytes.
+  """
+  @spec session_title?(term()) :: boolean()
+  def session_title?(title),
+    do:
+      text?(title, @title_bytes) and String.length(title) <= @title_characters and
+        control_free?(title)
 
   defp search_query?(query),
     do:

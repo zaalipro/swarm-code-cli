@@ -172,6 +172,12 @@ defmodule SwarmCodeCLI.UI.EffectRunner do
       :home_overview ->
         struct!(DTO.HomeOverview, attrs)
 
+      :conversations_page ->
+        struct!(DTO.ConversationsPage, attrs)
+
+      :conversation_preview ->
+        struct!(DTO.ConversationPreview, attrs)
+
       # pass72: the overlay's agent detail (owner S's request).
       :agent_detail ->
         struct!(DTO.AgentDetail, attrs)

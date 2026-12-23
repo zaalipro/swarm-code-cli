@@ -1153,6 +1153,12 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon do
         :home_overview ->
           struct!(DTO.HomeOverview, attrs)
 
+        :conversations_page ->
+          struct!(DTO.ConversationsPage, attrs)
+
+        :conversation_preview ->
+          struct!(DTO.ConversationPreview, attrs)
+
         :agent_detail ->
           struct!(DTO.AgentDetail, attrs)
       end

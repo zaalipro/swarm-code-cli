@@ -13,10 +13,13 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.CommandResult do
     not be, with why)
   - `:rewind_turns` (`rewind.turns`): `turns`, newest first
   - `:history` (`history.search`): `rows`, the project's prompts, newest first
+  - `:conversations` (`conversations.act`): `done` (sessions changed), `refused`
+    (the ones left as they were, with why), `path` (the exported file, or the
+    folder of several)
   """
   use SwarmCodeCLI.UI.DataSource.DTO.Schema,
     fields: [
-      kind: {:enum, [:slot, :attachment, :rewound, :rewind_turns, :history]},
+      kind: {:enum, [:slot, :attachment, :rewound, :rewind_turns, :history, :conversations]},
       token: {:optional, {:text, 32}},
       path: {:optional, {:text, 4096}},
       attachment: {:optional, {:dto, SwarmCodeCLI.UI.DataSource.DTO.StagedAttachment}},
@@ -25,7 +28,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.CommandResult do
       restored: {:optional, :count},
       skipped: {:list, {:text, 1024}, 50},
       turns: {:list, {:dto, SwarmCodeCLI.UI.DataSource.DTO.RewindTurn}, 200},
-      rows: {:list, {:dto, SwarmCodeCLI.UI.DataSource.DTO.HistoryRow}, 50}
+      rows: {:list, {:dto, SwarmCodeCLI.UI.DataSource.DTO.HistoryRow}, 50},
+      done: {:optional, :count},
+      refused: {:list, {:dto, SwarmCodeCLI.UI.DataSource.DTO.ActRefusal}, 100}
     ],
     wire_defaults: [
       token: nil,
@@ -36,7 +41,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.CommandResult do
       restored: nil,
       skipped: [],
       turns: [],
-      rows: []
+      rows: [],
+      done: nil,
+      refused: []
     ],
     defaults: [
       kind: :slot,
@@ -48,6 +55,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.CommandResult do
       restored: nil,
       skipped: [],
       turns: [],
-      rows: []
+      rows: [],
+      done: nil,
+      refused: []
     ]
 end

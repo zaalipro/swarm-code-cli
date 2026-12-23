@@ -23,6 +23,9 @@ defmodule SwarmCode.Protocol.R1019CapabilityTableTest do
     history_search: :history,
     home_overview: :home,
     conversation_search: :home,
+    conversations_page: :home,
+    conversations_preview: :home,
+    conversations_act: :home,
     rewind_apply: :rewind,
     rewind_turns: :rewind,
     shell_stop: :shell,
@@ -66,6 +69,9 @@ defmodule SwarmCode.Protocol.R1019CapabilityTableTest do
     {"conversation.new", nil, :conversation_new},
     {"home.overview", nil, :home},
     {"conversation.search", nil, :home},
+    {"conversations.page", nil, :home},
+    {"conversations.preview", nil, :home},
+    {"conversations.act", nil, :home},
     {"mark_seen", nil, :mark_seen},
     {"project.update", nil, :project_update},
     {"settings.query", nil, :settings},
@@ -137,6 +143,9 @@ defmodule SwarmCode.Protocol.R1019CapabilityTableTest do
   defp wire_name(:history_search), do: "history.search"
   defp wire_name(:home_overview), do: "home.overview"
   defp wire_name(:conversation_search), do: "conversation.search"
+  defp wire_name(:conversations_page), do: "conversations.page"
+  defp wire_name(:conversations_preview), do: "conversations.preview"
+  defp wire_name(:conversations_act), do: "conversations.act"
   defp wire_name(:rewind_apply), do: "rewind.apply"
   defp wire_name(:rewind_turns), do: "rewind.turns"
   defp wire_name(:shell_stop), do: "shell.stop"

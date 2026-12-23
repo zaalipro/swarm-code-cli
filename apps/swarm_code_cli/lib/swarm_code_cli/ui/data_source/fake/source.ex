@@ -10,7 +10,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Source do
   """
   use GenServer
   alias SwarmCodeCLI.UI.DataSource.{AdmissionError, Delivery, Delta, DTO, Request, Watch}
-  alias SwarmCodeCLI.UI.DataSource.Fake.{Script, Session, Settings}
+  alias SwarmCodeCLI.UI.DataSource.Fake.{Script, Session, Sessions, Settings}
   alias SwarmCodeCLI.UI.Intent
   @max_clients 32
   @max_watches 16
@@ -441,6 +441,16 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.Source do
 
   defp execute(state, %Request{kind: {:home_overview, _, _, _}} = request) do
     with {:ok, body} <- Session.home_overview(state.script, request, state.home_revision),
+         do: {:ok, state.script, body, []}
+  end
+
+  defp execute(state, %Request{kind: {:conversations_page, _, _, _, _, _}} = request) do
+    with {:ok, body} <- Sessions.page(state.script, request),
+         do: {:ok, state.script, body, []}
+  end
+
+  defp execute(state, %Request{kind: {:conversations_preview, _, _}} = request) do
+    with {:ok, body} <- Sessions.preview(state.script, request),
          do: {:ok, state.script, body, []}
   end
 

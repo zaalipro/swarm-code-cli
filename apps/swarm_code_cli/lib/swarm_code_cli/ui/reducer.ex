@@ -4166,6 +4166,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
         # orbit §3.3: Home's list search answers a conversation list.
         {:conversation_search, _, _, _} -> :conversation_list
         {:home_overview, _, _, _} -> :home_overview
+        {:conversations_page, _, _, _, _, _} -> :conversations_page
+        {:conversations_preview, _, _} -> :conversation_preview
         _ -> :outcome
       end
 
