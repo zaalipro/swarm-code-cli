@@ -7393,16 +7393,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass71 F1 (review R1): a reply or prompt travels whole up to
   # `@reply_bytes` (the projection reads that much); a tool's output keeps the
   # 2 KB preview and opens through its detail. A snapshot that would not fit
-  # its byte limit falls back to 2 KB for every item (`snapshot/4`).
+  # its byte limit falls back to 2 KB for every item, then to less (`snapshot/4`).
   @reply_bytes 8192
 
   defp transcript(run, state, bound \\ @reply_bytes),
     do:
       Enum.map(run.records, fn row ->
-        text_bound = if row.role in ["user", "assistant"], do: bound, else: 2048
+        text_bound = if row.role in ["user", "assistant"], do: bound, else: min(bound, 2048)
+        reasoning = preview(row.reasoning, min(bound, 2048))
 
         node(run, state, row.id, row.role, row.text, row.reasoning, row.status, row.revision)
         |> Map.put("text", preview(row.text, text_bound))
+        |> Map.put("reasoning", reasoning)
         |> Map.put("node_id", row.node_id)
         |> Map.put("attachment_refs", attachment_ids(Map.get(row, :attachments, [])))
         |> Map.put("created_sequence", row.created)
@@ -7427,7 +7429,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         )
         |> Map.put(
           "reasoning_detail_ref",
-          if(row.reasoning_bytes > byte_size(preview(row.reasoning)),
+          if(row.reasoning_bytes > byte_size(reasoning),
             do: %{"id" => row.id <> ":reasoning", "total_bytes" => row.reasoning_bytes}
           )
         )
@@ -7971,9 +7973,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp sync_vitals(state), do: state
 
   # A snapshot over its byte limit gives up in steps: the length of the messages,
-  # then what only the frames of the runs read, first that of ended work. The last
-  # step has none of it, so a conversation that opened without them opens still.
-  @snapshot_steps [{@reply_bytes, :all}, {2_048, :all}, {2_048, :live}, {2_048, :none}]
+  # then what only the frames of the runs read, first that of ended work. With none of
+  # it left every text is shown by its start and opens through its detail, so 200 rows
+  # of any text (a control character is six bytes in JSON) fit one message.
+  @snapshot_steps [
+    {@reply_bytes, :all},
+    {2_048, :all},
+    {2_048, :live},
+    {2_048, :none},
+    {512, :none},
+    {128, :none}
+  ]
 
   defp snapshot(params, scope, request_id, state) do
     projected = query_projection(params, scope, state)

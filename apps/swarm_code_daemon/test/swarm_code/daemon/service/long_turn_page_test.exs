@@ -1,8 +1,9 @@
 defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
   @moduledoc """
-  A turn's question and answer are its first two rows, so a turn with more steps than one
-  page holds lost both from the newest page. That page now carries the messages of every
-  run it shows, in place of as many of its oldest steps, and paging back finds those steps.
+  A turn's question and answer are its first two rows, so a turn with more rows than one
+  page holds lost both from the newest page. That page now carries the question and the
+  answer of every run it shows, in place of as many of its oldest steps and added messages,
+  and paging back finds those.
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
@@ -75,16 +76,17 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     %{run: run, question: question, answer: answer, steps: steps}
   end
 
-  defp page(backend, scope, slot, cursor \\ nil) do
+  defp page(backend, scope, slot, cursor \\ nil, size \\ 200, bytes \\ 1_048_576) do
     {:ok, %{"value" => value}} =
       command(backend, "page", scope, :query, %{
         "slot" => slot,
         "cursor" => cursor,
         "direction" => "before",
-        "page_size" => 200,
-        "byte_limit" => 1_048_576
+        "page_size" => size,
+        "byte_limit" => bytes
       })
 
+    assert byte_size(Jason.encode!(value)) <= bytes
     if slot == "transcript", do: value, else: value["transcript"]
   end
 
@@ -162,22 +164,103 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     assert (rows ++ older) |> Enum.uniq_by(& &1.id) |> length() == 6 + 7 + 300
   end
 
-  test "the answer comes before a turn's many added messages, which take half the page", c do
+  # Messages a running turn took in, one a second from `second` on.
+  defp added!(run, second, count) do
+    for i <- 1..count,
+        do: say!(run, second + i, "user", "more", reply_to_run_id: run.id)
+  end
+
+  test "messages added to a turn do not stand in for its question", c do
     run = run!(c.conversation, 0)
     question = say!(run, 1, "user", "the question")
     answer = say!(run, 2, "assistant", "the answer")
-    added = for i <- 1..130, do: say!(run, 2 + i, "user", "more", reply_to_run_id: run.id)
-    for i <- 1..220, do: read!(run, 200 + i)
+    added = added!(run, 2, 130)
+    steps = for i <- 1..220, do: read!(run, 200 + i)
 
     {:ok, rows, _, _} = PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
-    shown = MapSet.new(rows, & &1.id)
+    # The added ones are found by paging back, with the steps they came between.
+    assert ids(rows) == ids([question, answer | Enum.take(steps, -198)])
+    refute Enum.any?(added, &(&1.id in ids(rows)))
+  end
 
+  test "a page of messages added to a turn has its question and its answer", c do
+    for steps <- [1, 0] do
+      {:ok, conversation} = Conversations.create(c.project.id)
+      run = run!(conversation, 0)
+      question = say!(run, 1, "user", "the question")
+      answer = say!(run, 2, "assistant", "the answer")
+      before = for i <- 1..steps//1, do: read!(run, 2 + i)
+      added = added!(run, 10, 199 + (1 - steps) * 20)
+      backend = start_backend(c, conversation)
+      run_scope = %Scope{kind: :run, id: run.id, generation: 3}
+
+      for {scope, slot} <- [{scope(conversation), "workspace"}, {run_scope, "inspector"}] do
+        items = page(backend, scope, slot)["items"]
+        assert ids(items) == ids([question, answer | Enum.take(added, -198)])
+      end
+
+      newest = page(backend, scope(conversation), "transcript")
+      older = page(backend, scope(conversation), "transcript", newest["before_cursor"])
+      found = Enum.uniq(ids(older["items"]) ++ ids(newest["items"]))
+      assert Enum.sort(found) == Enum.sort(ids([question, answer] ++ before ++ added))
+    end
+  end
+
+  test "the last steps of the page make room when messages follow them", c do
+    first = turn!(c.conversation, 0, 2)
+    for i <- 1..99, do: message_pair!(c.conversation, 10 * i)
+
+    {:ok, rows, _, _} = PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
     assert length(rows) == 200
-    assert Enum.count(rows, &(&1.source_kind == "op")) == 100
-    assert answer.id in shown
-    refute question.id in shown
-    assert Enum.count(added, &(&1.id in shown)) == 99
-    assert List.last(added).id in shown
+    assert Enum.take(ids(rows), 2) == ids([first.question, first.answer])
+    refute Enum.any?(first.steps, &(&1.id in ids(rows)))
+  end
+
+  defp message_pair!(conversation, second) do
+    run = run!(conversation, second)
+    say!(run, second + 1, "user", "short question")
+    say!(run, second + 2, "assistant", "short answer")
+  end
+
+  # Text that is six times as long in JSON.
+  @escaped String.duplicate("\e", 9_000)
+
+  test "long messages brought to the page are shown by their start, never refused", c do
+    turns =
+      for i <- 1..50 do
+        run = run!(c.conversation, i)
+        say!(run, 100 + i, "user", @escaped)
+        %{run: run, answer: say!(run, 200 + i, "assistant", @escaped, reasoning: @escaped)}
+      end
+
+    for i <- 0..199, do: read!(Enum.at(turns, rem(i, 50)).run, 400 + i)
+    backend = start_backend(c, c.conversation)
+
+    for slot <- ["workspace", "transcript"] do
+      items = page(backend, scope(c.conversation), slot)["items"]
+      assert length(items) == 200
+
+      for %{answer: answer} <- turns do
+        item = Enum.find(items, &(&1["id"] == answer.id))
+        assert item["text"] != "" and String.starts_with?(@escaped, item["text"])
+        assert %{"id" => _, "total_bytes" => 9_000} = item["detail_ref"]
+      end
+    end
+  end
+
+  test "a small page that held its steps holds the question and the answer too", c do
+    run = run!(c.conversation, 0)
+    say!(run, 1, "user", String.duplicate("a long question ", 200))
+    say!(run, 2, "assistant", String.duplicate("a long answer ", 200))
+    for i <- 1..20, do: read!(run, 2 + i)
+    backend = start_backend(c, c.conversation)
+
+    older = page(backend, scope(c.conversation), "transcript", nil, 4)["before_cursor"]
+    plain = page(backend, scope(c.conversation), "transcript", older, 4)
+    bytes = byte_size(Jason.encode!(plain)) + 512
+
+    items = page(backend, scope(c.conversation), "transcript", nil, 4, bytes)["items"]
+    assert ["user", "assistant", "tool", "tool"] = Enum.map(items, & &1["role"])
   end
 
   test "a message that was rewound away is not brought back", c do

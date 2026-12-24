@@ -71,19 +71,20 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   end
 
   # A turn's question and answer are its first two rows, so the newest page of a turn
-  # with more steps than it holds had neither. The newest page carries the messages of
-  # every run it shows, in place of as many of its oldest steps, at most half the page.
-  # Its cursor is then the row after the newest step left out: paging back finds them all.
+  # with more rows than it holds had neither. The newest page carries those of every run
+  # it shows, in place of as many of its oldest steps and messages added to a turn, at
+  # most half the page. Its cursor is then the row after the newest one left out, so its
+  # last row always stays: paging back finds them all.
   defp with_messages(conversation, rows, before_cursor, limit) do
-    steps = Enum.filter(rows, &(&1.source_kind in ["agent", "op"]))
-    room = min(div(limit, 2), length(steps) - 1)
+    replaceable = rows |> Enum.drop(-1) |> Enum.filter(&(step?(&1) or &1.steer == 1))
+    room = min(div(limit, 2), length(replaceable))
 
     case if(room > 0, do: missing_messages(conversation, rows, room), else: []) do
       [] ->
         {rows, before_cursor}
 
       missing ->
-        left_out = steps |> Enum.take(length(missing)) |> Enum.map(& &1.id)
+        left_out = replaceable |> Enum.take(length(missing)) |> Enum.map(& &1.id)
         newest = List.last(left_out)
         [_newest, next | _] = Enum.drop_while(rows, &(&1.id != newest))
         kept = Enum.reject(rows, &(&1.id in left_out))
@@ -91,17 +92,20 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     end
   end
 
-  # The messages older than the page, of the runs on it. What a run answered goes first
-  # (its row is one of the run's oldest, and messages added to the turn could take all the
-  # room), then the newest of the user's.
+  defp step?(row), do: row.source_kind in ["agent", "op"]
+
+  # The questions and answers older than the page, of the runs on it, the answers first.
+  # A message added to a turn is neither: it stands among the steps it came between. (A
+  # side chat's question replies to another run.)
   defp missing_messages(conversation, [first | _] = rows, room) do
     runs = for(r <- rows, r.copied == 0, do: r.run_id) |> Enum.uniq()
-    shown = for r <- rows, r.source_kind not in ["agent", "op"], do: r.id
+    shown = for r <- rows, not step?(r), do: r.id
 
     Repo.all(
       from(m in Message,
         where: m.conversation_id == ^conversation and m.run_id in ^runs,
         where: m.id not in ^shown and is_nil(m.superseded_at),
+        where: m.role != "user" or is_nil(m.reply_to_run_id) or m.reply_to_run_id != m.run_id,
         where: m.inserted_at <= ^first.inserted_at,
         order_by: [asc: fragment("? = 'user'", m.role), desc: m.inserted_at, desc: m.id],
         limit: ^room,
