@@ -1,9 +1,10 @@
 defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
   @moduledoc """
   A turn's question and answer are its first two rows, so a turn with more rows than one
-  page holds lost both from the newest page. That page now carries the question and the
-  answer of every run it shows, in place of as many of its oldest steps and added messages,
-  and paging back finds those.
+  page holds lost both from the newest page. That page is the question and the answer of
+  every run it shows, when they are older, and then the newest rows without a gap, as many
+  as leave room for those messages. Paging back starts at the first of these rows and finds
+  everything before it.
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
@@ -112,7 +113,7 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
       assert [question, answer | steps] = items
       assert {question["role"], question["text"]} == {"user", "the question at 0"}
       assert {answer["role"], answer["text"]} == {"assistant", "the answer at 0"}
-      # In place of the two oldest steps of the page, which ends where it did.
+      # The page ends where it did, and its steps start two later.
       assert length(items) == 200
       assert ids(steps) == ids(Enum.take(turn.steps, -198))
     end
@@ -206,20 +207,129 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     end
   end
 
-  test "the last steps of the page make room when messages follow them", c do
-    first = turn!(c.conversation, 0, 2)
-    for i <- 1..99, do: message_pair!(c.conversation, 10 * i)
-
-    {:ok, rows, _, _} = PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
-    assert length(rows) == 200
-    assert Enum.take(ids(rows), 2) == ids([first.question, first.answer])
-    refute Enum.any?(first.steps, &(&1.id in ids(rows)))
-  end
-
   defp message_pair!(conversation, second) do
     run = run!(conversation, second)
-    say!(run, second + 1, "user", "short question")
-    say!(run, second + 2, "assistant", "short answer")
+    question = say!(run, second + 1, "user", "short question")
+    [question, say!(run, second + 2, "assistant", "short answer")]
+  end
+
+  # The newest page and the ones before it, newest first, `size` rows each.
+  defp pages(conversation, size, scope \\ nil) do
+    read = &PersistedProjection.records(conversation.id, scope, &1, "before", size)
+
+    Stream.unfold(:newest, fn
+      nil ->
+        nil
+
+      cursor ->
+        {:ok, rows, before, _} = read.(if(cursor != :newest, do: cursor))
+        {{ids(rows), before}, before}
+    end)
+    |> Enum.to_list()
+  end
+
+  test "a turn whose question does not fit leaves the page whole", c do
+    first = turn!(c.conversation, 0, 2)
+    pairs = for i <- 1..99, do: message_pair!(c.conversation, 10 * i)
+
+    assert [{newest, before}, {older, nil}] = pages(c.conversation, 200)
+    assert newest == pairs |> List.flatten() |> ids()
+    assert before == hd(newest)
+    assert older == ids([first.question, first.answer | first.steps])
+  end
+
+  test "a page of short turns starts at a question, and a step between them stays", c do
+    turns =
+      for i <- 1..100 do
+        [question, answer] = message_pair!(c.conversation, 10 * i)
+        run = %{id: question.run_id}
+        if i == 99, do: [question, answer, read!(run, 10 * i + 3)], else: [question, answer]
+      end
+
+    assert [{newest, before}, {older, nil}] = pages(c.conversation, 200)
+    assert newest == turns |> tl() |> List.flatten() |> ids()
+    assert before == hd(newest)
+    assert older == turns |> hd() |> ids()
+  end
+
+  test "of two turns side by side the page shows both messages of each, or none", c do
+    long = turn!(c.conversation, 0, 20)
+    pair = message_pair!(c.conversation, 100)
+    last = for i <- 1..2, do: read!(long.run, 200 + i)
+
+    assert {:ok, rows, before, nil} =
+             PersistedProjection.records(c.conversation.id, nil, nil, "before", 4)
+
+    assert ids(rows) == ids([long.question, long.answer | last])
+    assert before == hd(last).id
+
+    {:ok, older, _, _} =
+      PersistedProjection.records(c.conversation.id, nil, before, "before", 4)
+
+    assert ids(older) == ids(Enum.take(long.steps, -2) ++ pair)
+  end
+
+  test "a page too small for a question, an answer and a row is the newest rows", c do
+    turn = turn!(c.conversation, 0, 9)
+    [second, last] = Enum.take(turn.steps, -2)
+    page = &hd(pages(c.conversation, &1))
+
+    assert page.(1) == {[last.id], last.id}
+    assert page.(2) == {[second.id, last.id], second.id}
+    assert page.(3) == {ids([turn.question, turn.answer, last]), last.id}
+  end
+
+  test "whatever ran beside whatever, a page has whole pairs and paging back finds all", c do
+    :rand.seed(:exsss, {1, 2, 3})
+
+    for _ <- 1..12 do
+      {:ok, conversation} = Conversations.create(c.project.id)
+
+      {turns, _second} =
+        Enum.map_reduce(1..6, 0, fn n, second ->
+          turn = turn!(conversation, second, 1)
+          for i <- 1..:rand.uniform(9), do: read!(turn.run, second + 100 + :rand.uniform(60) + i)
+
+          if :rand.uniform(2) == 1 do
+            extra = [reply_to_run_id: turn.run.id, position: 10_000 * n]
+            say!(turn.run, second + 20 + :rand.uniform(100), "user", "more", extra)
+          end
+
+          {turn, second + :rand.uniform(30) + 3}
+        end)
+
+      {:ok, all, nil, nil} = PersistedProjection.records(conversation.id, nil, nil, "before", 200)
+      all = ids(all)
+      size = 3 + :rand.uniform(20)
+      pages = pages(conversation, size)
+      {newest, before} = hd(pages)
+
+      # Its end is the newest rows without a gap; what stands before them is messages.
+      messages = Enum.flat_map(turns, &ids([&1.question, &1.answer]))
+      from = Enum.find_index(newest, &(&1 == (before || hd(newest))))
+      {brought, rows} = Enum.split(newest, from)
+      assert rows != [] and rows == Enum.take(all, -length(rows))
+      assert brought -- messages == []
+      assert length(newest) <= size and Enum.uniq(newest) == newest
+
+      for %{run: run, question: question, answer: answer} <- turns do
+        {:ok, own, nil, nil} =
+          PersistedProjection.records(
+            conversation.id,
+            %{kind: :run, id: run.id},
+            nil,
+            "before",
+            200
+          )
+
+        if Enum.any?(ids(own), &(&1 in newest)),
+          do: assert(question.id in newest and answer.id in newest)
+      end
+
+      # Joined, the pages are the conversation: only the brought back are read twice.
+      older = pages |> tl() |> Enum.reverse() |> Enum.flat_map(&elem(&1, 0))
+      assert older ++ rows == all
+    end
   end
 
   # Text that is six times as long in JSON.

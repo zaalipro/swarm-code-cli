@@ -51,65 +51,60 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   end
 
   def records(conversation, scope, cursor \\ nil, direction \\ "before", limit \\ 201) do
-    case page(records_keys_query(conversation, scope), cursor, direction, limit) do
-      {:ok, [], before_cursor, after_cursor} ->
-        {:ok, [], before_cursor, after_cursor}
+    with {:ok, keys, before_cursor, after_cursor} <-
+           page(records_keys_query(conversation, scope), cursor, direction, limit) do
+      newest_of_more? = is_nil(cursor) and direction == "before" and before_cursor != nil
 
-      {:ok, keys, before_cursor, after_cursor} ->
-        rows = records_by_ids(conversation, Enum.map(keys, & &1.id))
+      {messages, keys} =
+        if newest_of_more? and limit > 2, do: with_messages(conversation, keys), else: {[], keys}
 
-        {rows, before_cursor} =
-          if cursor == nil and direction == "before" and before_cursor != nil,
-            do: with_messages(conversation, rows, before_cursor, limit),
-            else: {rows, before_cursor}
-
-        {:ok, rows, before_cursor, after_cursor}
-
-      error ->
-        error
+      before_cursor = if before_cursor, do: hd(keys).id
+      ids = messages ++ Enum.map(keys, & &1.id)
+      {:ok, records_by_ids(conversation, ids), before_cursor, after_cursor}
     end
   end
 
-  # A turn's question and answer are its first two rows, so the newest page of a turn
-  # with more rows than it holds had neither. The newest page carries those of every run
-  # it shows, in place of as many of its oldest steps and messages added to a turn, at
-  # most half the page. Its cursor is then the row after the newest one left out, so its
-  # last row always stays: paging back finds them all.
-  defp with_messages(conversation, rows, before_cursor, limit) do
-    replaceable = rows |> Enum.drop(-1) |> Enum.filter(&(step?(&1) or &1.steer == 1))
-    room = min(div(limit, 2), length(replaceable))
+  # A turn's question and answer are its first two rows, so the newest rows of a turn
+  # longer than a page have neither. The newest page is therefore the question and the
+  # answer of every run it shows, when they are older, and then the newest rows without a
+  # gap: as many as leave room for those messages. A row left out for them may be the last
+  # one its run had there, and then that run needs none. So a run has both messages or is
+  # not on the page. The cursor is the first of the rows, so paging back finds all that was
+  # left out (and the messages again, in their place). When not even the newest row leaves
+  # room for its run's messages, the page is the newest rows alone.
+  defp with_messages(conversation, keys) do
+    places = keys |> Enum.with_index() |> Map.new(fn {key, place} -> {key.id, place} end)
+    ends = Map.new(keys, &{&1.run_id, places[&1.id]})
 
-    case if(room > 0, do: missing_messages(conversation, rows, room), else: []) do
-      [] ->
-        {rows, before_cursor}
+    messages =
+      for {id, run} <- questions_and_answers(conversation, keys),
+          do: {id, Map.get(places, id, -1), ends[run]}
 
-      missing ->
-        left_out = replaceable |> Enum.take(length(missing)) |> Enum.map(& &1.id)
-        newest = List.last(left_out)
-        [_newest, next | _] = Enum.drop_while(rows, &(&1.id != newest))
-        kept = Enum.reject(rows, &(&1.id in left_out))
-        {records_by_ids(conversation, missing) ++ kept, next.id}
+    missing = fn first ->
+      for {id, place, last} <- messages, place < first and first <= last, do: id
+    end
+
+    case Enum.find(0..(length(keys) - 1), &(length(missing.(&1)) <= &1)) do
+      nil -> {[], keys}
+      first -> {missing.(first), Enum.drop(keys, first)}
     end
   end
 
-  defp step?(row), do: row.source_kind in ["agent", "op"]
-
-  # The questions and answers older than the page, of the runs on it, the answers first.
-  # A message added to a turn is neither: it stands among the steps it came between. (A
-  # side chat's question replies to another run.)
-  defp missing_messages(conversation, [first | _] = rows, room) do
-    runs = for(r <- rows, r.copied == 0, do: r.run_id) |> Enum.uniq()
-    shown = for r <- rows, not step?(r), do: r.id
+  # Those of the runs of `keys`, as `{id, run_id}`. A message added to a turn is neither:
+  # it stands among the steps it came between. (A side chat's question replies to another
+  # run.) A run has two, or a few with an error or a report, so the limit only cuts what
+  # no page has room for.
+  defp questions_and_answers(conversation, keys) do
+    runs = for(%{run_id: run} when run != nil <- keys, do: run) |> Enum.uniq()
 
     Repo.all(
       from(m in Message,
         where: m.conversation_id == ^conversation and m.run_id in ^runs,
-        where: m.id not in ^shown and is_nil(m.superseded_at),
+        where: is_nil(m.superseded_at) and m.inserted_at <= ^List.last(keys).inserted_at,
         where: m.role != "user" or is_nil(m.reply_to_run_id) or m.reply_to_run_id != m.run_id,
-        where: m.inserted_at <= ^first.inserted_at,
-        order_by: [asc: fragment("? = 'user'", m.role), desc: m.inserted_at, desc: m.id],
-        limit: ^room,
-        select: m.id
+        order_by: [desc: m.inserted_at, desc: m.id],
+        limit: ^(4 * length(keys)),
+        select: {m.id, m.run_id}
       )
     )
   end
@@ -140,13 +135,17 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     m = if scope && scope.kind == :run, do: from([m, r] in m, where: r.id == ^scope.id), else: m
     n = if scope && scope.kind == :run, do: from([n, r] in n, where: r.id == ^scope.id), else: n
 
-    m = from([m, r] in m, select: %{id: m.id, inserted_at: m.inserted_at})
-    n = from([n, r] in n, select: %{id: n.id, inserted_at: n.inserted_at})
+    m = from([m, r] in m, select: %{id: m.id, run_id: m.run_id, inserted_at: m.inserted_at})
+    n = from([n, r] in n, select: %{id: n.id, run_id: n.run_id, inserted_at: n.inserted_at})
 
     if scope && scope.kind == :run do
       from(x in subquery(union_all(m, ^n)))
     else
-      c = from(c in copied_query(conversation), select: %{id: c.id, inserted_at: c.inserted_at})
+      c =
+        from(c in copied_query(conversation),
+          select: %{id: c.id, run_id: c.run_id, inserted_at: c.inserted_at}
+        )
+
       from(x in subquery(m |> union_all(^n) |> union_all(^c)))
     end
   end
