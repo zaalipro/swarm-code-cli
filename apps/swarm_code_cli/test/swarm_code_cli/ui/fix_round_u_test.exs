@@ -14,7 +14,7 @@ defmodule SwarmCodeCLI.UI.FixRoundUTest do
   import SwarmCodeCLI.UI.Pass73Helpers
 
   alias SwarmCodeCLI.UI.{Editor, FieldEditors, Input, Keymap, Reducer, Switcher}
-  alias SwarmCodeCLI.UI.DataSource.DTO
+  alias SwarmCodeCLI.UI.DataSource.{AdmissionError, DTO}
 
   @sizes [{80, 24}, {120, 36}, {160, 48}]
   @now 1_789_000_000_000
@@ -190,6 +190,87 @@ defmodule SwarmCodeCLI.UI.FixRoundUTest do
       assert S.text(state) == ""
       assert [{:queue_list} | _] = state.layers
       assert state.queue_take == nil
+    end
+
+    test "a second Enter before the answer keeps the message" do
+      state = queued({120, 36}, ["first thing"])
+      {state, effects} = Reducer.update(state, {:queue_take})
+      [request] = requests(effects)
+
+      # The queue on screen still shows the message until the service answers.
+      {state, again} = Reducer.update(state, {:queue_take})
+      assert requests(again) == []
+
+      {state, _} = outcome(state, request, :accepted, [])
+      assert S.text(state) == "first thing"
+      assert state.layers == []
+      assert state.queue_take == nil
+    end
+
+    test "d after Enter does nothing until the answer" do
+      state = queued({120, 36})
+      {state, effects} = Reducer.update(state, {:queue_take})
+      [request] = requests(effects)
+
+      {state, dropped} = Reducer.update(state, {:queue_drop})
+      assert requests(dropped) == []
+
+      {state, _} = outcome(state, request, :accepted, [])
+      assert S.text(state) == "first thing"
+    end
+
+    test "Enter and d after d do nothing until the answer" do
+      state = queued({120, 36})
+      {state, effects} = Reducer.update(state, {:queue_drop})
+      assert [%{kind: {:queue_edit, _, _, {:drop, 1}}} = request] = requests(effects)
+
+      for key <- [{:queue_take}, {:queue_drop}] do
+        {same, ignored} = Reducer.update(state, key)
+        assert requests(ignored) == []
+        assert same.queue_take == nil
+      end
+
+      {state, _} = outcome(state, request, :accepted, [])
+      assert S.text(state) == ""
+      assert {:command_feedback, "Dropped message 1" <> _} = state.notice
+      assert {_state, [_ | _] = effects} = Reducer.update(state, {:queue_drop})
+      assert [%{kind: {:queue_edit, _, _, {:drop, 1}}}] = requests(effects)
+    end
+
+    # What the data source answers when the service refuses, when the request
+    # never left and when the connection ended under it.
+    test "the keys work again after a refusal and after a lost connection" do
+      for {status, code} <- [
+            {:rejected, :not_allowed},
+            {:revision_conflict, :stale_revision},
+            {:interrupted, :source_unavailable},
+            {:outcome_unknown, :source_unavailable},
+            {:outcome_unknown, :deadline_expired}
+          ],
+          key <- [{:queue_take}, {:queue_drop}] do
+        state = queued({120, 36})
+        {state, effects} = Reducer.update(state, {:queue_take})
+        [request] = requests(effects)
+        {state, _} = outcome(state, request, status, [], error: AdmissionError.new(code))
+        assert state.queue_take == nil
+
+        {_state, effects} = Reducer.update(state, key)
+
+        assert [%{kind: {:queue_edit, _, _, {:drop, 1}}}] = requests(effects),
+               "#{inspect(key)} after #{status}"
+      end
+    end
+
+    test "an edit still on its way in another conversation holds nothing here" do
+      state = queued({120, 36})
+      {state, effects} = Reducer.update(state, {:queue_drop})
+      [request] = requests(effects)
+      other = "00000000-0000-4000-8000-0000000000ff"
+      elsewhere = %{request | kind: put_elem(request.kind, 1, other)}
+      state = %{state | requests: %{request.request_id => elsewhere}}
+
+      {_state, effects} = Reducer.update(state, {:queue_take})
+      assert [%{kind: {:queue_edit, @conversation, _, {:drop, 1}}}] = requests(effects)
     end
 
     test "a message that may be cut at 2 KB is not taken" do

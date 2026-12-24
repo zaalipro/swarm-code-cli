@@ -107,11 +107,25 @@ defmodule SwarmCodeCLI.UI.Reducer.QueueCommands do
 
   @doc "`d` on a row: drops that message (numbered from 1)."
   def drop_selected(%{layers: [{:queue_list} | _]} = state) do
-    last = max(length(queued(state)) - 1, 0)
-    edit(state, {:drop, min(Map.get(state.selection, "queue_list", 0), last) + 1})
+    if editing?(state) do
+      {state, []}
+    else
+      last = max(length(queued(state)) - 1, 0)
+      edit(state, {:drop, min(Map.get(state.selection, "queue_list", 0), last) + 1})
+    end
   end
 
   def drop_selected(state), do: {state, []}
+
+  # An edit of this queue is on its way. The rows on screen are the ones from
+  # before it, so another key on them would name a message that may be gone and
+  # take the place of the text the first one brings back. Every request ends
+  # with an outcome (a refusal, a deadline, a lost connection), and with it
+  # the wait.
+  defp editing?(state) do
+    conversation = Remote.conversation(state)
+    Enum.any?(state.requests, &match?({_, %{kind: {:queue_edit, ^conversation, _, _}}}, &1))
+  end
 
   # A queued text arrives from the daemon cut at 2 KB; one that long may be
   # cut, and bringing back half a prompt would lose the rest.
@@ -123,6 +137,12 @@ defmodule SwarmCodeCLI.UI.Reducer.QueueCommands do
   `d`); the text is put in the draft when that is accepted (`answered/3`).
   """
   def take_selected(%{layers: [{:queue_list} | _]} = state) do
+    if editing?(state), do: {state, []}, else: take(state)
+  end
+
+  def take_selected(state), do: {state, []}
+
+  defp take(state) do
     texts = queued(state)
     at = min(Map.get(state.selection, "queue_list", 0), max(length(texts) - 1, 0))
 
@@ -148,8 +168,6 @@ defmodule SwarmCodeCLI.UI.Reducer.QueueCommands do
         {state, []}
     end
   end
-
-  def take_selected(state), do: {state, []}
 
   @doc "A queue edit the daemon refused: a pending take is over."
   def refused(%{queue_take: %{id: id}} = state, %{request_id: id}), do: %{state | queue_take: nil}
