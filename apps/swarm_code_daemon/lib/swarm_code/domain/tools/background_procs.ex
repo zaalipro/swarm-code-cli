@@ -562,6 +562,18 @@ defmodule SwarmCode.Domain.Tools.BackgroundProcs do
     end
   end
 
+  @doc """
+  True while the process `poll/3` would answer for has not been seen to exit.
+  It reads the table alone, so the output stays for the poll.
+  """
+  @spec running?(String.t() | nil, String.t() | nil, pos_integer()) :: boolean()
+  def running?(run_id, conversation_id, os_pid) do
+    case find_key(run_id, conversation_id, os_pid) do
+      nil -> false
+      key -> running?(key)
+    end
+  end
+
   @doc "Kills `os_pid` and its descendants and forgets it; `{:error, :unknown}` when it is gone."
   @spec stop(String.t() | nil, pos_integer()) :: :ok | {:error, :unknown}
   def stop(run_id, os_pid), do: stop(run_id, nil, os_pid)

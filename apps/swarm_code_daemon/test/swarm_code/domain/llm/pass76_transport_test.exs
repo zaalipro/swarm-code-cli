@@ -176,6 +176,162 @@ defmodule SwarmCode.Domain.LLM.Pass76TransportTest do
     refute_received {:retry, _, _, _}
   end
 
+  test "a removed model names itself, the provider and the way out, and is asked for once" do
+    words = "unknown provider for model fixture-model"
+
+    for {kind, status, body} <- [
+          {"openai_compatible", 400,
+           Jason.encode!(%{error: %{code: "model_not_found", message: words}})},
+          {"openai_compatible", 404,
+           Jason.encode!(%{error: %{message: "The model `fixture-model` does not exist"}})},
+          {"anthropic", 400, words},
+          {"anthropic", 404,
+           Jason.encode!(%{
+             type: "error",
+             error: %{type: "not_found_error", message: "model: fixture-model"}
+           })},
+          {"anthropic", 400,
+           Jason.encode!(%{
+             type: "error",
+             error: %{type: "not_found_error", message: "model: fixture-model"}
+           })},
+          {"openai_compatible", 400,
+           Jason.encode!(%{
+             error: %{message: ~s(The model "fixture-model" is not available from fixture.)}
+           })}
+        ] do
+      request = fixture(fn socket, _, _ -> HTTP.respond(socket, status, body) end, kind)
+
+      assert {:error, :model_missing, message} = LLM.stream(request, collect())
+
+      assert message ==
+               ~s(The model "fixture-model" is not available from fixture. ) <>
+                 "Choose another model, then Retry. (HTTP #{status}: #{body})"
+
+      # Whoever only has the sentence arrives at the same kind.
+      assert LLM.Error.classify(nil, nil, message) == :model_missing
+
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+      refute_received {:retry, _, _, _}
+    end
+  end
+
+  test "a wrong address keeps its own advice and is not taken for a removed model" do
+    for kind <- ["openai_compatible", "anthropic"],
+        body <- ["", ~s({"detail":"Not Found"}), "<html><a href=/models>Models</a></html>"] do
+      request = fixture(fn socket, _, _ -> HTTP.respond(socket, 404, body) end, kind)
+
+      assert {:error, :provider, message} = LLM.stream(request, collect())
+      assert message == ~s(Not found (404\): check the base URL or model for provider "fixture")
+    end
+  end
+
+  test "an address or a file that is missing beside a model keeps its own words" do
+    file = "For model fixture-model, the attached file file-123 does not exist"
+    address = "Invalid URL (POST /v1/models/chat/completions)"
+
+    for {status, words, expected} <- [
+          {400, file, "Bad request (400) from fixture: "},
+          {404, address, ~s(Not found (404\): check the base URL or model for provider "fixture")}
+        ],
+        body <- [words, Jason.encode!(%{error: %{message: words}})] do
+      request = fixture(fn socket, _, _ -> HTTP.respond(socket, status, body) end)
+
+      assert {:error, :provider, message} = LLM.stream(request, collect())
+      assert message == if(status == 400, do: expected <> body, else: expected)
+    end
+  end
+
+  test "a removed model is asked for once, whatever status says so" do
+    words = "unknown provider for model fixture-model, key fixture-private-key"
+
+    for kind <- ["openai_compatible", "anthropic"], status <- [408, 409, 429, 500, 503, 529] do
+      request =
+        fixture(
+          fn socket, _, n ->
+            if n == 1,
+              do: HTTP.respond(socket, status, words, [{"retry-after", "0"}]),
+              else: HTTP.respond(socket, 400, "request number two")
+          end,
+          kind
+        )
+
+      assert {:error, :model_missing, message} = LLM.stream(request, collect())
+
+      assert message ==
+               ~s(The model "fixture-model" is not available from fixture. ) <>
+                 "Choose another model, then Retry. (HTTP #{status}: " <>
+                 "unknown provider for model fixture-model, key [REDACTED])"
+
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+      refute_received {:retry, _, _, _}
+      # Nobody else of this provider has to wait for it.
+      assert LLM.Gate.cooldown_until(request.provider.id) == nil
+    end
+  end
+
+  test "a busy provider that names the model is asked again" do
+    for {status, words} <- [
+          {429, "Rate limit reached for model fixture-model"},
+          {503, "The model fixture-model is overloaded"}
+        ] do
+      request =
+        fixture(fn socket, _, n ->
+          if n == 1,
+            do: HTTP.respond(socket, status, words, [{"retry-after", "0"}]),
+            else: HTTP.stream(socket, [frame(%{"content" => "Ready"}, "stop")])
+        end)
+
+      assert {:ok, %Result{text: "Ready"}} = LLM.stream(request, collect())
+      shown = "HTTP #{status}"
+      assert_received {:retry, 2, 5, ^shown}
+    end
+  end
+
+  test "a removed model whose name reads like a parameter does not cost another request" do
+    for {kind, model} <- [
+          {"anthropic", "fixture-opus-4-6-thinking"},
+          {"openai_compatible", "unrecognized-reasoning_effort"}
+        ] do
+      request =
+        fixture(
+          fn socket, _, _ ->
+            HTTP.respond(socket, 400, "unknown provider for model " <> model)
+          end,
+          kind
+        )
+
+      request = %{request | model: model, effort: "medium"}
+      assert {:error, :model_missing, message} = LLM.stream(request, collect())
+      assert message =~ model
+
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+      refute_received {:retry, _, _, _}
+    end
+  end
+
+  test "a removed model reported inside a 200 has the same kind" do
+    for error <- [
+          %{"message" => "unknown provider for model fixture-model"},
+          %{
+            "code" => "model_not_found",
+            "message" => "The model `fixture-model` does not exist."
+          },
+          %{"code" => "model_not_found", "message" => "No access", "status" => 404}
+        ] do
+      request =
+        fixture(fn socket, _, _ -> HTTP.stream(socket, [HTTP.sse(%{"error" => error})]) end)
+
+      assert {:error, :model_missing, message} = LLM.stream(request, collect())
+      assert message == "fixture stream error: " <> error["message"]
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+    end
+  end
+
   test "rate limiting retries then succeeds" do
     request =
       fixture(fn socket, _, n ->
@@ -445,6 +601,145 @@ defmodule SwarmCode.Domain.LLM.Pass76TransportTest do
     end
 
     assert_receive {:callback_socket, {:error, :closed}}, 1_000
+  end
+
+  # Every message `fun` made this process receive from its transport, or send
+  # to it, as `{:receive | :send, message}`.
+  defp transport_messages(fun) do
+    me = self()
+    tracer = start_supervised!({Task, fn -> gather_messages([]) end})
+    session = :trace.session_create(__MODULE__, tracer, [])
+    1 = :trace.process(session, me, true, [:send, :receive])
+
+    value =
+      try do
+        fun.()
+      after
+        ref = :trace.delivered(session, me)
+        assert_receive {:trace_delivered, ^me, ^ref}, 5_000
+        :trace.session_destroy(session)
+      end
+
+    send(tracer, {:gathered, me})
+    assert_receive {:gathered, messages}, 5_000
+    # It ends by itself; this makes room for the next one.
+    stop_supervised(Task)
+    {value, messages}
+  end
+
+  defp gather_messages(acc) do
+    receive do
+      # The loopback server's own report of the request it was sent.
+      {:trace, _pid, :receive, {:http_request, _, _}} -> gather_messages(acc)
+      {:trace, _pid, :receive, message} -> gather_messages([{:receive, message} | acc])
+      {:trace, _pid, :send, message, _to} -> gather_messages([{:send, message} | acc])
+      {:gathered, test} -> send(test, {:gathered, Enum.reverse(acc)})
+    end
+  end
+
+  defp holding(messages, text) do
+    for {_direction, message} <- messages,
+        :binary.match(:erlang.term_to_binary(message), text) != :nomatch,
+        do: message
+  end
+
+  test "neither the request nor the answer so far travels with a streamed chunk" do
+    history = "the-history-of-this-conversation"
+
+    for kind <- ["openai_compatible", "anthropic"] do
+      frames =
+        if kind == "anthropic" do
+          delta = fn text ->
+            HTTP.event("content_block_delta", %{
+              "index" => 0,
+              "delta" => %{"type" => "text_delta", "text" => text}
+            })
+          end
+
+          [
+            HTTP.event("content_block_start", %{
+              "index" => 0,
+              "content_block" => %{"type" => "text", "text" => ""}
+            }),
+            delta.("first-words"),
+            for(n <- 1..20, do: delta.(" #{n}")),
+            HTTP.event("message_stop", %{})
+          ]
+        else
+          [
+            frame(%{"content" => "first-words"}),
+            for(n <- 1..20, do: frame(%{"content" => " #{n}"})),
+            frame(%{}, "stop")
+          ]
+        end
+
+      request =
+        fixture(fn socket, _, _ -> HTTP.stream(socket, List.flatten(frames)) end, kind)
+
+      request = %{request | messages: [%{role: "user", content: history}]}
+
+      {result, messages} = transport_messages(fn -> LLM.stream(request, nil) end)
+
+      assert {:ok, %Result{text: text}} = result
+      assert text == "first-words" <> Enum.map_join(1..20, "", &" #{&1}")
+      assert_received {:http_request, 1, %{body: body}}
+      assert body =~ history
+
+      # Twenty chunks and more came through, so there was something to look at.
+      assert length(messages) >= 20
+      assert holding(messages, history) == []
+      # The first words arrive once and are never sent back and forth again.
+      assert [_chunk] = holding(messages, "first-words")
+    end
+  end
+
+  test "an error body, too, is read without the request travelling" do
+    history = "the-history-of-this-conversation"
+    request = fixture(fn socket, _, _ -> HTTP.respond(socket, 400, "bad thing") end)
+    request = %{request | messages: [%{role: "user", content: history}]}
+
+    {result, messages} = transport_messages(fn -> LLM.stream(request, nil) end)
+
+    assert {:error, :provider, "Bad request (400) from fixture: bad thing"} = result
+    assert messages != []
+    assert holding(messages, history) == []
+  end
+
+  test "each answer of a redirect starts empty" do
+    put_env(:llm_max_response_bytes, 40)
+    again = [{"location", "/again"}]
+
+    # Three answers of 20 bytes: together they are over the ceiling.
+    request =
+      fixture(fn socket, _, n ->
+        if n < 3,
+          do: HTTP.respond(socket, 307, "moved, moved, moved.", again),
+          else: HTTP.respond(socket, 400, "the last one's words")
+      end)
+
+    assert {:error, :provider, "Bad request (400) from fixture: the last one's words"} =
+             LLM.stream(request, nil)
+
+    assert_received {:http_request, 3, %{path: "/again"}}
+
+    # An empty last answer does not inherit the words of the one before it.
+    request =
+      fixture(fn socket, _, n ->
+        if n == 1,
+          do: HTTP.respond(socket, 307, "moved", again),
+          else: HTTP.respond(socket, 400, "")
+      end)
+
+    assert {:error, :provider, "Bad request (400) from fixture: "} = LLM.stream(request, nil)
+
+    listing =
+      fixture(fn socket, _, n ->
+        if n == 1,
+          do: HTTP.respond(socket, 307, "moved", again),
+          else: HTTP.respond(socket, 200, ~s({"data": [{"id": "m"}]}))
+      end)
+
+    assert {:ok, ["m"]} = LLM.list_models(listing.provider)
   end
 
   test "a keep-alive chunk cannot restart the no-progress deadline" do

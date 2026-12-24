@@ -178,6 +178,30 @@ defmodule SwarmCode.Domain.Providers do
 
   def parse_option(_), do: nil
 
+  @doc """
+  The default models a filled model list lacks: `[{slot, model}]`, the slots named and ordered
+  like the fields of the defaults form. `providers` are the ones to look at; one with an empty
+  list says nothing about its models.
+  """
+  @spec missing_defaults(struct(), [struct()]) :: [{String.t(), String.t()}]
+  def missing_defaults(settings, providers) do
+    lists = for %{models: [_ | _] = models} = p <- providers, into: %{}, do: {p.id, models}
+
+    for {slot, provider_id, model} <- [
+          {"chat", settings.default_chat_provider_id, settings.default_chat_model},
+          {"swarm", settings.default_swarm_provider_id, settings.default_swarm_model},
+          {"validator", settings.default_validator_provider_id, settings.default_validator_model},
+          {"scheduled", settings.default_scheduled_provider_id, settings.default_scheduled_model},
+          {"workflow", settings.default_workflow_provider_id, settings.default_workflow_model},
+          {"implementer", settings.default_implementer_provider_id,
+           settings.default_implementer_model}
+        ],
+        is_binary(model),
+        models = lists[provider_id],
+        model not in models,
+        do: {slot, model}
+  end
+
   # Spec 37 §1.4: the judge falls back to the swarm model, then to the defaults —
   # a conversation that never picked a judge still gets a second opinion.
   def effective_model(%Conversation{} = conversation, :judge) do

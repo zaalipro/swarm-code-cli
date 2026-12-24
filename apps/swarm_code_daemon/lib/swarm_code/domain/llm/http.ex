@@ -459,6 +459,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
     # spec 67 T33 (G41): every response says how much of the window is left.
     with {:ok, %Req.Response{} = resp} <- result, do: capture_rate_limit(resp, provider_id)
 
+    kind = refused_kind(result)
+
     case result do
       {:ok, %Req.Response{private: %{response_too_large: true}}} ->
         text = "#{name} response exceeded #{max_bytes} bytes"
@@ -490,7 +492,10 @@ defmodule SwarmCode.Domain.LLM.HTTP do
             )
         end
 
-      {:ok, %Req.Response{status: status} = resp} when status in @retry_statuses ->
+      # A model the provider does not serve is not there on the next attempt
+      # either, whatever status says so, and nobody else has to wait for it.
+      {:ok, %Req.Response{status: status} = resp}
+      when status in @retry_statuses and kind != :model_missing ->
         retry.(
           reason_for(status),
           "HTTP #{status}",
@@ -499,7 +504,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
           patient?(nil, status, resp)
         )
 
-      {:ok, %Req.Response{status: status} = resp} when status >= 500 ->
+      {:ok, %Req.Response{status: status} = resp}
+      when status >= 500 and kind != :model_missing ->
         retry.(
           "server",
           "HTTP #{status}",
@@ -509,11 +515,10 @@ defmodule SwarmCode.Domain.LLM.HTTP do
         )
 
       {:ok, %Req.Response{status: status} = resp} ->
-        body = Map.get(resp.private, :err_body, "")
         # cli020 L2: the key this request carried goes before the snippet is
         # cut (a cut key no longer matches), whatever its length.
-        text = status_message(status, name, redact_key(error_body(resp), credentials(headers)))
-        {:error, Error.classify(status, nil, text <> " " <> to_string(body)), text}
+        words = redact_key(error_body(resp), credentials(headers))
+        {:error, kind, failure_text(kind, status, name, body["model"], words)}
 
       {:error, exception} ->
         retry.(
@@ -525,6 +530,13 @@ defmodule SwarmCode.Domain.LLM.HTTP do
         )
     end
   end
+
+  # The kind of an answer that is not a 200. Only the provider's own words are
+  # classified: the sentence made of a 404 says "model" whatever was not found.
+  defp refused_kind({:ok, %Req.Response{status: status, private: private}}) when status != 200,
+    do: Error.classify(status, nil, Map.get(private, :err_body, ""))
+
+  defp refused_kind(_result), do: nil
 
   # pass76 llm-cooldown-patience: which failures are waited out. A 429, a 529
   # and the in-band `rate_limit_error` / `overloaded_error` are; a 500 is not
@@ -695,6 +707,12 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   # clock (it pauses while the Mac sleeps). A guardian kills the transport if
   # its owner dies, and the owner kills it on every way out, so the socket
   # closes with the call.
+  #
+  # The request never crosses back: a message is copied whole, and the request is
+  # the whole conversation, so sending it with every chunk made a long history
+  # stream many times slower. The transport keeps it, the owner keeps what the
+  # callback stores in the response's `private` (the answer so far), and what
+  # goes between them is the chunk, the bare response and `:cont` or `:halt`.
   defp owned_request(method, url, options, clock) do
     if System.monotonic_time(:millisecond) >= deadline_at(clock) do
       {:error, %Req.TransportError{reason: :timeout}}
@@ -723,11 +741,11 @@ defmodule SwarmCode.Domain.LLM.HTTP do
             end
           end)
 
-        relay = fn data, pair ->
-          send(owner, {token, :chunk, data, pair})
+        relay = fn data, {req, resp} ->
+          send(owner, {token, :chunk, data, resp})
 
           receive do
-            {^token, :continue, result} -> result
+            {^token, :continue, tag} -> {tag, {req, Req.Response.put_private(resp, :held, true)}}
           end
         end
 
@@ -742,7 +760,7 @@ defmodule SwarmCode.Domain.LLM.HTTP do
       end)
 
     try do
-      await_request(worker, monitor, token, callback, clock)
+      await_request(worker, monitor, token, callback, clock, %{})
     after
       Process.exit(worker, :kill)
 
@@ -754,14 +772,20 @@ defmodule SwarmCode.Domain.LLM.HTTP do
     end
   end
 
-  defp await_request(worker, monitor, token, callback, clock) do
+  # `held` is the `private` of the answer being read. An answer that has not been
+  # through the callback yet (the next one of a redirect) starts with its own.
+  defp await_request(worker, monitor, token, callback, clock, held) do
     remaining = max(deadline_at(clock) - System.monotonic_time(:millisecond), 0)
 
     receive do
       # The callback may move the idle deadline; the next wait reads it again.
-      {^token, :chunk, data, pair} ->
-        send(worker, {token, :continue, callback.(data, pair)})
-        await_request(worker, monitor, token, callback, clock)
+      {^token, :chunk, data, resp} ->
+        {tag, {nil, resp}} = callback.(data, {nil, with_held(resp, held)})
+        send(worker, {token, :continue, tag})
+        await_request(worker, monitor, token, callback, clock, resp.private)
+
+      {^token, :result, {:ok, resp}} ->
+        {:ok, with_held(resp, held)}
 
       {^token, :result, result} ->
         result
@@ -777,6 +801,9 @@ defmodule SwarmCode.Domain.LLM.HTTP do
       remaining -> {:error, %Req.TransportError{reason: :timeout}}
     end
   end
+
+  defp with_held(%Req.Response{private: %{held: true}} = resp, held), do: %{resp | private: held}
+  defp with_held(resp, _held), do: resp
 
   defp flush_request(token) do
     receive do
@@ -1125,6 +1152,14 @@ defmodule SwarmCode.Domain.LLM.HTTP do
         {:error, "#{name} request failed: " <> Exception.message(exception)}
     end
   end
+
+  # `Error.classify/3` reads this sentence back to `:model_missing`.
+  defp failure_text(:model_missing, status, name, model, words) when is_binary(model) do
+    ~s(The model "#{model}" is not available from #{name}. ) <>
+      "Choose another model, then Retry. (HTTP #{status}: #{snippet(words)})"
+  end
+
+  defp failure_text(_kind, status, name, _model, words), do: status_message(status, name, words)
 
   @doc false
   def status_message(401, name, _body),

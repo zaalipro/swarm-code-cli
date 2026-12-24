@@ -11,6 +11,7 @@ defmodule SwarmCode.Domain.LLM.Error do
   The kinds, in the order they are tried:
 
     * `:context_overflow` — the prompt does not fit the model's window
+    * `:model_missing`    — the provider does not serve the model asked for
     * `:rate_limit`       — a 429 within a refilling window
     * `:usage_limit`      — a quota, a credit balance or a spend cap
     * `:overloaded`       — the provider's capacity, a 5xx, a 529
@@ -25,7 +26,7 @@ defmodule SwarmCode.Domain.LLM.Error do
   honest answer for "the provider said no and we do not know why".
   """
 
-  @kinds ~w(context_overflow rate_limit usage_limit overloaded unauthorized refusal
+  @kinds ~w(context_overflow model_missing rate_limit usage_limit overloaded unauthorized refusal
             network timeout provider bug)a
 
   # spec 72 B2: orchestration stop reasons — not provider errors but reasons an
@@ -49,6 +50,7 @@ defmodule SwarmCode.Domain.LLM.Error do
     "rate_limit" => "rate limit",
     "provider" => "provider error",
     "context_overflow" => "context full",
+    "model_missing" => "model not available",
     "usage_limit" => "usage limit",
     "overloaded" => "overloaded",
     "network" => "network error",
@@ -57,6 +59,7 @@ defmodule SwarmCode.Domain.LLM.Error do
 
   @type kind ::
           :context_overflow
+          | :model_missing
           | :rate_limit
           | :usage_limit
           | :overloaded
@@ -131,6 +134,7 @@ defmodule SwarmCode.Domain.LLM.Error do
 
     cond do
       SwarmCode.Domain.LLM.context_overflow?(text) -> :context_overflow
+      model_missing?(status, type, text) -> :model_missing
       type_kind != nil -> type_kind
       String.starts_with?(text, "crashed:") -> :bug
       any?(text, @usage_phrases) -> :usage_limit
@@ -144,6 +148,69 @@ defmodule SwarmCode.Domain.LLM.Error do
       true -> :provider
     end
   end
+
+  # The provider's own code or phrase, and the sentence `LLM.HTTP` makes of them,
+  # are enough alone. Every other wording counts only when a status or an error
+  # type says that a provider answered: tool errors are classified from their text
+  # too ("app/models/user.rb does not exist").
+  defp model_missing?(status, type, text) do
+    {type, words} = if status, do: provider_error(type, text), else: {type, text}
+
+    type == "model_not_found" or
+      missing_model_code?(text) or
+      String.contains?(text, "unknown provider for model") or
+      Regex.match?(~r/the model "[^"]+" is not available from /, words) or
+      ((status != nil or type != "") and says_model_missing?(words)) or
+      ((status == 404 or type == "not_found_error") and only_names_model?(words))
+  end
+
+  # The code as a word of its own, not a part of a path or of another name
+  # ("file not found: test/model_not_found_test.exs").
+  defp missing_model_code?(text),
+    do: Regex.match?(~r/(?<![\w\/.-])model_not_found(?![\w\/-]|\.\w)/, text)
+
+  # The model itself is what is missing: "The model `x` does not exist", "model 'x'
+  # not found", "models/x is not found". Not a file or an address named beside it, so
+  # a name without quotes has to look like a model's ("the model endpoint does not
+  # exist" is about the endpoint).
+  defp says_model_missing?(words) do
+    Regex.match?(
+      ~r"""
+      (?<![\w/.-]) (?<!for\s)
+      (?: model (?:\sid)? :? \s+
+          (?: ["'`] [^"'`]{1,200} ["'`] \s+
+            | [^\s"'`,;]{0,200} [\d._:/-] [^\s"'`,;]{0,200} \s+ )?
+          (?: (?:does|is|was|could) \s )? not \s (?:exist|found|be\sfound)
+        | models/ [^\s/]{1,200} \s (?:is|was) \s not \s found )
+      \b
+      """x,
+      words
+    )
+  end
+
+  # Anthropic's whole message for one is "model: x".
+  defp only_names_model?(words),
+    do: Regex.match?(~r/(?:^|[:"]\s*)model: [^\s"]+(?:$|")/, words)
+
+  # The type and the words of a provider's error body. What is not JSON (a
+  # gateway's plain text, a body cut at its ceiling) is the words itself.
+  defp provider_error(type, text) do
+    case Jason.decode(text) do
+      {:ok, json} -> error_fields(json, type, text)
+      {:error, _reason} -> {type, text}
+    end
+  end
+
+  defp error_fields([first | _rest], type, text), do: error_fields(first, type, text)
+  defp error_fields(%{"error" => %{} = error}, type, text), do: error_fields(error, type, text)
+  defp error_fields(%{"error" => words}, type, _text) when is_binary(words), do: {type, words}
+
+  defp error_fields(%{"type" => type, "message" => words}, _type, _text)
+       when is_binary(type) and is_binary(words),
+       do: {type, words}
+
+  defp error_fields(%{"message" => words}, type, _text) when is_binary(words), do: {type, words}
+  defp error_fields(_json, type, text), do: {type, text}
 
   # Anthropic's `error.type` on an in-band event, and the reason string the
   # transport retry uses for the same failures ("network", "rate limit", …).

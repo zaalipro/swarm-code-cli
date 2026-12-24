@@ -26,8 +26,10 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
         "A command still running after yield_ms (10 seconds by default) is not killed either: " <>
         "it keeps running in the background and the call returns \"exit code pending\" with " <>
         "the output so far and the os pid to poll — so starting a server and then curling it " <>
-        "takes two calls, not a timeout. Call this tool again with poll: <os pid> for more " <>
-        "of its output and its exit code once it has one, and stop: <os pid> to kill it. " <>
+        "takes two calls, not a timeout. Call this tool again with poll: <os pid>, which " <>
+        "waits up to yield_ms for it to end and returns what it printed since the last poll, " <>
+        "with its exit code once it has one: raise yield_ms to wait for a long build, lower " <>
+        "it to look at a server's output. stop: <os pid> kills it. " <>
         "Variables whose name looks like a secret are removed from the environment unless " <>
         "Settings → Limits keeps them."
 
@@ -71,14 +73,15 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
           "description" =>
             "Optional milliseconds to wait before handing a still-running command to the " <>
               "background (default 10000, minimum 1000). Raise it for a build or a test run " <>
-              "you want to wait out in one call."
+              "you want to wait out in one call. With poll: how long to wait for the process " <>
+              "to end, at most the command timeout."
         },
         "poll" => %{
           "type" => "integer",
           "description" =>
             "Instead of running a command: the os pid of a background process this run left " <>
-              "behind. Returns everything it has printed since the last poll, and its exit " <>
-              "code once it has finished."
+              "behind. Waits up to yield_ms for it to end, then returns everything it has " <>
+              "printed since the last poll, and its exit code once it has finished."
         },
         "stop" => %{
           "type" => "integer",
@@ -187,15 +190,21 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
 
   # spec 74 UX-9: the conversation comes from the trusted tool context, so the
   # next chat turn (a new run) can still reach what an earlier turn started.
+  #
+  # A poll that answered at once left a model that waits for a build nothing to
+  # do but ask again. It waits for the command's end as the call that started it
+  # did, and no longer than a command may run. Only the one read after the wait
+  # takes the output.
   defp poll_background(os_pid, args, ctx, progress) do
     run_id = Map.get(ctx, :run_id)
+    conversation_id = Map.get(ctx, :conversation_id)
     progress.(nil, "polling #{os_pid}")
 
-    case SwarmCode.Domain.Tools.BackgroundProcs.poll(
-           run_id,
-           Map.get(ctx, :conversation_id),
-           os_pid
-         ) do
+    {timeout, _configured} = timeout_for(args, ctx)
+    until = System.monotonic_time(:millisecond) + min(yield_ms(args), timeout)
+    await_end(run_id, conversation_id, os_pid, until)
+
+    case SwarmCode.Domain.Tools.BackgroundProcs.poll(run_id, conversation_id, os_pid) do
       {:ok, %{status: nil} = read} ->
         progress.(100, "still running")
 
@@ -226,6 +235,19 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
 
       {:error, :unknown} ->
         {:error, unknown_background(os_pid)}
+    end
+  end
+
+  @end_check_ms 200
+
+  # In this op's own process: stopping the agent ends the wait with it.
+  defp await_end(run_id, conversation_id, os_pid, until) do
+    left = until - System.monotonic_time(:millisecond)
+
+    if left > 0 and
+         SwarmCode.Domain.Tools.BackgroundProcs.running?(run_id, conversation_id, os_pid) do
+      Process.sleep(min(left, @end_check_ms))
+      await_end(run_id, conversation_id, os_pid, until)
     end
   end
 
@@ -1096,17 +1118,29 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   # Half the budget each, but a side that does not need its half gives it up:
   # `seq 1 5000` fits in the head alone and must come back whole, not as its
   # first 20 000 bytes (`polish9_engine_test.exs:163`).
+  #
+  # Where the head buffer ends says nothing about where the output does: up to
+  # @head_cap bytes it holds all of it and the tail is empty. So while nothing
+  # was dropped the two are one text again, and both its ends are kept.
   defp budget(buffers, limit) do
     head = buffers.head |> Enum.reverse() |> IO.iodata_to_binary()
     tail = tail_binary(buffers.tail, @tail_cap)
+    held = byte_size(head) + byte_size(tail)
 
-    if byte_size(head) + byte_size(tail) <= limit do
-      {head, tail}
-    else
-      tail_keep = min(byte_size(tail), div(limit, 2))
-      head_keep = min(byte_size(head), limit - tail_keep)
-      tail_keep = min(byte_size(tail), limit - head_keep)
-      {clip(head, :head, head_keep), clip(tail, :tail, tail_keep)}
+    cond do
+      held <= limit ->
+        {head, tail}
+
+      held == buffers.total ->
+        text = head <> tail
+        tail_keep = div(limit, 2)
+        {clip(text, :head, limit - tail_keep), clip(text, :tail, tail_keep)}
+
+      true ->
+        tail_keep = min(byte_size(tail), div(limit, 2))
+        head_keep = min(byte_size(head), limit - tail_keep)
+        tail_keep = min(byte_size(tail), limit - head_keep)
+        {clip(head, :head, head_keep), clip(tail, :tail, tail_keep)}
     end
   end
 

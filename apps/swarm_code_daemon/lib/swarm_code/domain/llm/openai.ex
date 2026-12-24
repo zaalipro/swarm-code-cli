@@ -182,7 +182,8 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   defp provider_id(%Request{provider: %{id: id}}) when is_binary(id), do: id
   defp provider_id(_request), do: nil
 
-  # Spec 51 §6.1: the `code`/`status` of the in-band error object.
+  # Spec 51 §6.1: the `code`/`status` of the in-band error object. A code that is
+  # a word reaches the classifier as the provider's error type.
   defp in_band_kind(acc) do
     SwarmCode.Domain.LLM.Error.classify(
       status_code(acc[:error_code]),
@@ -201,6 +202,11 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   end
 
   defp status_code(_code), do: nil
+
+  # A missing model is not a parameter the server refused: its name may read like
+  # one, and no other request to it helps.
+  defp settle_error(message, %{r: r}, :model_missing),
+    do: {:error, :model_missing, HTTP.redact_key(message, [key(r.provider)])}
 
   # Each arm retries at most once per call (`tried`), after remembering what
   # the 400 taught in `ProviderCaps`, so the next call does not ask again.
@@ -674,6 +680,9 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   defp put_error(acc, error, name),
     do: %{acc | error: stream_error(error, name, acc.secret), error_code: error_code(error)}
 
+  # The one code that is a word and decides something: it says what is missing
+  # where the message and a status beside it may not.
+  defp error_code(%{"code" => "model_not_found" = code}), do: code
   defp error_code(%{"code" => code}) when is_integer(code), do: code
   defp error_code(%{"status" => status}) when is_integer(status), do: status
 

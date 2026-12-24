@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "8f97fff2e21023be95251d8df7b05d680474dac0",
+  "upstream_commit": "2af77d7f28b9d7a630373f72f8a723cf4c74d392",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -158,6 +158,8 @@
         "tools/polish53_tools_test.exs",
         "tools/polish60_command_safety_test.exs",
         "tools/polish62_command_safety_test.exs",
+        "tools/polish62_output_budget_test.exs",
+        "tools/polish63_yield_test.exs",
         "tools/polish74_bo2_command_safety_test.exs",
         "workflows/host_test.exs",
         "workflows/panel_bound_test.exs",

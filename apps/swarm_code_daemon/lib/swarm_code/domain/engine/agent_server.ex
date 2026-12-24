@@ -1462,14 +1462,30 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   # spec 70 A2
   defp record_doom_calls(state) do
     sigs =
-      state.order
-      |> Enum.map(&Map.fetch!(state.calls, &1))
-      |> Enum.reject(&(&1.name in @doom_exempt))
-      |> Enum.map(fn call -> {call.name, :erlang.phash2(call.args)} end)
+      for op_id <- state.order,
+          call = Map.fetch!(state.calls, op_id),
+          call.name not in @doom_exempt do
+        # A poll that found its command still running has waited for it. Under its
+        # own op id it equals no other call, and the calls around it are no row.
+        if waited_for_command?(call, Map.fetch!(state.results, op_id)),
+          do: {call.name, op_id},
+          else: {call.name, :erlang.phash2(call.args)}
+      end
 
     recent = Enum.take(sigs ++ state.recent_calls, @doom_threshold + 1)
     %{state | recent_calls: recent}
   end
+
+  # The words are `Tools.RunCommand`'s. A server that is started again and again
+  # says them too, so the call must be a poll (the tool's one read); a poll of a
+  # process that is unknown or has ended does not wait and stays under the guard.
+  defp waited_for_command?(
+         %{name: "run_command", args: args},
+         {"exit code pending" <> _, false, _images}
+       ),
+       do: SwarmCode.Domain.Tools.RunCommand.permission(args) == :read
+
+  defp waited_for_command?(_call, _result), do: false
 
   # spec 70 A2: returns `{:stop, reason}` or updated state.
   defp check_doom_loop(%{recent_calls: recent} = state)

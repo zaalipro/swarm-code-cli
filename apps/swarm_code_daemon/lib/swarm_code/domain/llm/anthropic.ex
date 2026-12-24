@@ -25,6 +25,11 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
     sent_level = SwarmCode.Domain.LLM.Efforts.level(r)
 
     case attempt(r, on_event) do
+      # A missing model is not a parameter the server refused, though its name may
+      # hold one ("…-thinking"): no other request to it helps.
+      {:error, :model_missing, _message} = error ->
+        error
+
       {:error, _kind, message} = error ->
         cond do
           # Spec 30 §1.4: the request carried continuation state the server would
