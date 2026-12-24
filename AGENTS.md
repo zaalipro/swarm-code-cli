@@ -118,7 +118,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `8f97fff2` (pass 91, archived sessions, desktop 1.2.0; before it `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `176afd23` (pass 92, reliability fixes; before it `8f97fff2`, pass 91, archived sessions, desktop 1.2.0, `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -192,7 +192,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration) and `176afd23` (pass 92, no migration); its schema contract is
   `desktop-8f97fff` (62 migrations, `apps/swarm_code_daemon/priv/schema/desktop-8f97fff.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329`, `20261125051910`,
@@ -1136,3 +1136,38 @@ older `ncode serve` closes the connection on the new operations, so update the t
   the session is told to the next shell watch (`moved`): the switch ends every watch there was.
 - A title is one line of at most 120 characters and 480 bytes everywhere
   (`ServiceRequest.session_title?/1`).
+
+## Pass 92 (reliability fixes) facts
+
+- Pin: `provenance/sync-rules.json` pins desktop `176afd23` (no migration, schema contract still
+  `desktop-8f97fff`). Eight domain files changed: a missing model has the kind `model_missing`, the
+  request never leaves the HTTP transport process, long command output keeps both ends, and
+  `run_command` with `poll` waits up to `yield_ms`, so a test that polls a live process passes
+  `yield_ms: 1_000`.
+- **The newest page** of `PersistedProjection.records/5` (no cursor) is the missing question and
+  answer of every run it shows, then the newest rows without a gap, as many as leave room for them:
+  a run has both messages there or none of its rows. `before_cursor` is the first of the rows
+  without a gap. A chat turn's answer row is written before its steps, so it is one of the run's
+  oldest rows. A page read with a cursor has no gap and holds such a message again in its place, so
+  a client joins pages by id and sorts by `created_sequence`.
+- **The main view pages back**: the workspace's transcript carries its own cursor, beside the runs'.
+  The terminal holds 512 rows a table, so it asks for about one older page. An older page never
+  replaces a message that is still being written (`Pages.merge_page/3`): the watch's queue brings
+  its words in order.
+- **A snapshot is measured with its envelope** (`Frame.max_value_bytes/0`): a body that fits alone
+  and not in its frame closed the connection. `@snapshot_steps` ends with previews of 512 and 128
+  bytes that open through their details.
+- **`ncode -p`** reads a finished turn's answer by its run id when the last page lacks it
+  (`OneShot.read_answers/3`), prints each answer to its end before the next one and lists them by
+  their created sequence. stream-json writes what the watch had not delivered yet before the
+  summary (`complete_records/1`), since a run's end is heard on the shell's watch too. A done chat, goal or judged turn without a stored answer it could read is
+  `answer_incomplete`; swarms, workflows and compactions owe none. With `--fail-on-denied` on a turn
+  it joined, it reads that run's own pages back (at most 20) for an earlier denial.
+- A rewind to a message a fork copied makes the service resync the conversation's watches
+  (`read_again/1`): no run folds those rows, and the terminal may hold older ones than the page.
+- A question may have no options (a workflow's `await_user`): the note opens in its text field, and
+  `--plain` takes `answer ID@REV your words`. `PersistedBackend.workflow_gate/3` bounds the card, and
+  the workflow gets the option it wrote, never the shortened one of the card.
+- `Turns.next_step` names where the failed run's own model is changed (by its kind),
+  `AllRuns.advice_rows` names the setting for agents and keeps the text match for rows without a
+  kind, and Settings' `Values.state/5` flags a default model its provider's non-empty list lacks.

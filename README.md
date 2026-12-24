@@ -371,7 +371,7 @@ Exit `1`, the session or the run failed:
 | `prompt_not_sent` | The prompt was refused (for example `/settings` needs the full-screen view, and `/attach` as the prompt stages an image for a later message that `-p` never sends; also a prompt that would wait on the conversation's queue behind a running compaction or turn, a prompt with `--approval` that would join a turn another ncode session started, and a `/resume-run` or `/workflow resume` whose run would not run in that `--approval` mode). |
 | `conversation_busy` | The conversation still has a turn running; use `--new`. |
 | `run_not_started` | The prompt started no run (attached to ncode serve, also a prompt that went to the conversation's queue); or the conversation was compacted first and the prompt's turn after the compaction could not be followed. |
-| `answer_incomplete` | The run finished, but its answer could not be read in full (the partial text is printed). |
+| `answer_incomplete` | The run finished, but its answer could not be read in full (the partial text is printed), or, with `--fail-on-denied` on a turn the prompt joined, not all of its tool calls could be checked. |
 | `output_not_written` | `-o FILE` could not be written; the answer was printed as usual. |
 | `run_failed` | A run, or one it launched, failed. |
 | `run_stopped` | A run was stopped by someone else. |
