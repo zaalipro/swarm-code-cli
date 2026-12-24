@@ -559,7 +559,7 @@ defmodule SwarmCodeCLI.Plain.Session do
   defp local(state, {:open_layer, :help}) do
     write(state, [
       {:stdout,
-       "Commands: send -- TEXT; queue -- TEXT; answer ID@REV OPTION; pause RUN; continue RUN; stop RUN; retry RUN@REV; stop-agent RUN AGENT@REV; go conversation ID; activity; inspect RUN [overview|agents|timeline|changes]; detail REF; detail next; detail retry; back; detach\n"}
+       "Commands: send -- TEXT; queue -- TEXT; answer ID@REV OPTION, or your words when it has none; pause RUN; continue RUN; stop RUN; retry RUN@REV; stop-agent RUN AGENT@REV; go conversation ID; activity; inspect RUN [overview|agents|timeline|changes]; detail REF; detail next; detail retry; back; detach\n"}
     ])
   end
 

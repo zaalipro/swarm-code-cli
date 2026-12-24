@@ -127,6 +127,41 @@ defmodule SwarmCodeCLI.Plain.PresenterTest do
     assert {:ok, {:intent, {:run_control, :stop, "r"}}} = Command.parse("stop r", p, @scope)
   end
 
+  test "a question without options is answered in your own words" do
+    open = %{prompt() | question: %{prompt().question | options: []}}
+    snapshot = delivery(%{ready() | interactions: [open]})
+    assert {:ok, _} = Delivery.validate(snapshot)
+
+    {p, records} = Presenter.present(Presenter.new(%Options{}), "epoch", snapshot)
+    assert output(records) =~ "\nanswer q@7 your words\n"
+
+    answered = fn words ->
+      {:ok,
+       {:intent, {:answer_question, "r", "n", "q", 7, %{option_ids: [], custom_text: words}}}}
+    end
+
+    for {line, words} <- [
+          {"answer q@7 name and age", "name and age"},
+          {"answer q@7 1", "1"},
+          {~S(answer q@7 "don't, yet"), "don't, yet"}
+        ] do
+      assert Command.parse(line, p, @scope) == answered.(words)
+    end
+
+    # What cannot be sent says how it is typed.
+    for line <- ["answer q@7", "answer q@7 don't", "answer q@7 ' '", "1"] do
+      assert {:error, error} = Command.parse(line, p, @scope)
+      assert SwarmCodeCLI.UI.SafeText.value(error) == ~S(Use answer q@7 "your words".)
+    end
+
+    assert {:error, _} = Command.parse("answer q@6 name", p, @scope)
+    assert {:error, _} = Command.parse("answer other@7 name", p, @scope)
+
+    # With options, only one of them is an answer.
+    {p, _} = Presenter.present(Presenter.new(%Options{}), "epoch", delivery(ready()))
+    assert {:error, _} = Command.parse("answer q@7 name and age", p, @scope)
+  end
+
   test "async output repeats the current prompt exactly once and settlement invalidates it" do
     {p, _} = Presenter.present(Presenter.new(%Options{}), "epoch", delivery(ready()))
 

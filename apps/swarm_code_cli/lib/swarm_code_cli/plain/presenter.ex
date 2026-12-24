@@ -129,7 +129,7 @@ defmodule SwarmCodeCLI.Plain.Presenter do
               "answer ",
               reference,
               " ",
-              Enum.map_join(Enum.take(options, 1), " ", & &1.id)
+              if(options == [], do: "your words", else: hd(options).id)
             ])
           ]
 

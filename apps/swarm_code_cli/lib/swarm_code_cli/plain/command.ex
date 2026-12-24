@@ -52,14 +52,12 @@ defmodule SwarmCodeCLI.Plain.Command do
          do: intent({:steer, run, node, text, refs})
   end
 
-  defp decode(["answer", reference | options], p) do
+  defp decode(["answer", reference | words], p) do
     with {:ok, id, rev} <- reference(reference),
-         %{kind: :question, state: :pending, expected_revision: ^rev, question: question} =
+         %{kind: :question, state: :pending, expected_revision: ^rev, question: %{} = question} =
            interaction <- p.interactions[id],
-         true <- question != nil and valid_refs?(options) and options != [],
-         true <- question.multiple or length(options) == 1,
-         true <- Enum.all?(options, fn id -> Enum.any?(question.options, &(&1.id == id)) end) do
-      intent({:answer_question, interaction.run_id, interaction.node_id, id, rev, options})
+         {:ok, answer} <- answer(question, words) do
+      intent({:answer_question, interaction.run_id, interaction.node_id, id, rev, answer})
     else
       _ -> :error
     end
@@ -213,6 +211,20 @@ defmodule SwarmCodeCLI.Plain.Command do
   end
 
   defp decode(_, _), do: :error
+
+  # A question without options is answered in the user's own words.
+  defp answer(%{options: []}, words),
+    do: {:ok, %{option_ids: [], custom_text: Enum.join(words, " ")}}
+
+  defp answer(question, options) do
+    known = Enum.map(question.options, & &1.id)
+
+    if valid_refs?(options) and options != [] and Enum.all?(options, &(&1 in known)) and
+         (question.multiple or length(options) == 1),
+       do: {:ok, options},
+       else: :error
+  end
+
   defp compose(words, p, target?), do: options(words, p, target?, nil, [])
 
   defp options(["--" | words], p, _, target, refs) do
@@ -300,19 +312,24 @@ defmodule SwarmCodeCLI.Plain.Command do
     numbered? =
       is_binary(line) and byte_size(line) <= 5 and Regex.match?(~r/^[0-9]+(?:\r?\n)?$/, line)
 
-    case {numbered?, p.current_prompt} do
-      {true, %{kind: :question, question: %{options: [option | _]}} = prompt} ->
-        message =
-          "Use answer " <>
-            prompt.id <>
-            "@" <> Integer.to_string(prompt.expected_revision) <> " " <> option.id <> "."
+    answer? = numbered? or (is_binary(line) and String.starts_with?(line, "answer "))
 
-        {:ok, text} = SafeText.external(message, Limits.content())
-        {:error, text}
+    case p.current_prompt do
+      %{kind: :question, question: %{options: [option | _]}} = prompt when numbered? ->
+        use_answer(prompt, option.id)
+
+      %{kind: :question, question: %{options: []}} = prompt when answer? ->
+        use_answer(prompt, ~S("your words"))
 
       _ ->
         diagnostic()
     end
+  end
+
+  defp use_answer(prompt, answer) do
+    reference = prompt.id <> "@" <> Integer.to_string(prompt.expected_revision)
+    {:ok, text} = SafeText.external("Use answer #{reference} #{answer}.", Limits.content())
+    {:error, text}
   end
 
   defp diagnostic do
