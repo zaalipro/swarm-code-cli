@@ -149,20 +149,44 @@ defmodule SwarmCode.Domain.LLM.Error do
     end
   end
 
-  # The provider's own code or phrase, and the sentence `LLM.HTTP` makes of them,
-  # are enough alone. Every other wording counts only when a status or an error
-  # type says that a provider answered: tool errors are classified from their text
-  # too ("app/models/user.rb does not exist").
+  # Tool errors are classified from their text too ("file not found:
+  # model_not_found", "app/models/user.rb does not exist"). So of text alone only the
+  # sentence `LLM.HTTP` makes counts; every other wording needs a status or an error
+  # type, which say that a provider answered.
+  defp model_missing?(nil, "", text), do: advises_another_model?(text)
+
   defp model_missing?(status, type, text) do
     {type, words} = if status, do: provider_error(type, text), else: {type, text}
 
-    type == "model_not_found" or
-      missing_model_code?(text) or
-      String.contains?(text, "unknown provider for model") or
-      Regex.match?(~r/the model "[^"]+" is not available from /, words) or
-      ((status != nil or type != "") and says_model_missing?(words)) or
-      ((status == 404 or type == "not_found_error") and only_names_model?(words))
+    type == "model_not_found" or advises_another_model?(words) or
+      (not web_page?(text) and
+         (missing_model_code?(text) or
+            String.contains?(text, "unknown provider for model") or
+            says_model_missing?(words) or
+            says_model_invalid?(words) or
+            (refused?(status, type) and says_model_unavailable?(words)) or
+            ((status == 404 or type == "not_found_error") and only_names_model?(words))))
   end
+
+  defp advises_another_model?(text) do
+    Regex.match?(
+      ~r/the model "[^"]+" is not available from .+?\. choose another model, then retry\./,
+      text
+    )
+  end
+
+  # The same beginning in a provider's own words can be about now ("… from this
+  # server while it restarts"), so it counts only where the status, or the type of an
+  # error inside a stream, is not one that is worth another try.
+  defp says_model_unavailable?(words),
+    do: Regex.match?(~r/the model "[^"]+" is not available from /, words)
+
+  defp refused?(nil, type), do: by_type(type) == :provider
+  defp refused?(status, _type), do: status in 400..499 and status not in [408, 409, 425, 429]
+
+  # A web site answers a wrong address with a page of its own; its text is about
+  # anything.
+  defp web_page?(text), do: Regex.match?(~r/\A\s*<(?:!doctype|html)\b/, text)
 
   # The code as a word of its own, not a part of a path or of another name
   # ("file not found: test/model_not_found_test.exs").
@@ -188,16 +212,26 @@ defmodule SwarmCode.Domain.LLM.Error do
     )
   end
 
+  # Gateways that check the name against their own list: "x is not a valid model ID"
+  # and "Invalid model name passed in model=x".
+  defp says_model_invalid?(words) do
+    Regex.match?(
+      ~r/\S is not a valid model id\b|\binvalid model name passed in model=\S/,
+      words
+    )
+  end
+
   # Anthropic's whole message for one is "model: x".
   defp only_names_model?(words),
     do: Regex.match?(~r/(?:^|[:"]\s*)model: [^\s"]+(?:$|")/, words)
 
   # The type and the words of a provider's error body. What is not JSON (a
-  # gateway's plain text, a body cut at its ceiling) is the words itself.
+  # gateway's plain text, a body cut at its ceiling) is the words itself; a cut one
+  # still has the backslashes in front of its quotes.
   defp provider_error(type, text) do
     case Jason.decode(text) do
       {:ok, json} -> error_fields(json, type, text)
-      {:error, _reason} -> {type, text}
+      {:error, _reason} -> {type, String.replace(text, ~S(\"), ~S("))}
     end
   end
 

@@ -272,10 +272,29 @@ defmodule SwarmCode.Domain.LLM.Pass76TransportTest do
     end
   end
 
+  test "a removed model at the front of a long error body is asked for once" do
+    body =
+      ~S({"error":{"message":"model \"fixture-model\" not found","diagnostic":") <>
+        String.duplicate("x", 66_000) <> ~S("}})
+
+    request = fixture(fn socket, _, _ -> HTTP.respond(socket, 503, body) end)
+
+    assert {:error, :model_missing, message} = LLM.stream(request, collect())
+    assert message =~ ~s(The model "fixture-model" is not available from fixture. )
+    refute message =~ "xxx"
+    refute_received {:retry, _, _, _}
+    assert LLM.Gate.cooldown_until(request.provider.id) == nil
+  end
+
   test "a busy provider that names the model is asked again" do
     for {status, words} <- [
           {429, "Rate limit reached for model fixture-model"},
-          {503, "The model fixture-model is overloaded"}
+          {503, "The model fixture-model is overloaded"},
+          {429,
+           ~s(The model "fixture-model" is not available from this provider until your ) <>
+             "rate limit resets."},
+          {503,
+           ~s(The model "fixture-model" is not available from this server while it restarts.)}
         ] do
       request =
         fixture(fn socket, _, n ->
@@ -331,6 +350,59 @@ defmodule SwarmCode.Domain.LLM.Pass76TransportTest do
       refute_received {:http_request, 2, _}
     end
   end
+
+  test "a removed model reported inside a 200 needs no code when its words are clear" do
+    words = "The model `fixture-model` does not exist or you do not have access to it."
+
+    for {kind, error} <- [
+          {"openai_compatible", %{"type" => "invalid_request_error", "message" => words}},
+          {"openai_compatible",
+           %{"type" => "invalid_request_error", "code" => "bad_model", "message" => words}},
+          {"openai_compatible", %{"message" => words}},
+          {"anthropic", %{"type" => "invalid_request_error", "message" => words}},
+          {"anthropic", %{"message" => words}}
+        ] do
+      request =
+        fixture(fn socket, _, _ -> HTTP.stream(socket, [in_band_error(kind, error)]) end, kind)
+
+      assert {:error, :model_missing, message} = LLM.stream(request, collect())
+      assert message == "fixture stream error: " <> words
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+    end
+  end
+
+  test "the code of a removed model wins over a type that is usually worth another try" do
+    error = %{
+      "type" => "api_error",
+      "code" => "model_not_found",
+      "message" => "No such deployment"
+    }
+
+    for kind <- ["openai_compatible", "anthropic"] do
+      request =
+        fixture(
+          fn socket, _, n ->
+            if n == 1,
+              do: HTTP.stream(socket, [in_band_error(kind, error)]),
+              else: HTTP.respond(socket, 400, "request number two")
+          end,
+          kind
+        )
+
+      assert {:error, :model_missing, "fixture stream error: No such deployment"} =
+               LLM.stream(request, collect())
+
+      assert_received {:http_request, 1, _}
+      refute_received {:http_request, 2, _}
+      refute_received {:retry, _, _, _}
+    end
+  end
+
+  defp in_band_error("anthropic", error),
+    do: HTTP.event("error", %{"type" => "error", "error" => error})
+
+  defp in_band_error(_openai, error), do: HTTP.sse(%{"error" => error})
 
   test "rate limiting retries then succeeds" do
     request =

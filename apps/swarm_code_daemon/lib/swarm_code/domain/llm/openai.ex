@@ -182,14 +182,12 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
   defp provider_id(%Request{provider: %{id: id}}) when is_binary(id), do: id
   defp provider_id(_request), do: nil
 
-  # Spec 51 §6.1: the `code`/`status` of the in-band error object. A code that is
-  # a word reaches the classifier as the provider's error type.
+  # Spec 51 §6.1: the `code`/`status` of the in-band error object. Without one the
+  # error is still the provider's own, and its words count as they do in an HTTP
+  # answer: "error" is a type that names no kind by itself.
   defp in_band_kind(acc) do
-    SwarmCode.Domain.LLM.Error.classify(
-      status_code(acc[:error_code]),
-      acc[:error_code],
-      acc[:error]
-    )
+    code = acc[:error_code]
+    SwarmCode.Domain.LLM.Error.classify(status_code(code), code || "error", acc[:error])
   end
 
   defp status_code(code) when is_integer(code), do: code

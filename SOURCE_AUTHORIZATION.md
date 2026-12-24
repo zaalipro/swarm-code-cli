@@ -414,3 +414,15 @@ partial index), so there are 62. The mapped upstream changes since `d243360c` ar
 `lib/swarm_code/conversations.ex`, `conversations/conversation.ex`, `conversations/run.ex`,
 `scheduled.ex`, `storage.ex`, `workflows.ex`, and the version in `mcp/client.ex` and
 `lsp/client.ex`. The recorded copyright, MIT license and NOTICE terms remain in place.
+
+## Addendum: desktop commits 2af77d7f and 176afd23 (pass 92, reliability fixes, 2026-12-24)
+
+The CLI pins `176afd235d9f6ff30ad1d3949e157052bfd1b814`, the desktop's pass 92, from the same
+project and owner; files that last changed in the same pass at
+`2af77d7f28b9d7a630373f72f8a723cf4c74d392` keep that commit in the ledger. The mapped upstream
+changes since `8f97fff2` are `lib/swarm_code/engine/agent_server.ex`, `llm/anthropic.ex`,
+`llm/error.ex`, `llm/http.ex`, `llm/openai.ex`, `providers.ex`, `tools/background_procs.ex` and
+`tools/run_command.ex`, and the tests `llm/pass76_transport_test.exs`,
+`tools/polish62_output_budget_test.exs` and `tools/polish63_yield_test.exs` (the last two newly
+mapped). The 62 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms
+remain in place.

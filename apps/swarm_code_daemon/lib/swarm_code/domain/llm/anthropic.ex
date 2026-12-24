@@ -917,7 +917,7 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
       acc
       | error: "#{name} stream error: " <> HTTP.redact_key(message, [acc.secret]),
         # Spec 51 §6.1: `retry_if/1` reads the type, not the prose.
-        error_type: get_in(json, ["error", "type"])
+        error_type: in_band_type(json["error"])
     }
   end
 
@@ -925,6 +925,12 @@ defmodule SwarmCode.Domain.LLM.Anthropic do
   defp apply_event("message_stop", _json, acc, _on_event, _name), do: %{acc | completed?: true}
 
   defp apply_event(_type, _json, acc, _on_event, _name), do: acc
+
+  # The code of a missing model says more than the type beside it, which may be one
+  # that is worth another try. An error without a type is still the provider's own.
+  defp in_band_type(%{"code" => "model_not_found" = code}), do: code
+  defp in_band_type(%{"type" => type}) when is_binary(type), do: type
+  defp in_band_type(_error), do: "error"
 
   defp open(acc, index, entry), do: %{acc | blocks: Map.put(acc.blocks, index, entry)}
 
