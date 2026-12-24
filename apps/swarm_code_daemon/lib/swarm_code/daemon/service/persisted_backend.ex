@@ -23,7 +23,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   use GenServer
   import Ecto.Query, only: [from: 2]
   alias SwarmCode.Domain.{Attachments, Conversations, Engine, Projects, Repo}
-  alias SwarmCode.Protocol.ServiceRequest
+  alias SwarmCode.Protocol.{Frame, ServiceRequest}
   alias SwarmCode.Domain.Engine.{Events, Questions, RunServer}
   @max_models 400
   # pass70 C8: finished-run checkpoints whose change facts a reload computes.
@@ -8139,8 +8139,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       else: body
   end
 
+  # A client may ask for a body as long as a whole frame, but it travels in a message.
   defp fit(kind, body, bytes) do
-    if byte_size(Jason.encode!(body)) <= bytes,
+    if byte_size(Jason.encode!(body)) <= min(bytes, Frame.max_value_bytes()),
       do: {:ok, kind, body},
       else: {:error, :capacity_exceeded}
   end

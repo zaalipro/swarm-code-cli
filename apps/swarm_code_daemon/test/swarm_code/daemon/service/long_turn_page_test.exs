@@ -12,6 +12,7 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
   alias SwarmCode.Daemon.Service.PersistedProjection
   alias SwarmCode.Domain.{Conversations, Repo}
   alias SwarmCode.Domain.Conversations.{Message, Node, Run}
+  alias SwarmCode.Protocol
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
 
   @start ~U[2026-01-01 00:00:00.000000Z]
@@ -53,7 +54,7 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     row |> struct!(extra) |> Repo.insert!()
   end
 
-  defp read!(run, second) do
+  defp read!(run, second, result \\ "ok") do
     Repo.insert!(%Node{
       run_id: run.id,
       kind: "op",
@@ -61,7 +62,7 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
       name: "read_file",
       title: "read #{second}",
       status: "done",
-      result: "ok",
+      result: result,
       position: second,
       inserted_at: at(second),
       updated_at: at(second)
@@ -398,6 +399,76 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
         assert item["text"] != "" and String.starts_with?(@escaped, item["text"])
         assert %{"id" => _, "total_bytes" => 9_000} = item["detail_ref"]
       end
+    end
+  end
+
+  # The message `body` travels in, with its longest scope, nonce and reference.
+  defp sent(scope, body, type) do
+    Protocol.Frame.encode(%Protocol.Message{
+      version: 1,
+      type: type,
+      request_id: if(type == :response, do: Ecto.UUID.generate()),
+      nonce: Base.url_encode64(:binary.copy(<<255>>, 32), padding: false),
+      scope: scope,
+      sequence: if(type == :event, do: 0),
+      occurred_at: DateTime.to_iso8601(DateTime.utc_now()),
+      body: body
+    })
+  end
+
+  test "a snapshot is measured as it is sent, with what the message has around it", c do
+    run = run!(c.conversation, 0)
+    say!(run, 1, "user", String.duplicate("\e", 8_192))
+    answer = say!(run, 2, "assistant", "")
+    for i <- 1..198, do: read!(run, 2 + i, String.duplicate("\e", 693))
+    conversation = scope(c.conversation)
+
+    # The longest reference a terminal may give its watch, each byte of it two in JSON.
+    ref = String.duplicate("\"", 256)
+
+    watched = fn slot, scope ->
+      {_, revision, kind, body} = watch(start_backend(c, c.conversation), scope, slot, ref)
+
+      {body["transcript"], body,
+       sent(
+         scope,
+         %{
+           "op" => "watch_ready",
+           "watch_ref" => ref,
+           "revision" => revision,
+           "body_kind" => kind,
+           "value" => body
+         },
+         :event
+       )}
+    end
+
+    asked = fn slot, scope ->
+      body = page(start_backend(c, c.conversation), scope, slot)
+      reply = %{"op" => "result", "response_kind" => "transcript_window", "value" => body}
+      {body, body, sent(scope, reply, :response)}
+    end
+
+    whole = Protocol.Frame.max_value_bytes()
+
+    for {read, slot, scope} <- [
+          {watched, "workspace", conversation},
+          {watched, "inspector", %Scope{kind: :run, id: run.id, generation: 3}},
+          {asked, "transcript", conversation}
+        ],
+        bytes <- [1_048_576, whole + 1, whole] do
+      # The answer is as long as makes the body `bytes` long with every text at its longest.
+      Repo.update!(Ecto.Changeset.change(answer, content: "."))
+      {_, body, {:ok, _}} = read.(slot, scope)
+      room = bytes - byte_size(Jason.encode!(body)) + 1
+      assert room in 1_000..8_192
+      Repo.update!(Ecto.Changeset.change(answer, content: String.duplicate(".", room)))
+
+      # Past what a message holds the texts are shorter, and nothing is left out.
+      assert {transcript, _body, {:ok, _frame}} = read.(slot, scope)
+      assert [_question, %{"text" => text} | _] = transcript["items"]
+      assert length(transcript["items"]) == 200
+      assert byte_size(text) == if(bytes == whole, do: room, else: min(room, 2_048))
     end
   end
 

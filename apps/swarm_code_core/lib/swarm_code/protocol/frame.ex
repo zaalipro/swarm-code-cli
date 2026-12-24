@@ -5,6 +5,14 @@ defmodule SwarmCode.Protocol.Frame do
 
   @default_max_frame_bytes 1_048_576
 
+  # What a message has around the `value` of its body: some 400 bytes of envelope and
+  # names, and a watch reference of at most 256 (two each in JSON at the most).
+  @around_value_bytes 1_024
+
+  @doc "The most bytes the JSON of a reply's or a snapshot's `value` may have to fit one frame."
+  @spec max_value_bytes() :: pos_integer()
+  def max_value_bytes, do: @default_max_frame_bytes - @around_value_bytes
+
   @doc "Encode a message as a four-byte unsigned length followed by JSON iodata."
   @spec encode(Message.t()) :: {:ok, iodata()} | {:error, Error.t()}
   def encode(message) do
