@@ -704,6 +704,60 @@ defmodule SwarmCodeCLI.Release.Pass89aAttachE2ETest do
 
   test("the question case with --add-dir", c, do: foreign_wait_case(c, :question, true))
 
+  test "--fail-on-denied finds what a long turn was refused before the message joined it", c do
+    c = start_stack(c)
+    test = self()
+    {:ok, other} = Conversations.create(c.world.project.id)
+    {other, _provider, _server} = Fixture.provider!(c.world, other, held_reply(test))
+
+    try do
+      {:ok, run_id} = Engine.start_chat_turn(other, "read it all")
+      assert_receive {:held, model}, 30_000
+      now = DateTime.utc_now()
+
+      # The first of its 450 steps was refused: two pages of the turn are newer.
+      for n <- 1..450 do
+        at = DateTime.add(now, n, :millisecond)
+
+        Repo.insert!(%SwarmCode.Domain.Conversations.Node{
+          run_id: run_id,
+          kind: "op",
+          op_type: if(n == 1, do: "write_file", else: "read_file"),
+          title: "notes.md",
+          status: if(n == 1, do: "failed", else: "done"),
+          error: if(n == 1, do: "blocked by rule write_file"),
+          position: n,
+          inserted_at: at,
+          updated_at: at
+        })
+      end
+
+      start_supervised!(
+        {Task,
+         fn ->
+           options = [conversation: other.id, tracked_hook: hook(test), fail_on_denied: true]
+           result = headless_with_stderr({:prompt, "and also this", :json}, opts(c, options))
+           send(test, {:done, result})
+         end},
+        id: :joining_one_shot
+      )
+
+      assert_receive {:tracked, _pid, {:steered, ids}}, 30_000
+      assert run_id in ids
+      send(model, :release)
+
+      assert_receive {:done, {1, stdout, stderr}}, 60_000
+
+      assert %{"reason" => "denied", "state" => "done", "denied" => [denied]} =
+               Jason.decode!(stdout)
+
+      assert denied == %{"tool" => "write_file", "command" => "notes.md"}
+      assert stderr =~ "1 tool call(s) were denied"
+    after
+      Engine.stop_all(other.id)
+    end
+  end
+
   # The start of the wait of `node_id`, in microseconds: what the service
   # sends as its `expected_revision`.
   defp wait_revision(conversation_id, run_id, node_id) do

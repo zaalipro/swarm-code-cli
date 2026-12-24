@@ -313,4 +313,124 @@ defmodule SwarmCodeCLI.Plain.OneShotRunPageTest do
     assert %{"reason" => "run_failed", "state" => "failed", "text" => "half of it"} =
              json(context)
   end
+
+  # What was refused before the prompt joined the turn was never heard, and is older than
+  # the final page when the turn is long.
+  describe "--fail-on-denied on a turn the prompt joined" do
+    defp joined(context, options \\ []) do
+      flags = [format: :json, attached?: true, fail_on_denied: true]
+      session = start(context, Keyword.merge(flags, options))
+
+      session
+      |> respond(session.dispatch, %DTO.Outcome{
+        status: :accepted,
+        identifiers: [H.run_id()],
+        disposition: :steered
+      })
+      |> run_update(:done)
+      |> tap(&complete(&1, [run(:done)], [message("the answer") | steps()]))
+    end
+
+    # The page of the turn before `cursor`, which says where the one before it ends.
+    defp back(session, cursor, items, before) do
+      assert_receive {:source,
+                      {:request, :query,
+                       %Request{kind: {:query, :inspector, ^cursor, :before, 200, _}} = query}},
+                     5_000
+
+      assert {query.scope.kind, query.scope.id} == {:run, H.run_id()}
+      window = %DTO.TranscriptWindow{items: items, before_cursor: before}
+      respond(session, query, %DTO.RunDetailSnapshot{transcript: window})
+    end
+
+    defp refused do
+      message("blocked by rule write_file",
+        id: "step-0",
+        node_id: "step-0",
+        role: :tool,
+        kind: :tool,
+        tool: %DTO.ToolCall{name: "write_file", title: "notes.md", status: :failed}
+      )
+    end
+
+    test "one that is older than the final page is found", context do
+      session = joined(context)
+      back(session, nil, steps(), "step-1")
+      back(session, "step-1", [refused()], "older")
+
+      assert code(session) == 1
+
+      assert %{"reason" => "denied", "text" => "the answer", "denied" => [denied]} =
+               json(context)
+
+      assert denied == %{"tool" => "write_file", "command" => "notes.md"}
+      # One is enough to know how it ends.
+      refute_run_page()
+    end
+
+    test "a turn without one is read to its start and is a success", context do
+      session = joined(context)
+      back(session, nil, steps(), "step-1")
+      back(session, "step-1", steps(), nil)
+
+      assert code(session) == 0
+      assert %{"reason" => nil, "denied" => []} = json(context)
+      assert text(context.error) == ""
+    end
+
+    test "not without the flag, nor for a turn that was heard from its start", context do
+      session = joined(context, fail_on_denied: false)
+      assert code(session) == 0
+      refute_run_page()
+
+      session = ended(context, fail_on_denied: true)
+      complete(session, [run(:done)], [message("the answer")])
+      assert code(session) == 0
+      refute_run_page()
+    end
+
+    @unchecked "the run finished, but not all of its tool calls could be checked for denials."
+
+    test "steps that cannot be read are no success", context do
+      session = joined(context)
+
+      for _ <- 1..2, do: refuse_run_page(session, H.run_id())
+      assert code(session) == 1
+
+      assert %{"reason" => "answer_incomplete", "text" => "the answer", "error" => @unchecked} =
+               json(context)
+    end
+
+    test "nor is a turn longer than what is read back", context do
+      session = joined(context)
+      back(session, nil, steps(), "step-1")
+      for _ <- 2..20, do: back(session, "step-1", steps(), "step-1")
+
+      assert code(session) == 1
+      assert %{"reason" => "answer_incomplete", "error" => @unchecked} = json(context)
+      refute_run_page()
+    end
+
+    test "a run the turn launched is read back too", context do
+      swarm = child(@swarm, :swarm, :done, H.run_id())
+      session = start(context, format: :json, attached?: true, fail_on_denied: true)
+
+      session =
+        session
+        |> respond(session.dispatch, %DTO.Outcome{
+          status: :accepted,
+          identifiers: [H.run_id()],
+          disposition: :steered
+        })
+        |> child_update(swarm)
+        |> run_update(:done)
+
+      complete(session, [run(:done), swarm], [message("the answer")])
+      back(session, nil, steps(), nil)
+      run_page(session, @swarm, [%{refused() | run_id: @swarm}])
+
+      assert code(session) == 1
+      assert %{"reason" => "denied"} = json(context)
+    end
+  end
 end

@@ -84,6 +84,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # A model that keeps asking for what nobody can approve is stopped rather
   # than denied forever.
   @max_denials 8
+  # The most pages of 200 rows read back for what was refused in a turn the prompt joined.
+  @step_pages 20
   @detail_page 16_384
   @own_deadline_ms 35_000
   @bind_ref "one-shot-bind"
@@ -250,12 +252,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         answers_left: [],
         # pass 77 C-BUG-9: an own query (the completion read, a detail page)
         # is asked a second time once; `retried` names those asked again
-        # (`:completion`, `{:run_page, run_id}`, `{:detail, id, offset}`), and
+        # (`:completion`, `{:run_page, run_id}`, `{:steps, {run_id, cursor}}`,
+        # `{:detail, id, offset}`), and
         # `incomplete?` is set when one still did not answer, or no page has a
         # finished turn's answer: the exit is then 1, never a quiet 0 with half
         # an answer or none.
         retried: MapSet.new(),
         incomplete?: false,
+        # `--fail-on-denied` on a turn the prompt joined: not all of its steps were read.
+        unchecked?: false,
         sequence: 0
       }
 
@@ -1514,6 +1519,23 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       else: read_runs(%{state | retried: MapSet.put(state.retried, key)}, unread, messages, runs)
   end
 
+  defp own_response(
+         state,
+         {:steps, [{run_id, _} | rest], pages, read},
+         %DTO.RunDetailSnapshot{state: :idle, transcript: page}
+       ) do
+    left = if page.before_cursor, do: [{run_id, page.before_cursor} | rest], else: rest
+    state |> count_blocked(page.items) |> read_steps(left, pages - 1, read)
+  end
+
+  defp own_response(state, {:steps, [step | _] = left, pages, read}, _) do
+    key = {:steps, step}
+
+    if MapSet.member?(state.retried, key),
+      do: read_steps(state, left, 0, read),
+      else: read_steps(%{state | retried: MapSet.put(state.retried, key)}, left, pages, read)
+  end
+
   # The page that failed was not written, so the text so far ends at its offset.
   defp own_response(state, {:detail, id, ref, runs}, _) do
     offset = byte_size(Map.get(state.texts, id, ""))
@@ -1534,10 +1556,29 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     messages = Enum.filter(items, &message?/1)
     unread = for run <- unanswered(state, runs, messages), do: run.id
 
-    %{state | phase: :fetching}
-    |> count_blocked(items)
-    |> read_runs(unread, messages, runs)
+    state = count_blocked(%{state | phase: :fetching}, items)
+
+    if state.foreign? and state.fail_on_denied?,
+      do: read_steps(state, Enum.map(runs, &{&1.id, nil}), @step_pages, {unread, messages, runs}),
+      else: read_runs(state, unread, messages, runs)
   end
+
+  # What was refused in a turn before the prompt joined it was never heard, and can be
+  # older than the final page. The runs' own pages are read back, one at a time, until one
+  # refusal is found, which decides the exit code. `left` are the runs still to read, each
+  # with the cursor of its next page.
+  defp read_steps(%{denied: []} = state, [{run_id, cursor} | _] = left, pages, read)
+       when pages > 0,
+       do: own_query(state, {:steps, left, pages, read}, &run_page(state, &1, run_id, cursor))
+
+  defp read_steps(state, left, _pages, {unread, messages, runs}),
+    do:
+      read_runs(
+        %{state | unchecked?: left != [] and state.denied == []},
+        unread,
+        messages,
+        runs
+      )
 
   defp read_runs(state, [], messages, runs) do
     # A finished turn has its answer stored. One that is on neither page (the pages of an
@@ -1547,20 +1588,22 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     next_answer(%{state | answers_left: left, incomplete?: state.incomplete? or missing?}, runs)
   end
 
-  defp read_runs(state, [run_id | _] = unread, messages, runs) do
+  defp read_runs(state, [run_id | _] = unread, messages, runs),
+    do: own_query(state, {:run_page, unread, messages, runs}, &run_page(state, &1, run_id, nil))
+
+  # The page of the run `run_id` before `cursor`, its newest without one.
+  defp run_page(state, request_id, run_id, cursor) do
     watch = state.ui.watches.workspace
 
-    own_query(state, {:run_page, unread, messages, runs}, fn request_id ->
-      %Request{
-        request_id: request_id,
-        kind: {:query, :inspector, nil, :before, 200, 1_048_576},
-        scope: %{watch.scope | kind: :run, id: run_id},
-        generation: watch.generation,
-        origin: {:query, :inspector},
-        deadline: state.clock.() + 30_000,
-        expected_response: :run_detail_snapshot
-      }
-    end)
+    %Request{
+      request_id: request_id,
+      kind: {:query, :inspector, cursor, :before, 200, 1_048_576},
+      scope: %{watch.scope | kind: :run, id: run_id},
+      generation: watch.generation,
+      origin: {:query, :inspector},
+      deadline: state.clock.() + 30_000,
+      expected_response: :run_detail_snapshot
+    }
   end
 
   # The runs that owe an answer and have none among `messages`: a chat turn, a goal's and
@@ -1635,6 +1678,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   defp not_asked(state, {:run_page, _unread, messages, runs}),
     do: read_runs(state, [], messages, runs)
 
+  defp not_asked(state, {:steps, left, _pages, read}), do: read_steps(state, left, 0, read)
   defp not_asked(state, {:detail, _id, _ref, runs}), do: next_answer(state, runs)
   defp not_asked(state, :completion), do: conclude(state, run_summaries(state))
 
@@ -1678,6 +1722,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
           # cli020 B3: `--fail-on-denied` fails a done run that had denials.
           state.fail_on_denied? and state.denied != [] ->
             finish_with(state, :denied, 1)
+
+          # Nor does it pass a run whose denials it could not look for.
+          state.unchecked? ->
+            finish_with(
+              state,
+              :answer_incomplete,
+              1,
+              "the run finished, but not all of its tool calls could be checked for denials."
+            )
 
           state.limited? ->
             finish_with(state, state.stop_reason || :max_turns, 1)
