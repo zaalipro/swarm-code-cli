@@ -341,7 +341,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Watch do
   # give way: the conversation's snapshot is then installed at once, and an
   # inspector's one waits for a fresh one of the conversation
   # (`Reducer.MainView` opens the run's watch again when that is ready). Two
-  # snapshots of 200 rows always fit, so only new rows can bring us back here.
+  # snapshots of 200 rows always fit, so only new rows, or older ones that were
+  # paged in, can bring us back here.
   defp crowded(state, :workspace, delivery) do
     if Map.has_key?(state.read_model.coverage, :inspector) do
       {state, closed} = give_way(state)
