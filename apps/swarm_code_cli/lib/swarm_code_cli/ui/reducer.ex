@@ -159,7 +159,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
         next = note_policy_change(state, next)
         next = hush_refusals(state, next)
         next = repair_switcher(state, next)
-        next = follow_note_focus(state, next)
+        next = follow_note_focus(state, next, action)
         next = SwarmCodeCLI.UI.Reducer.Settings.track_legacy(next, effects)
         {next, effects} = boot_settings(next, effects)
         {next, effects} = boot_resume_picker(next, effects)
@@ -2798,17 +2798,21 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   # PgUp/PgDn move the note's view and keep its focus (14.9); a focus that
   # moves, an edit of its field, or a note that opens, brings the view back to
-  # the focused row.
+  # the focused row. The end of an undo step, a second after the last letter,
+  # is none of these: nobody pressed a key.
+  defp follow_note_focus(_state, next, {:field_editor, _key, {:undo_boundary, _}}), do: next
+
   defp follow_note_focus(
          %{layers: [top | _], focus: focus, field_editors: fields},
-         %{layers: [top | _], focus: focus, field_editors: fields} = next
+         %{layers: [top | _], focus: focus, field_editors: fields} = next,
+         _action
        ),
        do: next
 
-  defp follow_note_focus(_state, %{layers: [{:question, _} | _]} = next),
+  defp follow_note_focus(_state, %{layers: [{:question, _} | _]} = next, _action),
     do: %{next | selection: Map.delete(next.selection, "dialog_scroll")}
 
-  defp follow_note_focus(_state, next), do: next
+  defp follow_note_focus(_state, next, _action), do: next
 
   # The note's events change only held state: picks, ticks, focus and the
   # step. Nothing leaves the CLI before the final Enter.

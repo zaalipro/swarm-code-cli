@@ -446,6 +446,49 @@ defmodule SwarmCodeCLI.UI.C75InterviewKeysTest do
     assert Enum.join(screen(typed), "\n") =~ "yes, go"
   end
 
+  # The action an editor's timer delivers a second after the last typed character.
+  defp typed(state, text) do
+    {state, effects} = press(state, letter(text))
+    assert [{:start_timer, _id, 1_000, action}] = effects
+    {state, action}
+  end
+
+  test "a paged note stays where it is when the pause after typing ends" do
+    long = String.duplicate("One more step of the plan. ", 120)
+    prompt = "First words. " <> long <> "Last words?"
+    small = %SwarmCodeCLI.UI.Size{columns: 120, rows: 30}
+
+    long_question = fn row -> %{row | question: %{row.question | prompt: prompt}} end
+    page_up = &Enum.reduce(1..5, &1, fn _, state -> press!(state, key(:page_up)) end)
+    first? = &(Enum.join(screen(&1), "\n") =~ "First words.")
+
+    # Without options, in the field; with options, back on their list.
+    free = opened([long_question.(open_row("b-q0", 0, total: 1))])
+    {free, free_pause} = typed(%{free | size: small}, "y")
+
+    listed = opened([long_question.(row("b-q0", 0, total: 1))])
+    listed = press!(%{listed | size: small}, key(:tab))
+    assert listed.focus == "other"
+    {listed, listed_pause} = typed(listed, "y")
+    listed = press!(listed, key(:tab))
+    refute listed.focus == "other"
+
+    for {state, pause} <- [{free, free_pause}, {listed, listed_pause}] do
+      refute first?.(state)
+      paged = page_up.(state)
+      assert first?.(paged)
+
+      {after_pause, _} = SwarmCodeCLI.UI.Reducer.update(paged, pause)
+      assert first?.(after_pause)
+      assert after_pause.focus == paged.focus
+
+      # The pause ended the undo step, and the next letter still brings the field back.
+      assert after_pause.field_editors != paged.field_editors
+    end
+
+    refute free |> page_up.() |> press!(letter("e")) |> first?.()
+  end
+
   test "the keymap table: → is :dialog_right in the dialog, and no key means two things" do
     right = Bindings.fetch(:dialog_right)
     assert {:right, []} in right.keys
