@@ -67,7 +67,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   alias SwarmCodeCLI.Release.Reasons
   alias SwarmCodeCLI.UI.DataSource
-  alias SwarmCodeCLI.UI.DataSource.{DataBridge, Delivery, DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.{DataBridge, Delivery, Delta, DTO, Request}
 
   @terminal [:done, :failed, :stopped, :interrupted, :superseded]
   # Nothing more happens to a paused run without a person.
@@ -192,6 +192,10 @@ defmodule SwarmCodeCLI.Plain.OneShot do
           if(format == :stream_json,
             do: SwarmCodeCLI.Plain.Presenter.new(%SwarmCodeCLI.Plain.Options{format: :ndjson})
           ),
+        # What the records have of each answer (`note_written/2`), and the answers as the
+        # final pages had them.
+        written: %{},
+        finals: [],
         ui: nil,
         dispatch: nil,
         runs: [],
@@ -560,7 +564,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   # The workspace watch's deliveries go through a plain presenter; each of
   # its records is one line `{"stream", "text"}` (the `--plain --ndjson`
-  # shape), and `finish/3` ends the stream with `{"type": "summary", …}`.
+  # shape), and `finish/4` ends the stream with what the watch had not told
+  # yet (`complete_records/1`) and `{"type": "summary", …}`.
   defp stream_records(%{presenter: nil} = state, _delivery), do: state
 
   defp stream_records(state, %Delivery{scope: scope} = delivery) do
@@ -575,9 +580,149 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         write(state.output, [Jason.encode!(line), "\n"])
       end)
 
-      %{state | presenter: presenter}
+      state = %{state | presenter: presenter}
+      if records == [], do: state, else: note_written(state, delivery.body)
     else
       state
+    end
+  end
+
+  # Of each answer, by its id: the `text` written so far, the `total` bytes its last own
+  # record gave it (a long one shows its start and names its length) and whether any of its
+  # `thoughts` were written.
+  defp note_written(state, %DTO.WorkspaceSnapshot{transcript: %{items: items}}),
+    do: Enum.reduce(items, state, &note_item(&2, &1))
+
+  defp note_written(state, %Delta{kind: :node_upsert, body: item}), do: note_item(state, item)
+
+  defp note_written(state, %Delta{kind: kind, entity_id: id, channel: :text, text: text})
+       when kind in [:stream_append, :stream_reset] do
+    written = written(state, id)
+    text = if kind == :stream_append, do: [written.text, text], else: text
+    put_written(state, id, %{written | text: text})
+  end
+
+  defp note_written(state, %Delta{channel: :reasoning, entity_id: id}),
+    do: put_written(state, id, %{written(state, id) | thoughts: true})
+
+  defp note_written(state, _body), do: state
+
+  defp note_item(state, item) do
+    if message?(item) do
+      written = written(state, item.id)
+      known = IO.iodata_to_binary(written.text)
+      # The start of a long answer takes nothing back of what was streamed of it.
+      start? = item.detail_ref != nil and String.starts_with?(known, item.text)
+
+      put_written(state, item.id, %{
+        text: if(start?, do: known, else: item.text),
+        total: if(item.detail_ref, do: item.detail_ref.total_bytes, else: 0),
+        thoughts: written.thoughts or item.reasoning != ""
+      })
+    else
+      state
+    end
+  end
+
+  defp written(state, id), do: Map.get(state.written, id, %{text: "", total: 0, thoughts: false})
+  defp put_written(state, id, written), do: put_in(state.written[id], written)
+
+  # A run's end is heard on the shell's watch too, and its answer is read by a query of its
+  # own: the conversation's watch may not have delivered the last of either, and may never.
+  # The presenter gets what it lacks as the watch would have sent it, in the order of
+  # creation: the last state of every run followed, and what is not written of every answer.
+  defp complete_records(state) do
+    # What waits for a person was told, and would be told again after each record.
+    state = put_in(state.presenter.interactions, %{})
+    told = Map.new(state.presenter.runs, fn {id, run} -> {id, run.state} end)
+
+    runs =
+      for run <- summary_runs(state),
+          run.state in @settled and told[run.id] != run.state,
+          do: {{run.created_sequence, 0}, [upsert(:run_update, run, run.id)]}
+
+    answers = for item <- state.finals, do: {{item.created_sequence, 1}, unwritten(state, item)}
+
+    (runs ++ answers)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(&elem(&1, 1))
+    |> Enum.with_index(1)
+    |> Enum.reduce(state, fn {delta, sequence}, state ->
+      watch = state.ui.watches.workspace
+
+      stream_records(state, %Delivery{
+        kind: :delta,
+        watch_ref: "one-shot-records",
+        request_id: nil,
+        scope: watch.scope,
+        generation: watch.generation,
+        revision: delta.revision,
+        sequence: sequence,
+        body: %{delta | sequence: sequence}
+      })
+    end)
+  end
+
+  # An answer none of which was written, or one that is not what was written, is a record of
+  # its own; of one that was written in part the rest follows, as its words were streamed.
+  defp unwritten(state, item) do
+    # A long answer is what was read of it; its item has the start only.
+    text = if item.detail_ref, do: Map.get(state.texts, item.id, ""), else: item.text
+    %{text: known, total: total, thoughts: thoughts?} = written(state, item.id)
+    known = IO.iodata_to_binary(known)
+    begun? = known != "" and String.starts_with?(text, known)
+
+    cond do
+      String.starts_with?(known, text) or (begun? and total == byte_size(text)) ->
+        []
+
+      begun? ->
+        text
+        |> binary_part(byte_size(known), byte_size(text) - byte_size(known))
+        |> pieces()
+        |> Enum.map(&stream_append(item, &1))
+
+      true ->
+        item = if thoughts?, do: %{item | reasoning: "", reasoning_detail_ref: nil}, else: item
+        [upsert(:node_upsert, item, item.run_id)]
+    end
+  end
+
+  defp upsert(kind, body, run_id),
+    do: %Delta{
+      kind: kind,
+      entity_id: body.id,
+      run_id: run_id,
+      conversation_id: body.conversation_id,
+      revision: body.revision,
+      body: body
+    }
+
+  defp stream_append(item, text),
+    do: %Delta{
+      kind: :stream_append,
+      entity_id: item.id,
+      run_id: item.run_id,
+      conversation_id: item.conversation_id,
+      revision: item.revision,
+      channel: :text,
+      attempt_id: item.attempt_id,
+      text: text
+    }
+
+  # A long rest is more records than one: one takes 64 KB at the most.
+  defp pieces(text) when byte_size(text) <= @detail_page, do: [text]
+
+  defp pieces(text) do
+    {piece, rest} = cut(text, @detail_page)
+    [piece | pieces(rest)]
+  end
+
+  # Not inside a character: its later bytes are 0x80 to 0xBF.
+  defp cut(text, at) do
+    case text do
+      <<_::binary-size(at), next, _::binary>> when next in 0x80..0xBF -> cut(text, at - 1)
+      <<piece::binary-size(at), rest::binary>> -> {piece, rest}
     end
   end
 
@@ -1585,7 +1730,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     # older `ncode serve` can lack it) is said, never taken for an empty one.
     missing? = state |> unanswered(runs, messages) |> Enum.any?(&(&1.state == :done))
     left = answers(state, messages, runs)
-    next_answer(%{state | answers_left: left, incomplete?: state.incomplete? or missing?}, runs)
+    state = %{state | answers_left: left, finals: left}
+    next_answer(%{state | incomplete?: state.incomplete? or missing?}, runs)
   end
 
   defp read_runs(state, [run_id | _] = unread, messages, runs),
@@ -1835,6 +1981,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         write(state.output, [Jason.encode!(summary), "\n"])
 
       :stream_json ->
+        complete_records(state)
         write(state.output, [Jason.encode!(Map.put(summary, "type", "summary")), "\n"])
 
       :text ->

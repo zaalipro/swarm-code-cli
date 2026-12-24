@@ -100,7 +100,7 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
     assert_receive {:source, {:watch, %Watch{slot: :shell} = shell}}, 5_000
     assert_receive {:source, {:watch, %Watch{slot: :workspace} = workspace}}, 5_000
 
-    session = %{task: task, owner: owner, workspace: workspace, sequence: 0}
+    session = %{task: task, owner: owner, workspace: workspace, shell: shell, sequence: 0}
 
     ready(owner, shell, %DTO.ShellSnapshot{
       counts: %DTO.Counts{},
@@ -173,8 +173,11 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
       })
 
   def delta(session, %Delta{} = delta) do
-    sequence = session.sequence + 1
-    watch = session.workspace
+    session = %{session | sequence: session.sequence + 1}
+    send_delta(session, session.workspace, session.sequence, delta)
+  end
+
+  defp send_delta(session, watch, sequence, delta) do
     delta = %{delta | sequence: sequence, revision: sequence}
 
     send(
@@ -192,7 +195,44 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
        }}
     )
 
-    %{session | sequence: sequence}
+    session
+  end
+
+  @doc """
+  Delivers `runs`, as they ended, on the shell's watch (once a session). The two watches are
+  served apart: this can come before what the workspace's has to say of them, or without it.
+  """
+  def shell_runs(session, runs) do
+    for {run, sequence} <- Enum.with_index(runs, 1) do
+      send_delta(session, session.shell, sequence, %Delta{
+        kind: :run_update,
+        entity_id: run.id,
+        run_id: run.id,
+        conversation_id: @conversation,
+        body: run
+      })
+    end
+
+    session
+  end
+
+  @doc "Words of an answer (`message/2`'s without `extra`) as the model wrote them."
+  def stream(session, text, extra \\ []) do
+    delta(
+      session,
+      struct!(
+        %Delta{
+          kind: :stream_append,
+          entity_id: @message,
+          run_id: @run,
+          conversation_id: @conversation,
+          channel: :text,
+          attempt_id: "attempt-1",
+          text: text
+        },
+        extra
+      )
+    )
   end
 
   def run(state, extra \\ []),
