@@ -533,6 +533,24 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
 
   # ---------------------------------------------------------------- fields
 
+  # A question without options has no list to step to the others from: in its field the
+  # arrows do it where the caret can go no further, the words kept.
+  def run(name, _key, %{layers: [{:question, node} | _], focus: "other"} = state, _table)
+      when name in [:field_left, :field_right] do
+    {before, rest} = Keymap.field_split(state)
+
+    {direction, move, ahead} =
+      if name == :field_right, do: {1, :right, rest}, else: {-1, :left, before}
+
+    with "" <- ahead,
+         %{rows: [_, _ | _]} = ask <- Question.ask(state, node),
+         %{question: %{options: []}} <- Question.current(ask, Question.interview(state, node)) do
+      ok({:interview, {:step, node, direction}})
+    else
+      _ -> Keymap.edit(state, {:move, move})
+    end
+  end
+
   def run(name, _key, state, _table) when name in [:field_left, :field_right] do
     direction = if name == :field_right, do: 1, else: -1
 

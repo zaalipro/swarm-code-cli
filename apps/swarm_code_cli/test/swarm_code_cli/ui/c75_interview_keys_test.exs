@@ -384,6 +384,46 @@ defmodule SwarmCodeCLI.UI.C75InterviewKeysTest do
              answers
   end
 
+  test "without a list the arrows change the question where the caret can go no further" do
+    state = opened([row("b-q0", 0), open_row("c-q1", 1, []), row("a-q2", 2)])
+    state = state |> press!(letter("2")) |> press!(key(:enter))
+    assert {interview(state).step, state.focus} == {1, "other"}
+    assert Enum.join(screen(state), "\n") =~ ~r/\S+ question/
+
+    # Back to the first question, whose answer can be another one, and on again.
+    back = press!(state, key(:left))
+    assert {interview(back).step, back.focus} == {0, "o2-0"}
+    back = back |> press!(letter("3")) |> press!(key(:right))
+    assert {interview(back).step, back.focus} == {1, "other"}
+    assert interview(back).picks["b-q0"] == "o3-0"
+    assert interview(press!(back, key(:right))).step == 2
+
+    # In the words of an answer they move the caret first.
+    typed = type(state, "ab")
+
+    caret = fn state ->
+      state.field_editors |> FieldEditors.fetch({:question_other, "c-q1", 4}) |> Editor.cursor()
+    end
+
+    start = typed |> press!(key(:left)) |> press!(key(:left))
+    assert {interview(start).step, caret.(start)} == {1, 0}
+    left = press!(start, key(:left))
+    assert interview(left).step == 0
+
+    # The words are kept.
+    again = press!(left, key(:right))
+    assert interview(again).step == 1
+    ask = Question.ask(again, @node)
+    assert Question.other_text(again, Enum.at(ask.rows, 1)) == "ab"
+    assert interview(press!(typed, key(:right))).step == 2
+  end
+
+  test "a single question without options leaves the arrows to its caret" do
+    state = opened([open_row("b-q0", 0, total: 1)])
+    for code <- [:left, :right], do: assert(press!(state, key(code)) == state)
+    refute Enum.join(screen(state), "\n") =~ "←→"
+  end
+
   test "a long question without options: PgUp reads its start, the field keeps the focus" do
     base = open_row("b-q0", 0, total: 1)
 
