@@ -17,6 +17,8 @@ defmodule SwarmCodeCLI.Plain.FiniteInputTest do
     assert :sys.get_state(input).waiter != nil
     Process.exit(reader, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^reader, :killed}
+    # The device hears of it on its own, maybe after this process.
+    wait_retired(input)
     assert :ok = FiniteInput.release_line(input, "next\n")
     assert :io.get_chars(input, "", 1) == "n"
     assert :io.get_chars(input, "", 1) == "e"
@@ -49,5 +51,12 @@ defmodule SwarmCodeCLI.Plain.FiniteInputTest do
     assert :sys.get_state(input).waiter == before.waiter
     assert :ok = FiniteInput.release_line(input, "a\n")
     assert_receive {:io_reply, ^ref, "a"}
+  end
+
+  defp wait_retired(input, attempts \\ 500)
+  defp wait_retired(_, 0), do: flunk("the dead reader was kept")
+
+  defp wait_retired(input, n) do
+    if :sys.get_state(input).waiter, do: wait_retired(input, n - 1), else: :ok
   end
 end

@@ -251,6 +251,8 @@ defmodule SwarmCodeCLI.Wave2CliPerfTest do
 
       {:ok, tid} = SessionRuntime.register_terminal(runtime, self(), 0, caps)
       wait_running(runtime)
+      # A first snapshot that came after the delta would draw at once.
+      wait_ready(runtime)
 
       %{draw: {:timer, id}} = SessionRuntime.status(runtime)
       send(runtime, {:frame, id})
@@ -299,6 +301,22 @@ defmodule SwarmCodeCLI.Wave2CliPerfTest do
     if SessionRuntime.status(runtime).phase == :running,
       do: :ok,
       else: wait_running(runtime, n - 1)
+  end
+
+  defp wait_ready(runtime, attempts \\ 500)
+  defp wait_ready(_, 0), do: flunk("the first snapshots did not come")
+
+  defp wait_ready(runtime, n) do
+    %{shell: shell, workspace: workspace} = SessionRuntime.snapshot(runtime).watches
+
+    if shell.status == :ready and workspace.status == :ready do
+      :ok
+    else
+      receive do
+      after
+        10 -> wait_ready(runtime, n - 1)
+      end
+    end
   end
 
   defp reductions(fun) do
