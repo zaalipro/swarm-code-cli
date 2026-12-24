@@ -5388,8 +5388,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp rewind(state, id, message_id, scope) do
     conversation = Conversations.get!(state.opts[:conversation_id])
+    result = Rewind.run(conversation, message_id, scope)
+    state = if Rewind.copy_gone?(conversation.id, message_id), do: read_again(state), else: state
 
-    case Rewind.run(conversation, message_id, scope) do
+    case result do
       {:ok, rewound} ->
         {staged, state} = restage(state, rewound.attachments)
 
@@ -5405,6 +5407,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       {:error, reason} ->
         {refuse(id, rewind_refusal(reason), "", "rewind.apply"), refresh(state)}
+    end
+  end
+
+  # The turns a rewind takes away fold with their runs. What a fork copied has none, and a
+  # terminal can hold more of it than the newest page has, so it reads the conversation
+  # again, as after another one was opened.
+  defp read_again(state) do
+    for {{connection, ref} = key, %{scope: %{kind: :conversation}}} <- state.watches,
+        reduce: state do
+      acc ->
+        send(connection, {:service_resync, self(), ref})
+        unwatch(acc, key)
     end
   end
 
@@ -7215,7 +7229,6 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     state = git_triggers(old, state)
     state = if old.metadata != state.metadata, do: broadcast_metadata(state), else: state
     state = publish_entities(old, state)
-    state = publish_copied(old, state)
 
     Enum.reduce(state.order, state, fn id, acc ->
       run = acc.runs[id]
@@ -7281,23 +7294,6 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           broadcast(a, delta("interaction_upsert", run, item["id"], item))
         end)
       end
-    end)
-  end
-
-  # /sessions: copied messages never change, but a rewind takes them away.
-  defp publish_copied(%{copied: copied}, %{copied: copied} = state), do: state
-
-  defp publish_copied(old, state) do
-    kept = for turn <- state.copied, r <- turn.records, into: MapSet.new(), do: r.id
-
-    gone =
-      for turn <- old.copied, r <- turn.records, r.id not in kept, into: %{}, do: {r.id, turn}
-
-    state.opts[:conversation_id]
-    |> PersistedProjection.superseded_ids(Map.keys(gone))
-    |> Enum.reduce(state, fn id, acc ->
-      run = %{id: gone[id].id, revision: acc.revision}
-      broadcast(acc, delta("transcript_remove", run, id, nil))
     end)
   end
 

@@ -7,7 +7,7 @@ defmodule SwarmCode.Daemon.Service.ForkedTranscriptTest do
   import SwarmCode.Test.C020Backend
 
   alias SwarmCode.Domain.{Conversations, Repo}
-  alias SwarmCode.Domain.Conversations.{Message, Run}
+  alias SwarmCode.Domain.Conversations.{Message, Node, Run}
   alias SwarmCode.Protocol.ServiceRequest
 
   @long String.duplicate("a long answer ", 1_000)
@@ -131,42 +131,61 @@ defmodule SwarmCode.Daemon.Service.ForkedTranscriptTest do
     for item <- [report, next, thanks], do: assert(item["run_id"] == item["id"])
   end
 
-  test "rewinding to a copied prompt takes it and what followed off the screen", c do
-    backend = start_backend(c.world, c.fork)
-    [_, _, prompt, answer] = items(backend, c.fork)
-
+  defp watch(backend, conversation, ref) do
     watch = %ServiceRequest{
       operation: :watch,
       timeout_ms: 1_000,
       params: %{
-        "watch_ref" => "w",
+        "watch_ref" => ref,
         "slot" => "workspace",
-        "page_size" => 50,
+        "page_size" => 200,
         "byte_limit" => 1_048_576
       }
     }
 
-    {:watch, 0, _, _, _} =
-      GenServer.call(backend, {:service_watch, self(), "watch", scope(c.fork), watch})
+    {:watch, 0, _, _, body} =
+      GenServer.call(backend, {:service_watch, self(), "watch", scope(conversation), watch})
 
-    send(backend, {:service_ready, self(), "w"})
-
-    {:ok, %{"value" => %{"status" => "accepted"}}} =
-      command(backend, "rewind", scope(c.fork), :rewind_apply, %{
-        "message_id" => prompt["id"],
-        "scope" => "conversation"
-      })
-
-    assert Enum.sort(for _ <- 1..2, do: removed(backend)) ==
-             Enum.sort([prompt["id"], answer["id"]])
-
-    assert said(items(backend, c.fork)) == Enum.take(@copied, 2)
+    send(backend, {:service_ready, self(), ref})
+    body["transcript"]
   end
 
-  defp removed(backend) do
-    assert_receive {:service_delta, ^backend, "w", %{"kind" => kind} = delta}, 2_000
-    send(backend, {:service_credit, self(), "w", delta["sequence"]})
-    if kind == "transcript_remove", do: delta["entity_id"], else: removed(backend)
+  defp rewind(backend, conversation, message) do
+    {:ok, %{"value" => %{"status" => "accepted"}}} =
+      command(backend, "rewind", scope(conversation), :rewind_apply, %{
+        "message_id" => message,
+        "scope" => "conversation"
+      })
+  end
+
+  test "rewinding to a copied prompt starts the conversation's watch again", c do
+    # The terminal can have paged in more of the copied messages than the newest page
+    # has, and none at all are on that page under a turn that is longer than it.
+    for steps <- [0, 230] do
+      {:ok, fork} = Conversations.fork(c.source, 1_000)
+      run = run!(fork)
+      own = say!(fork, "user", "third question", run)
+
+      for n <- 1..steps//1 do
+        step = %Node{run_id: run.id, kind: "op", op_type: "read_file", name: "read_file"}
+        Repo.insert!(%{step | title: "step", status: "done", result: "ok", position: n})
+      end
+
+      backend = start_backend(c.world, fork)
+      [_, _, prompt, _] = Enum.take(Conversations.list_messages(fork.id), 4)
+      watch(backend, fork, "first")
+
+      # A turn of its own folds with its run: the older rows on screen stay.
+      rewind(backend, fork, own.id)
+      refute_received {:service_resync, _, _}
+
+      rewind(backend, fork, prompt.id)
+      assert_received {:service_resync, ^backend, "first"}
+
+      left = for item <- watch(backend, fork, "again")["items"], item["tool"] == nil, do: item
+      copied = Enum.reject(left, &(&1["id"] == own.id))
+      assert said(copied) == if(steps == 0, do: Enum.take(@copied, 2), else: [])
+    end
   end
 
   test "the transcript pages through copied messages", c do

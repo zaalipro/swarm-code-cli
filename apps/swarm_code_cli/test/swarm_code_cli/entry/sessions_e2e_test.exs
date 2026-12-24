@@ -276,14 +276,14 @@ defmodule SwarmCodeCLI.Release.SessionsE2ETest do
   end
 
   # A turn of `count` steps, one a second, in the session `id`.
-  defp long_turn!(id, count) do
-    at = &DateTime.add(~U[2026-01-01 00:00:00.000000Z], &1, :second)
+  defp long_turn!(id, count, start \\ ~U[2026-01-01 00:00:00.000000Z]) do
+    at = &DateTime.add(start, &1, :second)
     stamps = &[inserted_at: at.(&1), updated_at: at.(&1)]
     run = struct!(%Run{conversation_id: id, kind: "chat", status: "done"}, stamps.(0))
     run = Repo.insert!(%{run | started_at: at.(0), finished_at: at.(count)})
 
     for {role, n} <- [{"user", 1}, {"assistant", 2}] do
-      message = %Message{conversation_id: id, run_id: run.id, role: role, position: 10 + n}
+      message = %Message{conversation_id: id, run_id: run.id, role: role, position: 1_000 + n}
       Repo.insert!(struct!(%{message | content: "the #{role}'s words"}, stamps.(n)))
     end
 
@@ -332,6 +332,46 @@ defmodule SwarmCodeCLI.Release.SessionsE2ETest do
         key(c, :page_up)
         page_up(c, SessionRuntime.snapshot(c.runtime), left - 1)
     end
+  end
+
+  test "a rewind in a fork leaves only what came before, older pages included", c do
+    for n <- 1..239 do
+      role = if rem(n, 2) == 1, do: "assistant", else: "user"
+
+      message = %{
+        conversation_id: c.parser,
+        role: role,
+        content: "message #{n}.",
+        position: n + 1
+      }
+
+      {:ok, _} = Conversations.create_message(message)
+    end
+
+    {:ok, fork} = Conversations.fork(stored(c.parser), 1_000)
+    long_turn!(fork.id, 100, DateTime.add(DateTime.utc_now(), 60, :second))
+    page!(c)
+    key(c, :up)
+    until(c.runtime, &(title(&1) == "Fork: Parser"))
+    key(c, :enter)
+    ui = page_up(c, until(c.runtime, says("100. ")))
+    texts = &Enum.map(Turns.view_order(&1), fn id -> &1.read_model.transcript[id].text end)
+    assert ["please: Parser", "message 1." | _] = texts.(ui)
+
+    # The fork's own turn is the first of the list, then the prompts it copied.
+    type(c, "/rewind")
+    key(c, :enter)
+    until(c.runtime, &match?([{:rewind, _} | _], &1.layers))
+    for _ <- 1..60, do: key(c, :down)
+    until(c.runtime, says("message 120."))
+    key(c, :enter)
+    until(c.runtime, &match?([{:rewind_confirm, _} | _], &1.layers))
+    type(c, "c")
+
+    before = &for(n <- &1..119, do: "message #{n}.")
+    ui = until(c.runtime, &(texts.(&1) == before.(22)))
+    # The rows before these are read as ever.
+    assert texts.(page_up(c, ui)) == ["please: Parser" | before.(1)]
   end
 
   test "deleting the open session opens the next one", c do

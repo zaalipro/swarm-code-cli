@@ -185,19 +185,6 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     )
   end
 
-  @doc "Which of the messages `ids` were rewound away: gone, not only out of a window."
-  def superseded_ids(_conversation, []), do: []
-
-  def superseded_ids(conversation, ids) do
-    Repo.all(
-      from(m in Message,
-        where:
-          m.conversation_id == ^conversation and m.id in ^ids and not is_nil(m.superseded_at),
-        select: m.id
-      )
-    )
-  end
-
   @doc """
   pass71 S6: the records of `ids` (node ids) exactly as `records/5` selects
   them: the same union, so every column loads with the same type.

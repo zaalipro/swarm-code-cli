@@ -132,6 +132,17 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     end
   end
 
+  @doc "Whether `message_id`, one a fork copied (those have no run), was rewound away."
+  @spec copy_gone?(String.t(), String.t()) :: boolean()
+  def copy_gone?(conversation_id, message_id) do
+    Repo.exists?(
+      from(m in Message,
+        where: m.id == ^message_id and m.conversation_id == ^conversation_id,
+        where: is_nil(m.run_id) and not is_nil(m.superseded_at)
+      )
+    )
+  end
+
   defp target(conversation_id, message_id) do
     Repo.one(
       from(m in Message,
