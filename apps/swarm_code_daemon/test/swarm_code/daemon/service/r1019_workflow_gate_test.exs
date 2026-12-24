@@ -48,6 +48,25 @@ defmodule SwarmCode.Daemon.Service.R1019WorkflowGateTest do
   complete("answered: " <> answer)
   """
 
+  # Two options that differ in one word far from their start and their end.
+  @middle_program """
+  meta = %{name: "gate-middle", description: "Asks with options alike at both ends"}
+  plan = fn verb -> String.duplicate("a", 26_000) <> verb <> String.duplicate("a", 14_000) end
+  answer = await_user("Which?", options: [plan.("APPLY"), plan.("ABORT")])
+  complete("answered: " <> answer)
+  """
+
+  # More than one card holds, no two alike (the first is the start of the last two);
+  # every text is longer in JSON.
+  @many_program """
+  meta = %{name: "gate-many", description: "Asks with options no card holds together"}
+  step = String.duplicate("a \\"žluťoučký\\" step\\n", 1_500)
+  first = for name <- ["one", "two", "three"], do: step <> name <> step
+  second = for name <- ["four", "five"], do: hd(first) <> name <> step
+  answer = await_user(step, options: first ++ second ++ ["stop"])
+  complete("answered: " <> answer)
+  """
+
   setup_all do
     world = setup_world("wf-gate")
     {:ok, _} = Projects.trust(world.project)
@@ -58,6 +77,8 @@ defmodule SwarmCode.Daemon.Service.R1019WorkflowGateTest do
     File.write!(Path.join(dir, "gate-long.exs"), @long_program)
     File.write!(Path.join(dir, "gate-options.exs"), @options_program)
     File.write!(Path.join(dir, "gate-huge.exs"), @huge_program)
+    File.write!(Path.join(dir, "gate-middle.exs"), @middle_program)
+    File.write!(Path.join(dir, "gate-many.exs"), @many_program)
     world
   end
 
@@ -192,6 +213,46 @@ defmodule SwarmCode.Daemon.Service.R1019WorkflowGateTest do
       assert result =~ "answered: " <> Enum.at(stored, position)
       assert result =~ ending
     end
+  end
+
+  test "options that a card can hold arrive whole, however alike they are", c do
+    run_id = parked(c, "gate-middle")
+    stored = Workflows.get_run(run_id).gate_options
+    assert Enum.map(stored, &byte_size/1) == [40_005, 40_005]
+
+    backend = start_backend(c, c.conversation)
+    assert [gate] = pending(backend, c)
+    assert Enum.map(gate["question"]["options"], & &1["label"]) == stored
+  end
+
+  # A message to the terminal holds 128 KB.
+  test "options that no card holds together are shortened, and none looks like another", c do
+    run_id = parked(c, "gate-many")
+    stored = Workflows.get_run(run_id).gate_options
+    assert length(stored) == 6 and Enum.all?(Enum.drop(stored, -1), &(byte_size(&1) > 65_536))
+
+    backend = start_backend(c, c.conversation)
+    assert [gate] = pending(backend, c)
+    assert byte_size(Jason.encode!(gate)) <= 126_976
+
+    labels = Enum.map(gate["question"]["options"], & &1["label"])
+    assert Enum.all?(labels, &String.valid?/1)
+    assert length(Enum.uniq(labels)) == 6
+    assert List.last(labels) == "stop"
+
+    # Each says which it is, and that there is more of it.
+    for {label, words} <- Enum.zip(labels, ["one", "two", "three", "four", "five"]) do
+      assert label =~ words
+      assert label =~ "KB in all)"
+    end
+
+    third = Enum.at(gate["question"]["options"], 2)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             answer(backend, c, gate, [third["id"]], "")
+
+    assert eventually(fn -> Conversations.get_run(run_id).status == "done" end)
+    assert Workflows.get_run(run_id).result =~ Jason.encode!("answered: " <> Enum.at(stored, 2))
   end
 
   # One text of the wire holds 64 KB: only options past that are shown shortened,

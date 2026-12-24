@@ -6939,18 +6939,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (`execute/4`), the way the desktop's gate card does.
   #
   # A script may ask anything: the question is cut to what a card can hold and says
-  # so, and it may come without options. The options are shown whole: two may differ
-  # in their last words only.
+  # so, and it may come without options. The options are shown whole while the card
+  # holds them: two may differ in one word only.
   @gate_question_bytes 16_384
   @gate_options 12
-  # The labels of one card together; past it each gets an equal share. A question the
-  # terminal cannot read would end its connection.
-  @gate_labels_bytes 65_536
+  # The terminal reads 64 KB of one text, and a delta 128 KB of JSON; a question past
+  # either would end its watch or its connection.
+  @gate_label_bytes 65_536
+  @gate_card_bytes 122_880
 
   defp workflow_gate(%{kind: "workflow", status: "waiting_user"} = row, run, state) do
     case SwarmCode.Domain.Workflows.get_run(row.id) do
       %{gate_question: question} = wf when is_binary(question) and question != "" ->
         revision = stamp(wf.updated_at)
+        question = shortened(question, @gate_question_bytes)
+        labels = Enum.take(wf.gate_options || [], @gate_options)
 
         base = %{
           "id" => row.id,
@@ -6972,8 +6975,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           base,
           [
             %{
-              question: shortened(question, @gate_question_bytes),
-              options: gate_options(wf.gate_options || []),
+              question: question,
+              options:
+                gate_options(labels, @gate_card_bytes - byte_size(Jason.encode!(question))),
               multiple: false,
               index: 0,
               total: 1
@@ -6989,27 +6993,47 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp workflow_gate(_row, _run, _state), do: []
 
-  defp gate_options(labels) do
-    labels = Enum.take(labels, @gate_options)
-    bytes = labels |> Enum.map(&byte_size/1) |> Enum.sum()
+  # The longest options are shortened, to half the length again and again, until the
+  # card holds them. Each keeps the words that tell it from every other one.
+  defp gate_options(labels, room, longest \\ @gate_label_bytes) do
+    shown =
+      for label <- labels do
+        parts = for other <- labels, do: :binary.longest_common_prefix([label, other])
+        shortened(label, longest, parts)
+      end
 
-    share =
-      if bytes > @gate_labels_bytes, do: div(@gate_labels_bytes, length(labels)), else: bytes
-
-    Enum.map(labels, &%{label: shortened(&1, share)})
+    if byte_size(Jason.encode!(shown)) <= room or longest <= 1_024,
+      do: Enum.map(shown, &%{label: &1}),
+      else: gate_options(labels, room, div(longest, 2))
   end
 
-  # `text` whole when it fits `max` bytes, else its start and its end around a mark
-  # that says how much there is: a long question often asks in its last words.
-  defp shortened(text, max) when byte_size(text) <= max, do: text
+  # `text` whole when it fits `limit` bytes, else its start, its end (a long question
+  # often asks in its last words) and what stands around each of `places` between them,
+  # with a mark that says how much there is.
+  defp shortened(text, limit, places \\ [])
+  defp shortened(text, limit, _places) when byte_size(text) <= limit, do: text
 
-  defp shortened(text, max) do
-    mark = " … (cut, #{div(byte_size(text), 1024)} KB in all) … "
-    room = max - byte_size(mark)
-    ending = div(room, 4)
+  defp shortened(text, limit, places) do
+    size = byte_size(text)
+    mark = " … (cut, #{div(size, 1024)} KB in all) … "
+    gap = " … "
+    places = Enum.uniq([0, size | places])
+    piece = div(limit - byte_size(mark), length(places)) - byte_size(gap)
 
-    preview(text, room - ending) <>
-      mark <> utf8_suffix(binary_part(text, byte_size(text) - ending, ending))
+    [first | rest] =
+      places
+      |> Enum.map(&(&1 |> Kernel.-(div(piece, 4)) |> max(0) |> min(size - piece)))
+      |> Enum.sort()
+      |> Enum.reduce([], fn
+        from, [{start, stop} | done] when from <= stop -> [{start, from + piece} | done]
+        from, done -> [{from, from + piece} | done]
+      end)
+      |> Enum.reverse()
+      |> Enum.map(fn {from, to} ->
+        text |> binary_part(from, to - from) |> utf8_suffix() |> utf8_prefix()
+      end)
+
+    first <> mark <> Enum.join(rest, gap)
   end
 
   defp pending_interaction(p, run, state) do
