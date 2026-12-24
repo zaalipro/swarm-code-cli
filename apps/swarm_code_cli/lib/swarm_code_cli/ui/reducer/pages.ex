@@ -444,7 +444,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
       best =
         Enum.reduce(previous ++ incoming, %{}, fn row, acc ->
           Map.update(acc, row.id, row, fn existing ->
-            if row_revision(row) > row_revision(existing), do: row, else: existing
+            if replaces?(row, existing), do: row, else: existing
           end)
         end)
 
@@ -463,6 +463,16 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
   end
 
   defp merge_page(_, page, _), do: page
+
+  # The words of a message that is being written come over the watch, in order. A page can
+  # have some that still wait there, and has only the start of a long text, so the row on
+  # hand stays. (A node's row has the node's id: nothing is written into it.)
+  defp replaces?(%SwarmCodeCLI.UI.DataSource.DTO.TranscriptItem{state: state} = row, _held)
+       when row.id != row.node_id and
+              state not in [:done, :failed, :stopped, :interrupted, :superseded],
+       do: false
+
+  defp replaces?(row, held), do: row_revision(row) > row_revision(held)
 
   # The newest page of a long turn begins with its question and its answer, so the steps
   # of an older page belong under them, not over them.

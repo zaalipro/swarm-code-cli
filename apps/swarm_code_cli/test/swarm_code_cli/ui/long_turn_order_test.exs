@@ -3,7 +3,8 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
   The newest page of a long turn begins with its question and its answer, which are older
   than the steps between them and the rest of the page. Those steps take their place in time
   once they are read, from an older page or from the opened run's own watch. An older page
-  changes nothing but the rows of the transcript, and is only asked for while there is room.
+  changes nothing but the rows of the transcript, and none whose words are still coming, and
+  is only asked for while there is room.
   """
   use ExUnit.Case, async: true
 
@@ -65,7 +66,7 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
     state
   end
 
-  defp delta(state, kind, id, body) do
+  defp delta(state, kind, id, body, fields \\ []) do
     watch = state.watches.workspace
 
     delta = %Delta{
@@ -77,6 +78,8 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
       conversation_id: "c",
       body: body
     }
+
+    delta = struct!(delta, fields)
 
     delivery = %Delivery{
       kind: :delta,
@@ -129,6 +132,52 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
         arguments_preview: "mix test"
       }
     }
+  end
+
+  # The answer as a page of the service has it at `revision`: the start of a long one.
+  defp written(text, revision, state \\ :running) do
+    row("chat", @answer,
+      role: :assistant,
+      state: state,
+      text: binary_part(text, 0, min(byte_size(text), 8_192)),
+      revision: revision
+    )
+  end
+
+  defp write(state, text, revision),
+    do:
+      delta(state, :stream_append, id("chat", @answer), nil,
+        channel: :text,
+        attempt_id: "a",
+        text: text,
+        revision: revision
+      )
+
+  defp answer_text(state),
+    do: ReadModel.transcript_item(state.read_model, id("chat", @answer)).text
+
+  test "an answer being written keeps its words when an older page has it too" do
+    # The second is longer than a page shows of it.
+    for start <- ["one ", String.duplicate("one ", 5_000)] do
+      items = [row("chat", @question), written("", 10), row("chat", 6), row("chat", 7)]
+      newest = %DTO.TranscriptWindow{items: items, before_cursor: id("chat", 6)}
+      state = open([run("chat", :chat, 1)], snapshot: %{transcript: newest})
+      state = write(state, start, 11)
+
+      # The service is ahead by the words that wait for the terminal, and joins the next.
+      {state, [{:query, request}]} = Reducer.update(state, {:scroll, "main", :first})
+      items = [row("chat", @question), written(start <> "two three ", 13), row("chat", 4)]
+      older = %DTO.TranscriptWindow{items: items, before_cursor: id("chat", 4)}
+      state = state |> answer(request, older) |> write("two three four ", 14)
+
+      assert id("chat", 4) in Turns.order(state)
+      assert answer_text(state) == start <> "two three four "
+
+      # Once the turn has ended nothing more is written, and the newer row is the answer.
+      {state, [{:query, request}]} = Reducer.update(state, {:scroll, "main", :first})
+      page = %DTO.TranscriptWindow{items: [written("all of it", 15, :done), row("chat", 3)]}
+      assert state |> answer(request, page) |> answer_text() == "all of it"
+    end
   end
 
   test "older rows are asked for while there is room for a page of them" do
