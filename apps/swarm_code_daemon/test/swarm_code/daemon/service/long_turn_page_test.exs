@@ -313,6 +313,33 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     assert ids(older) == ids(Enum.take(long.steps, -2) ++ pair)
   end
 
+  test "a page does not start at an answer a fork copied without its question", c do
+    copied =
+      for second <- 1..6 do
+        Repo.insert!(%Message{
+          conversation_id: c.conversation.id,
+          role: if(rem(second, 2) == 1, do: "user", else: "assistant"),
+          content: "copied #{second}",
+          position: second,
+          inserted_at: at(second),
+          updated_at: at(second)
+        })
+      end
+
+    turn = turn!(c.conversation, 100, 1)
+    own = [turn.question, turn.answer | turn.steps]
+    pages = &pages(c.conversation, &1)
+
+    assert [{newest, before}, {older, nil}] = pages.(6)
+    assert newest == ids(Enum.take(copied, -2) ++ own)
+    assert before == hd(newest)
+    assert older == ids(Enum.take(copied, 4))
+
+    # One that starts at a question is as long as it may be.
+    assert [{newest, _}, {_, nil}] = pages.(7)
+    assert newest == ids(Enum.take(copied, -4) ++ own)
+  end
+
   test "a page too small for a question, an answer and a row is the newest rows", c do
     turn = turn!(c.conversation, 0, 9)
     [second, last] = Enum.take(turn.steps, -2)

@@ -53,16 +53,34 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   def records(conversation, scope, cursor \\ nil, direction \\ "before", limit \\ 201) do
     with {:ok, keys, before_cursor, after_cursor} <-
            page(records_keys_query(conversation, scope), cursor, direction, limit) do
-      newest_of_more? = is_nil(cursor) and direction == "before" and before_cursor != nil
+      newest_of_more? =
+        is_nil(cursor) and direction == "before" and before_cursor != nil and limit > 2
 
       {messages, keys} =
-        if newest_of_more? and limit > 2, do: with_messages(conversation, keys), else: {[], keys}
+        if newest_of_more?, do: with_messages(conversation, keys), else: {[], keys}
 
+      rows = records_by_ids(conversation, messages ++ Enum.map(keys, & &1.id))
       before_cursor = if before_cursor, do: hd(keys).id
-      ids = messages ++ Enum.map(keys, & &1.id)
-      {:ok, records_by_ids(conversation, ids), before_cursor, after_cursor}
+
+      if newest_of_more?,
+        do: from_a_question(rows, before_cursor, after_cursor),
+        else: {:ok, rows, before_cursor, after_cursor}
     end
   end
+
+  # The turns a fork copied have no run and stand before every one, so only the first row
+  # of a page can be an answer without its question (its `run_id` names it): it is left
+  # out, as the rows of a run whose messages have no room are.
+  defp from_a_question(
+         [%{copied: 1, id: id, run_id: question}, next | rows],
+         _before,
+         after_cursor
+       )
+       when question != id,
+       do: {:ok, [next | rows], next.id, after_cursor}
+
+  defp from_a_question(rows, before_cursor, after_cursor),
+    do: {:ok, rows, before_cursor, after_cursor}
 
   # A turn's question and answer are its first two rows, so the newest rows of a turn
   # longer than a page have neither. The newest page is therefore the question and the
