@@ -47,6 +47,24 @@ defmodule SwarmCodeCLI.Plain.OneShotRunPageTest do
     })
   end
 
+  defp detail_request(id, offset) do
+    assert_receive {:source,
+                    {:request, :query, %Request{kind: {:query_detail, ^id, ^offset, _}} = request}},
+                   5_000
+
+    request
+  end
+
+  # The last page of an answer's detail.
+  defp detail(session, ref, offset, text) do
+    respond(session, detail_request(ref.id, offset), %DTO.DetailWindow{
+      detail_ref: ref,
+      offset: offset,
+      text: text,
+      next_offset: nil
+    })
+  end
+
   defp refute_run_page,
     do:
       refute_received(
@@ -107,17 +125,7 @@ defmodule SwarmCodeCLI.Plain.OneShotRunPageTest do
     ref = %DTO.DetailRef{id: "detail-1", total_bytes: 19}
     run_page(session, H.run_id(), [message("first part", detail_ref: ref)])
 
-    assert_receive {:source,
-                    {:request, :query, %Request{kind: {:query_detail, "detail-1", 10, _}} = rest}},
-                   5_000
-
-    respond(session, rest, %DTO.DetailWindow{
-      detail_ref: ref,
-      offset: 10,
-      text: " the rest",
-      next_offset: nil
-    })
-
+    detail(session, ref, 10, " the rest")
     assert code(session) == 0
     assert json(context)["text"] == "first part the rest"
   end
@@ -135,6 +143,77 @@ defmodule SwarmCodeCLI.Plain.OneShotRunPageTest do
     run_page(session, H.run_id(), [message("the first", created_sequence: 2)])
     assert code(session) == 0
     assert json(context)["text"] == "the first\n\nthe second"
+  end
+
+  test "an answer is printed to its end before the next one starts", context do
+    later = child(@later, :chat, :done, H.run_id(), created_sequence: 9)
+    session = context |> start() |> accept() |> child_update(later) |> run_update(:done)
+
+    complete(session, [run(:done), later], [
+      message("second", id: "m2", run_id: @later, node_id: "root-2", created_sequence: 10)
+    ])
+
+    ref = %DTO.DetailRef{id: "detail-1", total_bytes: 15}
+
+    run_page(session, H.run_id(), [
+      message("first begin", detail_ref: ref, created_sequence: 2)
+    ])
+
+    detail(session, ref, 11, " end")
+    assert code(session) == 0
+    assert text(context.output) == "first begin end\n\nsecond\n"
+  end
+
+  test "the rest that cannot be read leaves the next answer and exits 1", context do
+    later = child(@later, :chat, :done, H.run_id(), created_sequence: 9)
+
+    session =
+      context |> start(format: :json) |> accept() |> child_update(later) |> run_update(:done)
+
+    ref = %DTO.DetailRef{id: "detail-1", total_bytes: 15}
+
+    complete(session, [run(:done), later], [
+      message("first begin", detail_ref: ref, created_sequence: 2),
+      message("second", id: "m2", run_id: @later, node_id: "root-2", created_sequence: 10)
+    ])
+
+    for _ <- 1..2 do
+      respond(session, detail_request("detail-1", 11), %DTO.Outcome{
+        status: :rejected,
+        error: AdmissionError.new(:not_allowed)
+      })
+    end
+
+    assert code(session) == 1
+
+    assert %{"reason" => "answer_incomplete", "text" => "first begin\n\nsecond"} = json(context)
+  end
+
+  for format <- [:json, :stream_json] do
+    test "#{format} has the answers in order when the later one was heard first", context do
+      later = child(@later, :chat, :done, H.run_id(), created_sequence: 9)
+      file = Path.join(System.tmp_dir!(), "answers-#{System.unique_integer([:positive])}.txt")
+      on_exit(fn -> File.rm(file) end)
+
+      second =
+        message("second", id: "m2", run_id: @later, node_id: "root-2", created_sequence: 10)
+
+      session =
+        context
+        |> start(format: unquote(format), output_file: file)
+        |> accept()
+        |> child_update(later)
+        |> upsert(second)
+        |> run_update(:done)
+
+      complete(session, [run(:done), later], [second])
+      run_page(session, H.run_id(), [message("first", created_sequence: 2)])
+      assert code(session) == 0
+
+      summary = context.output |> text() |> String.split("\n", trim: true) |> List.last()
+      assert Jason.decode!(summary)["text"] == "first\n\nsecond"
+      assert File.read!(file) == "first\n\nsecond"
+    end
   end
 
   test "a finished turn without an answer on either page is not a success", context do

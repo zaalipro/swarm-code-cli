@@ -232,6 +232,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         denials: 0,
         question: nil,
         texts: %{},
+        # The answers heard, `{created_sequence, id}` in the order they came.
         answer_order: [],
         last_written: nil,
         # stdout does not end with a newline yet (the answer gets one at the end).
@@ -245,7 +246,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # process stop a run (a limit, a question, an approval nobody can answer).
         stop_reason: nil,
         announced: MapSet.new(),
-        details: [],
+        # The final answers still to print, in the order they were given.
+        answers_left: [],
         # pass 77 C-BUG-9: an own query (the completion read, a detail page)
         # is asked a second time once; `retried` names those asked again
         # (`:completion`, `{:run_page, run_id}`, `{:detail, id, offset}`), and
@@ -484,7 +486,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       %{status: :accepted} ->
         # A slash command answers at once and starts nothing.
         text = if outcome.feedback, do: outcome.feedback.text, else: ""
-        finish(reconcile(state, "command", text), 0)
+        finish(reconcile(state, %{id: "command", text: text, created_sequence: 0}), 0)
 
       _ ->
         finish_with(
@@ -869,17 +871,17 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp print_answer(state, items),
-    do: Enum.reduce(items, state, &reconcile(&2, &1.id, &1.text))
+    do: Enum.reduce(items, state, &reconcile(&2, &1))
 
   # What was written is never taken back: a longer text continues it, a
   # shorter one is the same answer cut to a preview, and anything else is a
   # restarted attempt, written again after a line saying so.
-  defp reconcile(state, id, text) do
+  defp reconcile(state, %{id: id, text: text} = item) do
     known = Map.get(state.texts, id)
 
     cond do
       known == nil ->
-        state = %{state | answer_order: state.answer_order ++ [id]}
+        state = %{state | answer_order: state.answer_order ++ [{item.created_sequence, id}]}
         write_answer(%{state | texts: Map.put(state.texts, id, "")}, id, text)
 
       String.starts_with?(text, known) ->
@@ -934,7 +936,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   # of the tracked runs only):
   #
   #   {:text, message_id, chunk}      the bytes appended to the answer, a "\n\n" first when it
-  #                                   is a later message (the summary's `text` is their concatenation)
+  #                                   is another message (the summary's `text` has the messages
+  #                                   in the order they were given)
   #   {:text_restart, message_id}     the message's attempt restarted; its text starts again
   #   {:reasoning, message_id, chunk} the bytes appended to the message's reasoning
   #   {:reasoning_restart, message_id}
@@ -1491,7 +1494,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
     if window.next_offset,
       do: query_detail(state, id, ref, window.next_offset, runs),
-      else: next_detail(state, runs)
+      else: next_answer(state, runs)
   end
 
   defp own_response(
@@ -1518,7 +1521,7 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
     if MapSet.member?(state.retried, key) do
       state = say(%{state | incomplete?: true}, "the rest of the answer could not be read.")
-      next_detail(state, runs)
+      next_answer(state, runs)
     else
       query_detail(%{state | retried: MapSet.put(state.retried, key)}, id, ref, offset, runs)
     end
@@ -1537,19 +1540,11 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp read_runs(state, [], messages, runs) do
-    answers = answers(state, messages, runs)
-    state = print_answer(state, answers)
-
-    details =
-      for item <- answers,
-          item.detail_ref != nil,
-          byte_size(Map.get(state.texts, item.id, "")) < item.detail_ref.total_bytes,
-          do: {item.id, item.detail_ref.id}
-
     # A finished turn has its answer stored. One that is on neither page (the pages of an
     # older `ncode serve` can lack it) is said, never taken for an empty one.
     missing? = state |> unanswered(runs, messages) |> Enum.any?(&(&1.state == :done))
-    next_detail(%{state | details: details, incomplete?: state.incomplete? or missing?}, runs)
+    left = answers(state, messages, runs)
+    next_answer(%{state | answers_left: left, incomplete?: state.incomplete? or missing?}, runs)
   end
 
   defp read_runs(state, [run_id | _] = unread, messages, runs) do
@@ -1593,17 +1588,18 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     |> Enum.sort_by(& &1.created_sequence)
   end
 
-  defp next_detail(%{details: []} = state, runs), do: conclude(state, runs)
+  # An answer is printed to its end, the rest its item only refers to included, before
+  # the next one starts.
+  defp next_answer(%{answers_left: []} = state, runs), do: conclude(state, runs)
 
-  defp next_detail(%{details: [{id, ref} | rest]} = state, runs),
-    do:
-      query_detail(
-        %{state | details: rest},
-        id,
-        ref,
-        byte_size(Map.get(state.texts, id, "")),
-        runs
-      )
+  defp next_answer(%{answers_left: [item | rest]} = state, runs) do
+    state = reconcile(%{state | answers_left: rest}, item)
+    printed = byte_size(Map.get(state.texts, item.id, ""))
+
+    if item.detail_ref != nil and printed < item.detail_ref.total_bytes,
+      do: query_detail(state, item.id, item.detail_ref.id, printed, runs),
+      else: next_answer(state, runs)
+  end
 
   defp query_detail(state, id, ref, offset, runs) do
     watch = state.ui.watches.workspace
@@ -1635,11 +1631,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     end
   end
 
-  # The answers the final page had are printed all the same.
+  # The answers read so far are printed all the same.
   defp not_asked(state, {:run_page, _unread, messages, runs}),
-    do: state |> print_answer(answers(state, messages, runs)) |> conclude(runs)
+    do: read_runs(state, [], messages, runs)
 
-  defp not_asked(state, _purpose), do: conclude(state, run_summaries(state))
+  defp not_asked(state, {:detail, _id, _ref, runs}), do: next_answer(state, runs)
+  defp not_asked(state, :completion), do: conclude(state, run_summaries(state))
 
   defp run_summaries(state),
     do: Enum.flat_map(tracked(state), &List.wrap(Map.get(state.ui.read_model.runs, &1)))
@@ -1877,11 +1874,12 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     }
   end
 
-  # The answer as the summary and `-o` carry it: the assistant's messages in
-  # order, as printed.
+  # The answer as the summary and `-o` carry it: the assistant's messages in the
+  # order they were given, also when an earlier one was read only at the end.
   defp answer_text(state) do
     state.answer_order
-    |> Enum.map(&Map.get(state.texts, &1, ""))
+    |> Enum.sort_by(fn {created, _id} -> created end)
+    |> Enum.map(fn {_created, id} -> Map.get(state.texts, id, "") end)
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
