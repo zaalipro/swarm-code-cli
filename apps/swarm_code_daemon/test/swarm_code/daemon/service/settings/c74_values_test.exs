@@ -468,6 +468,57 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
     assert Conversations.get(fixture.conversation.id).effort == "on"
   end
 
+  test "a default model its provider no longer lists asks for attention and still saves",
+       fixture do
+    ctx = C74S1.context(fixture)
+    id = fixture.deepseek.id
+
+    slots = %{
+      "models.chat" => {"chat model", :default_chat_provider_id, :default_chat_model},
+      "models.sub_agent" => {"worker model", :default_swarm_provider_id, :default_swarm_model},
+      "models.validator" =>
+        {"validator model", :default_validator_provider_id, :default_validator_model},
+      "models.scheduled" =>
+        {"scheduled task model", :default_scheduled_provider_id, :default_scheduled_model},
+      "models.workflow" =>
+        {"workflow model", :default_workflow_provider_id, :default_workflow_model},
+      "models.implementer" =>
+        {"implementer model", :default_implementer_provider_id, :default_implementer_model}
+    }
+
+    store = fn model ->
+      attrs = for {_key, {_, pf, mf}} <- slots, pair <- [{pf, id}, {mf, model}], do: pair
+      {:ok, _} = SwarmCode.Domain.Settings.update(Map.new(attrs))
+    end
+
+    # Listed.
+    store.("deepseek-v4-flash")
+    by_key = values(ctx)
+    for {key, _} <- slots, do: assert(by_key[key]["state"] == "ok", key)
+
+    # Not listed: said, kept, and in the overview.
+    store.("deepseek-v3")
+    by_key = values(ctx)
+    items = Map.new(Values.attention(ctx), &{&1["id"], &1["title"]})
+
+    for {key, {words, _, _}} <- slots do
+      note = "The #{words} deepseek-v3 is no longer listed by DeepSeek"
+      assert %{"state" => "attention", "note" => ^note} = by_key[key]
+      assert by_key[key]["value"] == %{"provider_id" => id, "model" => "deepseek-v3"}
+      assert items["value:" <> key] == note
+    end
+
+    unlisted = %{"provider_id" => id, "model" => "deepseek-v2"}
+
+    assert {:ok, %Result{status: :accepted}} =
+             patch(ctx, [{"models.chat", unlisted}], %{"models.chat" => %{"$any" => true}})
+
+    # An empty list says nothing about the provider's models.
+    {:ok, _} = SwarmCode.Domain.Providers.update(fixture.deepseek, %{models: []})
+    by_key = values(ctx)
+    for {key, _} <- slots, do: assert(by_key[key]["state"] == "ok", key)
+  end
+
   test "A7 judge and implementer efforts are checked against their models", fixture do
     ctx = C74S1.context(fixture)
 

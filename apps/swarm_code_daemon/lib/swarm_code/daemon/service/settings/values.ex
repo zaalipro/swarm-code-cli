@@ -509,12 +509,32 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
   defp state(_entry, _stored, true, _choices, _reads), do: {"invalid", nil}
 
-  # AT4: a default model whose provider is gone.
-  defp state(%Entry{key: key} = entry, %{"provider_id" => id}, false, _choices, _reads)
+  # AT4: a default model whose provider is gone, or whose provider has a model
+  # list without it. An empty list says nothing about the provider's models.
+  defp state(
+         %Entry{key: key} = entry,
+         %{"provider_id" => id, "model" => model},
+         false,
+         _choices,
+         _reads
+       )
        when key in @pair_entries do
-    if Providers.get(id) == nil,
-      do: {"attention", "The #{String.downcase(entry.label)} points to a provider that is gone"},
-      else: {"ok", scheduler_note(entry)}
+    slot = String.downcase(entry.label)
+
+    case Providers.get(id) do
+      nil ->
+        {"attention", "The #{slot} points to a provider that is gone"}
+
+      %{models: [_ | _] = models, name: name} ->
+        if model in models,
+          do: {"ok", scheduler_note(entry)},
+          else:
+            {"attention",
+             "The #{String.replace(slot, " (consensus)", "")} #{model} is no longer listed by #{name}"}
+
+      _no_list ->
+        {"ok", scheduler_note(entry)}
+    end
   end
 
   # AT16: an effort that is not a level of its model.
@@ -1279,7 +1299,8 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
   ## ------------------------------------------------------ attention, hygiene
 
   @doc """
-  S1's value attention items (§2.1): AT4 (a default model's provider is gone),
+  S1's value attention items (§2.1): AT4 (a default model's provider is gone
+  or no longer lists it),
   AT16 (an effort that is not a level of its model), AT18 (a stored value this
   CLI does not understand), from a values body.
   """

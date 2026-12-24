@@ -730,7 +730,8 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
               else: {[{row, :error}], []}
           end
 
-        rows ++ advice_rows(entry, error, inner, state)
+        missing? = Enum.any?(agents, &(&1.state == :failed and &1.error_kind == "model_missing"))
+        rows ++ advice_rows(entry, error, missing?, inner, state)
 
       errors ->
         for error <- Enum.take(errors, 3),
@@ -744,15 +745,27 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp stopped_words(failed, all), do: "#{failed} of #{all} agents stopped on the same error: "
 
   # The provider does not know the model: the setting that names it, and how
-  # to start the run again.
-  defp advice_rows(entry, error, inner, state) do
-    if String.contains?(error, "unknown provider for model") do
-      setting = if entry.kind == :workflow, do: "Workflow model", else: "Worker model"
-      text = "Check #{setting} in Settings (F2), then run #{command(entry.run)} again."
-      for row <- Draw.wrap(text, inner, 2, state), do: {[{row, :text_muted}], []}
-    else
-      []
-    end
+  # to start the run again. An error of the kind `model_missing` says itself to
+  # retry; a run from before there was one has only the provider's words.
+  defp advice_rows(entry, error, missing?, inner, state) do
+    setting = if entry.kind == :workflow, do: "Workflow model", else: "Worker model"
+    check = "Check #{setting} in Settings (F2)"
+
+    text =
+      cond do
+        missing? ->
+          check <> "."
+
+        String.contains?(error, "unknown provider for model") ->
+          "#{check}, then run #{command(entry.run)} again."
+
+        true ->
+          ""
+      end
+
+    if text == "",
+      do: [],
+      else: for(row <- Draw.wrap(text, inner, 2, state), do: {[{row, :text_muted}], []})
   end
 
   defp command(%{kind: :swarm}), do: "/swarm"

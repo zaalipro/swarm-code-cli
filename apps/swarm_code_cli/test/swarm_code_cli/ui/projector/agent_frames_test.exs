@@ -755,6 +755,22 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
       # Its own error is another matter.
       assert at(list(ended.("the lead gave up")), "Failed · the lead gave up")
     end
+
+    test "of a swarm whose model is not available says where to change it and how to retry" do
+      error = ~s(The model "x/y" is not available from Acme. Choose another model, then Retry.)
+      fields = [state: :failed, error: error, error_kind: "model_missing"]
+
+      state =
+        for id <- ["oban", "broadway", "exq"], reduce: rich(open_swarm()) do
+          state -> update_agent(state, id, [panel_state: :failed] ++ fields)
+        end
+
+      rows = list(update_run(state, "s", [finished_at: now()] ++ fields))
+      assert at(rows, ~r/^  Check Worker model in Settings \(F2\)\.$/)
+      assert List.last(rows) =~ ~r/^ +Ctrl-P → Retry failed run$/
+      refute at(rows, "then run /swarm again")
+      assert Enum.count(rows, &(&1 =~ "is not available")) == 1
+    end
   end
 
   defp tool(title), do: %DTO.ToolCall{name: "read_file", title: title, status: :done}

@@ -601,6 +601,33 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
              ] = tl(frame(state, {:run, "s"}))
     end
 
+    test "agents whose provider does not serve the model name the setting, and retry is said once" do
+      error =
+        ~s(The model "x/y" is not available from Acme. Choose another model, then Retry. ) <>
+          "(HTTP 502: unknown provider for model x/y)"
+
+      fields = [state: :failed, panel_state: :failed, error_kind: "model_missing", error: error]
+
+      state =
+        for id <- ["oban", "broadway", "exq"],
+            reduce: update_run(example(), "s", state: :failed, finished_at: now()) do
+          state -> update_agent(state, id, fields)
+        end
+
+      rows = tl(frame(state, {:run, "s"}))
+      assert Enum.join(rows, " ") =~ "All 3 agents stopped on the same error: The model"
+      assert List.last(rows) == "Check Worker model in Settings (F2)."
+
+      # The kind decides, not the words.
+      state =
+        for n <- 1..8, reduce: example() do
+          state -> update_agent(state, "w#{n}", error: "gone", error_kind: "model_missing")
+        end
+
+      assert List.last(frame(state, {:run, "w"})) == "Check Workflow model in Settings (F2)."
+      whole!(state)
+    end
+
     test "a failed turn says its own error, whatever its helpers failed on" do
       error = "unknown provider for model x/y"
 

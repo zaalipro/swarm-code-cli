@@ -243,6 +243,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       refs: refs(agent, state),
       files_changed: agent.files_changed,
       error: present(agent.error),
+      error_kind: Map.get(agent, :error_kind),
       retry_at: Map.get(agent, :retry_at),
       elapsed: Lane.elapsed_ms(agent, state.now) || elapsed(agent, state),
       started_at: Map.get(agent, :started_at),

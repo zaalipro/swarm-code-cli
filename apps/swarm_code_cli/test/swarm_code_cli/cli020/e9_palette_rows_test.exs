@@ -102,4 +102,28 @@ defmodule SwarmCodeCLI.Cli020.E9PaletteRowsTest do
     refute SwarmCodeCLI.UI.Projector.Workspace.Turns.next_step_text(%{}, %{}) =~
              "from the palette"
   end
+
+  test "a model the provider does not serve names the command that changes the run's model" do
+    turns = SwarmCodeCLI.UI.Projector.Workspace.Turns
+
+    hint =
+      &turns.next_step_text(
+        %{error_kind: "model_missing", kind: &1, error: &2},
+        %{focus: "composer"}
+      )
+
+    # The error above it already says what is wrong and to choose another model.
+    assert hint.(:chat, "gone") == "/model to switch model · Ctrl-P → Retry failed run"
+    assert hint.(:goal, "gone") == hint.(:chat, "gone")
+
+    assert hint.(:swarm, "gone") ==
+             "/worker_model to switch model · Ctrl-P → Retry failed run"
+
+    assert hint.(:workflow, "gone") ==
+             "change Workflow model in Settings (F2) · Ctrl-P → Retry failed run"
+
+    # Without its own error it stands under its agents', which names the setting.
+    for kind <- [:swarm, :workflow],
+        do: assert(hint.(kind, nil) == "Ctrl-P → Retry failed run")
+  end
 end

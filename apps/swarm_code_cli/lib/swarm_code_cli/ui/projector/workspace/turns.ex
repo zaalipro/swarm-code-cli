@@ -2576,6 +2576,7 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
 
         case if(refused?, do: "refused", else: Map.get(run, :error_kind)) do
           "refused" -> "is the provider running? · " <> retry_keys(state)
+          "model_missing" -> model_step(run) <> retry_keys(state)
           "rate_limit" -> "rate limited" <> by <> " · retry in a moment · /model to switch"
           "usage_limit" -> "out of quota" <> by <> " · /model to switch model"
           "overloaded" -> "provider busy · " <> retry_keys(state) <> " · /model to switch"
@@ -2587,6 +2588,20 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
         end
     end
   end
+
+  # The provider does not serve the model: the error says so and to choose
+  # another, this says where the run's own model is chosen. A swarm or workflow
+  # without an error of its own stands under the one its agents stopped on, and
+  # that names the setting already.
+  defp model_step(%{kind: kind} = run) when kind in [:swarm, :workflow] do
+    cond do
+      present(Map.get(run, :error)) == nil -> ""
+      kind == :swarm -> "/worker_model to switch model · "
+      true -> "change Workflow model in Settings (F2) · "
+    end
+  end
+
+  defp model_step(_run), do: "/model to switch model · "
 
   # --- errors, previews, prose -----------------------------------------------------------------------
 
