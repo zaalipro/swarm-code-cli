@@ -4,6 +4,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
   alias SwarmCodeCLI.UI.{State, Scroll, ScrollMetrics, PageState}
   alias SwarmCodeCLI.UI.DataSource.Request
 
+  @page_size 200
+
   # pass73 T9: the most rows a wheel may push the side panel's view down.
   @panel_scroll_max 500
 
@@ -288,13 +290,20 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
       is_nil(cursor) and page.status != :error ->
         {state, []}
 
+      # Without room for a page of the conversation's older rows, its answer would be
+      # dropped for a fresh snapshot of the newest ones, and the view with it: what is
+      # loaded stays.
+      slot == :workspace and direction == :before and
+          not SwarmCodeCLI.UI.ReadModel.room?(state.read_model, @page_size) ->
+        {state, []}
+
       true ->
         {id, state} = State.next_id(state, :page)
         query_kind = if slot == :workspace, do: :transcript, else: slot
 
         request = %Request{
           request_id: id,
-          kind: {:query, query_kind, cursor, direction, 200, 1_048_576},
+          kind: {:query, query_kind, cursor, direction, @page_size, 1_048_576},
           scope: watch.scope,
           generation: watch.generation,
           origin: {:query, query_kind},
@@ -358,8 +367,20 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
     end
   end
 
-  defp hydrate(%{transcript: %{} = transcript} = body, model, slot),
-    do: %{body | transcript: hydrate(transcript, model, slot)}
+  # A page brings rows of the transcript only. Everything else the slot covers is as it is
+  # by now, not as its last snapshot had it: a run that started since would be gone, and an
+  # approval that was answered would wait again.
+  defp hydrate(%{transcript: %{} = transcript} = body, model, slot) do
+    held = Map.get(model.coverage, slot, %{})
+
+    facts =
+      for {field, ids} <- held, field != :transcript, Map.has_key?(body, field), into: %{} do
+        table = Map.fetch!(model, field)
+        {field, for(id <- ids, row = table[id], do: row)}
+      end
+
+    body |> Map.merge(facts) |> Map.put(:transcript, hydrate(transcript, model, slot))
+  end
 
   defp hydrate(%SwarmCodeCLI.UI.DataSource.DTO.TranscriptWindow{} = body, model, slot),
     do: %{

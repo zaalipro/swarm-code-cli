@@ -11,9 +11,10 @@ defmodule SwarmCodeCLI.Release.SessionsE2ETest do
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
   alias SwarmCode.Daemon.Service.SessionSelection
   alias SwarmCode.Domain.{Cache, Conversations, Repo, UIState}
-  alias SwarmCode.Domain.Conversations.Conversation
+  alias SwarmCode.Domain.Conversations.{Conversation, Message, Node, Run}
   alias SwarmCodeCLI.UI.{Capabilities, Init, SessionRuntime, Sessions, Size}
   alias SwarmCodeCLI.UI.DataSource
+  alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @moduletag timeout: 120_000
   @size %Size{columns: 140, rows: 40}
@@ -272,6 +273,65 @@ defmodule SwarmCodeCLI.Release.SessionsE2ETest do
     {:conversation, opened} = ui.destination
     assert stored(opened).title == "Session 70"
     until(c.runtime, says("please: Session 70"))
+  end
+
+  # A turn of `count` steps, one a second, in the session `id`.
+  defp long_turn!(id, count) do
+    at = &DateTime.add(~U[2026-01-01 00:00:00.000000Z], &1, :second)
+    stamps = &[inserted_at: at.(&1), updated_at: at.(&1)]
+    run = struct!(%Run{conversation_id: id, kind: "chat", status: "done"}, stamps.(0))
+    run = Repo.insert!(%{run | started_at: at.(0), finished_at: at.(count)})
+
+    for {role, n} <- [{"user", 1}, {"assistant", 2}] do
+      message = %Message{conversation_id: id, run_id: run.id, role: role, position: 10 + n}
+      Repo.insert!(struct!(%{message | content: "the #{role}'s words"}, stamps.(n)))
+    end
+
+    for n <- 1..count do
+      node = %Node{run_id: run.id, kind: "op", op_type: "read_file", name: "read_file"}
+      node = %{node | title: "step #{n}.", status: "done", result: "ok", position: n}
+      Repo.insert!(struct!(node, stamps.(2 + n)))
+    end
+  end
+
+  test "a long session opens at its newest rows, and paging up reads the older ones", c do
+    long_turn!(c.parser, 300)
+    page!(c)
+    key(c, :down)
+    until(c.runtime, &(title(&1) == "Parser"))
+    key(c, :enter)
+
+    ui = until(c.runtime, says("300. "))
+    assert map_size(ui.read_model.transcript) == 200
+    texts = &Enum.map(Turns.order(&1), fn id -> &1.read_model.transcript[id].text end)
+    assert ["the user's words", "the assistant's words" | _] = texts.(ui)
+
+    refute Enum.any?(
+             Map.values(ui.read_model.transcript),
+             &(&1.tool && &1.tool.title == "step 90.")
+           )
+
+    ui = page_up(c, ui)
+    # Everything is there once, in its order, under the question.
+    titles = for id <- Turns.order(ui), tool = ui.read_model.transcript[id].tool, do: tool.title
+    assert titles == for(n <- 1..300, do: "step #{n}.")
+    assert ["the user's words", "the assistant's words" | _] = texts.(ui)
+    assert ui.watches.workspace.status == :ready
+  end
+
+  # Presses PgUp to the first row on hand, and waits for the ones before it.
+  defp page_up(c, ui, left \\ 200) do
+    cond do
+      ui.pages.workspace.status == :loading_before or map_size(ui.read_model.transcript) > 200 ->
+        until(c.runtime, &(map_size(&1.read_model.transcript) > 200))
+
+      left == 0 ->
+        flunk("no older rows were asked for; the screen is:\n" <> words(ui))
+
+      true ->
+        key(c, :page_up)
+        page_up(c, SessionRuntime.snapshot(c.runtime), left - 1)
+    end
   end
 
   test "deleting the open session opens the next one", c do

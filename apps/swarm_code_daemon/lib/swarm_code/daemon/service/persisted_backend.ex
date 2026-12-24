@@ -6862,6 +6862,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     |> Enum.take(200)
   end
 
+  # The page, its cursors and those of its transcript: the same, unless the page is one of
+  # the runs (a workspace's), whose transcript is the conversation's newest rows.
   defp query_projection(params, scope, state) do
     conv = state.opts[:conversation_id]
     slot = params["slot"]
@@ -6897,7 +6899,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       agents = PersistedProjection.agents(conv, Enum.map(metadata, & &1.id))
       temp = build_projection(state, metadata, records, agents)
 
-      {:ok, temp, if(transcript_slot?, do: tb, else: rb), if(transcript_slot?, do: ta, else: ra)}
+      {:ok, temp, if(transcript_slot?, do: {tb, ta}, else: {rb, ra}), {tb, ta}}
     end
   end
 
@@ -8021,7 +8023,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp snapshot(params, scope, request_id, projected, {bound, facts}) do
-    with {:ok, state, before, after_cursor} <- projected do
+    with {:ok, state, {before, after_cursor}, {older, newer}} <- projected do
       runs =
         state.order |> Enum.map(&state.runs[&1]) |> Enum.filter(&run_member?(&1, scope, state))
 
@@ -8052,13 +8054,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       with true <- true do
         base = page_info(request_id, selected, before, after_cursor)
 
-        transcript =
-          window(
-            Enum.take(items, -limit),
-            request_id,
-            if(slot == "inspector" and scope.kind == :run, do: before, else: nil),
-            if(slot == "inspector" and scope.kind == :run, do: after_cursor, else: nil)
-          )
+        transcript = window(Enum.take(items, -limit), request_id, older, newer)
 
         kind =
           %{

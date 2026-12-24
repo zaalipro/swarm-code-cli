@@ -12,7 +12,7 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
   alias SwarmCode.Daemon.Service.PersistedProjection
   alias SwarmCode.Domain.{Conversations, Repo}
   alias SwarmCode.Domain.Conversations.{Message, Node, Run}
-  alias SwarmCode.Protocol.Scope
+  alias SwarmCode.Protocol.{Scope, ServiceRequest}
 
   @start ~U[2026-01-01 00:00:00.000000Z]
 
@@ -136,6 +136,49 @@ defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
     found = Enum.flat_map([oldest, middle, newest], &ids(&1["items"]))
     all = ids([turn.question, turn.answer | turn.steps])
     assert Enum.uniq(found) |> Enum.sort() == Enum.sort(all)
+  end
+
+  # The body of the watch a terminal opens on `scope`, as its `watch_ready` has it.
+  defp watch(backend, scope, slot, ref) do
+    params = %{
+      "watch_ref" => ref,
+      "slot" => slot,
+      "page_size" => 200,
+      "byte_limit" => 1_048_576
+    }
+
+    request = %ServiceRequest{operation: :watch, timeout_ms: 5_000, params: params}
+
+    assert {:watch, sequence, revision, kind, body} =
+             GenServer.call(backend, {:service_watch, self(), "watch", scope, request})
+
+    send(backend, {:service_unwatch, self(), ref})
+    {sequence, revision, kind, body}
+  end
+
+  test "the watch of a conversation says where its older rows start", c do
+    turn = turn!(c.conversation, 0, 430)
+    backend = start_backend(c, c.conversation)
+    scope = scope(c.conversation)
+
+    for {scope, slot} <- [
+          {scope, "workspace"},
+          {%Scope{kind: :run, id: turn.run.id, generation: 3}, "inspector"}
+        ] do
+      {_, _, _, %{"transcript" => newest}} = watch(backend, scope, slot, "ref-" <> slot)
+      assert newest["before_cursor"] == Enum.at(turn.steps, -198).id
+      assert newest["after_cursor"] == nil
+
+      older = page(backend, scope(c.conversation), "transcript", newest["before_cursor"])
+      assert ids(older["items"]) == turn.steps |> Enum.slice(32, 200) |> ids()
+    end
+
+    # A conversation that has no more rows says so.
+    {:ok, short} = Conversations.create(c.project.id)
+    turn!(short, 0, 3)
+    backend = start_backend(c, short)
+    {_, _, _, %{"transcript" => whole}} = watch(backend, scope(short), "workspace", "short")
+    assert {length(whole["items"]), whole["before_cursor"]} == {5, nil}
   end
 
   test "every run the page shows has its messages", c do

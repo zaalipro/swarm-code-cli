@@ -2,7 +2,8 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
   @moduledoc """
   The newest page of a long turn begins with its question and its answer, which are older
   than the steps between them and the rest of the page. Those steps take their place in time
-  once they are read, from an older page or from the opened run's own watch.
+  once they are read, from an older page or from the opened run's own watch. An older page
+  changes nothing but the rows of the transcript, and is only asked for while there is room.
   """
   use ExUnit.Case, async: true
 
@@ -10,7 +11,7 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
   import SwarmCodeCLI.UI.Pass73Helpers, only: [snapshot: 2]
 
   alias SwarmCodeCLI.UI.{ReadModel, Reducer}
-  alias SwarmCodeCLI.UI.DataSource.{Delivery, DTO, Request}
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO, Request}
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
 
   @question 1
@@ -37,25 +38,112 @@ defmodule SwarmCodeCLI.UI.LongTurnOrderTest do
     {state, [{:query, %Request{} = request}]} = Reducer.update(state, {:scroll, "main", :first})
     assert {:query, :transcript, "chat-6", :before, _, _} = request.kind
 
-    older = window("chat", [4, 5], request_id: request.request_id, before_cursor: id("chat", 4))
-
-    {state, _} =
-      Reducer.update(
-        state,
-        {:data,
-         %Delivery{
-           kind: :response,
-           request_id: request.request_id,
-           watch_ref: nil,
-           scope: request.scope,
-           generation: request.generation,
-           revision: nil,
-           sequence: nil,
-           body: older
-         }}
-      )
-
+    state = answer(state, request, window("chat", [4, 5], before_cursor: id("chat", 4)))
     assert Turns.order(state) == ids("chat", [@question, @answer, 4, 5, 6, 7])
+
+    # The oldest rows are read with the two messages in their place: they are there once.
+    {state, [{:query, %Request{} = request}]} = Reducer.update(state, {:scroll, "main", :first})
+    assert {:query, :transcript, "chat-4", :before, _, _} = request.kind
+    state = answer(state, request, window("chat", [@question, @answer, 3]))
+    assert Turns.order(state) == ids("chat", [@question, @answer, 3, 4, 5, 6, 7])
+    assert {_, []} = Reducer.update(state, {:scroll, "main", :first})
+  end
+
+  defp answer(state, request, page) do
+    delivery = %Delivery{
+      kind: :response,
+      request_id: request.request_id,
+      watch_ref: nil,
+      scope: request.scope,
+      generation: request.generation,
+      revision: nil,
+      sequence: nil,
+      body: %{page | request_id: request.request_id}
+    }
+
+    {state, _} = Reducer.update(state, {:data, delivery})
+    state
+  end
+
+  defp delta(state, kind, id, body) do
+    watch = state.watches.workspace
+
+    delta = %Delta{
+      sequence: watch.sequence + 1,
+      revision: watch.revision + 1,
+      kind: kind,
+      entity_id: id,
+      run_id: if(kind == :run_update, do: id, else: "chat"),
+      conversation_id: "c",
+      body: body
+    }
+
+    delivery = %Delivery{
+      kind: :delta,
+      watch_ref: watch.watch_ref,
+      request_id: nil,
+      scope: watch.scope,
+      generation: watch.generation,
+      revision: delta.revision,
+      sequence: delta.sequence,
+      body: delta
+    }
+
+    {state, _} = Reducer.update(state, {:data, delivery})
+    state
+  end
+
+  test "what came and went since the snapshot is as it was when an older page arrives" do
+    newest = window("chat", [@question, @answer, 6, 7], before_cursor: id("chat", 6))
+    asked = approval("asked")
+
+    state =
+      [run("chat", :chat, 1)]
+      |> open(snapshot: %{transcript: newest, interactions: [asked]})
+      |> delta(:run_update, "later", run("later", :chat, 9))
+      |> delta(:interaction_remove, "asked", nil)
+      |> delta(:interaction_upsert, "waits", approval("waits"))
+      |> delta(:agent_update, "a1", agent("a1", "chat", 1))
+
+    facts = &{Map.keys(&1.runs), Map.keys(&1.interactions), Map.keys(&1.agents)}
+    assert facts.(state.read_model) == {["chat", "later"], ["waits"], ["a1"]}
+
+    {state, [{:query, request}]} = Reducer.update(state, {:scroll, "main", :first})
+    state = answer(state, request, window("chat", [4, 5]))
+    assert id("chat", 4) in Turns.order(state)
+    assert facts.(state.read_model) == {["chat", "later"], ["waits"], ["a1"]}
+  end
+
+  defp approval(id) do
+    %DTO.PendingInteraction{
+      id: id,
+      run_id: "chat",
+      node_id: id,
+      conversation_id: "c",
+      kind: :approval,
+      expected_revision: 1,
+      allowed_actions: [:approve, :deny],
+      approval: %DTO.Approval{
+        tool: "run_command",
+        permission: :execute,
+        arguments_preview: "mix test"
+      }
+    }
+  end
+
+  test "older rows are asked for while there is room for a page of them" do
+    newest = window("chat", Enum.to_list(601..800), before_cursor: id("chat", 601))
+    state = open([run("chat", :chat, 1)], snapshot: %{transcript: newest})
+    {state, [{:query, request}]} = Reducer.update(state, {:scroll, "main", :first})
+    older = window("chat", Enum.to_list(401..600), before_cursor: id("chat", 401))
+    state = answer(state, request, older)
+    assert Turns.order(state) == ids("chat", Enum.to_list(401..800))
+
+    # Another page would take the place of these: the view stays where it is.
+    {state, effects} = Reducer.update(state, {:scroll, "main", :first})
+    assert effects == []
+    assert state.watches.workspace.status == :ready
+    assert Turns.order(state) == ids("chat", Enum.to_list(401..800))
   end
 
   test "an opened run's rows and the conversation's are one row of steps" do

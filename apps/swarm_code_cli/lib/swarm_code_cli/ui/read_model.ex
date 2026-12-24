@@ -504,6 +504,9 @@ defmodule SwarmCodeCLI.UI.ReadModel do
 
   def bounded?(model), do: Enum.all?(@tables, &(map_size(Map.fetch!(model, &1)) <= 512))
 
+  @doc "Whether the transcript can take `count` more rows and stay `bounded?/1`."
+  def room?(model, count), do: map_size(model.transcript) + count <= 512
+
   @doc "Whether a table is full: `delta/3` refuses its next new row."
   def full?(model), do: Enum.any?(@tables, &(map_size(Map.fetch!(model, &1)) >= 512))
 
