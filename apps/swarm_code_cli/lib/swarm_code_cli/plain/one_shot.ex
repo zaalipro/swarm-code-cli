@@ -222,8 +222,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         # the sentence about the first that did not finish.
         final: [],
         error_text: nil,
-        # Requests this process sent itself (the completion query and detail
-        # pages); their answers never reach the reducer.
+        # Requests this process sent itself (the completion query, the pages of
+        # runs and of details); their answers never reach the reducer.
         own: %{},
         # Deny/stop commands sent for an interaction, by request id.
         answers: %{},
@@ -248,9 +248,10 @@ defmodule SwarmCodeCLI.Plain.OneShot do
         details: [],
         # pass 77 C-BUG-9: an own query (the completion read, a detail page)
         # is asked a second time once; `retried` names those asked again
-        # (`:completion`, `{:detail, id, offset}`), and `incomplete?` is set
-        # when one still did not answer: the exit is then 1, never a quiet 0
-        # with half an answer.
+        # (`:completion`, `{:run_page, run_id}`, `{:detail, id, offset}`), and
+        # `incomplete?` is set when one still did not answer, or no page has a
+        # finished turn's answer: the exit is then 1, never a quiet 0 with half
+        # an answer or none.
         retried: MapSet.new(),
         incomplete?: false,
         sequence: 0
@@ -1493,6 +1494,23 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       else: next_detail(state, runs)
   end
 
+  defp own_response(
+         state,
+         {:run_page, [run_id | unread], messages, runs},
+         %DTO.RunDetailSnapshot{state: :idle} = page
+       ) do
+    found = Enum.filter(page.transcript.items, &(&1.run_id == run_id and message?(&1)))
+    read_runs(state, unread, messages ++ found, runs)
+  end
+
+  defp own_response(state, {:run_page, [run_id | rest] = unread, messages, runs}, _) do
+    key = {:run_page, run_id}
+
+    if MapSet.member?(state.retried, key),
+      do: read_runs(state, rest, messages, runs),
+      else: read_runs(%{state | retried: MapSet.put(state.retried, key)}, unread, messages, runs)
+  end
+
   # The page that failed was not written, so the text so far ends at its offset.
   defp own_response(state, {:detail, id, ref, runs}, _) do
     offset = byte_size(Map.get(state.texts, id, ""))
@@ -1506,30 +1524,73 @@ defmodule SwarmCodeCLI.Plain.OneShot do
     end
   end
 
+  # The final page holds the newest rows of the conversation, and a long turn, or what it
+  # launched, is more rows than that: a run whose answer is not on it is read by its id.
   defp read_answers(state, snapshot, runs) do
-    chained = chained_ids(state, runs)
+    items = Enum.filter(snapshot.transcript.items, &MapSet.member?(state.known, &1.run_id))
+    messages = Enum.filter(items, &message?/1)
+    unread = for run <- unanswered(state, runs, messages), do: run.id
 
-    items =
-      Enum.filter(
-        snapshot.transcript.items,
-        &(MapSet.member?(state.known, &1.run_id) and not MapSet.member?(chained, &1.run_id) and
-            &1.role == :assistant and &1.kind == :text and &1.id != &1.node_id)
-      )
+    %{state | phase: :fetching}
+    |> count_blocked(items)
+    |> read_runs(unread, messages, runs)
+  end
 
-    state =
-      state
-      |> print_answer(items)
-      |> count_blocked(
-        Enum.filter(snapshot.transcript.items, &MapSet.member?(state.known, &1.run_id))
-      )
+  defp read_runs(state, [], messages, runs) do
+    answers = answers(state, messages, runs)
+    state = print_answer(state, answers)
 
     details =
-      for item <- items,
+      for item <- answers,
           item.detail_ref != nil,
           byte_size(Map.get(state.texts, item.id, "")) < item.detail_ref.total_bytes,
           do: {item.id, item.detail_ref.id}
 
-    next_detail(%{state | details: details, phase: :fetching}, runs)
+    # A finished turn has its answer stored. One that is on neither page (the pages of an
+    # older `ncode serve` can lack it) is said, never taken for an empty one.
+    missing? = state |> unanswered(runs, messages) |> Enum.any?(&(&1.state == :done))
+    next_detail(%{state | details: details, incomplete?: state.incomplete? or missing?}, runs)
+  end
+
+  defp read_runs(state, [run_id | _] = unread, messages, runs) do
+    watch = state.ui.watches.workspace
+
+    own_query(state, {:run_page, unread, messages, runs}, fn request_id ->
+      %Request{
+        request_id: request_id,
+        kind: {:query, :inspector, nil, :before, 200, 1_048_576},
+        scope: %{watch.scope | kind: :run, id: run_id},
+        generation: watch.generation,
+        origin: {:query, :inspector},
+        deadline: state.clock.() + 30_000,
+        expected_response: :run_detail_snapshot
+      }
+    end)
+  end
+
+  # The runs that owe an answer and have none among `messages`: a chat turn, a goal's and
+  # a judged one, but not an automatic compaction before the turn. What a swarm or a
+  # workflow found is told by the turn that follows it, if any.
+  defp unanswered(state, runs, messages) do
+    read = Enum.into(messages, chained_ids(state, runs), & &1.run_id)
+
+    Enum.filter(
+      runs,
+      &(&1.kind in [:chat, :goal, :consensus] and not MapSet.member?(read, &1.id))
+    )
+  end
+
+  # What a run stored as its result, not a row of one of its agents: its answer, or (kind
+  # `:system`) a compaction's summary or a swarm's report, which are not printed.
+  defp message?(item),
+    do: item.role == :assistant and item.kind in [:text, :system] and item.id != item.node_id
+
+  defp answers(state, messages, runs) do
+    chained = chained_ids(state, runs)
+
+    messages
+    |> Enum.filter(&(&1.kind == :text and not MapSet.member?(chained, &1.run_id)))
+    |> Enum.sort_by(& &1.created_sequence)
   end
 
   defp next_detail(%{details: []} = state, runs), do: conclude(state, runs)
@@ -1570,9 +1631,15 @@ defmodule SwarmCodeCLI.Plain.OneShot do
       Process.send_after(self(), {:own_deadline, id}, @own_deadline_ms)
       %{state | sequence: sequence, own: Map.put(state.own, id, purpose)}
     else
-      _ -> conclude(%{state | sequence: sequence, incomplete?: true}, run_summaries(state))
+      _ -> not_asked(%{state | sequence: sequence, incomplete?: true}, purpose)
     end
   end
+
+  # The answers the final page had are printed all the same.
+  defp not_asked(state, {:run_page, _unread, messages, runs}),
+    do: state |> print_answer(answers(state, messages, runs)) |> conclude(runs)
+
+  defp not_asked(state, _purpose), do: conclude(state, run_summaries(state))
 
   defp run_summaries(state),
     do: Enum.flat_map(tracked(state), &List.wrap(Map.get(state.ui.read_model.runs, &1)))

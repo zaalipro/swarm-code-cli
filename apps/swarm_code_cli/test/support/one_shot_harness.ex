@@ -22,22 +22,47 @@ defmodule SwarmCodeCLI.Test.OneShotHarness do
   def message_id, do: @message
 
   defmodule Source do
-    @moduledoc false
+    @moduledoc """
+    Answers every call at once and tells the test what was asked.
+
+    A run whose answer is not on the final page has its own page read: the source answers
+    that itself, with an answer that was stored empty, unless the test says it does
+    (`{test, :test_answers_run_pages}`).
+    """
     use GenServer
-    def start_link(test), do: GenServer.start_link(__MODULE__, test)
-    @impl true
-    def init(test), do: {:ok, test}
+    alias SwarmCodeCLI.Test.OneShotHarness
+
+    def start_link({_test, _run_pages} = options), do: GenServer.start_link(__MODULE__, options)
+    def start_link(test), do: start_link({test, :answered})
 
     @impl true
-    def handle_call({:bind, owner, ref}, _, test) do
-      send(test, {:bound, owner})
-      {:reply, {:ok, ref}, test}
+    def init({test, run_pages}), do: {:ok, %{test: test, owner: nil, run_pages: run_pages}}
+
+    @impl true
+    def handle_call({:bind, owner, ref}, _, state) do
+      send(state.test, {:bound, owner})
+      {:reply, {:ok, ref}, %{state | owner: owner}}
     end
 
-    def handle_call(message, _, test) do
-      send(test, {:source, message})
-      {:reply, :ok, test}
+    def handle_call(
+          {:request, :query, %Request{kind: {:query, :inspector, _, _, _, _}} = query},
+          _,
+          %{run_pages: :answered} = state
+        ) do
+      OneShotHarness.respond(%{owner: state.owner}, query, OneShotHarness.empty_answer(query))
+      {:reply, :ok, state}
     end
+
+    def handle_call(message, _, state) do
+      send(state.test, {:source, message})
+      {:reply, :ok, state}
+    end
+  end
+
+  @doc "The page of the run `query` asks for, whose answer was stored empty."
+  def empty_answer(%Request{scope: %{kind: :run, id: run_id}}) do
+    answer = message("", id: "answer-" <> run_id, run_id: run_id, node_id: "root-" <> run_id)
+    %DTO.RunDetailSnapshot{transcript: %DTO.TranscriptWindow{items: [answer]}}
   end
 
   @doc "Starts a one-shot and answers its two watches; returns the session map."

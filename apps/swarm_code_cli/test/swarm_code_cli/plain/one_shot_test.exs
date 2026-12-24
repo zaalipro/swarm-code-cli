@@ -7,6 +7,7 @@ defmodule SwarmCodeCLI.Plain.OneShotTest do
   use ExUnit.Case, async: true
 
   alias SwarmCodeCLI.Plain.OneShot
+  alias SwarmCodeCLI.Test.OneShotHarness.Source
   alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO, Request, Watch}
 
   @epoch "one-shot-epoch"
@@ -15,25 +16,6 @@ defmodule SwarmCodeCLI.Plain.OneShotTest do
   @root "44444444-4444-4444-8444-444444444444"
   @message "55555555-5555-4555-8555-555555555555"
   @interaction "66666666-6666-4666-8666-666666666666"
-
-  # Answers every call at once and tells the test what was asked.
-  defmodule Source do
-    use GenServer
-    def start_link(test), do: GenServer.start_link(__MODULE__, test)
-    @impl true
-    def init(test), do: {:ok, test}
-
-    @impl true
-    def handle_call({:bind, owner, ref}, _, test) do
-      send(test, {:bound, owner})
-      {:reply, {:ok, ref}, test}
-    end
-
-    def handle_call(message, _, test) do
-      send(test, {:source, message})
-      {:reply, :ok, test}
-    end
-  end
 
   setup do
     source = start_supervised!({Source, self()})

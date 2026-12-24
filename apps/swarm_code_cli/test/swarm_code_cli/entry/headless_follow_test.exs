@@ -881,4 +881,125 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
       assert run_states(c) == ["done", "failed", "done"]
     end
   end
+
+  describe "more steps than one page of the conversation holds" do
+    # `reply` hears what was sent to the model and how often it has answered in that
+    # history; `:read` reads ten files at once.
+    defp scripted_provider(c, reply) do
+      server =
+        HTTP.start(fn socket, request, _turn ->
+          messages = request.body |> Jason.decode!() |> Map.fetch!("messages")
+          answered = Enum.count(messages, &(&1["role"] == "assistant"))
+
+          case reply.(request.body, answered) do
+            {:say, text} -> sse(socket, %{"content" => text}, "stop")
+            {:call, tool} -> tool_call(socket, tool)
+            :read -> read_files(socket, answered)
+          end
+        end)
+
+      on_exit(fn -> HTTP.stop(server) end)
+
+      {:ok, provider} =
+        SwarmCode.Domain.Providers.create(%{
+          name: "scripted-#{System.unique_integer([:positive])}",
+          kind: "openai_compatible",
+          base_url: server.url <> "/v1",
+          models: ["fixture"],
+          default_model: "fixture"
+        })
+
+      {:ok, conversation} =
+        Conversations.update(c.conversation, %{
+          chat_provider_id: provider.id,
+          chat_model: "fixture"
+        })
+
+      %{c | conversation: conversation}
+    end
+
+    defp read_files(socket, round) do
+      calls =
+        for i <- 0..9 do
+          arguments = Jason.encode!(%{"path" => "file-#{round}-#{i}.txt"})
+
+          %{
+            "index" => i,
+            "id" => "read-#{round}-#{i}",
+            "type" => "function",
+            "function" => %{"name" => "read_file", "arguments" => arguments}
+          }
+        end
+
+      sse(socket, %{"tool_calls" => calls}, "tool_calls")
+    end
+
+    defp long_turn(answer),
+      do: fn _body, answered -> if answered < 25, do: :read, else: {:say, answer} end
+
+    defp steps(c) do
+      c.conversation.id
+      |> Conversations.list_runs()
+      |> Enum.flat_map(&Conversations.list_nodes(&1.id))
+      |> length()
+    end
+
+    test "the answer of a long turn is in the summary, whole", c do
+      # More than the page carries of one message, so its rest is read by its reference.
+      answer = "The answer is 42. " <> String.duplicate("Because it is so. ", 1_000) <> "The end."
+      c = scripted_provider(c, long_turn(answer))
+      {code, json, stderr} = one_shot(c)
+
+      assert steps(c) > 250
+      assert %{"exit_code" => 0, "state" => "done", "reason" => nil, "error" => nil} = json
+      assert json["text"] == answer
+      assert code == 0 and stderr == ""
+    end
+
+    test "and in stream-json and plain text", c do
+      c = scripted_provider(c, long_turn("The answer is 42."))
+      running = start_one_shot(c, [], :stream_json)
+      assert {0, %{"text" => "The answer is 42."}, ""} = finish_one_shot(running)
+      # The records had it while the turn ran.
+      records = running.output |> StringIO.contents() |> elem(1) |> String.split("\n", trim: true)
+      assert records |> Enum.drop(-1) |> Enum.any?(&(&1 =~ "The answer is 42."))
+
+      {:ok, conversation} = Conversations.create(c.world.project.id)
+      on_exit(fn -> Engine.stop_all(conversation.id) end)
+      c = scripted_provider(%{c | conversation: conversation}, long_turn("The answer is 42."))
+      assert one_shot(c, [], :text) == {0, "The answer is 42.\n", ""}
+    end
+
+    test "the answer of the turn that launched a long swarm is read from its own run", c do
+      c =
+        scripted_provider(c, fn body, answered ->
+          cond do
+            String.contains?(body, "CHAT-ASK") and answered == 0 ->
+              {:call, {"start_swarm", %{"task" => @mark}}}
+
+            String.contains?(body, "CHAT-ASK") ->
+              {:say, "Launched it."}
+
+            answered < 25 ->
+              :read
+
+            true ->
+              {:say, "launched report"}
+          end
+        end)
+
+      {code, json, _stderr} = one_shot(c)
+      assert steps(c) > 250
+      assert %{"state" => "done", "reason" => nil, "runs" => [_chat, _swarm]} = json
+      assert json["text"] == "Launched it."
+      assert code == 0
+    end
+
+    test "a /compact answers nothing and is a success", c do
+      c = scripted_provider(c, fn _body, _answered -> {:say, "## Goal\nread the notes"} end)
+      assert {0, _json, _stderr} = one_shot(c)
+      running = start_one_shot(c, [], :json, prompt: "/compact")
+      assert {0, %{"state" => "done", "reason" => nil}, _stderr} = finish_one_shot(running)
+    end
+  end
 end

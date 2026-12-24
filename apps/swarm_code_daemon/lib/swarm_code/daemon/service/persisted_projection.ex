@@ -57,11 +57,57 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
 
       {:ok, keys, before_cursor, after_cursor} ->
         rows = records_by_ids(conversation, Enum.map(keys, & &1.id))
+
+        {rows, before_cursor} =
+          if cursor == nil and direction == "before" and before_cursor != nil,
+            do: with_messages(conversation, rows, before_cursor, limit),
+            else: {rows, before_cursor}
+
         {:ok, rows, before_cursor, after_cursor}
 
       error ->
         error
     end
+  end
+
+  # A turn's question and answer are its first two rows, so the newest page of a turn
+  # with more steps than it holds had neither. The newest page carries the messages of
+  # every run it shows, in place of as many of its oldest steps, at most half the page.
+  # Its cursor is then the row after the newest step left out: paging back finds them all.
+  defp with_messages(conversation, rows, before_cursor, limit) do
+    steps = Enum.filter(rows, &(&1.source_kind in ["agent", "op"]))
+    room = min(div(limit, 2), length(steps) - 1)
+
+    case if(room > 0, do: missing_messages(conversation, rows, room), else: []) do
+      [] ->
+        {rows, before_cursor}
+
+      missing ->
+        left_out = steps |> Enum.take(length(missing)) |> Enum.map(& &1.id)
+        newest = List.last(left_out)
+        [_newest, next | _] = Enum.drop_while(rows, &(&1.id != newest))
+        kept = Enum.reject(rows, &(&1.id in left_out))
+        {records_by_ids(conversation, missing) ++ kept, next.id}
+    end
+  end
+
+  # The messages older than the page, of the runs on it. What a run answered goes first
+  # (its row is one of the run's oldest, and messages added to the turn could take all the
+  # room), then the newest of the user's.
+  defp missing_messages(conversation, [first | _] = rows, room) do
+    runs = for(r <- rows, r.copied == 0, do: r.run_id) |> Enum.uniq()
+    shown = for r <- rows, r.source_kind not in ["agent", "op"], do: r.id
+
+    Repo.all(
+      from(m in Message,
+        where: m.conversation_id == ^conversation and m.run_id in ^runs,
+        where: m.id not in ^shown and is_nil(m.superseded_at),
+        where: m.inserted_at <= ^first.inserted_at,
+        order_by: [asc: fragment("? = 'user'", m.role), desc: m.inserted_at, desc: m.id],
+        limit: ^room,
+        select: m.id
+      )
+    )
   end
 
   defp records_keys_query(conversation, scope) do

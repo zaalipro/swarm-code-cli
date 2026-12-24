@@ -1,0 +1,201 @@
+defmodule SwarmCode.Daemon.Service.LongTurnPageTest do
+  @moduledoc """
+  A turn's question and answer are its first two rows, so a turn with more steps than one
+  page holds lost both from the newest page. That page now carries the messages of every
+  run it shows, in place of as many of its oldest steps, and paging back finds those steps.
+  """
+  use ExUnit.Case, async: false
+  import SwarmCode.Test.C020Backend
+
+  alias SwarmCode.Daemon.Service.PersistedProjection
+  alias SwarmCode.Domain.{Conversations, Repo}
+  alias SwarmCode.Domain.Conversations.{Message, Node, Run}
+  alias SwarmCode.Protocol.Scope
+
+  @start ~U[2026-01-01 00:00:00.000000Z]
+
+  setup_all do: setup_world("long-turn")
+
+  setup c do
+    {:ok, conversation} = Conversations.create(c.project.id)
+    %{conversation: conversation}
+  end
+
+  defp at(second), do: DateTime.add(@start, second, :second)
+
+  defp run!(conversation, second, extra \\ []) do
+    row = %Run{
+      conversation_id: conversation.id,
+      kind: "chat",
+      status: "done",
+      started_at: at(second),
+      finished_at: at(second),
+      inserted_at: at(second),
+      updated_at: at(second)
+    }
+
+    row |> struct!(extra) |> Repo.insert!()
+  end
+
+  defp say!(run, second, role, text, extra \\ []) do
+    row = %Message{
+      conversation_id: run.conversation_id,
+      run_id: run.id,
+      role: role,
+      content: text,
+      position: second,
+      inserted_at: at(second),
+      updated_at: at(second)
+    }
+
+    row |> struct!(extra) |> Repo.insert!()
+  end
+
+  defp read!(run, second) do
+    Repo.insert!(%Node{
+      run_id: run.id,
+      kind: "op",
+      op_type: "read_file",
+      name: "read_file",
+      title: "read #{second}",
+      status: "done",
+      result: "ok",
+      position: second,
+      inserted_at: at(second),
+      updated_at: at(second)
+    })
+  end
+
+  # A question, an answer and `count` steps, from `second` on.
+  defp turn!(conversation, second, count) do
+    run = run!(conversation, second)
+    question = say!(run, second + 1, "user", "the question at #{second}")
+    answer = say!(run, second + 2, "assistant", "the answer at #{second}")
+    steps = for i <- 1..count, do: read!(run, second + 2 + i)
+    %{run: run, question: question, answer: answer, steps: steps}
+  end
+
+  defp page(backend, scope, slot, cursor \\ nil) do
+    {:ok, %{"value" => value}} =
+      command(backend, "page", scope, :query, %{
+        "slot" => slot,
+        "cursor" => cursor,
+        "direction" => "before",
+        "page_size" => 200,
+        "byte_limit" => 1_048_576
+      })
+
+    if slot == "transcript", do: value, else: value["transcript"]
+  end
+
+  defp ids(rows),
+    do:
+      Enum.map(rows, fn
+        %{"id" => id} -> id
+        %{id: id} -> id
+      end)
+
+  test "the newest page of a long turn has its question and its answer", c do
+    turn = turn!(c.conversation, 0, 230)
+    backend = start_backend(c, c.conversation)
+    run_scope = %Scope{kind: :run, id: turn.run.id, generation: 3}
+
+    for {scope, slot} <- [
+          {scope(c.conversation), "workspace"},
+          {scope(c.conversation), "transcript"},
+          {run_scope, "inspector"}
+        ] do
+      items = page(backend, scope, slot)["items"]
+
+      assert [question, answer | steps] = items
+      assert {question["role"], question["text"]} == {"user", "the question at 0"}
+      assert {answer["role"], answer["text"]} == {"assistant", "the answer at 0"}
+      # In place of the two oldest steps of the page, which ends where it did.
+      assert length(items) == 200
+      assert ids(steps) == ids(Enum.take(turn.steps, -198))
+    end
+  end
+
+  test "paging back from it finds every step", c do
+    turn = turn!(c.conversation, 0, 430)
+    backend = start_backend(c, c.conversation)
+    scope = scope(c.conversation)
+
+    newest = page(backend, scope, "transcript")
+    middle = page(backend, scope, "transcript", newest["before_cursor"])
+    oldest = page(backend, scope, "transcript", middle["before_cursor"])
+
+    assert newest["after_cursor"] == nil and oldest["before_cursor"] == nil
+
+    # A page read with a cursor is the plain run of rows it always was.
+    assert ids(middle["items"]) == turn.steps |> Enum.slice(32, 200) |> ids()
+
+    found = Enum.flat_map([oldest, middle, newest], &ids(&1["items"]))
+    all = ids([turn.question, turn.answer | turn.steps])
+    assert Enum.uniq(found) |> Enum.sort() == Enum.sort(all)
+  end
+
+  test "every run the page shows has its messages", c do
+    # Two turns that ran side by side, and one that ended long before.
+    old = turn!(c.conversation, 0, 5)
+    first = turn!(c.conversation, 100, 1)
+    second = turn!(c.conversation, 110, 1)
+    for i <- 1..150, run <- [first.run, second.run], do: read!(run, 200 + i)
+
+    {:ok, rows, before_cursor, nil} =
+      PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
+
+    assert length(rows) == 200
+    shown = MapSet.new(rows, & &1.id)
+
+    for turn <- [first, second],
+        message <- [turn.question, turn.answer],
+        do: assert(message.id in shown)
+
+    refute old.answer.id in shown
+    assert ids(rows) == rows |> Enum.sort_by(& &1.inserted_at, DateTime) |> ids()
+
+    {:ok, older, _, _} =
+      PersistedProjection.records(c.conversation.id, nil, before_cursor, "before", 200)
+
+    # 3 turns' messages, 5 + 1 + 1 first steps, 300 side by side.
+    assert (rows ++ older) |> Enum.uniq_by(& &1.id) |> length() == 6 + 7 + 300
+  end
+
+  test "the answer comes before a turn's many added messages, which take half the page", c do
+    run = run!(c.conversation, 0)
+    question = say!(run, 1, "user", "the question")
+    answer = say!(run, 2, "assistant", "the answer")
+    added = for i <- 1..130, do: say!(run, 2 + i, "user", "more", reply_to_run_id: run.id)
+    for i <- 1..220, do: read!(run, 200 + i)
+
+    {:ok, rows, _, _} = PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
+    shown = MapSet.new(rows, & &1.id)
+
+    assert length(rows) == 200
+    assert Enum.count(rows, &(&1.source_kind == "op")) == 100
+    assert answer.id in shown
+    refute question.id in shown
+    assert Enum.count(added, &(&1.id in shown)) == 99
+    assert List.last(added).id in shown
+  end
+
+  test "a message that was rewound away is not brought back", c do
+    turn = turn!(c.conversation, 0, 1)
+    gone = say!(turn.run, 5, "user", "taken back", superseded_at: at(6))
+    for i <- 1..230, do: read!(turn.run, 10 + i)
+
+    {:ok, rows, _, _} = PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
+    assert turn.answer.id in ids(rows)
+    refute gone.id in ids(rows)
+  end
+
+  test "a conversation that fits one page is what it was", c do
+    turn = turn!(c.conversation, 0, 20)
+
+    assert {:ok, rows, nil, nil} =
+             PersistedProjection.records(c.conversation.id, nil, nil, "before", 200)
+
+    assert ids(rows) == ids([turn.question, turn.answer | turn.steps])
+  end
+end

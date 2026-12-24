@@ -427,7 +427,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
           end)
         end)
 
-      rows = rows |> Enum.uniq_by(& &1.id) |> Enum.map(&Map.fetch!(best, &1.id))
+      rows =
+        rows |> Enum.uniq_by(& &1.id) |> Enum.map(&Map.fetch!(best, &1.id)) |> in_time(module)
 
       page
       |> Map.put(field, rows)
@@ -441,6 +442,14 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
   end
 
   defp merge_page(_, page, _), do: page
+
+  # The newest page of a long turn begins with its question and its answer, so the steps
+  # of an older page belong under them, not over them.
+  defp in_time(rows, SwarmCodeCLI.UI.DataSource.DTO.TranscriptWindow),
+    do: Enum.sort_by(rows, & &1.created_sequence)
+
+  defp in_time(rows, _module), do: rows
+
   def slot(state, :main), do: if(state.destination == :activity, do: :activity, else: :workspace)
   def slot(_, :inspector), do: :inspector
   def slot(_, :navigator), do: :shell
