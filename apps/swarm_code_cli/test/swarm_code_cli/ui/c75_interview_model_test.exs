@@ -258,6 +258,8 @@ defmodule SwarmCodeCLI.UI.C75InterviewModelTest do
     assert [%{id: "bare"}] = Question.needs(state)
     assert Question.header(hd(ask.rows)) == "Question 1"
     assert Question.focus_ids(hd(ask.rows)) == ["other"]
+    assert Question.first_focus(hd(ask.rows)) == "other"
+    assert Question.first_focus(hd(rows())) == "dialog"
     assert Question.ledger(state, ask) == [{:current, "Question 1", "not answered yet"}]
 
     # The wire never carries such a row (`Schema.relations?/1` wants a body),

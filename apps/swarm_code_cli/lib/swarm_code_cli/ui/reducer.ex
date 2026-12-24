@@ -2797,10 +2797,11 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # ------------------------------------------------ pass75 interview
 
   # PgUp/PgDn move the note's view and keep its focus (14.9); a focus that
-  # moves, or a note that opens, brings the view back to the focused row.
+  # moves, an edit of its field, or a note that opens, brings the view back to
+  # the focused row.
   defp follow_note_focus(
-         %{layers: [top | _], focus: focus},
-         %{layers: [top | _], focus: focus} = next
+         %{layers: [top | _], focus: focus, field_editors: fields},
+         %{layers: [top | _], focus: focus, field_editors: fields} = next
        ),
        do: next
 
@@ -2953,7 +2954,7 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
       {%{
          put_interview(state, node, interview)
-         | focus: Map.get(last_focus, next.id, "dialog"),
+         | focus: Map.get(last_focus, next.id, Question.first_focus(next)),
            selection: Map.delete(state.selection, "dialog_scroll")
        }, []}
     end)
@@ -2975,8 +2976,9 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
   defp option_ids(row), do: Enum.map(row.question.options, & &1.id)
 
-  # pass75 interview: a fresh note opens with nothing focused ("dialog"); a
-  # held one where its current question's focus was left.
+  # pass75 interview: a fresh note opens with nothing focused ("dialog"), or in
+  # the field when its question has no options; a held one where its current
+  # question's focus was left.
   defp question_focus(state, node) do
     case Question.ask(state, node) do
       nil ->
@@ -2984,7 +2986,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
 
       ask ->
         interview = Question.interview(state, node)
-        Map.get(interview.last_focus, Question.current(ask, interview).id, "dialog")
+        current = Question.current(ask, interview)
+        Map.get(interview.last_focus, current.id, Question.first_focus(current))
     end
   end
 

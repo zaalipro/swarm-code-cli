@@ -114,6 +114,14 @@ defmodule SwarmCodeCLI.UI.Question do
   def focus_ids(row), do: Enum.map(row.question.options, & &1.id) ++ ["other"]
 
   @doc """
+  Where a question starts that was not visited yet: nothing focused, or, without
+  options, the field for the user's own words, its only answer.
+  """
+  @spec first_focus(row()) :: binary()
+  def first_focus(%{question: %{options: []}}), do: "other"
+  def first_focus(_row), do: "dialog"
+
+  @doc """
   What the final Enter would send for `row`, or nil.
 
   Single-select: the option the user went to from non-blank "other" text, else that text; with

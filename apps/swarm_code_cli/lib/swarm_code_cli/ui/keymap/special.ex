@@ -711,6 +711,15 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   defp dialog_page(%{layers: [{:library, _} | _]}, direction, _operation),
     do: ok({:library_page, direction})
 
+  # Of the layers with a text field only the question note is read while it has the
+  # focus: a question without options keeps it there, and may be long.
+  defp dialog_page(%{layers: [{kind, _} | _]} = state, _direction, operation)
+       when kind != :question do
+    if match?({:field_editor, _}, Keymap.editor_context(state)),
+      do: :ignore,
+      else: ok({:scroll, "dialog", operation})
+  end
+
   defp dialog_page(_state, _direction, operation), do: ok({:scroll, "dialog", operation})
 
   defp confirmable?({:confirm_intent, _}), do: true

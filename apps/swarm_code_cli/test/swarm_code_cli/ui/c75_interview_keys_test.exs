@@ -309,6 +309,103 @@ defmodule SwarmCodeCLI.UI.C75InterviewKeysTest do
            |> Editor.text() == "hi"
   end
 
+  # A workflow may ask without a list of options.
+  defp open_row(id, index, opts) do
+    base = row(id, index, opts)
+    %{base | question: %{base.question | options: []}}
+  end
+
+  test "a question without options starts in your own words and offers no list" do
+    state = opened([open_row("b-q0", 0, total: 1)])
+    assert [{:question, @node}] = state.layers
+    assert state.focus == "other"
+
+    # Digits, `n` and Space are text here; nothing leads away from the field.
+    state = type(state, "2 now, 1 later")
+
+    for code <- [:tab, :up, :down], do: assert(press!(state, key(code)).focus == "other")
+
+    drawn = Enum.join(screen(state), "\n")
+    assert drawn =~ "Format?"
+    assert drawn =~ "2 now, 1 later"
+    assert drawn =~ "Enter send to the Lead"
+    for words <- ["pick", " tick ", "to the list", " move"], do: refute(drawn =~ words)
+
+    {_sent, effects} = press(state, key(:enter))
+
+    assert Enum.map(requests(effects), & &1.kind) == [
+             {:answer_question, "r", @node, "b-q0", 4,
+              %{option_ids: [], custom_text: "2 now, 1 later"}}
+           ]
+  end
+
+  test "Enter on an empty field of a question without options sends nothing" do
+    state = opened([open_row("b-q0", 0, total: 1)])
+    {same, effects} = press(state, key(:enter))
+    assert requests(effects) == []
+    assert same.focus == "other"
+    assert [{:question, @node}] = same.layers
+  end
+
+  test "a question without options put aside comes back with its words and its field" do
+    state = opened([open_row("b-q0", 0, total: 1)]) |> type("later") |> press!(key(:escape))
+    assert state.layers == []
+
+    [{letter, mods} | _] = Bindings.fetch(:next_need_chord).keys
+    state = press!(state, Input.text_fragment(:press, letter, mods))
+    assert state.focus == "other"
+    ask = Question.ask(state, @node)
+    assert Question.other_text(state, hd(ask.rows)) == "later"
+  end
+
+  test "keys on their way to the draft stay the draft's when such a question opens" do
+    state = opened([open_row("b-q0", 0, total: 1)], grace: true) |> press!(letter("x"))
+    assert text(state) == "x"
+    ask = Question.ask(state, @node)
+    assert Question.other_text(state, hd(ask.rows)) == ""
+  end
+
+  test "the next question of an ask starts in its field when it has no options" do
+    state = opened([row("b-q0", 0), open_row("c-q1", 1, []), row("a-q2", 2)])
+    assert state.focus == "dialog"
+
+    state = state |> press!(letter("2")) |> press!(key(:enter))
+    assert interview(state).step == 1
+    assert state.focus == "other"
+
+    state = state |> type("name and age") |> press!(key(:enter))
+    assert interview(state).step == 2
+    assert state.focus == "dialog"
+
+    ask = Question.ask(state, @node)
+    answers = Enum.map(Question.answers(state, ask), &elem(&1, 1))
+
+    assert [%{option_ids: ["o2-0"]}, %{option_ids: [], custom_text: "name and age"}, nil] =
+             answers
+  end
+
+  test "a long question without options: PgUp reads its start, the field keeps the focus" do
+    base = open_row("b-q0", 0, total: 1)
+
+    prompt =
+      "First words. " <> String.duplicate("One more step of the plan. ", 120) <> "Last words?"
+
+    state = opened([%{base | question: %{base.question | prompt: prompt}}])
+    state = %{state | size: %SwarmCodeCLI.UI.Size{columns: 120, rows: 30}}
+
+    drawn = Enum.join(screen(state), "\n")
+    assert drawn =~ "Last words?"
+    refute drawn =~ "First words."
+
+    paged = Enum.reduce(1..5, state, fn _, state -> press!(state, key(:page_up)) end)
+    assert Enum.join(screen(paged), "\n") =~ "First words."
+    assert paged.focus == "other"
+
+    # Typing brings the field back into view.
+    typed = type(paged, "yes, go")
+    assert Enum.join(screen(typed), "\n") =~ "yes, go"
+  end
+
   test "the keymap table: → is :dialog_right in the dialog, and no key means two things" do
     right = Bindings.fetch(:dialog_right)
     assert {:right, []} in right.keys

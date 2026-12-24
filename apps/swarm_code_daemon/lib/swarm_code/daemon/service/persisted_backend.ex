@@ -6902,22 +6902,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # pass 77 C-VER-1: the answer of a workflow's `await_user` gate (see
-  # `workflow_gate/3`) is the typed text, else the chosen options' labels; it
-  # resumes the run. Any other question goes to its RunServer.
-  defp answer_question(%{kind: "workflow"} = run, %{"node_id" => node_id} = item, p, _, indices)
+  # `workflow_gate/3`) is the typed text, else the chosen options as the workflow
+  # wrote them (a card may show one of them shortened); it resumes the run. Any
+  # other question goes to its RunServer.
+  defp answer_question(%{kind: "workflow"} = run, %{"node_id" => node_id}, p, _, indices)
        when node_id == run.id do
     custom = String.trim(p["custom_text"] || "")
 
-    answer =
-      if custom != "",
-        do: custom,
-        else:
-          indices
-          |> Enum.map(&get_in(item, ["question", "options", Access.at(&1), "label"]))
-          |> Enum.join(", ")
-
-    case SwarmCode.Domain.FeatureCatalog.control_workflow(run.id, :resume, answer: answer) do
-      {:ok, _} -> :ok
+    with {:ok, answer} <- if(custom != "", do: {:ok, custom}, else: chosen(run.id, indices)),
+         {:ok, _} <-
+           SwarmCode.Domain.FeatureCatalog.control_workflow(run.id, :resume, answer: answer) do
+      :ok
+    else
       _ -> {:error, :invalid_request}
     end
   end
@@ -6925,11 +6921,32 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp answer_question(run, _item, p, index, indices),
     do: RunServer.answer_question(run.id, p["node_id"], index, indices, p["custom_text"] || "")
 
+  defp chosen(run_id, indices) do
+    case SwarmCode.Domain.Workflows.get_run(run_id) do
+      %{gate_options: options} when is_list(options) ->
+        labels = Enum.map(indices, &Enum.at(options, &1))
+        if Enum.all?(labels, &is_binary/1), do: {:ok, Enum.join(labels, ", ")}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
   # pass 77 C-VER-1: a workflow parked on `await_user` holds its question on the
   # workflow row, not in the engine's question table, so no pending interaction
   # names it. It is projected as a one-question interaction whose id is the run
   # (`node_id` = the run id): `question.answer` resumes the run with the answer
   # (`execute/4`), the way the desktop's gate card does.
+  #
+  # A script may ask anything: the question is cut to what a card can hold and says
+  # so, and it may come without options. The options are shown whole: two may differ
+  # in their last words only.
+  @gate_question_bytes 16_384
+  @gate_options 12
+  # The labels of one card together; past it each gets an equal share. A question the
+  # terminal cannot read would end its connection.
+  @gate_labels_bytes 65_536
+
   defp workflow_gate(%{kind: "workflow", status: "waiting_user"} = row, run, state) do
     case SwarmCode.Domain.Workflows.get_run(row.id) do
       %{gate_question: question} = wf when is_binary(question) and question != "" ->
@@ -6955,8 +6972,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           base,
           [
             %{
-              question: question,
-              options: Enum.map(wf.gate_options || [], &%{label: &1}),
+              question: shortened(question, @gate_question_bytes),
+              options: gate_options(wf.gate_options || []),
               multiple: false,
               index: 0,
               total: 1
@@ -6971,6 +6988,29 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp workflow_gate(_row, _run, _state), do: []
+
+  defp gate_options(labels) do
+    labels = Enum.take(labels, @gate_options)
+    bytes = labels |> Enum.map(&byte_size/1) |> Enum.sum()
+
+    share =
+      if bytes > @gate_labels_bytes, do: div(@gate_labels_bytes, length(labels)), else: bytes
+
+    Enum.map(labels, &%{label: shortened(&1, share)})
+  end
+
+  # `text` whole when it fits `max` bytes, else its start and its end around a mark
+  # that says how much there is: a long question often asks in its last words.
+  defp shortened(text, max) when byte_size(text) <= max, do: text
+
+  defp shortened(text, max) do
+    mark = " … (cut, #{div(byte_size(text), 1024)} KB in all) … "
+    room = max - byte_size(mark)
+    ending = div(room, 4)
+
+    preview(text, room - ending) <>
+      mark <> utf8_suffix(binary_part(text, byte_size(text) - ending, ending))
+  end
 
   defp pending_interaction(p, run, state) do
     details = RunServer.pending_interactions(run.id)
@@ -8721,6 +8761,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         do: text,
         else: utf8_prefix(binary_part(text, 0, byte_size(text) - 1))
       )
+
+  defp utf8_suffix(<<byte, rest::binary>>) when byte in 0x80..0xBF, do: utf8_suffix(rest)
+  defp utf8_suffix(text), do: text
 
   defp result(kind, body),
     do: {:ok, %{"op" => "result", "response_kind" => kind, "value" => body}}

@@ -10,6 +10,7 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
   @narrow_classes [:narrow, :small, :compressed_small]
   @joiner "   "
   @placeholder "Something else, in your own words…"
+  @open_placeholder "Your answer, in your own words…"
 
   @doc """
   The note for the ask of `node_id` as a `Scene.Dialog` (style `:note`), or
@@ -342,8 +343,7 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
       why ++
       stepper ++
       prompt(ctx, current) ++
-      [{:blank, blank()}] ++
-      options(ctx, current) ++
+      options_block(ctx, current) ++
       [{:blank, blank()}, {:other, other(ctx, current)}, {:blank, blank()}] ++
       ledger(ctx, ask) ++
       refused(ctx, ask, interview) ++
@@ -435,11 +435,17 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
   defp mark(:open, state), do: {Glyph.get(:dot_off, state), :text_faint}
   defp mark(_done_or_earlier, state), do: {Glyph.get(:done, state), :success}
 
-  # The question in bold with `pick one`/`pick any` right-aligned; a long
-  # question wraps, the words stay on its first row.
+  # The question in bold with `pick one`/`pick any` right-aligned (nothing when
+  # there is no list to pick from); a long question wraps, the words stay on its
+  # first row.
   defp prompt(ctx, row) do
-    pick = if row.question.multiple, do: "pick any", else: "pick one"
-    right = [{pick, :text_faint}]
+    right =
+      cond do
+        row.question.options == [] -> []
+        row.question.multiple -> [{"pick any", :text_faint}]
+        true -> [{"pick one", :text_faint}]
+      end
+
     room = max(ctx.tw - width(right, ctx) - 2, 1)
     text = clean(row.question.prompt, ctx)
 
@@ -469,6 +475,9 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
       [first | rest] -> [first | Enum.map(rest, &String.trim_leading/1)]
     end
   end
+
+  defp options_block(_ctx, %{question: %{options: []}}), do: []
+  defp options_block(ctx, row), do: [{:blank, blank()} | options(ctx, row)]
 
   # Two rows per option: `<N>  <label>` (a multi-select `[✓]` before the
   # label, a long one wrapping under itself) and its description under the
@@ -571,7 +580,7 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
   defp focus_prefix_cells(_ctx), do: 0
 
   # `›  Something else, in your own words…   Tab to type`, or, focused, the
-  # text with the caret and `Tab back to the list`.
+  # text with the caret and `Tab back to the list` (when there is a list).
   defp other(ctx, row) do
     state = ctx.state
     focused? = state.focus == "other"
@@ -580,12 +589,14 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
       FieldEditors.fetch(state.field_editors, {:question_other, row.id, row.expected_revision})
 
     text = clean(Editor.text(editor), ctx)
+    listed? = row.question.options != []
+    placeholder = if listed?, do: @placeholder, else: @open_placeholder
     tab = key(state, :focus_next)
     next = Glyph.get(:next, state)
 
     right =
       cond do
-        tab == nil -> []
+        tab == nil or (focused? and not listed?) -> []
         focused? -> [{tab, {:text_primary, [:bold]}}, {" back to the list", :text_faint}]
         true -> [{tab, {:text_primary, [:bold]}}, {" to type", :text_faint}]
       end
@@ -606,7 +617,7 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
           ]
 
         text == "" ->
-          [{cut(next <> "  " <> @placeholder, room + cells(next <> "  ", ctx), ctx), :text_faint}]
+          [{cut(next <> "  " <> placeholder, room + cells(next <> "  ", ctx), ctx), :text_faint}]
 
         true ->
           [{next, :text_faint}, {"  ", :text_faint}, {cut(text, room, ctx), :text_primary}]
@@ -698,7 +709,8 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
   end
 
   # `1-4 pick   ↑↓ move   ←→ question        Enter send to the Lead`; the
-  # Enter words are the confirm target.
+  # Enter words are the confirm target. Without options there is nothing to pick
+  # or to move to.
   defp keys(ctx, ask, interview) do
     state = ctx.state
     row = ctx.current
@@ -713,15 +725,22 @@ defmodule SwarmCodeCLI.UI.Projector.Interview do
         label -> label
       end
 
+    list =
+      if n == 0,
+        do: [],
+        else: [
+          {digits, if(multiple, do: " tick", else: " pick")},
+          {if(multiple, do: key(state, :select_option)), " tick"},
+          {pair(arrow_key(state, :dialog_previous), arrow_key(state, :dialog_next)), " move"}
+        ]
+
     groups =
-      [
-        {digits, if(multiple, do: " tick", else: " pick")},
-        {if(multiple, do: key(state, :select_option)), " tick"},
-        {pair(arrow_key(state, :dialog_previous), arrow_key(state, :dialog_next)), " move"},
-        {if(length(ask.rows) >= 2,
-           do: pair(key(state, :dialog_left), key(state, :dialog_right))
-         ), " question"}
-      ]
+      (list ++
+         [
+           {if(length(ask.rows) >= 2,
+              do: pair(key(state, :dialog_left), key(state, :dialog_right))
+            ), " question"}
+         ])
       |> Enum.reject(&(elem(&1, 0) == nil))
       |> Enum.map(fn {k, words} -> [{k, {:text_primary, [:bold]}}, {words, :text_faint}] end)
 

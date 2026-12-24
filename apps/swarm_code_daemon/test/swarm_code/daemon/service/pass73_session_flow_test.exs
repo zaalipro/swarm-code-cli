@@ -10,11 +10,11 @@ defmodule SwarmCode.Daemon.Service.Pass73SessionFlowTest do
   """
   use ExUnit.Case, async: false
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
-  alias SwarmCode.Domain.{Cache, Conversations, Projects, Repo}
+  alias SwarmCode.Domain.{Cache, Conversations, Projects, Repo, Workflows}
   alias SwarmCode.Domain.Engine.Events
   alias SwarmCode.Protocol.Scope
   alias SwarmCodeCLI.UI.DataSource
-  alias SwarmCodeCLI.UI.DataSource.{Delivery, Request, Watch}
+  alias SwarmCodeCLI.UI.DataSource.{Delivery, Delta, DTO, Request, Watch}
 
   setup_all do
     path = Path.join(System.tmp_dir!(), "p73f-#{System.unique_integer([:positive])}")
@@ -134,6 +134,97 @@ defmodule SwarmCode.Daemon.Service.Pass73SessionFlowTest do
     assert {receipt, %Delivery{request_id: "after"}} = next_delivery(:response)
     assert :ok = DataSource.consume(c.client, receipt, :applied)
     assert :sys.get_state(c.client).phase == :bound
+  end
+
+  # The card of a workflow's question used to be refused by the terminal when it
+  # had no options, which ended the connection, and with it the session.
+  test "a workflow's question without options reaches the terminal, which stays connected", c do
+    scope = %Scope{kind: :conversation, id: c.conv.id, generation: 0}
+    watch(c.client, scope, "before")
+    run = asking(c.conv.id, String.duplicate("Which of these plans? ", 3_500))
+
+    {receipt, _} =
+      next_delta(c.client, fn body ->
+        match?(%DTO.PendingInteraction{question: %DTO.Question{options: []}}, body) and
+          body.run_id == run.id
+      end)
+
+    assert :ok = DataSource.consume(c.client, receipt, :applied)
+
+    # Opened again, its snapshot carries the question.
+    assert :ok = DataSource.unwatch(c.client, "before")
+    snapshot = watch(c.client, scope, "again")
+    assert [%DTO.PendingInteraction{} = card] = snapshot.interactions
+    assert card.question.options == []
+    assert byte_size(card.question.prompt) <= 16_384
+
+    refute_received {:swarm_code_ui_closed, _, _}
+    assert :sys.get_state(c.client).phase == :bound
+  end
+
+  defp watch(client, scope, ref) do
+    assert :ok =
+             DataSource.watch(client, %Watch{
+               watch_ref: ref,
+               slot: :workspace,
+               scope: scope,
+               generation: 0,
+               page_size: 20,
+               byte_limit: 262_144
+             })
+
+    assert_receive {:swarm_code_ui_data, _, ready,
+                    %Delivery{kind: :watch_ready, watch_ref: ^ref, body: body}},
+                   5_000
+
+    assert :ok = DataSource.consume(client, ready, :applied)
+    body
+  end
+
+  # A workflow run parked on a question without options.
+  defp asking(conversation_id, question) do
+    {:ok, run} =
+      Conversations.create_run(%{
+        conversation_id: conversation_id,
+        kind: "workflow",
+        prompt: "Ask me",
+        status: "waiting_user",
+        started_at: DateTime.utc_now()
+      })
+
+    %Workflows.Run{}
+    |> Workflows.Run.changeset(%{
+      run_id: run.id,
+      conversation_id: conversation_id,
+      display_name: "Ask me",
+      source: "await_user(question)",
+      budget: 1,
+      max_live: 1,
+      gate_question: question,
+      gate_options: []
+    })
+    |> Repo.insert!()
+
+    Events.broadcast(conversation_id, {:run_updated, run})
+    run
+  end
+
+  # The next delta whose body matches; the ones before it are consumed.
+  defp next_delta(client, matches?) do
+    receive do
+      {:swarm_code_ui_data, _, receipt, %Delivery{kind: :delta, body: %Delta{body: body}}} ->
+        if matches?.(body) do
+          {receipt, body}
+        else
+          assert :ok = DataSource.consume(client, receipt, :applied)
+          next_delta(client, matches?)
+        end
+
+      {:swarm_code_ui_closed, _, _} ->
+        flunk("the data source closed")
+    after
+      5_000 -> flunk("the question did not arrive")
+    end
   end
 
   defp runs(conversation_id, range) do

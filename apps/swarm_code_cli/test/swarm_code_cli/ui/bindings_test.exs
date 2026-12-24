@@ -166,6 +166,9 @@ defmodule SwarmCodeCLI.UI.BindingsTest do
                    {:agent_next, :overlay},
                    {:agent_previous, :overlay},
                    {:close_or_quit, :picker},
+                   # Of the layers with a field only the question note pages from it.
+                   {:dialog_page_down, :field},
+                   {:dialog_page_up, :field},
                    {:composer_newline, :composer},
                    {:composer_newline, :field},
                    {:composer_newline, :overlay},

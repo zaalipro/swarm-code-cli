@@ -168,8 +168,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.Schema do
     Enum.all?(agent.allowed_actions, &(&1 in actions))
   end
 
+  # No options is a question answered in the user's own words (a workflow's may be).
   def relations?(%{__struct__: DTO.Question, options: options}) do
-    options != [] and length(options) <= 16 and Enum.uniq_by(options, & &1.id) == options
+    length(options) <= 16 and Enum.uniq_by(options, & &1.id) == options
   end
 
   def relations?(%{__struct__: DTO.PendingInteraction} = interaction) do

@@ -526,6 +526,13 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 ## Text fields inside dialogs
 
+### Navigate
+
+| Keys | Does |
+|---|---|
+| `PgDn` | Scroll the dialog down a page |
+| `PgUp` | Scroll the dialog up a page |
+
 ### Focus
 
 | Keys | Does |

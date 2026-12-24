@@ -162,6 +162,38 @@ defmodule SwarmCodeCLI.UI.DataSource.C75InterviewWireTest do
     assert q.prompt == @question["prompt"]
   end
 
+  # A workflow may ask without a list of options.
+  test "a question without options decodes, in a delta and in a snapshot" do
+    open = Map.put(@question, "options", [])
+
+    assert {:ok, %Delivery{body: %Delta{body: %DTO.PendingInteraction{question: q}}}} =
+             upsert(open)
+
+    assert q.options == []
+    assert q.prompt == @question["prompt"]
+
+    value = Map.put(Wire.workspace(), "interactions", [interaction(open)])
+
+    message =
+      event(9, %{
+        "op" => "watch_ready",
+        "watch_ref" => "watch-1",
+        "revision" => 7,
+        "body_kind" => "workspace_snapshot",
+        "value" => value
+      })
+
+    assert {:ok, %Delivery{body: page}} = Codec.event(through_json(message), watch(), @nonce)
+    assert [%DTO.PendingInteraction{question: %DTO.Question{options: []}}] = page.interactions
+  end
+
+  test "at most sixteen options, each with an id of its own" do
+    option = fn n -> %{"id" => "o#{n}", "label" => "Choice #{n}", "description" => ""} end
+    assert {:ok, _} = upsert(Map.put(@question, "options", Enum.map(1..16, option)))
+    assert {:error, _} = upsert(Map.put(@question, "options", Enum.map(1..17, option)))
+    assert {:error, _} = upsert(Map.put(@question, "options", [option.(1), option.(1)]))
+  end
+
   test "a needs-you entry carries its questions and options, and defaults without them" do
     run = Map.put(Wire.run_summary(), "needs_you", [@need])
     assert {:ok, %Delivery{kind: :watch_ready, body: page}} = snapshot(run)
