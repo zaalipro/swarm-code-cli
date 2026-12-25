@@ -21,7 +21,12 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
   # What a wire reference may say of a text's size.
   @max_total 16_777_216
   @redacted "[REDACTED]"
-  @stopped @redacted <> "\n⋯ what follows is not shown here ⋯"
+  @ends "what follows is not shown here"
+  @stopped @redacted <> "\n⋯ #{@ends} ⋯"
+  # The engine's line about a cut, when that is not in an argument with its size in
+  # front: of a list, which is one line, or of the text of many arguments.
+  @list_cut ~r/\A⋯ [\d,]+ bytes? not shown · 1 line · .* in all ⋯\n/u
+  @text_cut ~r/\A⋯ [\d,]+ bytes? not shown( · .* in all ⋯)\n/u
 
   @type card :: %{
           preview: String.t(),
@@ -168,14 +173,30 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
         cut? = form == :card and String.starts_with?(rest, "⋯ ")
 
         cond do
-          held?(names, value) and cut? -> {joined([@stopped, label | done]), true}
-          held?(names, value) -> hold_lines(rest, form, [hidden(value), label | done])
-          cut? and value =~ ~r/\A[\[{].*{/ -> {joined([@stopped, label | done]), true}
-          true -> hold_lines(rest, form, [json(value), label | done])
+          held?(names, value) and cut? ->
+            {joined([@stopped, label | done]), true}
+
+          held?(names, value) ->
+            hold_lines(rest, form, [hidden(value), label | done])
+
+          cut? and value =~ ~r/\A[\[{].*{/ ->
+            {joined([@stopped, label | done]), true}
+
+          cut? and rest =~ @list_cut ->
+            {mark, rest} = line(rest)
+            hold_lines(rest, form, [mark, json(value), label | done])
+
+          true ->
+            hold_lines(rest, form, [json(value), label | done])
         end
 
       nil ->
-        hold_lines(rest, form, [line | done])
+        # What comes after a cut of many arguments may be the end of a secret, or begin
+        # in the middle of its name, and nothing tells.
+        case form == :card and Regex.run(@text_cut, line) do
+          [_line, in_all] -> {joined(["⋯ " <> @ends <> in_all | done]), true}
+          _no_such_cut -> hold_lines(rest, form, [line | done])
+        end
     end
   end
 

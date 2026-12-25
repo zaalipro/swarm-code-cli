@@ -125,6 +125,42 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     assert file =~ "env: production\nheaders: none\n"
   end
 
+  # The text of many arguments is cut as one, and what stands after the cut can
+  # begin in the middle of a name: nothing says whose value it is.
+  test "what follows a cut of the whole text is not shown when it could be a secret" do
+    ref = mcp("docker", "up")
+
+    for count <- 20..60//2, extra <- [0, 7, 40] do
+      env =
+        for i <- 1..count,
+            into: %{"PEM" => String.duplicate("line of a key\n", 25)},
+            do: {"DB_URL_#{i}", "postgres://app:pw#{i}#{String.duplicate("x", extra)}@h"}
+
+      compose = Enum.map_join(1..400, "\n", &"a line of the file #{&1}")
+      args = %{"compose" => compose, "env" => env}
+      card = ApprovalCall.card(row("mcp__docker__up", args, ref))
+
+      assert card.preview =~ "a line of the file 1\n"
+      refute card.preview =~ "@h"
+      refute card.preview =~ "line of a key"
+      assert card.preview =~ ~r/\n⋯ what follows is not shown here( · .* bytes in all)? ⋯\z/u
+      assert ApprovalText.build(ref, args).bytes == card.total
+    end
+
+    many = Map.new(1..90, &{"field_#{&1}", "value #{&1}" <> String.duplicate("y", 60)})
+    card = ApprovalCall.card(row("mcp__docker__up", many, ref))
+    [head, mark] = String.split(card.preview, "\n⋯ ")
+    assert head =~ "field_1: value 1yyy"
+    assert mark == "what follows is not shown here · 90 lines · 7,091 bytes in all ⋯"
+  end
+
+  test "a long list keeps its end, and what comes after it is still there" do
+    args = %{"ids" => Enum.to_list(1..2_000), "other" => Enum.to_list(5_001..7_000)}
+    card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
+    assert card.preview =~ "1999,2000]\nother: [5001,5002"
+    assert String.ends_with?(card.preview, "6999,7000]")
+  end
+
   # Only the engine says where a value is one of variables: a text that looks like
   # it hides nothing of the whole call.
   test "a text of the call cannot hide what stands after it" do
