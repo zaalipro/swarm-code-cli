@@ -27,6 +27,9 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
   # front: of a list, which is one line, or of the text of many arguments.
   @list_cut ~r/\A⋯ [\d,]+ bytes? not shown · 1 line · .* in all ⋯\n/u
   @text_cut ~r/\A⋯ [\d,]+ bytes? not shown( · .* in all ⋯)\n/u
+  # The engine's line of the files a call names. No argument begins like that: a name
+  # with a blank in it is quoted.
+  @files ~r/\A[\d,]+ files?: /
 
   @type card :: %{
           preview: String.t(),
@@ -194,8 +197,14 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
         # What comes after a cut of many arguments may be the end of a secret, or begin
         # in the middle of its name, and nothing tells.
         case form == :card and Regex.run(@text_cut, line) do
-          [_line, in_all] -> {joined(["⋯ " <> @ends <> in_all | done]), true}
-          _no_such_cut -> hold_lines(rest, form, [line | done])
+          [_line, in_all] ->
+            {joined(["⋯ " <> @ends <> in_all | done]), true}
+
+          _no_such_cut ->
+            {mark, rest} =
+              if line =~ @files and rest =~ @list_cut, do: line(rest), else: {"", rest}
+
+            hold_lines(rest, form, [mark, line | done])
         end
     end
   end

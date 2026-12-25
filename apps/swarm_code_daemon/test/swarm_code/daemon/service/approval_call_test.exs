@@ -161,6 +161,43 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     assert String.ends_with?(card.preview, "6999,7000]")
   end
 
+  test "a cut list of file names does not take the other arguments with it" do
+    ref = mcp("github", "push_files")
+    text = "defmodule M do\n" <> String.duplicate("  # a line\n", 40) <> "end\n"
+
+    for count <- [12, 25, 30, 60] do
+      names = for i <- 1..count, do: "apps/payments/lib/payments/a_module_of_it_#{i}.ex"
+
+      args = %{
+        "owner" => "acme",
+        "repo" => "payments",
+        "branch" => "main",
+        "message" => "add",
+        "env" => %{"DB_URL" => "postgres://app:hunter2@h"},
+        "files" => Enum.map(names, &%{"path" => &1, "content" => text})
+      }
+
+      card = ApprovalCall.card(row("mcp__github__push_files", args, ref))
+      assert card.preview =~ "github: push_files\n#{count} files: #{hd(names)}"
+      assert card.preview =~ "#{List.last(names)}\nbranch: main\nmessage: add\n"
+      assert card.preview =~ "\nenv.DB_URL: [REDACTED]\nowner: acme\nrepo: payments\n"
+      assert card.preview =~ ~r/\n⋯ what follows is not shown here · .* bytes in all ⋯\z/u
+      assert card.total == ApprovalText.build(ref, args).bytes
+    end
+  end
+
+  # One argument is one line too, and what stands after its cut can be its value.
+  test "a name too long for the card does not show the value it hides" do
+    args = %{"env" => %{String.duplicate("A", 9_000) => "hunter2"}}
+
+    for {tool, name} <- [{"mcp__s__t", mcp("s", "t")}, {"workflow_run", nil}] do
+      card = ApprovalCall.card(row(tool, args, name))
+      assert card.preview =~ "env.AAAA"
+      refute card.preview =~ "hunter2"
+      refute whole(tool, args, name) =~ "hunter2"
+    end
+  end
+
   # Only the engine says where a value is one of variables: a text that looks like
   # it hides nothing of the whole call.
   test "a text of the call cannot hide what stands after it" do
