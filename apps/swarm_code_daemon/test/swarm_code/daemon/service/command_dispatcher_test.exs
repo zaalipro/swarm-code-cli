@@ -202,9 +202,10 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
     assert %{chat_model: "shared-model", swarm_model: "shared-model"} = Conversations.get!(c.id)
   end
 
-  test "engine errors remain failures while goal and custom mode changes persist", %{
-    conversation: c
-  } do
+  test "engine errors remain failures; a custom mode change persists, a goal without a run does not",
+       %{
+         conversation: c
+       } do
     # Desktop pass 78 PROD-01: a keyless provider on a loopback URL is a fallback
     # (`Providers.fallback/0`), and other tests of this module leave such rows in its shared
     # database. This test needs no provider at all.
@@ -221,7 +222,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
     end
 
     assert {:error, :not_configured} = Dispatcher.dispatch(c.id, "/swarm /goal ship it")
-    assert %{mode: "swarm", text: "ship it"} = Conversations.newest_goal(c.id)
+    assert Conversations.newest_goal(c.id) == nil
     custom = [%{name: "ship", body: "Do $ARGUMENTS", mode: "plan", swarm: false}]
     assert {:error, :not_configured} = Dispatcher.dispatch(c.id, "/ship now", custom: custom)
     assert Conversations.get!(c.id).mode == "plan"

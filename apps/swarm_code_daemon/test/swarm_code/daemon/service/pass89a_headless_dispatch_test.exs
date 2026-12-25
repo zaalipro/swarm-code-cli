@@ -680,6 +680,31 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
       settle(c)
     end
 
+    # A swarm takes no image. The -p's own is refused with its prompt; one
+    # the screen left staged is not the -p's to send or to drop.
+    test "a swarm is refused with its own image, and starts beside the screen's draft", c do
+      c = provider!(c, [])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+      _own = attach!(backend, c.scope, png!(c, "own.png"), %{"queue" => false})
+
+      assert %{"status" => "rejected", "reason" => %{"code" => "text_only"}} =
+               send_text(backend, c.scope, "/swarm SWARM-MARK", %{"queue" => false})
+
+      assert staged(c, backend) == {[draft], [draft]}
+      assert Conversations.list_runs(c.conversation.id) == []
+
+      # The screen itself is told: the draft is its own.
+      assert %{"status" => "rejected", "reason" => %{"code" => "text_only"}} =
+               send_text(backend, c.scope, "/swarm SWARM-MARK")
+
+      assert %{"status" => "accepted", "disposition" => "started"} =
+               send_text(backend, c.scope, "/swarm SWARM-MARK", %{"queue" => false})
+
+      assert staged(c, backend) == {[draft], [draft]}
+      settle(c)
+    end
+
     # GCS2 (round 2): a -p whose prompt never reaches the backend (the client
     # refused it, say for a chat provider that cannot answer, or the -p was
     # killed after its `/attach`) sends nothing more. Its own images go when

@@ -196,7 +196,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   end
 
   defp execute(conv, %{kind: :custom} = cmd, opts) do
-    with {:ok, conv} <- custom_mode(conv, cmd.mode) do
+    with :ok <- if(cmd.action == :start_swarm, do: text_only("swarm", opts), else: :ok),
+         {:ok, conv} <- custom_mode(conv, cmd.mode) do
       result =
         if cmd.action == :start_swarm,
           do: Engine.start_swarm(SessionConfiguration.overlay(conv), cmd.prompt, approval(opts)),
@@ -212,19 +213,22 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
     end
   end
 
-  defp execute(conv, %{action: :start_swarm} = cmd, opts),
-    do:
+  defp execute(conv, %{action: :start_swarm} = cmd, opts) do
+    with :ok <- text_only("swarm", opts) do
       started(
         conv,
         cmd.name,
         Engine.start_swarm(SessionConfiguration.overlay(conv), cmd.task, approval(opts))
       )
+    end
+  end
 
   defp execute(conv, %{action: :pursue_goal} = cmd, opts) do
     mode = if cmd.execution == :swarm, do: "swarm", else: "chat"
     message = if mode == "swarm", do: "/swarm /goal " <> cmd.text, else: "/goal " <> cmd.text
 
-    with {:ok, conv} <- persist_mode(conv, :build),
+    with :ok <- if(mode == "swarm", do: text_only("swarm", opts), else: :ok),
+         {:ok, conv} <- persist_mode(conv, :build),
          {:ok, goal} <- Conversations.add_goal(conv, cmd.text, mode) do
       conv = Conversations.get!(conv.id)
 
@@ -247,10 +251,15 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
           Engine.start_chat_turn(
             SessionConfiguration.overlay(conv),
             message,
-            [],
-            [prompt: args[:prompt], goal_id: goal.id] ++ chat_opts(opts)
+            attachments(opts),
+            [prompt: args[:prompt], goal_id: goal.id, research_ids: research_ids(opts)] ++
+              chat_opts(opts)
           )
         end
+
+      # An open goal is told to every later agent: one that nothing works on goes again.
+      if match?({:error, _}, result),
+        do: Conversations.with_busy_retry(fn -> Conversations.clear_goal(goal) end)
 
       case started(conv, cmd.name, result) do
         {:ok, result} -> {:ok, Map.put(result, :goal_id, goal.id)}
@@ -536,6 +545,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
       end)
 
     with %SwarmCode.Domain.Workflows.Definition{} = definition <- definition,
+         :ok <- text_only("workflow", opts),
          {:ok, _} <- Workflows.cast_args(definition.meta, cmd.inputs, cmd.input),
          # cli021 int (K3): the launch checks the session's `--approval` mode
          # too; checked here first, so a refusal writes no message or title.
@@ -556,6 +566,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
       nil -> {:error, :unknown_workflow}
       {:error, :untrusted_project} -> {:error, {:untrusted_project, @untrusted_approval}}
       {:error, :invalid_approval_mode} -> {:error, :invalid_options}
+      {:error, {:text_only, _words}} = refused -> refused
       {:error, _} -> {:error, :invalid_workflow_arguments}
       _ -> {:error, :invalid_metadata}
     end
@@ -634,8 +645,12 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
         Engine.start_chat_turn(
           SessionConfiguration.overlay(conv),
           cmd.text,
-          [],
-          [reply_to_run_id: root.id, context: reply_context(root)] ++ chat_opts(opts)
+          attachments(opts),
+          [
+            reply_to_run_id: root.id,
+            context: reply_context(root),
+            research_ids: research_ids(opts)
+          ] ++ chat_opts(opts)
         )
       )
     end
@@ -1240,6 +1255,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   defp failure({:untrusted_project, words}) when is_binary(words),
     do: {:error, {:untrusted_project, words}}
 
+  defp failure({:text_only, words}) when is_binary(words), do: {:error, {:text_only, words}}
+
   # pass73 T3/T8: an unexpected failure is still refused, but cli.log names its
   # shape (a tag, never a changeset's text) so the next report is diagnosable.
   defp failure(reason) do
@@ -1253,6 +1270,19 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   defp failure_shape(_), do: "unrecognised"
   defp attachments(opts), do: Keyword.get(opts, :attachments, [])
   defp research_ids(opts), do: Keyword.get(opts, :research_ids, [])
+
+  # A swarm or a workflow is given text alone, so it is not started while images or
+  # reports wait for the next message: they would be lost. Asked before anything is
+  # written; an error leaves them staged.
+  defp text_only(what, opts) do
+    if attachments(opts) == [] and research_ids(opts) == [],
+      do: :ok,
+      else:
+        {:error,
+         {:text_only,
+          "A #{what} takes text only, and an image or a report is attached here. " <>
+            "Send them with a message first, then start the #{what}."}}
+  end
 
   # cli020 B23 + F8: the session's `ncode -p --approval` mode, for the runs
   # this command starts (`Engine` `approval_mode:`); nothing otherwise.

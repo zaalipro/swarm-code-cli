@@ -7,7 +7,8 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
   alias SwarmCode.Daemon.Service.CommandDispatcher, as: Dispatcher
-  alias SwarmCode.Domain.{Conversations, Engine}
+  alias SwarmCode.Daemon.Service.CommandLedger
+  alias SwarmCode.Domain.{Attachments, Conversations, Engine, Providers, Research, Workflows}
 
   setup_all do
     setup_world("dispatcher")
@@ -34,6 +35,132 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
     test "bare /consensus stays sticky", c do
       assert {:ok, %{type: :updated}} = Dispatcher.dispatch(c.conversation.id, "/consensus")
       assert Conversations.get(c.conversation.id).consensus == true
+    end
+  end
+
+  # Images (`/attach`) and research reports (`/deep_research`) wait for the next
+  # message. A command that starts a chat turn sends them with it; a command that
+  # takes no message, or text only, never drops them.
+  describe "staged images and reports" do
+    @png <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
+
+    defp report!(c) do
+      {:ok, row} = Research.create(%{"question" => "fixture", "project_id" => c.project.id})
+      {:ok, row} = Research.update(row, %{status: "done"})
+      File.write!(Research.result_path(row), "report")
+      row.id
+    end
+
+    defp stage!(c, backend, conv) do
+      File.write!(Path.join(c.root, "shot.png"), @png)
+      report = report!(c)
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [image]}}} =
+               send_text(backend, scope(conv), "/attach shot.png")
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               send_text(backend, scope(conv), "/deep_research #{report}")
+
+      assert staged(c, backend, conv) == {[image], [image], [report]}
+      {image, report}
+    end
+
+    defp staged(c, backend, conv) do
+      state = :sys.get_state(backend)
+
+      {state.attachment_ids, CommandLedger.staged_attachments(c.project.id, conv.id),
+       state.research_ids}
+    end
+
+    # The image and report ids of the user message `text` started.
+    defp sent_with(conv, text) do
+      [message] = Enum.filter(Conversations.list_messages(conv.id), &(&1.content == text))
+      {Enum.map(message.attachments, & &1["id"]), message.research_ids}
+    end
+
+    test "go with a chat goal and with /btw", c do
+      {conv, _, _} = provider!(c, c.conversation, fn _ -> {:text, "Done."} end)
+      backend = start_backend(c, conv)
+
+      for text <- ["/goal match the picture", "/btw is it like this?"] do
+        {image, report} = stage!(c, backend, conv)
+
+        assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"} = value}} =
+                 send_text(backend, scope(conv), text)
+
+        [run_id] = value["identifiers"]
+        assert sent_with(conv, String.replace_prefix(text, "/btw ", "")) == {[image], [report]}
+        assert staged(c, backend, conv) == {[], [], []}
+        assert eventually(fn -> Conversations.get_run(run_id).status in ["done", "failed"] end)
+      end
+    end
+
+    test "a swarm, a swarm goal, a swarm command and a workflow are refused; they stay", c do
+      {conv, _, _} = provider!(c, c.conversation, fn _ -> {:text, "Done."} end)
+      commands = Path.join(c.root, ".swarm_code/commands")
+      File.mkdir_p!(commands)
+      File.write!(Path.join(commands, "team.md"), "---\nswarm: true\nmode: plan\n---\nDo it")
+      on_exit(fn -> File.rm_rf!(commands) end)
+      workflow = hd(Workflows.list(c.project))
+
+      backend = start_backend(c, conv)
+      {image, report} = stage!(c, backend, conv)
+      before = Conversations.get!(conv.id)
+
+      for {text, what} <- [
+            {"/swarm match the picture", "A swarm"},
+            {"/swarm /goal match the picture", "A swarm"},
+            {"/team", "A swarm"},
+            {"/" <> workflow.name <> " x", "A workflow"}
+          ] do
+        assert {:ok, %{"value" => %{"status" => "rejected", "reason" => reason}}} =
+                 send_text(backend, scope(conv), text)
+
+        assert reason["code"] == "text_only", text
+        assert reason["text"] =~ what <> " takes text only", text
+        assert reason["text"] =~ "Send them with a message first", text
+        assert staged(c, backend, conv) == {[image], [image], [report]}
+      end
+
+      # Nothing was written: no run, no message, no goal, no other mode or title.
+      assert Conversations.list_runs(conv.id) == []
+      assert Conversations.list_messages(conv.id) == []
+      assert Conversations.open_goals(conv.id) == []
+      now = Conversations.get!(conv.id)
+      assert {now.mode, now.title} == {before.mode, before.title}
+
+      # Without them the same command starts.
+      :ok = CommandLedger.consume_attachments(c.project.id, conv.id, [image])
+      assert {:ok, %{type: :started}} = Dispatcher.dispatch(conv.id, "/swarm go")
+    end
+
+    test "/compact leaves them for the next message", c do
+      {conv, _, _} = provider!(c, c.conversation, fn _ -> {:text, "A summary."} end)
+      backend = start_backend(c, conv)
+
+      {:ok, %{"value" => %{"identifiers" => [first]}}} =
+        send_text(backend, scope(conv), "Something to summarise")
+
+      assert eventually(fn -> Conversations.get_run(first).status == "done" end)
+      assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+      {image, report} = stage!(c, backend, conv)
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               send_text(backend, scope(conv), "/compact")
+
+      assert staged(c, backend, conv) == {[image], [image], [report]}
+      assert {:ok, _path, _mime} = Attachments.path(image)
+    end
+  end
+
+  test "a goal whose run did not start is not left open", c do
+    Enum.each(Providers.list(), &Providers.delete/1)
+    conv = c.conversation
+
+    for text <- ["/goal ship it", "/swarm /goal ship it"] do
+      assert {:error, :not_configured} = Dispatcher.dispatch(conv.id, text)
+      assert Conversations.open_goals(conv.id) == []
+      assert Conversations.get!(conv.id).goal == nil
     end
   end
 
