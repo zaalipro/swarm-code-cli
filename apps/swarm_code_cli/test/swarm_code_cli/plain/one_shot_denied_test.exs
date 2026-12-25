@@ -84,6 +84,31 @@ defmodule SwarmCodeCLI.Plain.OneShotDeniedTest do
     assert text(context.error) =~ "/approval full runs every command without asking."
   end
 
+  test "a denied call without a command is reported without one", context do
+    stop = approval("66666666-6666-4666-8666-666666666663", 1, nil)
+    long = approval("66666666-6666-4666-8666-666666666664", 1, nil)
+    stop = put_in(stop.approval.arguments_preview, ~s({"stop":4242}))
+    long = put_in(long.approval.arguments_preview, "echo 1\n⋯ 9 bytes not shown ⋯\necho 9")
+
+    session = start(context, [format: :json], approval_mode: :auto) |> accept()
+    session = run_update(session, :waiting_approval)
+
+    session =
+      Enum.reduce([stop, long], session, fn waits, session ->
+        session = interaction(session, waits)
+        assert_receive {:source, {:request, :command, %Request{} = request}}, 5_000
+        respond(session, request, %DTO.Outcome{status: :accepted})
+        session
+      end)
+
+    session = run_update(session, :done)
+    complete(session, [run(:done)], [])
+    assert code(session) == 0
+
+    assert [%{"command" => nil, "tool" => "run_command"}, %{"command" => "echo 1\n" <> _}] =
+             Jason.decode!(text(context.output))["denied"]
+  end
+
   test "a tool blocked by the policy counts as denied", context do
     tool = %DTO.TranscriptItem{
       id: "77777777-7777-4777-8777-777777777777",

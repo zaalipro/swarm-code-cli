@@ -5957,7 +5957,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     step =
       case ops[n.id] do
-        %{title: title} when is_binary(title) and title != "" -> title
+        %{title: title} when is_binary(title) and title != "" -> PanelFacts.op_title(title)
         %{op_type: type} when is_binary(type) and type != "" -> type
         _ -> status
       end
@@ -6102,7 +6102,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       "hunk" => diff && Map.get(diff, :hunk),
       "diff_lines" => (diff && Map.get(diff, :diff_lines)) || 0,
       "name" => clip(type, 200),
-      "title" => clip(r.title, 200) || "",
+      "title" => clip(PanelFacts.op_title(r.title), 200) || "",
       "detail" => clip(r.detail, 200) || "",
       "status" => normalize_node_status(r.status),
       "started_at" => started,
@@ -7137,9 +7137,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # The run's server is asked once for all that waits in it.
   defp pending_interactions(waiting, run, state) do
-    details = Map.new(RunServer.pending_interactions(run.id), &{&1.node_id, &1})
     shown = Map.get(state.runs[run.id] || %{}, :interactions, [])
-    Enum.flat_map(waiting, &pending_interaction(&1, details[&1.node_id], shown, run, state))
+
+    case RunServer.pending_interactions(run.id) do
+      # Its answer is late and nothing says that anything was answered: a call that is
+      # still listed as waiting stays as it was shown.
+      :busy ->
+        since = Map.new(waiting, &{&1.node_id, stamp(&1.since)})
+        Enum.filter(shown, &(since[&1["node_id"]] == &1["expected_revision"]))
+
+      rows ->
+        details = Map.new(rows, &{&1.node_id, &1})
+        Enum.flat_map(waiting, &pending_interaction(&1, details[&1.node_id], shown, run, state))
+    end
   end
 
   defp pending_interaction(p, detail, shown, run, state) do

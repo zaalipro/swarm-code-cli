@@ -38,6 +38,7 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   @scroll_key "dialog_scroll"
   @one_file ~w(edit_file write_file delete_file)
   @path_keys ~w(path file_path file filename)
+  @subjects ~w(command path url query)
 
   # --- decisions --------------------------------------------------------------------
 
@@ -112,7 +113,7 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
     path =
       first_present([
-        if(text && tool in @one_file, do: text |> lines() |> hd())
+        if(text && tool in @one_file, do: text |> call_lines(tool) |> hd())
         | Enum.map(@path_keys, &string(arguments[&1]))
       ])
 
@@ -125,7 +126,11 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       text: text,
       preview: preview,
       subject: command || path || compact(preview),
-      cwd: first_present([Map.get(approval, :cwd), string(arguments["workdir"])]),
+      # A server runs its tools where it likes; its `workdir` is one more argument.
+      cwd:
+        if(not server?(tool),
+          do: first_present([Map.get(approval, :cwd), string(arguments["workdir"])])
+        ),
       # The arguments have all of it.
       reason: first_present([string(arguments["justification"]), Map.get(approval, :reason)]),
       family: first_present([Map.get(approval, :command_family)]),
@@ -146,6 +151,16 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     if start != "" and not String.starts_with?(start, "{") and
          first_present([Map.get(approval, :command)]) == nil,
        do: preview
+  end
+
+  defp server?(tool), do: String.starts_with?(tool, "mcp__")
+
+  # A text that starts like JSON has the tool's name on a line before it.
+  defp call_lines(text, tool) do
+    case lines(text) do
+      [^tool, "{" <> _ = first | rest] -> [first | rest]
+      lines -> lines
+    end
   end
 
   defp decode(preview) do
@@ -270,6 +285,17 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       facts.arguments == %{} and facts.command == nil and facts.preview not in ["", "{}"] ->
         [{compact(facts.preview), :plain}]
 
+      # What a server does with an argument nobody here knows: each has its name, what
+      # says most about the call first, as in the engine's text.
+      server?(facts.tool) ->
+        {subjects, rest} = Map.split(facts.arguments, @subjects)
+
+        subjects =
+          Enum.sort_by(subjects, fn {key, _} -> Enum.find_index(@subjects, &(&1 == key)) end)
+
+        Enum.flat_map(subjects, fn {key, value} -> argument_lines(key, value, facts) end) ++
+          others(rest, facts)
+
       # Which workflow comes first. `continue` is how the agent hears back and not
       # the user's decision; what is left (its args, a one-off's source and budget)
       # is.
@@ -314,17 +340,14 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   # The service's text: the command and then the reason, or a first line that names
   # the file or the tool. Its line about a cut is no part of the call.
   defp text_lines(facts) do
-    [first | rest] = lines(facts.text)
+    [first | rest] = call_lines(facts.text, facts.tool)
 
     {command, others} =
       if facts.tool == "run_command",
         do: Enum.split_while(rest, &(not String.starts_with?(&1, "— "))),
         else: {[], rest}
 
-    # A command that starts like JSON has the tool's name on a line before it.
-    named? = facts.tool != "run_command" or first == facts.tool
-
-    [{first, if(named?, do: :path, else: :command)}] ++
+    [{first, if(facts.tool == "run_command", do: :command, else: :path)}] ++
       Enum.map(command, &{&1, text_kind(&1, :command)}) ++
       Enum.map(others, &{&1, text_kind(&1, :plain)})
   end
@@ -369,7 +392,10 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
           line_diff(edit[old] || "", edit[new] || "")
       end
 
-    change ++ others(rest, facts)
+    # An empty text has no line of its own, and it can empty the file.
+    if Enum.all?([edit[old], edit[new]], &(&1 in [nil, ""])),
+      do: others(edit, facts),
+      else: change ++ others(rest, facts)
   end
 
   defp line_diff(old, new) do
@@ -402,6 +428,9 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   defp argument_lines(name, value, facts) when is_binary(value) do
     case lines(value) do
+      [""] ->
+        [{name <> ~s(: ""), :plain}]
+
       # A server is sent the text "false" or the value false: not the same call.
       [one] ->
         [{name <> ": " <> if(quoted?(one, facts), do: Jason.encode!(one), else: one), :plain}]

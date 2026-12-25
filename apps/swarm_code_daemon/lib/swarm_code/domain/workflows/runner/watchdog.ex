@@ -13,7 +13,7 @@ defmodule SwarmCode.Domain.Workflows.Runner.Watchdog do
   use GenServer
   require Logger
 
-  alias SwarmCode.Domain.Engine.Events
+  alias SwarmCode.Domain.Engine.{CrashReport, Events}
   alias SwarmCode.Domain.LLM
   alias SwarmCode.Domain.LLM.{Gate, Request}
   alias SwarmCode.Domain.Workflows
@@ -72,7 +72,11 @@ defmodule SwarmCode.Domain.Workflows.Runner.Watchdog do
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{jobs: jobs} = state)
       when is_map_key(jobs, ref) do
     {job, state} = pop_job(state, ref)
-    Logger.warning("workflow watchdog #{kind_name(job.kind)} stopped: #{inspect(reason)}")
+
+    Logger.warning(
+      "workflow watchdog #{kind_name(job.kind)} stopped: #{CrashReport.format(:exit, reason)}"
+    )
+
     {:noreply, state}
   end
 

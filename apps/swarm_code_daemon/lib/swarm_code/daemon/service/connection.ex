@@ -4,6 +4,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   require Logger
 
   alias SwarmCode.Daemon.Service.RequestRouter
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Protocol.{Frame, FrameDecoder, Message, ServiceHandshake, ServiceRequest}
 
   # Requests in flight, not counting watches (bounded by @watches). pass73
@@ -227,7 +228,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
   end
 
   def handle_info({:DOWN, ref, :process, _, reason}, %{backend_monitor: ref} = state) do
-    closing("the backend went away: #{inspect(reason, limit: 20)}")
+    closing("the backend went away: #{CrashReport.format(:exit, reason)}")
     {:stop, :normal, state}
   end
 
@@ -240,7 +241,7 @@ defmodule SwarmCode.Daemon.Service.Connection do
 
     Logger.warning(
       "SwarmCode daemon: a request worker died (#{describe(message)}): " <>
-        inspect(reason, limit: 40, printable_limit: 300)
+        CrashReport.format(:exit, reason)
     )
 
     settle_drain(fail_request(%{state | requests: requests}, message, operation, :worker_down))

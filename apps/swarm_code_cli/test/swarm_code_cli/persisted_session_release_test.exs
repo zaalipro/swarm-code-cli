@@ -254,6 +254,13 @@ defmodule SwarmCodeCLI.Release.PersistedSessionTest do
     end
   end
 
+  test "the runtime's report of a heap that grew too large stays as it is" do
+    sizes = [old_heap_block_size: 1_598, heap_block_size: 987, mbuf_size: 0]
+    report = {~c"Process: ~p~nContext: ~p~nGC Info: ~p~n", [self(), :heap_limit, sizes]}
+    event = %{level: :error, msg: report, meta: %{error_logger: %{emulator: true}}}
+    assert PersistedSession.report_filter(event, []) == :ignore
+  end
+
   # What the log says once `words` are in it.
   defp logged(path, words, tries \\ 300) do
     :ok = :logger_std_h.filesync(:default)

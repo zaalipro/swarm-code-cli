@@ -515,7 +515,10 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       when tool in ["edit_file", "write_file", "edit_files"] do
     # The text of a call too long for its arguments begins with its files.
     facts = SwarmCodeCLI.UI.Projector.ApprovalCard.facts(item)
-    "edit " <> (facts.path || (facts.text && first_line(facts.text)) || path_of(preview))
+
+    "edit " <>
+      (facts.path || (facts.text && first_line(facts.text)) || files(facts.arguments) ||
+         path_of(preview))
   end
 
   def request(%{approval: %{tool: "run_command", arguments_preview: preview}})
@@ -551,6 +554,14 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
 
   def request(%{text: text}) when is_binary(text), do: first_line(text)
   def request(_), do: ""
+
+  defp files(%{"files" => [_ | _] = files}) do
+    names = for %{"path" => path} when is_binary(path) <- files, do: path
+    several = if length(files) > 1, do: "#{length(files)} files: ", else: ""
+    if names != [], do: several <> Enum.join(names, ", ")
+  end
+
+  defp files(_arguments), do: nil
 
   defp workflow_request(name) when is_binary(name) and name != "",
     do: "/" <> (name |> String.trim() |> String.trim_leading("/"))

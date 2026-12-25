@@ -109,15 +109,11 @@ defmodule SwarmCode.Domain.Scheduler do
         run_due(now, gap)
 
       other ->
-        Logger.warning(
-          "scheduled reconciliation failed: #{SwarmCode.Domain.LLM.HTTP.redact(inspect(other))}"
-        )
+        Logger.warning("scheduled reconciliation failed: " <> Scheduled.said(other))
     end
   rescue
     error ->
-      Logger.warning(
-        "scheduled reconciliation failed: #{SwarmCode.Domain.LLM.HTTP.redact(Exception.message(error))}"
-      )
+      Logger.warning("scheduled reconciliation failed: " <> Scheduled.said(error))
   end
 
   @doc false
@@ -162,15 +158,11 @@ defmodule SwarmCode.Domain.Scheduler do
         :ok
 
       {:error, reason} ->
-        Logger.warning(
-          "scheduled task #{task.name} failed: #{SwarmCode.Domain.LLM.HTTP.redact(inspect(reason))}"
-        )
+        Logger.warning("scheduled task #{task.name} failed: " <> Scheduled.said(reason))
     end
   rescue
     error ->
-      Logger.warning(
-        "scheduled task #{task.name} crashed: #{SwarmCode.Domain.LLM.HTTP.redact(inspect(error))}"
-      )
+      Logger.warning("scheduled task #{task.name} crashed: " <> Scheduled.said(error))
 
       :error
   end
@@ -196,7 +188,7 @@ defmodule SwarmCode.Domain.Scheduler do
     :ok
   rescue
     e ->
-      Logger.warning("swarm_code scheduler: reconcile skipped — #{Exception.message(e)}")
+      Logger.warning("swarm_code scheduler: reconcile skipped — #{Scheduled.said(e)}")
       :ok
   end
 

@@ -125,6 +125,53 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
     for part <- ["force: \"true\"", "dry: false", "\"a: b\": 1"], do: assert(text =~ part)
   end
 
+  test "a server's call names each argument, also one that is empty" do
+    for {args, parts} <- [
+          {%{"path" => "notes.md", "content" => ""}, ["path: notes.md", ~s(content: "")]},
+          {%{"command" => "ls", "cmd" => "rm", "workdir" => ".", "host" => "prod"},
+           ["command: ls", "cmd: rm", "workdir: .", "host: prod"]},
+          {%{"filename" => "data.db", "content" => "abc", "new" => "def", "file" => "x"},
+           ["filename: data.db", "content: abc", "new: def", "file: x"]}
+        ],
+        mode <- [:read_only, :auto] do
+      fields = [approval_mode: mode, cwd: "."]
+      text = call("mcp__fs__act", args, fields: fields) |> screen_text()
+      for part <- parts, do: assert(text =~ part)
+      refute text =~ "in the project "
+    end
+  end
+
+  test "a write that empties a file says so" do
+    for mode <- [:read_only, :auto] do
+      fields = [approval_mode: mode]
+      args = %{"path" => "notes.md", "content" => ""}
+      text = call("write_file", args, fields: fields) |> screen_text()
+      assert text =~ "notes.md"
+      assert text =~ ~s(content: "")
+
+      args = %{"path" => "notes.md", "old_string" => "", "new_string" => ""}
+      text = call("edit_file", args, fields: fields) |> screen_text()
+      assert text =~ ~s(old_string: "")
+      assert text =~ ~s(new_string: "")
+    end
+  end
+
+  test "a call is named by its files" do
+    files = for path <- ["lib/a.ex", "config/prod.exs"], do: %{"path" => path, "edits" => []}
+    state = call("edit_files", %{"files" => files})
+    assert Model.request(item(state)) == "edit 2 files: lib/a.ex, config/prod.exs"
+    assert screen_text(overlay(state)) =~ "asked to edit 2 files: lib/a.ex"
+    state = call("edit_files", %{"files" => Enum.take(files, 1)})
+    assert Model.request(item(state)) == "edit lib/a.ex"
+
+    # A text that starts like JSON has the tool's name before it.
+    text = "write_file\n{{slug}}/README.md\ncontent · 9 lines · 7,000 bytes\na"
+    state = state(tool: "write_file", arguments_preview: text)
+    assert Model.request(item(state)) == "edit {{slug}}/README.md"
+    assert ApprovalCard.facts(item(state)).path == "{{slug}}/README.md"
+    refute screen_text(state) =~ "write_file"
+  end
+
   # The service writes them out; what it did not is written out here.
   test "characters that hide or reorder text are drawn as their names" do
     args = %{"command" => "ls a\u202Eb\u{E0041}c\rd"}
@@ -301,6 +348,28 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
       {failed, _} = answer(opened, effects, state: :error, error: AdmissionError.new(code))
       assert screen_text(failed) =~ words
     end
+  end
+
+  test "a next part that does not come says why where it was asked for" do
+    text = Enum.map_join(1..200, "", &"line #{&1} of the part\n")
+    ref = %DTO.DetailRef{id: @ref, total_bytes: byte_size(text) + byte_size("the rest\n")}
+    {opened, effects} = press(long_write(), Input.key(:enter))
+    fields = [detail_ref: ref, text: text, next_offset: byte_size(text)]
+    {first, _} = answer(opened, effects, fields)
+    {last, []} = press(first, Input.key(:end))
+    {asked, effects} = press(last, Input.key(:page_down))
+    error = AdmissionError.new(:source_unavailable)
+    {failed, _} = answer(asked, effects, state: :error, error: error)
+
+    assert screen_text(failed) =~ "could not be loaded"
+    assert screen_text(failed) =~ "line 200 of the part"
+
+    # Asked for again, it comes.
+    {again, effects} = press(failed, Input.key(:page_down))
+    fields = [detail_ref: ref, offset: byte_size(text), text: "the rest\n"]
+    {came, _} = answer(again, effects, fields)
+    assert screen_text(came) =~ "the rest"
+    refute screen_text(came) =~ "could not be loaded"
   end
 
   test "what quotes a request in a few rows says how much is missing" do

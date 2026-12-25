@@ -3,7 +3,7 @@ defmodule SwarmCode.Domain.Engine do
 
   require Logger
   alias SwarmCode.Domain.{Conversations, Providers, Repo, Settings}
-  alias SwarmCode.Domain.Engine.{Prompts, QueueDrain, RunServer, RunSupervisor}
+  alias SwarmCode.Domain.Engine.{CrashReport, Prompts, QueueDrain, RunServer, RunSupervisor}
 
   # Spec 50 §2.4: commands whose turn is defined by the command itself, so a
   # judge would have nothing to judge — the workflow author's turn produces a
@@ -567,7 +567,9 @@ defmodule SwarmCode.Domain.Engine do
         {:ok, compact_run_id}
 
       other ->
-        Logger.warning("swarm_code: automatic compaction did not start: " <> inspect(other))
+        Logger.warning(
+          "swarm_code: automatic compaction did not start: " <> CrashReport.format(:exit, other)
+        )
 
         do_start_chat_turn(
           conversation,
@@ -688,7 +690,10 @@ defmodule SwarmCode.Domain.Engine do
       end)
 
     with {:error, reason} <- settled,
-         do: Logger.warning("swarm_code: a goal is still open: " <> inspect(reason))
+         do:
+           Logger.warning(
+             "swarm_code: a goal is still open: " <> CrashReport.format(:exit, reason)
+           )
 
     :ok
   end
@@ -771,7 +776,9 @@ defmodule SwarmCode.Domain.Engine do
 
   defp chain_reason({:error, :no_project}), do: "the conversation's project is gone"
   defp chain_reason({:error, :database_busy}), do: "the database was busy"
-  defp chain_reason(other), do: other |> inspect() |> String.slice(0, 200)
+
+  defp chain_reason(other),
+    do: other |> CrashReport.outline() |> inspect() |> String.slice(0, 200)
 
   @doc """
   spec 74 ARCHITECTURE-17: cancels the chat turns chained onto an automatic
@@ -1369,9 +1376,10 @@ defmodule SwarmCode.Domain.Engine do
         {:ok, args.run.id}
 
       {:error, reason} ->
-        safe_reason = SwarmCode.Domain.LLM.HTTP.redact(inspect(reason))
-        Logger.error("swarm_code could not start run #{args.run.id}: #{safe_reason}")
-        compensate_start_failure(args, safe_reason)
+        # The reason can hold the whole start: the prompt and the history.
+        why = SwarmCode.Domain.LLM.HTTP.redact(CrashReport.format(:exit, reason))
+        Logger.error("swarm_code could not start run #{args.run.id}: #{why}")
+        compensate_start_failure(args, SwarmCode.Domain.LLM.HTTP.redact(inspect(reason)))
         {:error, {:start_failed, reason}}
     end
   end
@@ -1402,7 +1410,8 @@ defmodule SwarmCode.Domain.Engine do
 
       {:error, error} ->
         Logger.error(
-          "swarm_code could not compensate failed run #{args.run.id}: #{inspect(error)}"
+          "swarm_code could not compensate failed run #{args.run.id}: " <>
+            CrashReport.format(:exit, error)
         )
 
         :ok
@@ -1424,7 +1433,8 @@ defmodule SwarmCode.Domain.Engine do
 
       {:error, error} ->
         Logger.error(
-          "swarm_code could not compensate failed run #{args.run.id}: #{inspect(error)}"
+          "swarm_code could not compensate failed run #{args.run.id}: " <>
+            CrashReport.format(:exit, error)
         )
 
       :ok ->

@@ -1,8 +1,8 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at 706235b, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at 9286031, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
-@@ -278,11 +278,48 @@
+@@ -278,11 +278,49 @@
    def consensus_round(run_id, stage),
      do: GenServer.call(via(run_id), {:consensus_round, stage}, :infinity)
  
@@ -36,13 +36,14 @@
 +  A stopped or unknown run returns an empty projection; process internals (pids,
 +  callers, timers and credentials) are never included.
 +  """
-+  @spec pending_interactions(String.t()) :: [map()]
++  @spec pending_interactions(String.t()) :: [map()] | :busy
 +  def pending_interactions(run_id) when is_binary(run_id) do
 +    case GenServer.call(via(run_id), :pending_interactions, 250) do
 +      rows when is_list(rows) -> rows
 +      _ -> []
 +    end
 +  catch
++    :exit, {:timeout, _call} -> :busy
 +    :exit, _ -> []
 +  end
 +
@@ -51,7 +52,7 @@
    @doc "The questions waiting for an answer in this run, or `[]`."
    @spec pending_questions(String.t()) :: [{String.t(), [map()]}]
    # Spec 43 §1.4: its own call — `get_state/1` copied the whole run (nodes,
-@@ -295,6 +332,7 @@
+@@ -295,6 +333,7 @@
    end
  
    @spec start_agent(String.t(), %{
@@ -59,7 +60,7 @@
            parent_id: String.t(),
            name: String.t(),
            task: String.t(),
-@@ -1365,7 +1403,13 @@
+@@ -1365,7 +1404,13 @@
            state
            |> put_in(
              [:approvals, node_id],
@@ -74,7 +75,7 @@
            )
            # spec 66 T3: the card used to render the node title alone — "run: " and
            # 60 characters of the command — and `detail` said "awaiting approval".
-@@ -1694,7 +1738,7 @@
+@@ -1694,7 +1739,7 @@
            parent_id: attrs.parent_id,
            name: name,
            role: "sub",
@@ -83,7 +84,7 @@
            depth: attrs.depth,
            prompt: attrs.task,
            status: if(queued?, do: "queued", else: "running")
-@@ -2050,6 +2094,52 @@
+@@ -2050,6 +2095,52 @@
  
    def handle_call(:get_state, _from, state), do: {:reply, state, state}
  
@@ -136,7 +137,7 @@
    # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
    # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync
    # flush joined that batch with no timeout and took its result out of the mailbox, so the stop
-@@ -5316,7 +5406,13 @@
+@@ -5316,7 +5407,13 @@
  
      state =
        state

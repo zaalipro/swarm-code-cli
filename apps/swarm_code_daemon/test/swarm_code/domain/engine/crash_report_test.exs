@@ -159,6 +159,9 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
         {fn -> Enum.count(Function.identity(@text)) end, "protocol Enumerable not implemented"},
         {fn -> Function.identity(fn -> :ok end).(@text) end,
          "with arity 0 called with 1 argument ({:bytes, 21})"},
+        # The value is in the location of the stack's first entry.
+        {fn -> "it said: " <> Function.identity({:error, @text}) end,
+         "expected a binary but got: {:error, {:bytes, 21}}"},
         {fn -> Ecto.Changeset.apply_action!(invalid(), :insert) end, "could not perform insert"},
         {fn -> Ecto.Changeset.apply_action!(invalid(), :insert) end, ~s(role: [{"can't be blank")}
       ]
@@ -403,7 +406,8 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
       for {fails, name} <- [
             {fn -> fail_on(%{said: @text}) end, "MatchError"},
             {fn -> only_atoms(@text) end, "FunctionClauseError"},
-            {fn -> Map.fetch!(Function.identity(%{@text => 1}), :wanted) end, "KeyError"}
+            {fn -> Map.fetch!(Function.identity(%{@text => 1}), :wanted) end, "KeyError"},
+            {fn -> "it said: " <> Function.identity([@text]) end, "ArgumentError"}
           ] do
         {kind, reason, stack} = caught(fails)
         line = CrashReport.format(kind, reason, stack)
@@ -419,6 +423,18 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
       refute line =~ @text
       assert line =~ "FunctionClauseError"
       assert line =~ "only_atoms"
+
+      # What a run could not be started with, as its caller hands it on.
+      started = {GenServer, :call, [:nobody, {:start_child, @text}, :infinity]}
+      line = CrashReport.format(:exit, {:error, {:start_failed, {:noproc, started}}})
+      refute line =~ @text
+      assert line =~ "{:error, {:start_failed, {:noproc, {GenServer, :call, [:nobody, "
+
+      # A row that was refused: which field, and why.
+      line = CrashReport.format(:exit, {:error, invalid()})
+      refute line =~ @text
+      assert line =~ ~s(role: {"can't be blank")
+      assert line =~ ~s(content: {"is too short")
 
       assert CrashReport.format(:exit, :killed) == "** (exit) killed"
       assert CrashReport.format(:throw, @text) == "** (throw) {:bytes, #{@bytes}}"

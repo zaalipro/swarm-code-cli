@@ -227,7 +227,11 @@ defmodule SwarmCode.Domain.Research.Program do
     end
   rescue
     error ->
-      Logger.info("swarm_code research #{ctx.id}: headline #{index} failed: #{inspect(error)}")
+      Logger.info(
+        "swarm_code research #{ctx.id}: headline #{index} failed: " <>
+          CrashReport.format(:error, error)
+      )
+
       nil
   catch
     # Spec 51 §4.5: the RunServer went away under the await — no headline.

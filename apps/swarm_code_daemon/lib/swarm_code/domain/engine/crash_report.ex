@@ -263,6 +263,10 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
   defp reason({:shutdown, {:failed_to_start_child, id, reason}}),
     do: {:shutdown, {:failed_to_start_child, id, reason(reason)}}
 
+  # What this app wraps a failure in on its way to a log line.
+  defp reason({tag, reason}) when tag in [:error, :exit, :start_failed],
+    do: {tag, reason(reason)}
+
   # A function called with the wrong number of arguments: the message counts them.
   defp reason({:badarity, {fun, args}}) when is_function(fun),
     do: {:badarity, {fun, arguments(args)}}
@@ -280,6 +284,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     |> Map.replace_lazy(:changeset, &changeset/1)
   end
 
+  defp reason(%Ecto.Changeset{} = changeset), do: changeset(changeset)
   defp reason(reason), do: outline(reason)
 
   defp arguments(args) when is_proper(args), do: Enum.map(args, &outline/1)
@@ -324,7 +329,17 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
   defp entry({fun, args, location}) when is_proper(args) and is_proper(location),
     do: {fun, Enum.map(args, &outline/1), List.keydelete(location, :error_info, 0)}
 
-  defp entry({_m, _f, arity, _location} = entry) when is_integer(arity), do: entry
-  defp entry({_fun, arity, _location} = entry) when is_integer(arity), do: entry
+  # A text joined to a value that is none fails without a call: the value is in the location.
+  defp entry({m, f, arity, location}) when is_integer(arity), do: {m, f, arity, cause(location)}
+  defp entry({fun, arity, location}) when is_integer(arity), do: {fun, arity, cause(location)}
   defp entry(entry), do: outline(entry)
+
+  defp cause(location) when is_proper(location) do
+    Enum.map(location, fn
+      {:error_info, %{cause: cause} = info} -> {:error_info, %{info | cause: outline(cause)}}
+      other -> other
+    end)
+  end
+
+  defp cause(location), do: location
 end

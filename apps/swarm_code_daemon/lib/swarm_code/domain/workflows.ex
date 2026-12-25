@@ -9,7 +9,7 @@ defmodule SwarmCode.Domain.Workflows do
 
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Message
-  alias SwarmCode.Domain.Engine.{Events, ProjectContext, RunSupervisor}
+  alias SwarmCode.Domain.Engine.{CrashReport, Events, ProjectContext, RunSupervisor}
   alias SwarmCode.Domain.Projects.Workspace
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.{Providers, Settings}
@@ -379,7 +379,10 @@ defmodule SwarmCode.Domain.Workflows do
         {:error, "no project to save into"}
 
       true ->
-        dir = Workspace.ensure_dir!(scope_dir(project, scope))
+        dir = scope_dir(project, scope)
+        # A project's folder is the user's, the other one is this app's own.
+        if scope == "project", do: SwarmCode.Domain.AtomicFile.mkdir_p(dir)
+        Workspace.ensure_dir!(dir)
         path = Path.join(dir, name <> ".exs")
 
         if not inside?(dir, path) do
@@ -1346,7 +1349,10 @@ defmodule SwarmCode.Domain.Workflows do
         catch
           _, reason ->
             require Logger
-            Logger.error("could not release resume claim of #{run_id}: #{inspect(reason)}")
+
+            Logger.error(
+              "could not release resume claim of #{run_id}: #{CrashReport.format(:exit, reason)}"
+            )
         end
     end
 
@@ -1655,7 +1661,10 @@ defmodule SwarmCode.Domain.Workflows do
   defp best_effort({:ok, row}, _row, _what), do: row
 
   defp best_effort({:error, reason}, row, what) do
-    Logger.warning("swarm_code workflows: #{what} was not persisted: #{inspect(reason)}")
+    Logger.warning(
+      "swarm_code workflows: #{what} was not persisted: #{CrashReport.format(:exit, reason)}"
+    )
+
     row
   end
 

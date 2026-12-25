@@ -1,8 +1,8 @@
-# CLI-local change to lib/swarm_code/storage.ex at 706235b, after the rewrite
+# CLI-local change to lib/swarm_code/storage.ex at 9286031, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/storage.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/storage.ex
-@@ -47,6 +47,34 @@
+@@ -48,6 +48,34 @@
    # Spec 49 §1.7: VACUUM writes a second copy of the file before it swaps.
    @vacuum_headroom 2
  
@@ -37,7 +37,7 @@
    @type selection :: map()
    @type plan :: map()
  
-@@ -100,10 +128,55 @@
+@@ -101,10 +129,55 @@
  
    # ------------------------------------------------------------ sizes on disk
  
@@ -95,7 +95,7 @@
    @doc "The bytes the database occupies: the file, its write-ahead log and its shared index."
    @spec file_bytes() :: %{db: non_neg_integer(), wal: non_neg_integer(), shm: non_neg_integer()}
    def file_bytes do
-@@ -698,8 +771,17 @@
+@@ -699,8 +772,17 @@
      else
        Task.Supervisor.start_child(SwarmCode.Domain.TaskSupervisor, fn ->
          case Registry.register(SwarmCode.Domain.Registry, :storage_cleanup, nil) do
@@ -115,7 +115,7 @@
          end
        end)
      end
-@@ -708,14 +790,28 @@
+@@ -709,14 +791,28 @@
    @doc """
    Runs a plan in the calling process — the retention sweep's path (spec 49 §2),
    and what the tests drive.
@@ -147,7 +147,7 @@
      state =
        state
        |> step("Workflow journals", &delete_journals(&1, plan))
-@@ -736,7 +832,8 @@
+@@ -737,7 +833,8 @@
        before: before.db,
        after: file_bytes().db,
        reclaimable: reclaimable_bytes(),
@@ -157,7 +157,7 @@
      }
  
      notify.({:storage_done, result})
-@@ -769,10 +866,15 @@
+@@ -770,10 +867,15 @@
      query = prunable_journals(plan.journal_days, plan.session_ids, plan.planned_at)
  
      state
@@ -177,7 +177,7 @@
      |> log("workflow journal rows")
    end
  
-@@ -784,31 +886,54 @@
+@@ -785,31 +887,54 @@
      query = prunable_checkpoints(plan.checkpoint_days, plan.session_ids, plan.planned_at)
  
      state
@@ -244,7 +244,7 @@
    # 3. payload prune -------------------------------------------------------
  
    defp prune_payloads(state, %{prune_days: nil}), do: state
-@@ -819,59 +944,68 @@
+@@ -820,59 +945,68 @@
      from(r in query, select: r.id)
      |> Repo.all()
      |> Enum.chunk_every(@run_batch)

@@ -4,6 +4,7 @@ defmodule SwarmCode.Domain.Projects.Workspace do
   (`SwarmCode.Domain.Paths.config_dir()`).
   """
 
+  alias SwarmCode.Domain.AtomicFile
   alias SwarmCode.Domain.Git
 
   @dir ".swarm_code"
@@ -27,7 +28,7 @@ defmodule SwarmCode.Domain.Projects.Workspace do
   @spec ensure!(String.t()) :: String.t()
   def ensure!(root) do
     path = dir(root)
-    File.mkdir_p(path)
+    AtomicFile.mkdir_p(path)
 
     if Git.repo?(root) do
       Git.exclude!(root, @dir <> "/")

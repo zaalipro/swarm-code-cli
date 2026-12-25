@@ -13,6 +13,7 @@ defmodule SwarmCode.Domain.Checkpoints do
   alias SwarmCode.Domain.Checkpoints.Checkpoint
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Run
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Repo
 
   # Spec 32 §2: a checkpoint id arrives from the browser, and a rewind writes
@@ -254,7 +255,7 @@ defmodule SwarmCode.Domain.Checkpoints do
       {:error, reason} ->
         Logger.error(
           "swarm_code: the checkpoints of a write that did not happen could not be removed " <>
-            "(run #{run_id || "none"}, #{inspect(reason, limit: 5, printable_limit: 120)}); " <>
+            "(run #{run_id || "none"}, #{CrashReport.format(:exit, reason)}); " <>
             "a rewind of this run would restore: #{Enum.map_join(dropped, ", ", & &1.path)}"
         )
 

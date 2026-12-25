@@ -91,7 +91,9 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
         {state, []}
 
       window.state == :error ->
-        detail = %{detail | status: :error, request_id: nil, error: window.error}
+        # Its words stand there: after the part shown, or before it.
+        line = if detail.window && detail.direction != :previous, do: :last, else: 0
+        detail = %{detail | status: :error, request_id: nil, error: window.error, line: line}
         {%{state | detail: detail, requests: Map.delete(state.requests, request.request_id)}, []}
 
       # The first page says how long the text is: a call's size is known before the

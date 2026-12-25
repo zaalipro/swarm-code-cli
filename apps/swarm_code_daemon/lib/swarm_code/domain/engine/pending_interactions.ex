@@ -58,6 +58,14 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   @max_rows 64
   @args_bytes 8_192
 
+  # `NAME=value`, `Name: value`, or more than one line.
+  @assigns ~r/(?:\A|[\s,;&])[\w.-]+(?:\s*=|:\s)|\n/
+  # As the engine tells a key (`ApprovalText`): `task-1042-login` is what the user has
+  # to read, and so is a branch `sk-fix-login`.
+  @api_key ~r/(?<![\w-])sk-(?=[\w-]*\d)(?=[\w-]*[A-Za-z0-9]{16})[\w-]+/
+  @bearer ~r/Bearer\s+[A-Za-z0-9_\-\.]{4,}/i
+  @named ~r/((?:api[_-]?key|access[_-]?token|password|secret)\s*[=:]\s*)[^\s,;]+/i
+
   @doc "The rows for a run's pending approvals and questions, at most #{@max_rows}."
   @spec rows(map(), map(), map(), String.t() | nil) :: [map()]
   def rows(approvals, questions, nodes, project_root) do
@@ -339,8 +347,9 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   @doc """
   Whether the argument `name` holds a credential that is not shown. The names of
-  `MCP.Server.secret_name?/1`, and maps of variables or headers, whose own names
-  need not say so. An amount (`max_tokens: 4096`) and an empty value are shown.
+  `MCP.Server.secret_name?/1`, and variables or headers, as a map, a list or lines of
+  text, whose own names need not say so. An amount (`max_tokens: 4096`), an empty value
+  and a word (`environment: production`) are shown.
   """
   @spec secret?(String.t(), term()) :: boolean()
   def secret?(_name, value) when value in [nil, true, false, "", %{}, []], do: false
@@ -348,13 +357,19 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   def secret?(name, value) when is_number(value),
     do: name |> String.replace(~r/token/i, "") |> secret_name?()
 
-  def secret?(name, _value), do: secret_name?(name)
+  def secret?(name, value) when is_binary(value),
+    do: secret_name?(name) or (variables?(name) and value =~ @assigns)
 
-  defp secret_name?(name) do
+  def secret?(name, _map_or_list), do: secret_name?(name) or variables?(name)
+
+  defp secret_name?(name),
+    do: Server.secret_name?(name) or named?(name, ~w(apikey privatekey cookie))
+
+  defp variables?(name), do: named?(name, ~w(headers env))
+
+  defp named?(name, words) do
     normalized = name |> String.downcase() |> String.replace(~r/[^a-z0-9]/, "")
-
-    Server.secret_name?(name) or
-      Enum.any?(~w(apikey privatekey cookie headers env), &String.contains?(normalized, &1))
+    Enum.any?(words, &String.contains?(normalized, &1))
   end
 
   @doc false
@@ -376,11 +391,17 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   @spec redact_text(String.t()) :: String.t()
   def redact_text(text) do
     text
-    |> SwarmCode.Domain.LLM.HTTP.redact()
-    |> String.replace(
-      ~r/((?:api[_-]?key|access[_-]?token|password|secret)\s*[=:]\s*)[^\s,;]+/i,
-      "\\1[REDACTED]"
-    )
+    |> String.replace(@api_key, "sk-***")
+    |> String.replace(@bearer, "Bearer ***")
+    |> String.replace(@named, "\\1[REDACTED]")
+  end
+
+  @doc "Where `text` spells out a credential, each with its name: `{start, size}` in bytes."
+  @spec credentials(String.t()) :: [{non_neg_integer(), pos_integer()}]
+  def credentials(text) do
+    Enum.flat_map([@api_key, @bearer, @named], fn pattern ->
+      pattern |> Regex.scan(text, return: :index, capture: :first) |> Enum.concat()
+    end)
   end
 
   defp byte_prefix(value, max) when byte_size(value) <= max, do: :binary.copy(value)

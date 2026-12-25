@@ -1384,14 +1384,18 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
     %{
       tool: approval.tool,
-      # Of a long command the service sends its own text, which says what it cuts.
+      # Of a long command the service sends its own text, which says what it cuts; what
+      # reads as arguments is a call without a command (it stops a background process).
       command:
-        approval.command || if(approval.tool == "run_command" and subject != "", do: subject),
+        approval.command ||
+          if(approval.tool == "run_command" and subject != "" and not json?(subject), do: subject),
       label: if(label == "", do: "a tool call", else: label)
     }
   end
 
   defp describe(_), do: %{tool: nil, command: nil, label: "a tool call"}
+
+  defp json?(text), do: text |> String.trim_leading() |> String.starts_with?("{")
 
   # A tool's arguments arrive as a JSON preview; its command or path is what
   # a person would read, and the preview itself when it is neither.

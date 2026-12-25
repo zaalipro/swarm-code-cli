@@ -27,6 +27,7 @@ defmodule SwarmCode.Domain.Storage do
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.{Conversation, Message, Node, Run}
   alias SwarmCode.Domain.Engine
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Research
   alias SwarmCode.Domain.Settings
@@ -1096,7 +1097,10 @@ defmodule SwarmCode.Domain.Storage do
         advance(state, 1, bytes)
 
       other ->
-        Logger.warning("swarm_code storage: #{conversation.id} not deleted (#{inspect(other)})")
+        Logger.warning(
+          "swarm_code storage: #{conversation.id} not deleted: #{CrashReport.format(:exit, other)}"
+        )
+
         state
     end
   end

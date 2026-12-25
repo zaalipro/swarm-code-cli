@@ -8,6 +8,7 @@ defmodule SwarmCode.Domain.Research do
   """
   import Ecto.Query, warn: false, except: [update: 2, update: 3]
 
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Research.{Events, Levels, Step}
   alias SwarmCode.Domain.Research.Research, as: Row
@@ -452,11 +453,12 @@ defmodule SwarmCode.Domain.Research do
         {:ok, pid}
 
       {:error, reason} = error ->
-        Logger.error("swarm_code could not start research #{research.id}: #{inspect(reason)}")
+        why = CrashReport.format(:exit, reason)
+        Logger.error("swarm_code could not start research #{research.id}: #{why}")
 
         update(research, %{
           status: "failed",
-          error: "could not start: " <> String.slice(inspect(reason), 0, 200),
+          error: "could not start: " <> String.slice(why, 0, 200),
           finished_at: now()
         })
 
@@ -551,7 +553,8 @@ defmodule SwarmCode.Domain.Research do
 
           {:error, reason} ->
             Logger.info(
-              "swarm_code research #{id}: the designed pass did not start: #{inspect(reason)}"
+              "swarm_code research #{id}: the designed pass did not start: " <>
+                CrashReport.format(:exit, reason)
             )
 
             update_id(id, %{design_state: "failed"})

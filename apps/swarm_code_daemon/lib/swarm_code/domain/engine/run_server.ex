@@ -308,13 +308,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   A stopped or unknown run returns an empty projection; process internals (pids,
   callers, timers and credentials) are never included.
   """
-  @spec pending_interactions(String.t()) :: [map()]
+  @spec pending_interactions(String.t()) :: [map()] | :busy
   def pending_interactions(run_id) when is_binary(run_id) do
     case GenServer.call(via(run_id), :pending_interactions, 250) do
       rows when is_list(rows) -> rows
       _ -> []
     end
   catch
+    :exit, {:timeout, _call} -> :busy
     :exit, _ -> []
   end
 
@@ -801,7 +802,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       {:error, error} ->
         Logger.error(
           "swarm_code: run #{state.run.id} ended #{attrs[:status]} but its row could not be " <>
-            "written (#{inspect(error, limit: 20, printable_limit: 200)}); the boot sweep settles it"
+            "written (#{CrashReport.format(:exit, error)}); the boot sweep settles it"
         )
     end
   end

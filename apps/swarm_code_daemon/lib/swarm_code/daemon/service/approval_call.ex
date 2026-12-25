@@ -125,13 +125,73 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
   # The engine's line about a cut is no part of what stands before it. No text of a
   # call has a `⋯` on the card: `ApprovalText.visible/1` writes it out.
   defp redact_card(text) do
-    ~r/^⋯ [^\n]* ⋯$/mu
-    |> Regex.split(text, include_captures: true)
-    |> Enum.map_join(fn
-      "⋯ " <> _ = mark -> mark
-      part -> PendingInteractions.redact_text(part)
-    end)
+    [first | cuts] = Regex.split(~r/\n⋯ [^\n]* ⋯(?:\n|\z)/u, text, include_captures: true)
+    parts = [["", first] | cuts |> Enum.chunk_every(2) |> Enum.map(&after_cut/1)]
+    {last, before} = List.pop_at(parts, -1)
+
+    before
+    |> Enum.map(fn [mark, part] -> [mark, before_cut(part)] end)
+    |> List.insert_at(-1, [hd(last), PendingInteractions.redact_text(List.last(last))])
+    |> IO.iodata_to_binary()
   end
+
+  # The engine cuts without looking what is there, so a cut can go through a credential.
+  # Of its start is hidden what would be if it went on,
+  @goes_on String.duplicate("a1", 8)
+
+  defp before_cut(part) do
+    shown = PendingInteractions.redact_text(part <> @goes_on)
+
+    if String.ends_with?(shown, @goes_on),
+      do: String.replace_suffix(shown, @goes_on, ""),
+      else: shown
+  end
+
+  # and its rest is left out with the middle: as much of the tail as would be hidden after
+  # some part of a name that was cut off. The line about the cut counts it.
+  @starts for word <- ~w(api_key= access_token= password= secret=) ++ ["bearer "],
+              length <- 1..byte_size(word),
+              uniq: true,
+              do: binary_part(word, 0, length)
+
+  defp after_cut([mark, tail]) do
+    case Regex.run(~r/\A\n⋯ ([\d,]+) bytes?( .*)\z/su, mark) do
+      [_mark, bytes, words] ->
+        rest = rest_of_one(tail)
+        kept = binary_part(tail, rest, byte_size(tail) - rest)
+        # A tail that is one word goes whole, and its line with it.
+        words = if kept =~ ~r/\A(?:\n|\z)/, do: String.trim_trailing(words), else: words
+        ["\n⋯ #{digits(number(bytes) + rest)} bytes#{words}", kept]
+
+      nil ->
+        [mark, tail]
+    end
+  end
+
+  defp rest_of_one(tail) do
+    @starts
+    |> Enum.flat_map(fn start ->
+      for {at, size} <- PendingInteractions.credentials(start <> tail),
+          at < byte_size(start),
+          do: at + size - byte_size(start)
+    end)
+    |> Enum.max(fn -> 0 end)
+    |> max(0)
+    |> past(PendingInteractions.credentials(tail))
+  end
+
+  # A credential that begins in what goes, goes with it.
+  defp past(rest, found) do
+    case Enum.find(found, fn {at, size} -> at < rest and at + size > rest end) do
+      {at, size} -> past(at + size, found)
+      nil -> rest
+    end
+  end
+
+  defp number(digits), do: digits |> String.replace(",", "") |> String.to_integer()
+
+  defp digits(n),
+    do: n |> Integer.to_string() |> String.replace(~r/(?<=\d)(?=(\d{3})+$)/, ",")
 
   # ------------------------------------------------ variables and headers
 
@@ -158,14 +218,15 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
 
     case label(line) do
       {:sized, names, bytes} ->
-        held? = held?(names, "text")
+        held? = held?(names, "two\nlines")
 
         cond do
           held? and form == :card ->
             {joined([@stopped, line | done]), true}
 
           form == :card ->
-            hold_lines(rest, form, [line | done])
+            {value, rest} = value_on_card(rest, bytes)
+            hold_lines(rest, form, [value, line | done])
 
           true ->
             {value, rest} = value(rest, bytes)
@@ -226,6 +287,34 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
     end
   end
 
+  # The same on the card: whole, or its head and its tail around the line about the cut.
+  # A text with characters that were written out has another size here, and its lines are
+  # then read as the names they look like.
+  defp value_on_card(text, bytes) do
+    with :error <- sized(text, bytes),
+         [{at, length}, {n, digits}] <-
+           Regex.run(~r/^⋯ ([\d,]+) bytes? not shown ⋯\n/mu, text, return: :index),
+         left = text |> binary_part(n, digits) |> number(),
+         start = at + length,
+         tail when tail >= 0 <- bytes - left - max(at - 1, 0),
+         {value, rest} <- text |> binary_slice(start..-1//1) |> sized(tail) do
+      {binary_part(text, 0, start) <> value, rest}
+    else
+      {value, rest} -> {value, rest}
+      _of_another_size -> {"", text}
+    end
+  end
+
+  defp sized(text, bytes) do
+    case text do
+      <<value::binary-size(^bytes), "\n", rest::binary>> -> uncut(value <> "\n", rest)
+      <<value::binary-size(^bytes)>> -> uncut(value, "")
+      _other -> :error
+    end
+  end
+
+  defp uncut(value, rest), do: if(value =~ ~r/^⋯ /mu, do: :error, else: {value, rest})
+
   # `a.b[0]."odd name": value`, or the name with the size of what is below it.
   defp label(line) do
     name = ~S/(?:[\w-]+|"(?:[^"\\]|\\.)*")/
@@ -233,7 +322,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
 
     case Regex.run(~r/\A(#{path})(?:: | · [\d,]+ lines? · ([\d,]+) bytes?\n\z)/u, line) do
       [_line, path, bytes] ->
-        {:sized, names(path), bytes |> String.replace(",", "") |> String.to_integer()}
+        {:sized, names(path), number(bytes)}
 
       [label, path] ->
         {:short, names(path), label, String.replace_prefix(line, label, "")}
@@ -249,11 +338,12 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
   defp held?(names, value) do
     {above, [last]} = Enum.split(names, -1)
 
-    Enum.any?(above, &PendingInteractions.secret?(&1, "text")) or
+    Enum.any?(above, &PendingInteractions.secret?(&1, ["text"])) or
       PendingInteractions.secret?(last, plain(String.trim_trailing(value, "\n")))
   end
 
   defp plain(value) when value in ["null", "true", "false", ~s(""), "{}", "[]"], do: nil
+  defp plain(<<first, _::binary>> = value) when first in [?{, ?[], do: [value]
 
   defp plain(value) do
     case Float.parse(value) do

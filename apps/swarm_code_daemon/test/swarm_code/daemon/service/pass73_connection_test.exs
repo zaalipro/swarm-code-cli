@@ -174,6 +174,32 @@ defmodule SwarmCode.Daemon.Service.Pass73ConnectionTest do
     assert log =~ "SwarmCode daemon closed a client connection: a request carried the wrong nonce"
   end
 
+  test "a backend or a worker that died is named without what it held", %{path: path} do
+    said = "what the person wrote"
+    # The backend of this test is linked to it.
+    Process.flag(:trap_exit, true)
+
+    crashed =
+      try do
+        :ok = Function.identity({:error, said})
+      rescue
+        error in MatchError -> {{:badmatch, error.term}, __STACKTRACE__}
+      end
+
+    log =
+      capture_log(fn ->
+        {socket, backend} = connected_with_backend(path)
+        ref = Process.monitor(backend)
+        Process.exit(backend, crashed)
+        assert_receive {:DOWN, ^ref, :process, ^backend, _reason}, 2_000
+        assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
+      end)
+
+    assert log =~ "the backend went away: ** (exit)"
+    assert log =~ "MatchError"
+    refute log =~ said
+  end
+
   test "a client that goes away is noted", %{path: path} do
     {socket, _backend} = connected_with_backend(path)
 

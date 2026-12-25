@@ -467,8 +467,15 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
     end
   end
 
+  @doc "An operation's title without the credentials its command spells out."
+  def op_title(title) when is_binary(title),
+    do: SwarmCode.Domain.Engine.PendingInteractions.redact_text(title)
+
+  def op_title(title), do: title
+
   @doc "What an operation is doing, as a present-participle phrase."
   def doing(%{op_type: type, title: title} = _op, roots) do
+    title = op_title(title)
     rest = title_rest(title, roots)
 
     phrase =
@@ -954,16 +961,35 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   # too long for them begins with (`ApprovalCall`).
   defp named_by(%{"arguments_preview" => preview, "tool" => tool}) when is_binary(preview) do
     case {decode(preview), preview, tool} do
-      {args, _preview, _tool} when args != %{} -> args
-      {_none, "{" <> _, _tool} -> %{}
-      {_none, _preview, "run_command"} -> %{"command" => preview}
-      {_none, "name: " <> name, "workflow_run"} -> %{"name" => first_line(name)}
-      {_none, _preview, t} when t in @one_file -> %{"path" => first_line(preview)}
-      _other -> %{}
+      {args, _preview, _tool} when args != %{} ->
+        args
+
+      {_none, "{" <> _, _tool} ->
+        %{}
+
+      {_none, _preview, "run_command"} ->
+        %{"command" => preview}
+
+      {_none, "name: " <> name, "workflow_run"} ->
+        %{"name" => first_line(name)}
+
+      {_none, _preview, t} when t in @one_file ->
+        %{"path" => preview |> untitled(t) |> first_line()}
+
+      _other ->
+        %{}
     end
   end
 
   defp named_by(_card), do: %{}
+
+  # A text that starts like JSON has the tool's name on a line before it.
+  defp untitled(preview, tool) do
+    case String.split(preview, "\n", parts: 2) do
+      [^tool, "{" <> _ = text] -> text
+      _ -> preview
+    end
+  end
 
   defp first_line(text) do
     case String.split(text, "\n", parts: 3) do

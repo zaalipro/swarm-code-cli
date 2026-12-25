@@ -2503,20 +2503,23 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   # A process that is no server and no task: the runtime itself says that it
   # failed, as a format and its arguments, the last of them the reason with its
-  # stack. The cleaner reads that as the reason of a server.
+  # stack. The cleaner reads that as the reason of a server. Its other reports (a
+  # heap that grew past its limit) hold sizes only.
   def report_filter(
         %{msg: {format, [pid | _] = args}, meta: %{error_logger: %{emulator: true}}} = event,
         _extra
       )
       when is_pid(pid) do
-    {process, [failure]} = Enum.split(args, -1)
+    with {process, [{_reason, stack} = failure]} when is_list(stack) <- Enum.split(args, -1) do
+      case CrashReport.clean(%{label: {:gen_server, :terminate}, reason: failure}) do
+        %{reason: reason} ->
+          %{event | msg: {format, process ++ [reason]}}
 
-    case CrashReport.clean(%{label: {:gen_server, :terminate}, reason: failure}) do
-      %{reason: reason} ->
-        %{event | msg: {format, process ++ [reason]}}
-
-      _unexpected ->
-        %{event | msg: {:string, "A process failed, and its report could not be read."}}
+        _unexpected ->
+          %{event | msg: {:string, "A process failed, and its report could not be read."}}
+      end
+    else
+      _sizes -> :ignore
     end
   end
 

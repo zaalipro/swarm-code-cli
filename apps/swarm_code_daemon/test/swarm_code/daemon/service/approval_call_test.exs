@@ -14,6 +14,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   alias SwarmCode.Test.C020Backend, as: B
 
   @danger "echo THE-DANGEROUS-END > danger.txt"
+  @key "sk-" <> String.duplicate("a1", 12)
 
   # -------------------------------------------------- the texts, without a run
 
@@ -59,7 +60,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     refute card.preview =~ "open"
     assert byte_size(card.preview) <= 8_192
 
-    command = %{"command" => "TOKEN=1 password=hunter2 ./go", "justification" => "sk-abcd1234"}
+    command = %{"command" => "TOKEN=1 password=hunter2 ./go", "justification" => @key}
     card = ApprovalCall.card(row("run_command", command))
     assert card.command == "TOKEN=1 password=[REDACTED] ./go"
     assert card.reason == "sk-***"
@@ -213,11 +214,131 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   end
 
   test "a password at the cut does not take the words about the cut with it" do
-    mark = "⋯ 9,000 bytes not shown · 400 lines · 11,000 bytes in all ⋯"
-    row = %{tool: "run_command", args: nil, card: "export password=\n#{mark}\nls", bytes: 11_000}
-    assert ApprovalCall.card(row).preview == "export password=\n#{mark}\nls"
-    row = %{row | card: "export password=hunter2\n#{mark}\nls"}
-    assert ApprovalCall.card(row).preview == "export password=[REDACTED]\n#{mark}\nls"
+    mark = &"⋯ #{&1} bytes not shown · 400 lines · 11,000 bytes in all ⋯"
+    card = &%{tool: "run_command", args: nil, card: &1, bytes: 11_000}
+
+    # The first word after the cut can be the end of the password.
+    for value <- ["", "hun", "hunter2"] do
+      row = card.("export password=#{value}\n#{mark.("9,000")}\nter2 ls\n")
+
+      assert ApprovalCall.card(row).preview ==
+               "export password=[REDACTED]\n#{mark.("9,004")}\n ls\n"
+    end
+  end
+
+  # The engine cuts a text without looking what is there.
+  test "a credential that a cut goes through is not shown, wherever the cut is" do
+    secret = "Q9x7TOPzSECRETz4kW" <> String.duplicate("mN3b", 6)
+
+    for written <- [
+          "API_KEY=#{secret} ",
+          "password: #{secret}\n",
+          "access-token  =  #{secret};",
+          ~s(-H "Authorization: Bearer #{secret}" ),
+          "sk-#{secret} ",
+          "BEARER   #{secret}\n",
+          "x = password = #{secret} ",
+          "token password: Bearer #{secret} "
+        ],
+        # The head of the card ends in it, or its tail begins there.
+        side <- [:head, :tail],
+        at <- 0..(byte_size(written) + 2) do
+      {before, later} = if side == :head, do: {1_146 - at, 4_000}, else: {4_000, 763 - at}
+      words = &(String.duplicate("word ", 1_000) |> binary_part(0, &1))
+      command = words.(before) <> " " <> written <> words.(later)
+      card = ApprovalCall.card(row("run_command", %{"command" => command}))
+
+      assert ApprovalText.cut?(card.preview)
+      shown = Regex.scan(~r/[\w]{4,}/, card.preview) |> List.flatten() |> Enum.uniq()
+      assert Enum.filter(shown, &String.contains?(secret, &1)) == [], "#{side} #{at}: #{written}"
+    end
+  end
+
+  test "the size of what a cut leaves out counts the word it took with it" do
+    for length <- 5_000..5_012 do
+      command = String.duplicate("some ordinary words ", 400) |> binary_part(0, length)
+      card = ApprovalCall.card(row("run_command", %{"command" => command}))
+      [head, tail] = String.split(card.preview, ~r/\n⋯ .* ⋯\n/u)
+      [_, left] = Regex.run(~r/⋯ ([\d,]+) bytes not shown/u, card.preview)
+      left = left |> String.replace(",", "") |> String.to_integer()
+      assert byte_size(head) + left + byte_size(tail) == byte_size(command)
+      assert String.starts_with?(command, head) and String.ends_with?(command, tail)
+    end
+  end
+
+  # A text without a blank is one word, and what stands after it is another argument.
+  test "a tail that is one word goes whole, and takes no label with it" do
+    text = String.duplicate("QUJD", 1_000) <> "QQ="
+    args = %{"path" => "a.b64", "old_string" => text, "new_string" => text}
+    card = ApprovalCall.card(row("edit_file", args))
+
+    assert card.preview =~ ~r/ ⋯\nnew_string · 1 line · 4,003 bytes\n/u
+    assert String.ends_with?(card.preview, " ⋯")
+  end
+
+  test "names with a key's first letters in them are read as they are" do
+    for {tool, args, text} <- [
+          {"run_command", %{"command" => "git push origin --delete task-1042-login"},
+           "task-1042-login"},
+          {"run_command", %{"command" => "rm -rf data/disk-images"}, "data/disk-images"},
+          {"run_command", %{"command" => "git switch sk-fix-login"}, "sk-fix-login"},
+          {"write_file", %{"path" => "lib/task-runner.ex", "content" => "x"},
+           "lib/task-runner.ex"},
+          {"edit_file",
+           %{"path" => "a", "old_string" => "see task-list", "new_string" => "see task-board"},
+           "see task-board"}
+        ] do
+      assert ApprovalCall.card(row(tool, args)).preview =~ text
+      assert whole(tool, args) =~ text
+      assert PendingInteractions.redact_text("KEY=#{@key} " <> text) == "KEY=sk-*** " <> text
+    end
+  end
+
+  test "a word under a name like environment is read, variables are not" do
+    ref = mcp("deploy", "release")
+    shown = %{"environment" => "production", "env" => "staging", "env_url" => "https://a.test"}
+
+    hidden = %{
+      "env" => "DB=postgres://u:hunter2@h",
+      "environment" => ["DB=hunter2"],
+      "environment_file" => "A: b\nDB: hunter2",
+      "headers" => "X-Auth: hunter2"
+    }
+
+    pad = %{"zz" => String.duplicate("a line\n", 1_000)}
+
+    for {args, seen} <- [{shown, ~w(production staging https://a.test)}, {hidden, []}],
+        args <- [args, Map.merge(args, pad)] do
+      texts = [
+        ApprovalCall.card(row("mcp__deploy__release", args, ref)).preview,
+        whole("mcp__deploy__release", args, ref)
+      ]
+
+      for text <- texts, word <- seen, do: assert(text =~ word)
+      for text <- texts, do: refute(text =~ "hunter2")
+    end
+  end
+
+  test "the lines of a long text are no names, on the card as in the whole call" do
+    ref = mcp("files", "create")
+    start = "service: billing\ntokens: 12 per call\napi_token: shown as it is\n"
+    lines = Enum.map_join(1..400, "\n", &"a line of the file #{&1}")
+    finish = "\ntokens: 13 per call\nenv.X: the end"
+
+    for text <- [start <> lines <> finish, start <> "short" <> finish] do
+      args = %{"path" => "a.yml", "text" => text, "zz" => %{"env" => %{"A" => "hunter2"}}}
+      args = Map.put(args, "filler", String.duplicate("b line\n", 700))
+      card = ApprovalCall.card(row("mcp__files__create", args, ref)).preview
+      opened = whole("mcp__files__create", args, ref)
+
+      for part <- [start, finish] do
+        assert opened =~ part
+        assert card =~ part
+      end
+
+      refute opened =~ "hunter2"
+      refute card =~ "hunter2"
+    end
   end
 
   test "characters that hide or reorder text are written out" do
@@ -238,7 +359,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   end
 
   test "two names that read the same are two arguments" do
-    for {one, other} <- [{"force\u200B", "force<U+200B>"}, {"sk-aaaa1111", "sk-bbbb2222"}] do
+    for {one, other} <- [{"force\u200B", "force<U+200B>"}, {@key, @key <> "b2"}] do
       args = %{one => "DELETE EVERYTHING", other => "no"}
       card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
       assert card.preview =~ "DELETE EVERYTHING"
@@ -522,6 +643,55 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     window = page(c, c.item["node_id"] <> ":arguments")
     assert window["state"] == "idle"
     assert window["text"] =~ "timeout_ms: 5000"
+    answer(c, "deny")
+  end
+
+  # The run answers what waits in it within 250 ms or not at all.
+  test "a run that is busy does not take its call off the screen" do
+    command = Enum.map_join(1..500, "\n", &"echo step number #{&1}") <> "\n" <> @danger
+    c = waiting("busy-run", "run_command", %{"command" => command})
+    ref = c.card["arguments_detail_ref"]["id"]
+    [{pid, _}] = Registry.lookup(SwarmCode.Domain.Registry, {:run, c.item["run_id"]})
+
+    :sys.suspend(pid)
+    Process.send_after(self(), :resume, 600)
+    asked = Task.async(fn -> page(c, ref) end)
+    assert [%{"approval" => card}] = B.pending_approvals(c.backend, c.scope)
+    assert card == c.card
+    receive do: (:resume -> :sys.resume(pid))
+
+    window = Task.await(asked)
+    assert %{"state" => "idle", "error" => nil} = window
+    assert window["text"] =~ "echo step number 1\n"
+    answer(c, "deny")
+  end
+
+  test "the step that waits hides in its title what its card hides" do
+    command = "export password=hunter2 && ./deploy.sh"
+    c = waiting("title", "run_command", %{"command" => command})
+    assert c.card["command"] == "export password=[REDACTED] && ./deploy.sh"
+    assert record(c, c.item["node_id"])["tool"]["title"] =~ "export password=[REDACTED]"
+    refute inspect(B.workspace(c.backend, c.scope), limit: :infinity) =~ "hunter2"
+
+    {:ok, %{"value" => detail}} =
+      B.command(c.backend, "agent", c.scope, :agent_detail, %{
+        "run_id" => c.item["run_id"],
+        "node_id" => c.card["agent_id"]
+      })
+
+    refute inspect(detail["operations"] || detail, limit: :infinity) =~ "password=hunter2"
+    answer(c, "deny")
+  end
+
+  test "a file whose name begins like JSON is named, not the tool" do
+    args = %{
+      "path" => "{{cookiecutter.slug}}/README.md",
+      "content" => String.duplicate("a line\n", 1_000)
+    }
+
+    c = waiting("template", "write_file", args, mode: "read_only")
+    [run] = B.workspace(c.backend, c.scope)["runs"]
+    assert [%{"text" => "write {{cookiecutter.slug}}/README.md"}] = run["needs_you"]
     answer(c, "deny")
   end
 

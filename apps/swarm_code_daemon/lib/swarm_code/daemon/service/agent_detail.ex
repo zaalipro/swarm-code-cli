@@ -382,7 +382,8 @@ defmodule SwarmCode.Daemon.Service.AgentDetail do
       %{
         "id" => op.id,
         "op_type" => PanelFacts.clip(op.op_type || "op", 64),
-        "title" => PanelFacts.clip(PanelFacts.scrub(op.title || "", roots), 200),
+        "title" =>
+          PanelFacts.clip(PanelFacts.scrub(PanelFacts.op_title(op.title || ""), roots), 200),
         "status" => op_status(op.status),
         "started_at" => start,
         "duration_ms" => if(start && finish, do: max(finish - start, 0))

@@ -11,6 +11,7 @@ defmodule SwarmCode.Domain.Scheduled do
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Conversation
   alias SwarmCode.Domain.Engine
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Providers
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Scheduled.{Run, Task}
@@ -390,7 +391,7 @@ defmodule SwarmCode.Domain.Scheduled do
 
           other ->
             Logger.warning(
-              "swarm_code scheduled #{task.id}: could not move the schedule: #{inspect(other)}"
+              "swarm_code scheduled #{task.id}: could not move the schedule: #{said(other)}"
             )
         end
 
@@ -408,7 +409,7 @@ defmodule SwarmCode.Domain.Scheduled do
 
           other ->
             Logger.warning(
-              "swarm_code scheduled #{task.id}: could not record failure: #{inspect(other)}"
+              "swarm_code scheduled #{task.id}: could not record failure: #{said(other)}"
             )
         end
 
@@ -481,11 +482,23 @@ defmodule SwarmCode.Domain.Scheduled do
       other -> other
     end
   rescue
-    error -> {:error, Exception.message(error)}
+    error -> {:error, said(error)}
   catch
     :throw, value -> {:error, {:throw, value}}
     :exit, reason -> {:error, {:exit, reason}}
   end
+
+  @doc """
+  What a log says of a launch that failed: a sentence as it is, any other reason without the
+  task's prompt and arguments, which the reason of a start that failed holds.
+  """
+  @spec said(term()) :: String.t()
+  def said(sentence) when is_binary(sentence), do: SwarmCode.Domain.LLM.HTTP.redact(sentence)
+
+  def said(%{__exception__: true} = error),
+    do: SwarmCode.Domain.LLM.HTTP.redact(CrashReport.format(:error, error))
+
+  def said(reason), do: SwarmCode.Domain.LLM.HTTP.redact(CrashReport.format(:exit, reason))
 
   @doc """
   Settles occurrences left `claimed` by a runtime that went away mid-launch.
@@ -589,10 +602,7 @@ defmodule SwarmCode.Domain.Scheduled do
   end
 
   def settle(%Run{} = claimed, {:error, reason}) do
-    Logger.warning(
-      "scheduled occurrence failed: #{SwarmCode.Domain.LLM.HTTP.redact(inspect(reason))}"
-    )
-
+    Logger.warning("scheduled occurrence failed: #{said(reason)}")
     claimed |> Run.changeset(%{status: "failed"}) |> Repo.update()
   end
 
@@ -608,7 +618,7 @@ defmodule SwarmCode.Domain.Scheduled do
           other ->
             Logger.warning(
               "swarm_code scheduled #{task.id}: could not mark the occurrence skipped: " <>
-                inspect(other)
+                said(other)
             )
         end
 
@@ -840,7 +850,7 @@ defmodule SwarmCode.Domain.Scheduled do
         case SwarmCode.Domain.Workflows.launch(attrs) do
           {:ok, wf} -> {:ok, wf.run_id}
           {:error, {:missing_args, keys}} -> {:error, "missing args: " <> Enum.join(keys, ", ")}
-          {:error, reason} -> {:error, inspect(reason)}
+          {:error, reason} -> {:error, said(reason)}
         end
     end
   end

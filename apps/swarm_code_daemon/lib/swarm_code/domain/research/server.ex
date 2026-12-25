@@ -260,7 +260,7 @@ defmodule SwarmCode.Domain.Research.Server do
           end)
         end
 
-        fail(state, research, "could not start the run: " <> inspect(reason))
+        fail(state, research, "could not start the run: " <> said(reason))
     end
   end
 
@@ -343,7 +343,7 @@ defmodule SwarmCode.Domain.Research.Server do
       # program did not crash (spec 39 §1.2).
       {:stop, :normal, close(state, "stopped", %{})}
     else
-      message = "the research program crashed: " <> String.slice(inspect(reason), 0, 300)
+      message = "the research program crashed: " <> said(reason)
       Logger.error("swarm_code research #{state.id}: #{message}")
       {:stop, :normal, close(state, "failed", %{error: message})}
     end
@@ -535,11 +535,14 @@ defmodule SwarmCode.Domain.Research.Server do
   defp settle_again(state, what, _fun, _attempt, reason) do
     Logger.error(
       "swarm_code research #{state.id}: could not #{what} the row while closing: " <>
-        String.slice(inspect(reason), 0, 200)
+        said(reason)
     )
 
     nil
   end
+
+  # For the log and the row: what failed, without the question and the notes it held.
+  defp said(reason), do: :exit |> CrashReport.format(reason) |> String.slice(0, 300)
 
   defp background_design?,
     do: Application.get_env(:swarm_code_daemon, :research_background_design, true)

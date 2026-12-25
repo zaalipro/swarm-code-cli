@@ -892,7 +892,11 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
       cond do
         failed ->
           words = SwarmCodeCLI.UI.DataSource.DTO.Details.failure(detail.error, detail.ref)
-          [{"failed", Density.safe(words, state, rect.width * 4), nil} | options]
+          failure = {"failed", Density.safe(words, state, rect.width * 4), nil}
+          # Where the user is: a part that did not come was asked for from the end of this one.
+          if window && detail[:direction] != :previous,
+            do: options ++ [failure],
+            else: [failure | options]
 
         options == [] ->
           [{"loading", SafeText.chrome(:status_loading), nil}]
