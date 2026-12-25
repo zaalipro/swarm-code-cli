@@ -183,7 +183,9 @@ it, and only while the draft is empty, also on a card you brought up with
 Ctrl-N or `n`; any other letter types, and Enter with a draft sends it (the
 card stays). The approval card is a framed card above the
 composer with the command in a code block of at most six lines; with the draft
-empty, Enter shows every line and Enter again folds them back. The client
+empty, Enter shows every line and Enter again folds them back. What it shows is
+the whole call, or it says how much is left out: Enter then opens all of it and
+Esc comes back to the card. The client
 answers some slash commands itself: `/new`
 (`/clear`), `/resume` (pick a conversation), `/sessions` (every session, see above), `/approval read-only|auto|full`
 (bare: a picker of the three, the current one checked; every change of the mode,
@@ -275,7 +277,9 @@ ncode acp
 - `-p … --image PATH` attaches an image to the prompt (PNG, JPEG, GIF or WebP
   inside the project folder; repeat it, up to 4) and `-o FILE` (`--output-last-message`)
   also writes the final answer to `FILE`. Relative paths are the ones of the
-  directory the command ran in. A run whose answer cannot be read in full exits `1`
+  directory the command ran in. A `-p` prompt takes only the images given with
+  `--image`; an image left unsent on the screen stays there.
+  A run whose answer cannot be read in full exits `1`
   with the reason `answer_incomplete`, and prints the partial text.
 - `--add-dir DIR` lets the agents read another folder, read-only and for this
   session only (repeat it, up to 8; it works with the full-screen view and with
@@ -440,7 +444,10 @@ and `/resume-run` have daemon execution mappings; `/new` (`/clear`), `/resume`
 (the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/logs`,
 `/theme`, `/mouse`, `/help` and `/quit` are answered by the client.
 `/attach <image-path>` stages a confined project image for the next saved
-message; the attachment is consumed when that message starts. `ncode -p` refuses
+message; the attachment is consumed when that message starts. `/swarm`, a swarm
+goal, a swarm custom command and a workflow take text only: while an image or a
+report is attached they are refused in words and it stays attached (an
+`ncode -p --image` with one of them exits 1, `prompt_not_sent`). `ncode -p` refuses
 `/attach` as its prompt (also written `/ attach`, with blanks after the slash)
 before it sends anything (exit 1, `prompt_not_sent`),
 since it never sends a later message to take the image: give the image to the
