@@ -399,6 +399,34 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
     refute screen_text(came) =~ "could not be loaded"
   end
 
+  test "after a part that did not come the keys go where they point, and Retry asks again" do
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 300_000}
+    {opened, effects} = press(long_write(), Input.key(:enter))
+    part = &[detail_ref: ref, offset: &1, text: "a line\n", next_offset: &1 + 7]
+    {first, _} = answer(opened, effects, part.(0))
+    {second, effects} = Reducer.update(first, {:detail_page, :next})
+    {second, _} = answer(second, effects, part.(7))
+    {third, effects} = Reducer.update(second, {:detail_page, :next})
+    error = AdmissionError.new(:source_unavailable)
+    {failed, _} = answer(third, effects, state: :error, error: error)
+    assert failed.detail.status == :error
+
+    asks = fn effects -> for {:query, %{kind: {_, _, offset, _}}} <- effects, do: offset end
+    {_, effects} = Reducer.update(failed, {:detail_page, :next})
+    assert asks.(effects) == [14]
+    {top, []} = press(failed, Input.key(:home))
+    {back, effects} = press(top, Input.key(:page_up))
+    assert asks.(effects) == [0]
+
+    # And the other way round.
+    {failed, _} = answer(back, effects, state: :error, error: error)
+    {_, effects} = Reducer.update(failed, {:detail_page, :next})
+    assert asks.(effects) == [0]
+    {bottom, []} = press(failed, Input.key(:end))
+    {_, effects} = press(bottom, Input.key(:page_down))
+    assert asks.(effects) == [14]
+  end
+
   test "what quotes a request in a few rows says how much is missing" do
     long = String.duplicate("word ", 400)
     state = state(tool: "run_command", arguments_preview: "ls")

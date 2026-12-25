@@ -55,21 +55,39 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   alias SwarmCode.Domain.Engine.ApprovalText
   alias SwarmCode.Domain.MCP.Server
-  alias SwarmCode.Domain.Tools.CommandSafety
+  alias SwarmCode.Domain.Tools.{CommandSafety, Ref}
 
   @max_rows 64
   @args_bytes 8_192
 
-  # `NAME=value`, `Name: value`, either of them quoted or as JSON, or more than one line.
-  @assigns ~r/(?:\A|[\s,;&{\["'])[\w.-]+(?:["']?\s*=|["']\s*:|:\s)|\n/
-  # As the engine tells a key (`ApprovalText`): `task-1042-login` is what the user has
-  # to read, and so is a branch `sk-fix-login`.
-  @api_key ~r/(?<![\w-])sk-(?=[\w-]*\d)(?=[\w-]*[A-Za-z0-9]{16})[\w-]+/
-  @bearer ~r/Bearer\s+[A-Za-z0-9_\-\.]{4,}/i
+  # `NAME=value`, `Name: value`, either of them quoted or as JSON, `NAME:value`, or more than
+  # one line.
+  @assigns ~r/(?:\A|[\s,;{\["'])(?:[\w.-]+(?:["']?\s*=|["']\s*:|:\s)|[A-Z][A-Z0-9_]*:(?![\/\d]))|\n/
   @redacted "[REDACTED]"
   # A value that gives nothing away.
   @nothing [nil, true, false, "", %{}, []]
-  @named ~r/((?:api[_-]?key|access[_-]?token|password|secret)\s*[=:]\s*)[^\s,;]+/i
+
+  # As the engine tells a key (`ApprovalText`): `task-1042-login` is what the user has
+  # to read, and so is a branch `sk-fix-login`.
+  @api_key ~r/(?<![\w-])sk-(?=[\w-]*\d)(?=[\w-]*[A-Za-z0-9]{16})[\w-]+/
+
+  # What a shell would run is never hidden as if it were a value: the user approves it. So a
+  # value ends at a blank, the end of the line, an operator or an expansion, and in
+  # `A=1 make`, `password= make` and `A=password: make` the next word is a command.
+  @assignment ~S/(?<![^\s;&|(])\w+=(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\.|[^\s"'\\])*/
+  @bearer Regex.compile!(
+            @assignment <>
+              ~S/(?<=bearer)(?=[ \t])(*SKIP)(*FAIL)|Bearer[ \t]+[\w.~+\/=-]{4,}/,
+            "i"
+          )
+  @named Regex.compile!(
+           @assignment <>
+             ~S/:(?=[ \t])(*SKIP)(*FAIL)|/ <>
+             ~S/((?:api[_-]?key|access[_-]?token|password|secret)/ <>
+             ~S/(?:=(?!=)|[ \t]+=(?!=)[ \t]*|[ \t]*:=?[ \t]*))/ <>
+             ~S/(?!["']?[$`])[^\s,;&|<>()`$]+/,
+           "i"
+         )
 
   @doc "The rows for a run's pending approvals and questions, at most #{@max_rows}."
   @spec rows(map(), map(), map(), String.t() | nil) :: [map()]
@@ -338,8 +356,12 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   credentials. They are hidden in the arguments, before the text is made: wherever the card
   is cut then, it cannot leave a part of one, and the card and the whole call say the same.
   """
-  @spec approval_text(SwarmCode.Domain.Tools.Ref.t() | String.t(), map()) :: ApprovalText.t()
+  @spec approval_text(Ref.t() | String.t(), map()) :: ApprovalText.t()
   def approval_text(tool, args), do: ApprovalText.build(tool, redact_args(args))
+
+  @doc "The title of a call's step (`Ref.title/2`, which cuts too), in the same way."
+  @spec title(Ref.t(), map()) :: String.t()
+  def title(ref, args), do: Ref.title(ref, redact_args(args))
 
   @doc """
   A call's arguments, whole, with every credential in them written `[REDACTED]`: what
@@ -388,7 +410,7 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     do: name |> String.replace(~r/token/i, "") |> secret_name?()
 
   defp secret?(name, value) when is_binary(value) do
-    secret_name?(name) or named?(name, ["headers"]) or
+    secret_name?(name) or (named?(name, ["headers"]) and value =~ ~r/[:=\n]/) or
       (named?(name, ["env"]) and value =~ @assigns)
   end
 
@@ -427,16 +449,6 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     |> String.replace(@api_key, "sk-***")
     |> String.replace(@bearer, "Bearer ***")
     |> String.replace(@named, "\\1[REDACTED]")
-  end
-
-  # A text that was cut can end in the start of a credential, which is hidden as if it went on.
-  @goes_on String.duplicate("a1", 8)
-
-  @doc "`redact_text/1` of a text whose end was cut off."
-  @spec redact_start(String.t()) :: String.t()
-  def redact_start(text) do
-    shown = redact_text(text <> @goes_on)
-    String.replace_suffix(shown, @goes_on, "")
   end
 
   defp byte_prefix(value, max) when byte_size(value) <= max, do: :binary.copy(value)

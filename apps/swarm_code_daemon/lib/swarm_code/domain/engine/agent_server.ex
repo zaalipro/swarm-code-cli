@@ -11,6 +11,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     AgentSup,
     Context,
     Operation,
+    PendingInteractions,
     Prompts,
     ResearchContext,
     RunServer
@@ -1287,7 +1288,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     # `write_file` called with `file_path` used to render as `write ` with no
     # path even when it succeeded.
     args = if ref, do: Tools.alias_args(ref, call.args), else: call.args
-    title = if ref, do: Ref.title(ref, args), else: "tool " <> call.name
+    title = if ref, do: PendingInteractions.title(ref, args), else: "tool " <> call.name
     op_type = if ref, do: Ref.op_type(ref), else: call.name
 
     # The provider could not decode this call's `arguments` JSON. Running the

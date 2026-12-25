@@ -1,0 +1,21 @@
+# CLI-local change to lib/swarm_code/engine/agent_server.ex at c6e8527, after the rewrite
+# rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
+--- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/agent_server.ex
++++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/agent_server.ex
+@@ -11,6 +11,7 @@
+     AgentSup,
+     Context,
+     Operation,
++    PendingInteractions,
+     Prompts,
+     ResearchContext,
+     RunServer
+@@ -1287,7 +1288,7 @@
+     # `write_file` called with `file_path` used to render as `write ` with no
+     # path even when it succeeded.
+     args = if ref, do: Tools.alias_args(ref, call.args), else: call.args
+-    title = if ref, do: Ref.title(ref, args), else: "tool " <> call.name
++    title = if ref, do: PendingInteractions.title(ref, args), else: "tool " <> call.name
+     op_type = if ref, do: Ref.op_type(ref), else: call.name
+ 
+     # The provider could not decode this call's `arguments` JSON. Running the

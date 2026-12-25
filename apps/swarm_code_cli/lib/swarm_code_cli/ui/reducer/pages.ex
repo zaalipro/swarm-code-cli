@@ -47,8 +47,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
 
         cond do
           state.detail == nil -> {state, []}
-          first == maximum and line > maximum -> Details.page(state, :next)
-          first == 0 and line < 0 -> Details.page(state, :previous)
+          first == maximum and line > maximum -> Details.move(state, :next)
+          first == 0 and line < 0 -> Details.move(state, :previous)
           true -> {put_in(state.detail[:line], line |> min(maximum) |> max(0)), []}
         end
 

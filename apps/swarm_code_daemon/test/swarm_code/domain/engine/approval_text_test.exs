@@ -416,4 +416,25 @@ defmodule SwarmCode.Domain.Engine.ApprovalTextTest do
     assert ApprovalText.cut?(text.card)
     assert text.full == String.duplicate("k", 5_000) <> ": v"
   end
+
+  # A table is thousands of short texts, and most of them are no JSON.
+  test "a call of many values is made into text in time" do
+    rows = for i <- 1..20_000, do: %{"name" => "row #{i}", "note" => "a note", "n" => i}
+    ref = %Ref{kind: :mcp, name: "mcp__s__t", server_name: "s", tool_name: "t"}
+
+    args = %{
+      "rows" => rows,
+      "yes" => "true",
+      "list" => " [1]",
+      "one" => "-1",
+      "word" => "nullable"
+    }
+
+    {time, text} = :timer.tc(fn -> ApprovalText.build(ref, args) end)
+    assert time < 3_000_000, "#{div(time, 1_000)} ms"
+    assert String.ends_with?(text.full, ~s(\nyes: "true"))
+    assert text.full =~ ~s(list: " [1]"\n)
+    assert text.full =~ ~s(one: "-1"\n)
+    assert text.full =~ "word: nullable\n"
+  end
 end

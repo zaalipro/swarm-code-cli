@@ -469,17 +469,10 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
     end
   end
 
-  @doc "An operation's title without the credentials its command spells out."
-  def op_title("run: " <> command) do
-    # Of a longer command it has the first 60 characters, and after them the folder
-    # (`RunCommand.title/1`).
-    {start, rest} = String.split_at(command, 60)
-
-    if String.length(start) == 60 and (rest == "" or String.starts_with?(rest, " (in ")),
-      do: "run: " <> PendingInteractions.redact_start(start) <> rest,
-      else: "run: " <> PendingInteractions.redact_text(command)
-  end
-
+  @doc """
+  An operation's title without the credentials its command spells out. A title made here has
+  none (`PendingInteractions.title/2`); one that the desktop wrote can have them.
+  """
   def op_title(title) when is_binary(title), do: PendingInteractions.redact_text(title)
   def op_title(title), do: title
 

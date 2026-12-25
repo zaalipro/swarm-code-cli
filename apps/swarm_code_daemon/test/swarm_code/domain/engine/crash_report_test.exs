@@ -215,7 +215,9 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
             exception,
             {:error, exception},
             {:exit, exception},
-            {:start_failed, exception}
+            {:start_failed, exception},
+            {exception, []},
+            {:error, {exception, []}}
           ] do
         refute text?(CrashReport.format(:exit, reason))
         report = %{label: {:gen_server, :terminate}, reason: reason, last_message: nil}
@@ -419,6 +421,20 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
       cleaned = CrashReport.clean(report)
       refute text?(cleaned)
       assert printed(cleaned.report.reason) =~ "(RuntimeError) (30 bytes)"
+
+      for way <- ["exit", "throw"] do
+        {function, _} = Code.eval_string("fn said -> #{way}(%RuntimeError{message: said}) end")
+
+        said =
+          try do
+            function.(@text)
+          catch
+            kind, reason -> CrashReport.format(kind, reason, __STACKTRACE__)
+          end
+
+        refute text?(said)
+        assert said =~ "RuntimeError"
+      end
     end
 
     test "any other report is left as it is" do

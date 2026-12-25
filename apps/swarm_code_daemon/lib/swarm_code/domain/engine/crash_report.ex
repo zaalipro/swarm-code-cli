@@ -215,13 +215,12 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
 
   # Only what was raised is asked for its message.
   defp failure(:error, reason, stack), do: failure(reason, stack)
-  defp failure(_kind, %{__exception__: true} = e, stack), do: {ended(e), stack(stack)}
-  defp failure(_kind, reason, stack), do: failure(reason, stack)
+  defp failure(_kind, reason, stack), do: said(ended(reason), stack)
 
-  defp failure(reason, stack) do
-    reason = reason(reason)
-    {if(evaluated?(stack), do: without_words(reason), else: reason), stack(stack)}
-  end
+  defp failure(reason, stack), do: said(reason(reason), stack)
+
+  defp said(reason, stack),
+    do: {if(evaluated?(stack), do: without_words(reason), else: reason), stack(stack)}
 
   # Whether the code that failed was evaluated: Elixir and Erlang call it from these.
   defp evaluated?(stack) when is_proper(stack) do
@@ -277,7 +276,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
        when is_function(fun) and is_list(location),
        do: failure(reason, stack)
 
-  defp reason({%{__exception__: true} = exception, []}), do: {reason(exception), []}
+  defp reason({%{__exception__: true} = exception, []}), do: {ended(exception), []}
 
   # A child whose start raised, and the same below another supervisor.
   defp reason({:EXIT, reason}), do: {:EXIT, ended(reason)}

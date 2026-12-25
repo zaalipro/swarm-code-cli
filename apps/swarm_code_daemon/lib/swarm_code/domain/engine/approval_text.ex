@@ -285,7 +285,11 @@ defmodule SwarmCode.Domain.Engine.ApprovalText do
   defp long?(text), do: byte_size(text) > @one_line or String.contains?(text, @breaks)
 
   # The string "false" is not the value false.
-  defp json?(text), do: match?({:ok, _value}, Jason.decode(text))
+  # Only what begins like JSON is decoded: a call can hold thousands of short texts.
+  defp json?(text) do
+    (text =~ ~r/\A\s*[-\d\[{"]/ or String.trim(text) in ~w(true false null)) and
+      match?({:ok, _value}, Jason.decode(text))
+  end
 
   # A name with anything but letters, digits, `_` and `-` in it is quoted: `a.b`
   # is the b of a, and `"a.b"` one name.

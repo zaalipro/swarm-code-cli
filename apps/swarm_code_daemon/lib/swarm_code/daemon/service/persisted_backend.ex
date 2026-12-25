@@ -138,6 +138,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :vitals,
     :elsewhere,
     :elsewhere_timer,
+    :waiting_timer,
     :researches,
     :clipboard_slots,
     :shell,
@@ -1103,6 +1104,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # timer (`:erlang.start_timer` ref) that recomputes them.
         elsewhere: nil,
         elsewhere_timer: nil,
+        # The next time a busy run is asked for a call that was never shown.
+        waiting_timer: nil,
         # Runs in frames: the project's deep researches as the shell watch was
         # last told them, the task reading them, the timer of the next read and
         # when the last one began. Those that ended before `since` are not news.
@@ -1771,6 +1774,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: {:noreply, publish_elsewhere(%{state | elsewhere_timer: nil}, kind)}
 
   def handle_info({:timeout, _stale, :elsewhere_due}, state), do: {:noreply, state}
+
+  def handle_info({:timeout, ref, :waiting_due}, %{waiting_timer: ref} = state),
+    do: {:noreply, schedule_refresh(%{state | waiting_timer: nil})}
 
   # Runs in frames: the next read of the project's researches is due.
   def handle_info({:timeout, ref, :researches_due}, %{researches: %{timer: ref}} = state),
@@ -6482,6 +6488,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     state
     |> build_projection(rows, records, agents, :reload)
+    |> ask_waiting_again()
     |> count_projection(:full)
     |> start_facts_job()
     |> summarize_agents()
@@ -6530,6 +6537,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       state
       |> build_projection(rows, records, agents, {:partial, inputs, live_op_changed?})
+      |> ask_waiting_again()
       |> count_projection(:partial)
       |> start_facts_job()
       |> summarize_agents()
@@ -6602,6 +6610,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   defp totals_tick?(_run, _state), do: false
+
+  @busy_recheck_ms 1_000
+
+  # A run that waits says nothing more, so a call it was too busy to describe, and that was
+  # never shown, is asked for again.
+  defp ask_waiting_again(%{waiting_timer: nil} = state) do
+    if Enum.any?(state.runs, fn {_id, run} -> run.unheard? end),
+      do: %{state | waiting_timer: :erlang.start_timer(@busy_recheck_ms, self(), :waiting_due)},
+      else: state
+  end
+
+  defp ask_waiting_again(state), do: state
 
   defp count_projection(state, kind),
     do: %{state | projections: Map.update!(state.projections, kind, &(&1 + 1))}
@@ -6751,11 +6771,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
         run = %{run | records: rs}
 
-        interactions =
-          pending
-          |> Enum.filter(&(&1.run_id == row.id))
-          |> pending_interactions(run, state)
-          |> Kernel.++(workflow_gate(row, run, state))
+        {asked, unheard?} =
+          pending |> Enum.filter(&(&1.run_id == row.id)) |> pending_interactions(run, state)
+
+        run = Map.put(run, :unheard?, unheard?)
+        interactions = asked ++ workflow_gate(row, run, state)
 
         approval = Enum.find(interactions, &(&1["kind"] == "approval"))
 
@@ -7132,9 +7152,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     first <> mark <> Enum.join(rest, gap)
   end
 
-  defp pending_interactions([], _run, _state), do: []
-
-  @busy_recheck_ms 1_000
+  # What waits in a run, and whether something of it could not be asked for.
+  defp pending_interactions([], _run, _state), do: {[], false}
 
   # The run's server is asked once for all that waits in it.
   defp pending_interactions(waiting, run, state) do
@@ -7147,15 +7166,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         since = Map.new(waiting, &{&1.node_id, stamp(&1.since)})
         kept = Enum.filter(shown, &(since[&1["node_id"]] == &1["expected_revision"]))
 
-        # One that was never shown is asked for again: a run that waits says nothing more.
-        if map_size(since) > kept |> Enum.uniq_by(& &1["node_id"]) |> length(),
-          do: Process.send_after(self(), {:waiting_changed}, @busy_recheck_ms)
-
-        kept
+        {kept, map_size(since) > kept |> Enum.uniq_by(& &1["node_id"]) |> length()}
 
       rows ->
         details = Map.new(rows, &{&1.node_id, &1})
-        Enum.flat_map(waiting, &pending_interaction(&1, details[&1.node_id], shown, run, state))
+
+        {Enum.flat_map(waiting, &pending_interaction(&1, details[&1.node_id], shown, run, state)),
+         false}
     end
   end
 

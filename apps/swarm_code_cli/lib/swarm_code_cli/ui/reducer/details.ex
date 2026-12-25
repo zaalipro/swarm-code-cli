@@ -72,6 +72,18 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
 
   def buttons(_loading), do: []
 
+  @doc "A move past the end or the start of the part shown, after one that did not come too."
+  def move(%{detail: %{status: :error} = detail} = state, direction)
+      when direction != detail.direction do
+    case page(%{state | detail: %{detail | status: :idle}}, direction) do
+      {_no_such_part, []} -> {state, []}
+      moved -> moved
+    end
+  end
+
+  def move(state, direction), do: page(state, direction)
+
+  @doc "The next part or the one before; after an error the part that did not come."
   def page(%{detail: nil} = state, _), do: {state, []}
 
   def page(state, direction) do
