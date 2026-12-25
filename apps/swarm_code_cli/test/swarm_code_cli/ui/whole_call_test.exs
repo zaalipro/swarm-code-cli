@@ -308,6 +308,21 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
     end
   end
 
+  test "an agent's own view says in which folder its command would run" do
+    args = %{"command" => "rm -rf data", "workdir" => "apps/billing", "timeout_ms" => 5}
+
+    for size <- [{80, 24}, {120, 44}, {200, 50}] do
+      opts = [size: size, fields: [command: "rm -rf data", cwd: "apps/billing"]]
+      text = call("run_command", args, opts) |> overlay() |> screen_text()
+      assert text =~ "rm -rf data"
+      assert text =~ "workdir: apps/billing"
+    end
+
+    opts = [fields: [command: "rm -rf data", cwd: "."]]
+    state = call("run_command", %{"command" => "rm -rf data"}, opts)
+    refute state |> overlay() |> screen_text() =~ "workdir"
+  end
+
   test "the companion page has the call as the card does" do
     [need] = long_write() |> companion_needs()
     assert need.command =~ "docs/long.md\ncontent · 7,501 lines"

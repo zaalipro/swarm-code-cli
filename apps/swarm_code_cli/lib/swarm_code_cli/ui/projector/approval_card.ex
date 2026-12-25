@@ -244,9 +244,14 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   @doc """
   The call in lines of text, as the card shows it before wrapping: all of it, or
-  with a line that says how much is left out. For the surfaces that quote a request.
+  with a line that says how much is left out. For the surfaces that quote a request;
+  one that does not say in which folder it runs passes `folder?: true`.
   """
-  def call_text(item), do: item |> facts() |> body() |> Enum.map_join("\n", &elem(&1, 0))
+  def call_text(item, opts \\ []) do
+    facts = facts(item)
+    folder = if opts[:folder?] && facts.cwd not in [nil, "."], do: [folder_line(facts)], else: []
+    Enum.map_join(body(facts) ++ folder, "\n", &elem(&1, 0))
+  end
 
   @doc "How long the whole call is when the card leaves some of it out, in words, else nil."
   def size_words(%{approval: %{arguments_detail_ref: %{total_bytes: total}}}), do: bytes(total)
@@ -762,10 +767,12 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
     if(reason_below?, do: [{"— " <> compact(facts.reason), :plain}], else: []) ++
       if(where && Width.cells(where, policy) > div(inner, 3),
-        do: [{"workdir: " <> one_line(facts.cwd), :plain}],
+        do: [folder_line(facts)],
         else: []
       )
   end
+
+  defp folder_line(facts), do: {"workdir: " <> one_line(facts.cwd), :plain}
 
   defp rows(item, rest, facts, state, width, drawn) do
     %{card: card, frame: frame, shown: shown, total: total, expanded?: expanded?} = drawn

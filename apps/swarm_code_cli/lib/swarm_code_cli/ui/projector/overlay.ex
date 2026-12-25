@@ -649,12 +649,14 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
     right = [{age <> "#{waiting} waiting ", st(state, :text_faint)}]
     why = [{"   " <> reason, st(state, :text_muted)}]
 
+    call = ApprovalCard.call_text(item, folder?: true)
+
     # A reason with no room beside the title is quoted with the call.
     {left, call} =
       cond do
-        reason == "" -> {left, ApprovalCard.call_text(item)}
-        cells(state, left ++ why ++ right) < width -> {left ++ why, ApprovalCard.call_text(item)}
-        true -> {left, ApprovalCard.call_text(item) <> "\n— " <> reason}
+        reason == "" -> {left, call}
+        cells(state, left ++ why ++ right) < width -> {left ++ why, call}
+        true -> {left, call <> "\n— " <> reason}
       end
 
     title = spread(state, left, right, width)
