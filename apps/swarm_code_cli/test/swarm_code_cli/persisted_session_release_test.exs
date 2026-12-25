@@ -205,6 +205,73 @@ defmodule SwarmCodeCLI.Release.PersistedSessionTest do
     end
   end
 
+  # The report of a crash has the value that did not fit, the arguments of the call
+  # that failed and those the process was started with: prompts, answers and whole
+  # histories.
+  @tag :tmp_dir
+  test "a crash is in cli.log without the conversation the process held", %{tmp_dir: dir} do
+    path = Path.join(dir, "cli.log")
+    history = [%{role: "user", content: "MARKER-IN-THE-HISTORY"}]
+    {:ok, default} = :logger.get_handler_config(:default)
+
+    try do
+      :ok = PersistedSession.route_logs(path)
+
+      {:ok, server} = Agent.start(fn -> history end, name: :crashed_with_its_history)
+      ref = Process.monitor(server)
+      Agent.cast(server, &Map.fetch!(%{}, &1))
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+
+      tasks = start_supervised!(Task.Supervisor)
+      {:ok, task} = Task.Supervisor.start_child(tasks, Enum, :fetch!, [history, 7])
+      ref = Process.monitor(task)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+
+      # No server and no task: the runtime itself reports it, a moment later.
+      {bare, ref} = spawn_monitor(fn -> raise KeyError, key: history, term: %{} end)
+      assert_receive {:DOWN, ^ref, :process, ^bare, _reason}
+
+      log = logged(path, "Process #{inspect(bare)} raised an exception")
+      refute log =~ "MARKER"
+
+      # What went wrong, in which process and where is all there.
+      assert log =~ "GenServer :crashed_with_its_history terminating"
+      assert log =~ "KeyError"
+      assert log =~ ~r/agent\/server\.ex:\d+/
+      assert log =~ "Task #{inspect(task)} started from"
+      assert log =~ "Enum.OutOfBoundsError"
+      assert log =~ "Enum.fetch!/2"
+
+      # A report of another shape than it promises is one line, and the log goes on.
+      :logger.error(%{label: {:gen_statem, :terminate}, reason: history})
+      :ok = :logger_std_h.filesync(:default)
+      assert File.read!(path) =~ "A report that could not be read: {:gen_statem, :terminate}"
+      refute File.read!(path) =~ "MARKER"
+    after
+      :logger.remove_primary_filter(:swarm_code_reports)
+      :logger.remove_handler(:default)
+      :ok = :logger.add_handler(:default, default.module, default)
+    end
+  end
+
+  # What the log says once `words` are in it.
+  defp logged(path, words, tries \\ 300) do
+    :ok = :logger_std_h.filesync(:default)
+    log = File.read!(path)
+
+    cond do
+      log =~ words ->
+        log
+
+      tries == 0 ->
+        flunk("not in the log: #{words}\n#{log}")
+
+      true ->
+        Process.sleep(10)
+        logged(path, words, tries - 1)
+    end
+  end
+
   # At the debug level Elixir's report of a crashed process also prints its whole
   # state (an agent's conversation), at a level the log keeps.
   test "the release logs from info on" do

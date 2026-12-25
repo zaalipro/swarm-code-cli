@@ -22,6 +22,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
               SwarmCode.Daemon.Boot,
               SwarmCode.Daemon.Shutdown,
               SwarmCode.Domain.Engine,
+              SwarmCode.Domain.Engine.CrashReport,
               SwarmCode.Domain.Repo,
               SwarmCode.Domain.Tools.Path,
               Ecto.UUID
@@ -30,6 +31,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   alias SwarmCode.Daemon.RepoLauncher
   alias SwarmCode.Daemon.FoundationGate.BootConfig
   alias SwarmCode.Daemon.Service.{PersistedBackend, SessionConfiguration, SessionSelection}
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCodeCLI.Companion
   alias SwarmCodeCLI.Release.{Attach, Detach, ServeClient, Signals, Words}
   alias SwarmCodeCLI.UI.{Capabilities, Init, SessionRuntime, Size}
@@ -2457,7 +2459,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
   # Every Logger message of this VM goes to a private, rotated file: the tty is
   # the TUI's (rel F4, F8). The directory is 0700 and the file 0600.
+  #
+  # A primary filter sees a crash before `Logger` turns it into text, and before
+  # there is a file to write it to; a filter of the handler would only see the
+  # finished text. `{:error, {:already_exist, _}}` is that of an earlier call.
   defp route_logger!(path) do
+    _ =
+      :logger.add_primary_filter(:swarm_code_reports, {&__MODULE__.report_filter/2, []})
+
     dir = Path.dirname(path)
 
     with :ok <- File.mkdir_p(dir),
@@ -2473,6 +2482,45 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       _ -> quiet_console()
     end
   end
+
+  @doc false
+  # A crash without the text the process held: prompts, answers, whole histories
+  # (`CrashReport`). What cannot be read is left out, and nothing here raises:
+  # `:logger` removes a filter that does.
+  @spec report_filter(:logger.log_event(), term()) :: :logger.filter_return()
+  def report_filter(%{msg: {:report, %{label: {:supervisor, :progress}}}}, _extra), do: :stop
+
+  def report_filter(%{msg: {:report, %{label: _label} = report}} = event, _extra) do
+    case CrashReport.clean(report) do
+      # What would format the report expects the whole of it.
+      %{unexpected_report: label} ->
+        %{event | msg: {:string, "A report that could not be read: #{inspect(label)}"}}
+
+      cleaned ->
+        %{event | msg: {:report, cleaned}}
+    end
+  end
+
+  # A process that is no server and no task: the runtime itself says that it
+  # failed, as a format and its arguments, the last of them the reason with its
+  # stack. The cleaner reads that as the reason of a server.
+  def report_filter(
+        %{msg: {format, [pid | _] = args}, meta: %{error_logger: %{emulator: true}}} = event,
+        _extra
+      )
+      when is_pid(pid) do
+    {process, [failure]} = Enum.split(args, -1)
+
+    case CrashReport.clean(%{label: {:gen_server, :terminate}, reason: failure}) do
+      %{reason: reason} ->
+        %{event | msg: {format, process ++ [reason]}}
+
+      _unexpected ->
+        %{event | msg: {:string, "A process failed, and its report could not be read."}}
+    end
+  end
+
+  def report_filter(_event, _extra), do: :ignore
 
   # pass72 F: the filters are explicit. A handler added as `:default` without
   # them gets OTP's default-handler filters (`filter_default: :stop`, log only
