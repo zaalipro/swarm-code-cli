@@ -2177,6 +2177,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (a summary written mid-turn would land above the turn's answer).
   @waits_for_turn ["compact"]
 
+  @first_attempt_gone "The turn this one continued was deleted, so there is nothing to send " <>
+                        "again. Write the message again."
+
   # The in-memory response cache (the durable ledger replays the rest). pass73
   # T3/T8: it refused every command after the 4,096th of a session; the
   # oldest answer now leaves as a new one comes in.
@@ -4199,21 +4202,40 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # another chat turn), as a typed message could be, and it takes nothing that is
   # staged for the composer's next message.
   defp retry_run(state, id, run) do
-    row = Conversations.get_run(run.id)
-    text = launch_text(state.opts[:conversation_id], run.id)
     # What an earlier send said about a staged image is not this one's to say.
     state = %{state | staged_removed: false}
 
+    case first_attempt(run.id) do
+      nil -> {refuse(id, {:not_retryable, @first_attempt_gone}, "", "run.retry"), state}
+      row -> retry_attempt(state, id, row)
+    end
+  end
+
+  # A resumed run's own message says only `/resume`: what was asked is what the
+  # first of the runs it continues was asked. nil when that one was deleted.
+  defp first_attempt(run_id) do
+    case Conversations.get_run(run_id) do
+      %{resumed_from_run_id: earlier} when is_binary(earlier) -> first_attempt(earlier)
+      row -> row
+    end
+  end
+
+  defp retry_attempt(state, id, row) do
+    conversation_id = state.opts[:conversation_id]
+    text = launch_text(conversation_id, row.id)
+    command = command_name(text || "")
+
     cond do
-      text != nil and command_name(text) != nil ->
+      command in @waits_for_turn and turn_runs(conversation_id) != [] ->
+        enqueue(state, id, text)
+
+      command != nil ->
         send_command(state, id, retry_params(text), false)
 
       text == nil and row.kind == "swarm" ->
-        conversation = Conversations.get!(state.opts[:conversation_id])
-
         settle_send(
           Engine.start_swarm(
-            SessionConfiguration.overlay(conversation),
+            SessionConfiguration.overlay(Conversations.get!(conversation_id)),
             row.prompt || "",
             approval_opts(state)
           ),
@@ -4225,7 +4247,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
       # A turn waits for the summary of a compaction, as a typed message does (the
       # queue starts it as a turn of its own too).
-      text != nil and compacting?(state.opts[:conversation_id]) ->
+      text != nil and compacting?(conversation_id) ->
         enqueue(state, id, text)
 
       true ->

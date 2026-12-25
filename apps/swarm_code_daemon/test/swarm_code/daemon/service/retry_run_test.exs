@@ -78,6 +78,21 @@ defmodule SwarmCode.Daemon.Service.RetryRunTest do
     live
   end
 
+  defp stop!(conv, run_id) do
+    Engine.stop_run(run_id)
+    assert eventually(fn -> run_id not in Engine.running_runs(conv.id) end)
+    assert eventually(fn -> Conversations.get_run(run_id).status == "stopped" end)
+  end
+
+  defp png!(c) do
+    File.write!(
+      Path.join(c.root, "shot.png"),
+      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
+    )
+
+    "shot.png"
+  end
+
   defp said_to(conv, run_id),
     do: for(m <- Conversations.list_messages(conv.id), m.run_id == run_id, do: m.content)
 
@@ -121,6 +136,86 @@ defmodule SwarmCode.Daemon.Service.RetryRunTest do
     end
   end
 
+  # A summary written while a turn runs would stand above that turn's answer.
+  test "the retry of a /compact waits for the running turn, as a typed one does", c do
+    reply = fn
+      1 -> {:text, "An answer."}
+      _ -> :hang
+    end
+
+    {conv, _run} = failed_turn(c, "Explain the build", reply)
+    backend = start_backend(c, conv)
+    live_turn!(backend, conv, "Something to summarise")
+    assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+    compaction = live_turn!(backend, conv, "/compact")
+    stop!(conv, compaction)
+
+    live = live_turn!(backend, conv, "Something else")
+
+    {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [image]}}} =
+      send_text(backend, scope(conv), "/attach " <> png!(c))
+
+    assert %{"status" => "accepted", "disposition" => "queued"} =
+             retry_now(backend, conv, %{id: compaction})
+
+    assert Conversations.get!(conv.id).queued == ["/compact"]
+    assert Engine.running_runs(conv.id) == [live]
+
+    stop!(conv, live)
+
+    assert eventually(fn ->
+             Enum.map(Engine.running_runs(conv.id), &Conversations.get_run(&1).kind) ==
+               ["compact"]
+           end)
+
+    assert :sys.get_state(backend).attachment_ids == [image]
+  end
+
+  # A resumed run's own message says only `/resume`: what is retried is what was
+  # asked at first, however often it was resumed.
+  test "the retry of a resumed run sends what the first attempt was asked", c do
+    for {text, kind} <- [
+          {"/goal ship it", "chat"},
+          {"Explain the build", "chat"},
+          {"/swarm explain the build", "swarm"}
+        ] do
+      {conv, run} = failed_turn(c, text, fn _ -> :hang end)
+      backend = start_backend(c, conv)
+      %{"identifiers" => [first]} = retry_now(backend, conv, run)
+      stop!(conv, first)
+
+      resumed =
+        Enum.reduce(1..2, nil, fn _, _ ->
+          resumed = live_turn!(backend, conv, "/resume-run")
+          stop!(conv, resumed)
+          resumed
+        end)
+
+      assert Conversations.get_run(resumed).resumed_from_run_id != nil
+
+      assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [new]} =
+               retry_now(backend, conv, %{id: resumed})
+
+      assert text in said_to(conv, new)
+
+      assert %{kind: ^kind, resumed_from_run_id: nil, goal_id: goal_id} =
+               Conversations.get_run(new)
+
+      if text == "/goal ship it", do: assert(Conversations.get_goal(goal_id).text == "ship it")
+      stop!(conv, new)
+
+      # Without the first attempt nothing says what was asked: it is told.
+      {:ok, _} = Conversations.delete_turn(conv.id, first)
+      runs = length(Conversations.list_runs(conv.id))
+
+      assert %{"status" => "rejected", "reason" => %{"code" => "not_retryable", "text" => words}} =
+               retry_now(backend, conv, %{id: resumed})
+
+      assert words =~ "deleted"
+      assert length(Conversations.list_runs(conv.id)) == runs
+    end
+  end
+
   test "a failed goal turn retries as a goal", c do
     {conv, run} = failed_turn(c, "/goal ship it", fn _ -> :hang end)
     backend = start_backend(c, conv)
@@ -134,17 +229,14 @@ defmodule SwarmCode.Daemon.Service.RetryRunTest do
   end
 
   test "what is staged for the next message neither goes with a retry nor stops it", c do
-    File.write!(
-      Path.join(c.root, "shot.png"),
-      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
-    )
+    image_file = png!(c)
 
     for prompt <- ["Explain the build", "/swarm explain the build"] do
       {conv, run} = failed_turn(c, prompt, fn _ -> :hang end)
       backend = start_backend(c, conv)
 
       {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [image]}}} =
-        send_text(backend, scope(conv), "/attach shot.png")
+        send_text(backend, scope(conv), "/attach " <> image_file)
 
       assert %{"disposition" => "started", "identifiers" => [new]} =
                retry_now(backend, conv, run)
