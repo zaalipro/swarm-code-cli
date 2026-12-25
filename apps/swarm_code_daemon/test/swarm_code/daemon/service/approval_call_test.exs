@@ -376,6 +376,58 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     assert Enum.count(items, &(&1["approval"]["arguments_preview"] =~ "column_8")) == 6
   end
 
+  defp record(c, id),
+    do: Enum.find(B.workspace(c.backend, c.scope)["transcript"]["items"], &(&1["id"] == id))
+
+  # The engine writes the text of the whole call on the op that waits for it.
+  test "the row of a call in the transcript shows nothing its card hides" do
+    c = waiting("hidden-values", "run_command", %{"command" => "touch a.txt"})
+
+    args = %{
+      "env" => %{"DATABASE_URL" => "postgres://app:hunter2@h/db"},
+      "headers" => %{"X-Custom" => "abc123xyz"},
+      "image" => "app"
+    }
+
+    waits = also_waiting(c, "mcp__docker__create", mcp("docker", "create"), args)
+    bare = also_waiting(c, "mcp__docker__ps", mcp("docker", "ps"), %{})
+    run_id = c.item["run_id"]
+
+    {:ok, busy} =
+      RunServer.register_node(run_id, %{
+        kind: "op",
+        op_type: "mcp__docker__logs",
+        title: "docker: logs",
+        parent_id: c.card["agent_id"],
+        status: "running",
+        input: "{}"
+      })
+
+    RunServer.update_node(run_id, busy.id, %{progress: nil, detail: "calling logs"})
+    assert B.eventually(fn -> length(B.pending_approvals(c.backend, c.scope)) == 3 end)
+    asking = [c.item["node_id"], waits, bare]
+
+    for id <- asking do
+      assert B.eventually(fn -> record(c, id)["state"] == "waiting_approval" end)
+      item = record(c, id)
+      assert {item["text"], item["tool"]["detail"]} == {"awaiting approval", "awaiting approval"}
+      assert item["detail_ref"] == nil
+    end
+
+    refute inspect(B.workspace(c.backend, c.scope), limit: :infinity) =~ ~r/hunter2|abc123xyz/
+
+    # Stopped, it never ran: that text is no output of it.
+    Engine.stop_all(c.scope.id)
+    for id <- asking, do: assert(B.eventually(fn -> record(c, id)["state"] == "stopped" end))
+
+    for id <- asking do
+      item = record(c, id)
+      assert {item["text"], item["tool"]["detail"]} == {"", ""}
+    end
+
+    assert %{"state" => "stopped", "text" => "calling logs"} = record(c, busy.id)
+  end
+
   test "a short call has nothing to open" do
     c =
       waiting("short-call", "run_command", %{

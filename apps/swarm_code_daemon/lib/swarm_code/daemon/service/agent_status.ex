@@ -64,7 +64,8 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
       )
       |> Enum.take(-@events)
       |> Enum.map(fn op ->
-        detail = Map.get(op, :detail)
+        # Of a call that waits for approval that is its text, credentials included.
+        detail = if Map.get(op, :status) != "awaiting_approval", do: Map.get(op, :detail)
 
         (Map.get(op, :title) || "") <>
           if(present(detail), do: " — " <> String.slice(detail, 0, @event_chars), else: "")

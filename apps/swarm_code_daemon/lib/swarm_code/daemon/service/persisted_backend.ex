@@ -24,7 +24,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   import Ecto.Query, only: [from: 2]
   alias SwarmCode.Domain.{Attachments, Conversations, Engine, Projects, Repo}
   alias SwarmCode.Protocol.{Frame, ServiceRequest}
-  alias SwarmCode.Domain.Engine.{Events, Questions, RunServer}
+  alias SwarmCode.Domain.Engine.{ApprovalText, Events, Questions, RunServer}
   @max_models 400
   # pass70 C8: finished-run checkpoints whose change facts a reload computes.
   @facts_per_reload 50
@@ -6057,23 +6057,45 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp present?(text), do: is_binary(text) and text != ""
 
-  # pass70 C2 (rel F11): an op stopped while it waited for approval keeps the
-  # progress text "awaiting approval" on its row; a finished op no longer
-  # waits, so the words go and the status speaks.
-  @waiting_words ["awaiting approval", "awaiting answer"]
+  @awaiting "awaiting approval"
+
+  # An op that waits for approval has the engine's text of its call as its detail,
+  # with the credentials the approval hides (`ApprovalCall`): the row only says that
+  # it waits.
+  defp settle_wait(%{source_kind: "op", status: "awaiting_approval"} = r),
+    do: %{r | detail: @awaiting, text: @awaiting, text_bytes: byte_size(@awaiting)}
+
+  # pass70 C2 (rel F11): an op stopped while it waited keeps that text, or the words
+  # "awaiting approval", on its row; a finished op no longer waits and this one never
+  # ran, so they go and the status speaks.
+  @waiting_words [@awaiting, "awaiting answer"]
 
   defp settle_wait(%{source_kind: "op", status: status} = r)
        when status in ["done", "stopped", "failed", "interrupted", "cancelled"] do
     stale? = fn text -> is_binary(text) and String.trim(text) in @waiting_words end
 
-    r
-    |> then(&if stale?.(&1.detail), do: %{&1 | detail: ""}, else: &1)
-    |> then(fn row ->
-      if stale?.(row.text), do: %{row | text: "", text_bytes: 0}, else: row
-    end)
+    if status == "stopped" and r.result_bytes in [nil, 0] and call_text?(r),
+      do: %{r | detail: "", text: "", text_bytes: 0},
+      else:
+        r
+        |> then(&if stale?.(&1.detail), do: %{&1 | detail: ""}, else: &1)
+        |> then(&if stale?.(&1.text), do: %{&1 | text: "", text_bytes: 0}, else: &1)
   end
 
   defp settle_wait(r), do: r
+
+  # What an op says of its progress is one line of at most 160 characters; only the
+  # text of a call that waits has more. When that is short too, the call tells.
+  defp call_text?(%{detail: detail} = r) when is_binary(detail) and detail != "" do
+    String.contains?(detail, "\n") or String.length(detail) > 160 or
+      String.ends_with?(detail, ", without arguments") or
+      case Jason.decode(r.input || "") do
+        {:ok, %{} = args} -> detail == ApprovalText.build(r.op_type || "", args).card
+        _not_stored -> false
+      end
+  end
+
+  defp call_text?(_r), do: false
 
   defp item_kind(%{source_kind: "op", op_type: "llm"}), do: "thinking"
   defp item_kind(%{source_kind: "op"}), do: "tool"

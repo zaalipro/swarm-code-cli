@@ -308,6 +308,20 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     assert List.last(notes.events) == "result: " <> String.duplicate("r", 400)
   end
 
+  test "notes/2 leaves out the text of a call that waits for approval" do
+    waits = op("o1", "mcp__docker__create", "awaiting_approval", @t0, nil)
+    runs = op("o2", "read_file", "running", @t0, nil)
+
+    ops =
+      for {op, detail} <- [{waits, "docker: create\nenv.KEY: abc123"}, {runs, "12 lines"}],
+          do: Map.put(op, :detail, detail)
+
+    notes = AgentStatus.notes(%{title: "T", name: "t", prompt_head: "task"}, ops)
+    assert [waiting, running] = notes.events
+    refute waiting =~ "abc123"
+    assert running =~ " — 12 lines"
+  end
+
   test "request/2 is small, cold, bounded and low effort on Anthropic only" do
     notes = AgentStatus.notes(%{title: "T", name: "t", prompt_head: "task"}, [])
 
