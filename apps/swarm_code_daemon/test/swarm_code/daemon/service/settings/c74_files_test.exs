@@ -157,6 +157,54 @@ defmodule SwarmCode.Daemon.Service.Settings.C74FilesTest do
       assert File.read!(Path.join(bare.root_path, "AGENTS.md")) == "# bare\n"
     end
 
+    # The terminal runs under umask 077; what it makes in the project is the user's own.
+    test "a new file of the project has the user's permissions, one of ncode's is private", c do
+      before = System.get_env("SWARM_USER_UMASK")
+      System.put_env("SWARM_USER_UMASK", "022")
+
+      on_exit(fn ->
+        if before,
+          do: System.put_env("SWARM_USER_UMASK", before),
+          else: System.delete_env("SWARM_USER_UMASK")
+      end)
+
+      mode = fn path -> File.stat!(path).mode |> Bitwise.band(0o777) end
+      bare = C74S2.project!(c.fx.dir, "bare")
+      root = bare.root_path
+      missing = %{"missing" => true}
+
+      {:ok, _} = save(c, "instructions:project:#{bare.id}:AGENTS", "# bare\n", missing)
+      assert mode.(Path.join(root, "AGENTS.md")) == 0o644
+
+      {:ok, _} = save(c, "command:project:#{bare.id}:ship", "Ship it\n", missing)
+      assert mode.(Path.join(root, ".swarm_code/commands")) == 0o755
+      assert mode.(Path.join(root, ".swarm_code/commands/ship.md")) == 0o644
+
+      ctx = C74S2.context(bare, c.conversation)
+
+      {:ok, _} =
+        "file.create"
+        |> C74S2.command(target: %{"kind" => "skill", "scope" => "project", "name" => "kit"})
+        |> Files.command(ctx)
+
+      assert mode.(Path.join(root, ".swarm_code/skills/kit")) == 0o755
+      assert mode.(Path.join(root, ".swarm_code/skills/kit/SKILL.md")) == 0o644
+
+      {:ok, _} =
+        "project_config.put_profile"
+        |> C74S2.command(
+          target: %{"name" => nil, "project_id" => bare.id},
+          attributes: %{"name" => "p1", "effort" => "low"},
+          expected: %{"fingerprint" => missing}
+        )
+        |> SwarmCode.Daemon.Service.Settings.ProjectConfig.command(ctx)
+
+      assert mode.(Path.join(root, ".swarm_code/config.json")) == 0o644
+
+      {:ok, _} = save(c, "memory_global:global:-:MEMORY", "- global\n", missing)
+      assert mode.(Path.join(c.fx.config_dir, "MEMORY.md")) == 0o600
+    end
+
     test "a failed write leaves no temporary file", c do
       commands = Path.join([c.ailogic.root_path, ".swarm_code", "commands"])
       ref = "command:project:#{c.ailogic.id}:deploy"

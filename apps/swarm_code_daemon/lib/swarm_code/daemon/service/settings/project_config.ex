@@ -887,7 +887,7 @@ defmodule SwarmCode.Daemon.Service.Settings.ProjectConfig do
         else
           if File.exists?(file.path),
             do: {:error, "changed"},
-            else: AtomicFile.replace(root, file.path, text)
+            else: AtomicFile.replace(root, file.path, text, new_mode: :user)
         end
 
       case result do

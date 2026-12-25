@@ -381,7 +381,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         _ = fun.()
         :ok
       catch
-        kind, reason -> {:failed, Exception.format(kind, reason, __STACKTRACE__)}
+        kind, reason -> {:failed, CrashReport.format(kind, reason, __STACKTRACE__)}
       end
     end
 
@@ -820,7 +820,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     end
   catch
     kind, reason ->
-      Logger.error("detach failed: #{Exception.format(kind, reason)}")
+      Logger.error("detach failed: #{CrashReport.format(kind, reason)}")
       false
   end
 
@@ -887,7 +887,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     :ok
   catch
     kind, reason ->
-      Logger.error("before closing the storage: #{Exception.format(kind, reason)}")
+      Logger.error("before closing the storage: #{CrashReport.format(kind, reason)}")
       :ok
   end
 
@@ -1046,7 +1046,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     :ok
   catch
     kind, reason ->
-      Logger.error("boot recovery failed: #{Exception.format(kind, reason)}")
+      Logger.error("boot recovery failed: #{CrashReport.format(kind, reason)}")
       :ok
   end
 
@@ -1279,7 +1279,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
           Logger.info("closing on sighup (the terminal owner stopped first)")
           {:signal, :sighup}
         else
-          Logger.error("terminal owner stopped: #{inspect(reason)}")
+          Logger.error("terminal owner stopped: #{CrashReport.format(:exit, reason)}")
 
           {:failed,
            failure(
@@ -1294,7 +1294,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
         {:signal, signal}
 
       {:DOWN, ^supervisor_monitor, :process, ^supervisor, reason} ->
-        Logger.error("session supervisor stopped: #{inspect(reason)}")
+        Logger.error("session supervisor stopped: #{CrashReport.format(:exit, reason)}")
 
         {:failed,
          failure(
@@ -1442,7 +1442,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       TerminalPreferences.launch(env, snapshot, desktop_mode, %{})
     rescue
       error ->
-        Logger.error("terminal preferences failed: #{Exception.format(:error, error)}")
+        Logger.error("terminal preferences failed: #{CrashReport.format(:error, error)}")
         today(env, snapshot, preferences, desktop_mode)
     end
   end
@@ -1738,7 +1738,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     end
   catch
     kind, reason ->
-      Logger.error("closing storage failed: #{Exception.format(kind, reason)}")
+      Logger.error("closing storage failed: #{CrashReport.format(kind, reason)}")
       :unconfirmed
   end
 
@@ -1804,7 +1804,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
     }
   rescue
     error ->
-      Logger.error("exit summary: #{Exception.message(error)}")
+      Logger.error("exit summary: #{CrashReport.format(:error, error, __STACKTRACE__)}")
 
       %{
         title: nil,
@@ -2163,7 +2163,7 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
     kind, reason ->
       Logger.error(
-        "ncode stopped unexpectedly: " <> Exception.format(kind, reason, __STACKTRACE__)
+        "ncode stopped unexpectedly: " <> CrashReport.format(kind, reason, __STACKTRACE__)
       )
 
       {:error,

@@ -11,7 +11,7 @@ defmodule SwarmCode.Domain.Engine.QuestionAnswers do
   require Logger
 
   alias SwarmCode.Domain.{Conversations, Engine}
-  alias SwarmCode.Domain.Engine.Questions
+  alias SwarmCode.Domain.Engine.{CrashReport, Questions}
   alias SwarmCode.Domain.Tools.AskUser
 
   @type answer :: %{labels: [String.t()], custom: String.t() | nil}
@@ -76,7 +76,7 @@ defmodule SwarmCode.Domain.Engine.QuestionAnswers do
 
       other ->
         Logger.warning(
-          "could not record the answers for run #{run_id}: #{inspect(other)} — " <>
+          "could not record the answers for run #{run_id}: #{inspect(CrashReport.outline(other))} — " <>
             "the answer was still delivered to the agent"
         )
     end

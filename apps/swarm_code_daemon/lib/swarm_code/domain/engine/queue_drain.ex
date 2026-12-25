@@ -33,7 +33,7 @@ defmodule SwarmCode.Domain.Engine.QueueDrain do
   require Logger
 
   alias SwarmCode.Domain.{Conversations, Engine}
-  alias SwarmCode.Domain.Engine.Events
+  alias SwarmCode.Domain.Engine.{CrashReport, Events}
 
   # A compaction chain is bounded by its own wait (`@auto_compact_wait_ms`); this only keeps a
   # drain from holding its claim for ever if the chain never ends.
@@ -207,8 +207,11 @@ defmodule SwarmCode.Domain.Engine.QueueDrain do
     end
   rescue
     # A test's sandbox owner is gone; nothing to drain for it.
-    DBConnection.OwnershipError -> :busy
-    error -> Logger.error("swarm_code: the queue drain failed: " <> Exception.message(error))
+    DBConnection.OwnershipError ->
+      :busy
+
+    error ->
+      Logger.error("swarm_code: the queue drain failed: " <> CrashReport.format(:error, error))
   end
 
   # RD-9: the holder re-checks after this request; if it released the claim in the meantime,
@@ -333,7 +336,10 @@ defmodule SwarmCode.Domain.Engine.QueueDrain do
 
       {:lost, error} ->
         path = save_recovery(conversation.id, text)
-        Logger.error("swarm_code: a queued message could not be put back: #{inspect(error)}")
+
+        Logger.error(
+          "swarm_code: a queued message could not be put back: #{inspect(CrashReport.outline(error))}"
+        )
 
         Events.broadcast(
           conversation.id,

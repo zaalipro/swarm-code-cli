@@ -397,4 +397,31 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
           do: assert(CrashReport.clean(report) == report)
     end
   end
+
+  describe "format/3" do
+    test "a caught failure names the error and the call, not the text" do
+      for {fails, name} <- [
+            {fn -> fail_on(%{said: @text}) end, "MatchError"},
+            {fn -> only_atoms(@text) end, "FunctionClauseError"},
+            {fn -> Map.fetch!(Function.identity(%{@text => 1}), :wanted) end, "KeyError"}
+          ] do
+        {kind, reason, stack} = caught(fails)
+        line = CrashReport.format(kind, reason, stack)
+        refute line =~ @text
+        assert line =~ name
+        assert line =~ "crash_report_test.exs:"
+      end
+    end
+
+    test "the reason of a task that ended is an exit" do
+      {:error, reason, stack} = caught(fn -> only_atoms(@text) end)
+      line = CrashReport.format(:exit, {reason, stack})
+      refute line =~ @text
+      assert line =~ "FunctionClauseError"
+      assert line =~ "only_atoms"
+
+      assert CrashReport.format(:exit, :killed) == "** (exit) killed"
+      assert CrashReport.format(:throw, @text) == "** (throw) {:bytes, #{@bytes}}"
+    end
+  end
 end

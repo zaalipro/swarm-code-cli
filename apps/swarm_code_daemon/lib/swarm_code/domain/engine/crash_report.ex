@@ -11,6 +11,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
       and before it logs the server's crash.
     * `clean/1` is for the primary filter of a log. It covers what no server's callback sees:
       the call that failed, a task's arguments, a supervisor's reports, other servers.
+    * `format/3` is for a log line of our own about a failure that was caught.
 
   An exception's own message stays, since it says what went wrong, but for the strings it quotes:
   a library prints the whole value, or the whole row, it could not use. That of one raised in an
@@ -133,6 +134,18 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     do: %{report | report: keyed(info)}
 
   defp cleaned(report), do: report
+
+  @doc """
+  What `Exception.format/3` says of a failure that was caught, without its text. The filter of a
+  log cannot clean a line that is a string already. The reason of a task that ended is an `:exit`.
+  """
+  @spec format(Exception.kind(), term(), Exception.stacktrace()) :: String.t()
+  def format(kind, reason, stack \\ []) do
+    {reason, stack} = failure(reason, stack)
+    Exception.format(kind, reason, stack)
+  rescue
+    _unexpected -> "** (#{kind}) a failure that could not be read"
+  end
 
   @doc """
   The shape of a term: atoms, numbers, pids and functions as they are, a small tuple with its

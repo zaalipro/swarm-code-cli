@@ -21,6 +21,7 @@ defmodule SwarmCode.Domain.Research.HtmlRender do
   ever concatenated into the document raw.
   """
 
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Research
   alias SwarmCode.Domain.Research.Levels
 
@@ -193,7 +194,7 @@ defmodule SwarmCode.Domain.Research.HtmlRender do
   rescue
     error ->
       Logger.warning(
-        "swarm_code research #{ctx[:id]} could not render its report: #{Exception.message(error)}"
+        "swarm_code research #{ctx[:id]} could not render its report: #{CrashReport.format(:error, error)}"
       )
 
       nil

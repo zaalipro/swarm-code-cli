@@ -1483,7 +1483,19 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
         {:ok, scene, table, %{}, %{}}
     end
   rescue
-    error -> {:raised, Exception.format(:error, error, __STACKTRACE__) |> String.slice(0, 4_000)}
+    error -> {:raised, raised(error, __STACKTRACE__)}
+  end
+
+  # For the log: the kind of error and where it was. The message and the arguments
+  # quote what could not be drawn, which is the conversation.
+  defp raised(error, stack) do
+    calls =
+      Enum.map(stack, fn
+        {m, f, args, at} when is_list(args) -> {m, f, length(args), at}
+        call -> call
+      end)
+
+    "(#{inspect(error.__struct__)})\n" <> Exception.format_stacktrace(calls)
   end
 
   # What is open over the conversation goes before the session does: a dialog

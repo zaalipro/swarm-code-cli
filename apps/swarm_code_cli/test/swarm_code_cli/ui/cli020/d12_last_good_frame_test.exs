@@ -65,6 +65,31 @@ defmodule SwarmCodeCLI.UI.Cli020.D12LastGoodFrameTest do
     Process.demonitor(ref, [:flush])
   end
 
+  # The error and its call hold the state that could not be drawn: the conversation.
+  test "the log says what failed and where, never the text that was on screen" do
+    counter = :counters.new(1, [])
+
+    fun = fn ui ->
+      :counters.add(counter, 1, 1)
+      if :counters.get(counter, 1) == 2, do: only_atoms("MARKER-ON-SCREEN")
+      Projector.project(ui)
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        runtime = Cli020Runtime.start(projector: fun, os_type: {:unix, :linux}, env: %{})
+        poke(runtime)
+        wait(runtime, fn s -> :counters.get(counter, 1) >= 3 and s.scene_failures == 0 end)
+      end)
+
+    assert log =~ "the screen update raised: (FunctionClauseError)"
+    assert log =~ "only_atoms/1"
+    assert log =~ "d12_last_good_frame_test.exs:"
+    refute log =~ "MARKER"
+  end
+
+  defp only_atoms(value) when is_atom(value), do: value
+
   # The owner's session ended on a settings page that could not be drawn.
   test "a settings page or a dialog that cannot be drawn closes, the session goes on" do
     over? = fn ui -> ui.settings != nil or ui.layers != [] end

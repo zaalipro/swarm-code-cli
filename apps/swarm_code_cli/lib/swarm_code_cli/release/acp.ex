@@ -36,7 +36,10 @@ defmodule SwarmCodeCLI.Release.Acp do
   needs one is denied and reported in the turn's text.
   """
 
+  # A module of the daemon app: the release has it at run time.
+  @compile {:no_warn_undefined, [SwarmCode.Domain.Engine.CrashReport]}
   require Logger
+  alias SwarmCode.Domain.Engine.CrashReport
 
   @protocol_version 1
   @max_line 1_048_576
@@ -640,7 +643,10 @@ defmodule SwarmCodeCLI.Release.Acp do
     do: {:error, "ncode stopped the turn (exit #{code})."}
 
   defp stop_reason(_worker, nil, reason) do
-    Logger.error("acp: the prompt worker ended without a summary: #{inspect(reason)}")
+    Logger.error(
+      "acp: the prompt worker ended without a summary: #{CrashReport.format(:exit, reason)}"
+    )
+
     {:error, "ncode stopped before the turn finished."}
   end
 

@@ -5296,15 +5296,23 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       nil ->
         state
 
-      _ ->
-        put_node(state, node_id, %{
+      %{status: status} ->
+        stopped = %{
           status: "stopped",
           progress: 100,
           finished_at: now(),
           error_kind: error_kind
-        })
+        }
+
+        put_node(state, node_id, Map.merge(stopped, unanswered(status)))
     end
   end
+
+  # The text of its approval is no result of a call that never ran.
+  defp unanswered("awaiting_approval"),
+    do: %{detail: nil, approval_prefix: nil, approval_mode: nil}
+
+  defp unanswered(_status), do: %{}
 
   # Spec 36 §A1: a crash has to clean up like a stop does. Without this an
   # agent that died left (a) its op nodes `running` in state and in the DB

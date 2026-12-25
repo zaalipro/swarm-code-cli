@@ -401,13 +401,13 @@ defmodule SwarmCode.Daemon.Service.Settings.Files do
   # AtomicFile.update re-reads the file and compares it in the same call as
   # the rename; a missing file is created only while it is still missing.
   defp replace(file, content, expected) do
-    File.mkdir_p(Path.dirname(file.path))
+    make_dir(file, Path.dirname(file.path))
 
     result =
       if expected == %{"missing" => true} do
         if File.exists?(file.path),
           do: {:error, :changed},
-          else: AtomicFile.replace(file.root, file.path, content)
+          else: AtomicFile.replace(file.root, file.path, content, new_mode(file))
       else
         AtomicFile.update(file.root, file.path, fn current ->
           if Kit.same?(expected, fingerprint(current)),
@@ -427,6 +427,19 @@ defmodule SwarmCode.Daemon.Service.Settings.Files do
         {:error, "Couldn't save #{Kit.tilde(file.path)}: #{AtomicFile.format_error(reason)}"}
     end
   end
+
+  @doc """
+  The options of a write that may make the file: one of the project's is the user's own
+  (`AtomicFile.replace/4`), any other is ncode's and stays private.
+  """
+  @spec new_mode(map()) :: keyword()
+  def new_mode(%{scope: "project"}), do: [new_mode: :user]
+  def new_mode(_file), do: []
+
+  @doc "Makes a file's folder with the same permissions; one that is there keeps its own."
+  @spec make_dir(map(), String.t()) :: :ok | {:error, File.posix()}
+  def make_dir(%{scope: "project"}, dir), do: AtomicFile.mkdir_p(dir)
+  def make_dir(_file, dir), do: File.mkdir_p(dir)
 
   defp parse(%{kind: "agent"}, content) do
     case SwarmCode.Domain.Agents.parse(content) do

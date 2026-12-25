@@ -18,6 +18,7 @@ defmodule SwarmCode.Daemon.Shutdown do
   require Logger
 
   alias SwarmCode.Domain.{Conversations, Engine, Workflows}
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Tools.BackgroundProcs
 
   @runtime SwarmCode.Domain.Runtime
@@ -170,11 +171,11 @@ defmodule SwarmCode.Daemon.Shutdown do
     :ok
   rescue
     error ->
-      Logger.warning("quit: session_end hooks failed: #{Exception.message(error)}")
+      Logger.warning("quit: session_end hooks failed: #{CrashReport.format(:error, error)}")
       :ok
   catch
     kind, reason ->
-      Logger.warning("quit: session_end hooks failed: #{inspect({kind, reason}, limit: 20)}")
+      Logger.warning("quit: session_end hooks failed: #{CrashReport.format(kind, reason)}")
       :ok
   end
 
@@ -380,18 +381,18 @@ defmodule SwarmCode.Daemon.Shutdown do
 
     :ok
   catch
-    kind, reason -> Logger.warning("shutdown teardown: #{Exception.format(kind, reason)}")
+    kind, reason -> Logger.warning("shutdown teardown: #{CrashReport.format(kind, reason)}")
   end
 
   defp step(name, fun, fallback) do
     fun.()
   rescue
     error ->
-      Logger.warning("shutdown step #{name} failed: #{Exception.message(error)}")
+      Logger.warning("shutdown step #{name} failed: #{CrashReport.format(:error, error)}")
       fallback
   catch
     kind, reason ->
-      Logger.warning("shutdown step #{name} failed: #{inspect({kind, reason}, limit: 20)}")
+      Logger.warning("shutdown step #{name} failed: #{CrashReport.format(kind, reason)}")
       fallback
   end
 end

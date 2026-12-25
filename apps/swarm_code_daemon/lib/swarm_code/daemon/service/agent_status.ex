@@ -64,7 +64,8 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
       )
       |> Enum.take(-@events)
       |> Enum.map(fn op ->
-        detail = if not call_text?(op), do: Map.get(op, :detail)
+        # Of a call that waits for approval that is its text, credentials included.
+        detail = if Map.get(op, :status) != "awaiting_approval", do: Map.get(op, :detail)
 
         (Map.get(op, :title) || "") <>
           if(present(detail), do: " — " <> String.slice(detail, 0, @event_chars), else: "")
@@ -83,13 +84,6 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
 
     %{title: title, task: task, events: events, vocabulary: vocabulary}
   end
-
-  # Of a call that waits for approval the detail is its text, credentials included, and
-  # it stays when the call is stopped there. A stopped tool has nothing else to tell.
-  defp call_text?(op),
-    do:
-      Map.get(op, :status) == "awaiting_approval" or
-        (Map.get(op, :status) == "stopped" and Map.get(op, :op_type) != "llm")
 
   @doc """
   The facts a call is made for: the agent's panel state, its newest finished

@@ -9,7 +9,7 @@ defmodule SwarmCode.Domain.Research.Program do
   """
 
   alias SwarmCode.Domain.Conversations
-  alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.Engine.{CrashReport, RunServer}
   alias SwarmCode.Domain.Research
   alias SwarmCode.Domain.Research.{HtmlRender, Levels, Prompts}
   alias SwarmCode.Domain.Skills
@@ -843,7 +843,7 @@ defmodule SwarmCode.Domain.Research.Program do
   rescue
     error ->
       Logger.warning(
-        "swarm_code research #{ctx.id} HTML pass failed: #{Exception.message(error)}"
+        "swarm_code research #{ctx.id} HTML pass failed: #{CrashReport.format(:error, error)}"
       )
 
       File.rm(Research.designed_path(ctx.id))

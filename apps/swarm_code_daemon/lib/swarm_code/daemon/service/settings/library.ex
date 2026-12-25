@@ -507,9 +507,9 @@ defmodule SwarmCode.Daemon.Service.Settings.Library do
     tier = tier_dir(file)
     parent = Path.dirname(file.path)
 
-    with :ok <- make_dir(tier),
-         :ok <- if(parent != tier, do: make_dir(parent), else: :ok),
-         :ok <- AtomicFile.replace(file.root, file.path, content) do
+    with :ok <- make_dir(file, tier),
+         :ok <- if(parent != tier, do: make_dir(file, parent), else: :ok),
+         :ok <- AtomicFile.replace(file.root, file.path, content, Files.new_mode(file)) do
       Kit.ok(record: Files.record(file), message: "#{file.name} created")
     else
       {:error, reason} ->
@@ -523,12 +523,15 @@ defmodule SwarmCode.Daemon.Service.Settings.Library do
   defp tier_dir(%{kind: "skill", path: path}), do: path |> Path.dirname() |> Path.dirname()
   defp tier_dir(%{path: path}), do: Path.dirname(path)
 
-  # a new tier folder is private (0700); an existing one keeps its mode
-  defp make_dir(dir) do
+  # A new tier folder of ncode's own is private (0700), one in the project is the user's; an
+  # existing one keeps its mode.
+  defp make_dir(%{scope: "project"} = file, dir), do: Files.make_dir(file, dir)
+
+  defp make_dir(file, dir) do
     if File.dir?(dir) do
       :ok
     else
-      with :ok <- File.mkdir_p(dir), do: File.chmod(dir, 0o700)
+      with :ok <- Files.make_dir(file, dir), do: File.chmod(dir, 0o700)
     end
   end
 
