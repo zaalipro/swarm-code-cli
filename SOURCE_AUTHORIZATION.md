@@ -426,9 +426,9 @@ tests `llm/pass76_transport_test.exs`,
 mapped). The 62 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms
 remain in place.
 
-## Addendum: desktop commit c6e85279 (approval texts, crash reports and new files' modes, 2026-12-25)
+## Addendum: desktop commit 3ec50609 (approval texts, crash reports and new files' modes, 2026-12-25)
 
-The CLI pins `c6e8527933af2d2819fe869b31e47a89516dac2c`, from the same project and owner. The
+The CLI pins `3ec50609440d061e998368104965be221748357b`, from the same project and owner. The
 mapped upstream changes since `176afd23` are `lib/swarm_code/atomic_file.ex`, `checkpoints.ex`,
 `conversations/node.ex`, `engine.ex`, `engine/agent_server.ex`, `engine/operation.ex`,
 `engine/question_answers.ex`, `engine/queue_drain.ex`, `engine/run_server.ex`, `mcp/server.ex`,

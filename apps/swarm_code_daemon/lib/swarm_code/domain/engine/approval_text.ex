@@ -46,7 +46,8 @@ defmodule SwarmCode.Domain.Engine.ApprovalText do
   # Deeper values are shown as JSON.
   @depth 6
   @redacted "[REDACTED]"
-  @bearer ~r/^Bearer\s+\S{4,}$/i
+  # No other text: a shell runs the end of `Bearer x;reboot`.
+  @bearer ~r/\ABearer[ \t]+[\w.~+\/=-]{4,}\z/i
   # Stricter than what hides a server's configured values: a branch `sk-fix-login`
   # or an issue `SK-1042` is what the user has to read. A key has a long run of
   # letters and digits.

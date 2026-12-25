@@ -64,6 +64,8 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   # one line.
   @assigns ~r/(?:\A|[\s,;{\["'])(?:[\w.-]+(?:["']?\s*=|["']\s*:|:\s)|[A-Z][A-Z0-9_]*:(?![\/\d]))|\n/
   @redacted "[REDACTED]"
+  # A whole value, as `ApprovalText` tells it. In a longer text only a key is hidden there.
+  @token ~r/\ABearer[ \t]+[\w.~+\/=-]{4,}\z/i
   # A value that gives nothing away.
   @nothing [nil, true, false, "", %{}, []]
 
@@ -350,7 +352,10 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   @spec redact_args(term()) :: term()
   def redact_args(map) when is_map(map) and not is_struct(map), do: each_named(map, &hide/2)
   def redact_args(list) when is_list(list), do: Enum.map(list, &redact_args/1)
-  def redact_args(text) when is_binary(text), do: redact_text(text)
+
+  def redact_args(text) when is_binary(text),
+    do: if(text =~ @token, do: "Bearer ***", else: redact_text(text))
+
   def redact_args(value), do: value
 
   # Two names can read the same now. Each is an argument, so the second gets a number.

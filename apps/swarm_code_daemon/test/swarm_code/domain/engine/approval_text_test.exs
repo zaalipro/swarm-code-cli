@@ -437,4 +437,16 @@ defmodule SwarmCode.Domain.Engine.ApprovalTextTest do
     assert text.full =~ ~s(one: "-1"\n)
     assert text.full =~ "word: nullable\n"
   end
+
+  test "a command that begins like a token is read whole" do
+    for command <- ["Bearer x;reboot", "Bearer\nreboot", "Bearer x|sh", "Bearer $(reboot)"] do
+      assert ApprovalText.build("run_command", %{"command" => command}).card =~ command
+      text = ApprovalText.build("write_file", %{"path" => "a.sh", "content" => command})
+      assert text.card =~ command
+    end
+
+    token = "Bearer a.b/c+d~e_f-g=="
+    assert ApprovalText.build("run_command", %{"command" => token}).card == "[REDACTED]"
+    refute ApprovalText.build("write_file", %{"path" => "a", "content" => token}).card =~ "a.b"
+  end
 end

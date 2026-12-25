@@ -92,7 +92,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
       "password" => "pw-SECRET-1",
       "env" => %{"DATABASE_URL" => "postgres://u:SECRET-2@db/x", "PORT" => 4000},
       "headers" => %{"X-Auth" => "SECRET-3" <> String.duplicate("z", 300), "Accept" => "json"},
-      "note" => "run it with password=SECRET-4\napi_key: SECRET-5",
+      "note" => "run it with password=SECRET-4 and api_key=SECRET-5",
       "auth" => "Bearer SECRET-6-abcdefgh",
       "nested" => [%{"Cookie" => "SECRET-7"}, %{"env" => %{"PEM" => "SECRET-8\nline two"}}]
     }
@@ -131,6 +131,16 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     yaml = "env: production\nheaders: none\n" <> String.duplicate("a: b\n", 2_000)
     file = whole("write_file", %{"path" => "a.yml", "content" => yaml})
     assert file =~ "env: production\nheaders: none\n"
+  end
+
+  test "a command that begins like a token is read whole" do
+    for command <- ["Bearer x;reboot", "Bearer\nreboot", "Bearer x|sh", "Bearer $(reboot)"] do
+      assert ApprovalCall.card(row("run_command", %{"command" => command})).command == command
+      assert whole("run_command", %{"command" => command}) =~ command
+    end
+
+    card = ApprovalCall.card(row("mcp__s__t", %{"auth" => "Bearer a.b/c+d"}, mcp("s", "t")))
+    assert card.preview == ~s({"auth":"Bearer ***"})
   end
 
   # The text of many arguments is cut as one, wherever that is.
