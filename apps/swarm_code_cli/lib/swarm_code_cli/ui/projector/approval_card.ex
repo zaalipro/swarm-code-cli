@@ -265,16 +265,18 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       facts.arguments == %{} and facts.command == nil and facts.preview not in ["", "{}"] ->
         [{compact(facts.preview), :plain}]
 
-      # The workflow's name is in the title and `continue` is how the agent
-      # hears back: neither is the user's decision. What is left (its args,
-      # a one-off's source and budget) is.
+      # Which workflow comes first. `continue` is how the agent hears back and not
+      # the user's decision; what is left (its args, a one-off's source and budget)
+      # is.
       # pass73 G2 (QA Q2-04): nor are empty args, which read "args: {}".
       facts.tool == "workflow_run" ->
-        facts.arguments
-        |> Map.drop(if(long_name?(facts.arguments["name"]), do: [], else: ["name"]))
-        |> Map.delete("continue")
-        |> Map.reject(fn {_key, value} -> value in [%{}, [], nil, ""] end)
-        |> others(facts)
+        {name, rest} =
+          facts.arguments
+          |> Map.delete("continue")
+          |> Map.reject(fn {_key, value} -> value in [%{}, [], nil, ""] end)
+          |> Map.split(["name"])
+
+        others(name, facts) ++ others(rest, facts)
 
       facts.command ->
         command =
@@ -324,9 +326,6 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   defp text_kind("⋯ " <> _, _kind), do: :omitted
   defp text_kind(_line, kind), do: kind
-
-  # More than the title has room for.
-  defp long_name?(name), do: is_binary(name) and (byte_size(name) > 40 or name =~ ~r/\n/)
 
   defp lines(text), do: String.split(text, ["\r\n", "\n"])
 
@@ -671,7 +670,10 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     limits = %{SafeText.Limits.content() | ambiguous_width: policy}
 
     lines =
-      (body(facts) ++ elsewhere(facts, reason_below?, inner, policy))
+      item
+      |> untitled(facts, card, state)
+      |> body()
+      |> Kernel.++(elsewhere(facts, reason_below?, inner, policy))
       |> bounded()
       |> Enum.map(fn {line, kind} ->
         {line |> SwarmCodeCLI.UI.Projector.Density.external(limits) |> SafeText.value(), kind}
@@ -740,6 +742,19 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     middle = {"", "⋯ the middle is not shown here ⋯", :omitted}
     Enum.take(lines, rows - 1 - tail) ++ [middle] ++ Enum.take(lines, -tail)
   end
+
+  # The facts without the workflow's name when the card's first row has all of it.
+  defp untitled(item, %{tool: "workflow_run", arguments: %{"name" => name}} = facts, card, state)
+       when is_binary(name) do
+    {title, room} = heading(item, facts, card, state)
+
+    if not facts.read_only? and name == String.trim(name) and not (name =~ ~r/[\r\n]/) and
+         segments_cells(title, state.capabilities.ambiguous_width) <= room,
+       do: %{facts | arguments: Map.delete(facts.arguments, "name")},
+       else: facts
+  end
+
+  defp untitled(_item, facts, _card, _state), do: facts
 
   # What the card's own rows may not have room for.
   defp elsewhere(facts, reason_below?, inner, policy) do
@@ -883,31 +898,10 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   defp top_row(item, facts, frame, card, state) do
     policy = state.capabilities.ambiguous_width
     border = tint(:warning, state)
-    mark = SafeText.value(Support.glyph(:waiting, state))
-    name = who(item, state)
     risk = risk(facts, state)
-    risk_cells = segments_cells(risk, policy)
-
-    # `╭─ ` title ` ─…─` then ` risk ─╮` or `╮`; the title gives way (from
-    # its end) before the risk word does, and the rule keeps one cell.
-    tail = if risk == [], do: 1, else: risk_cells + 4
-    room = card - 3 - 1 - 1 - tail
-    verb = " wants to " <> verb(facts)
-
-    # cli020 E14: a read-only ask names the tool it would run.
-    words =
-      if facts.read_only? and facts.tool != "",
-        do: [{"Ask · " <> facts.tool, tint(:text_primary, state, [:bold])}],
-        else: [
-          {name, tint(name_role(item, state), state, [:bold])},
-          {verb, tint(:text_primary, state, [:bold])}
-        ]
-
-    title =
-      [{mark <> " ", tint(:warning, state, [:bold])} | words]
-      |> clip(max(1, room), state)
-
-    fill = max(1, card - 3 - segments_cells(title, policy) - 1 - tail)
+    {title, room} = heading(item, facts, card, state)
+    title = clip(title, room, state)
+    fill = max(1, card - 3 - segments_cells(title, policy) - 1 - risk_tail(risk, policy))
 
     left =
       [{margin(), plain(state)}, {frame.tl <> frame.h <> " ", border}] ++
@@ -920,6 +914,29 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
     {pad(left, card + 2, state), []}
   end
+
+  # The title of the first row, whole, and the cells there are for it. The row is
+  # `╭─ ` title ` ─…─` then ` risk ─╮` or `╮`; the title gives way (from its end)
+  # before the risk word does, and the rule keeps one cell.
+  defp heading(item, facts, card, state) do
+    mark = SafeText.value(Support.glyph(:waiting, state))
+
+    # cli020 E14: a read-only ask names the tool it would run.
+    words =
+      if facts.read_only? and facts.tool != "",
+        do: [{"Ask · " <> facts.tool, tint(:text_primary, state, [:bold])}],
+        else: [
+          {who(item, state), tint(name_role(item, state), state, [:bold])},
+          {" wants to " <> verb(facts), tint(:text_primary, state, [:bold])}
+        ]
+
+    tail = facts |> risk(state) |> risk_tail(state.capabilities.ambiguous_width)
+
+    {[{mark <> " ", tint(:warning, state, [:bold])} | words], max(1, card - 3 - 1 - 1 - tail)}
+  end
+
+  defp risk_tail([], _policy), do: 1
+  defp risk_tail(risk, policy), do: segments_cells(risk, policy) + 4
 
   # The risk word in its colour, as a chip: "dangerous" in red, "read-only"
   # in green; nothing for an ordinary call.

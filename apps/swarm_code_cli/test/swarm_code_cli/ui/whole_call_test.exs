@@ -271,6 +271,43 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
     assert {:ok, _} = DTO.PendingInteraction.validate(item(state))
   end
 
+  defp overlay(state) do
+    agent = Pass73Scenes.angular_id()
+    state = put_in(state.read_model.interactions[@id].approval.agent_id, agent)
+    {:ok, state} = Reducer.Overlay.open(%{state | layers: []}, item(state).run_id, agent)
+    state
+  end
+
+  test "the workflow a call would run is named wherever the call is answered" do
+    long = "refactor-authentication-and-deploy-prod"
+    read_only = [fields: [approval_mode: :read_only]]
+
+    for {name, opts} <- [
+          {"deploy-prod", read_only ++ [size: {100, 30}]},
+          {"deploy-prod", read_only ++ [size: {80, 24}]},
+          {long, [size: {80, 24}]},
+          {long, []}
+        ] do
+      state = call("workflow_run", %{"name" => name, "continue" => true}, opts)
+      assert screen_text(state) =~ name
+    end
+
+    # Once is enough where the header has room for all of it.
+    state = call("workflow_run", %{"name" => "deploy-prod", "args" => %{"a" => 1}})
+    text = screen_text(state)
+    assert text =~ "run the workflow /deploy-prod"
+    assert text =~ ~s(args: {"a":1})
+    refute text =~ "name: deploy-prod"
+
+    [need] = companion_needs(state)
+    assert need.command == ~s(name: deploy-prod\nargs: {"a":1})
+
+    for size <- [{80, 24}, {120, 44}] do
+      state = call("workflow_run", %{"name" => long}, size: size) |> overlay()
+      assert screen_text(state) =~ "name: " <> long
+    end
+  end
+
   test "the companion page has the call as the card does" do
     [need] = long_write() |> companion_needs()
     assert need.command =~ "docs/long.md\ncontent · 7,501 lines"
