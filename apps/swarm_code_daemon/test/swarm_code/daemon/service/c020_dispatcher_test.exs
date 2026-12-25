@@ -151,6 +151,70 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
       assert staged(c, backend, conv) == {[image], [image], [report]}
       assert {:ok, _path, _mime} = Attachments.path(image)
     end
+
+    # The queue keeps text alone, so what is sent with a report is not put there
+    # without it (an image is refused the same way).
+    test "a queued command is refused while a report is staged, and the report stays", c do
+      {conv, _, _} =
+        provider!(c, c.conversation, fn
+          1 -> :hang
+          _ -> {:text, "Done."}
+        end)
+
+      backend = start_backend(c, conv)
+
+      {:ok, %{"value" => %{"identifiers" => [live]}}} =
+        send_text(backend, scope(conv), "Something long")
+
+      report = report!(c)
+      {:ok, _} = send_text(backend, scope(conv), "/deep_research #{report}")
+
+      for text <- ["/goal use this", "/swarm use this", "use this"] do
+        assert {:ok, %{"value" => %{"status" => "rejected", "reason" => reason}}} =
+                 send_text(backend, scope(conv), text, "queue")
+
+        assert reason["code"] == "reports_not_queued"
+        assert reason["text"] =~ "after the running turn ends"
+      end
+
+      assert Conversations.get!(conv.id).queued in [nil, []]
+      assert staged(c, backend, conv) == {[], [], [report]}
+
+      # With the turn over the same command goes out at once, with its report.
+      Engine.stop_run(live)
+      assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               send_text(backend, scope(conv), "/goal use this", "queue")
+
+      assert sent_with(conv, "/goal use this") == {[], [report]}
+      assert staged(c, backend, conv) == {[], [], []}
+    end
+
+    test "a message with a report does not wait behind a compaction without it", c do
+      {conv, _, _} =
+        provider!(c, c.conversation, fn
+          1 -> {:text, "An answer."}
+          _ -> :hang
+        end)
+
+      backend = start_backend(c, conv)
+      {:ok, _} = send_text(backend, scope(conv), "Something to summarise")
+      assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+
+      {:ok, %{"value" => %{"disposition" => "started"}}} =
+        send_text(backend, scope(conv), "/compact")
+
+      report = report!(c)
+      {:ok, _} = send_text(backend, scope(conv), "/deep_research #{report}")
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               send_text(backend, scope(conv), "use this")
+
+      assert sent_with(conv, "use this") == {[], [report]}
+      assert Conversations.get!(conv.id).queued in [nil, []]
+      assert staged(c, backend, conv) == {[], [], []}
+    end
   end
 
   test "a goal whose run did not start is not left open", c do

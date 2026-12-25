@@ -2233,6 +2233,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           state
         )
 
+      state.research_ids != [] ->
+        {refuse(id, :reports_not_queued), state}
+
       true ->
         enqueue(state, id, params["text"])
     end
@@ -3011,17 +3014,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: state.opts[:conversation_id] |> turn_runs() |> FollowUp.open_to(params["target"])
 
   # A message with no chat turn running: it starts one, unless a compaction
-  # (or its chain) runs, where it waits for the summary. With images it
-  # starts at once (they cannot wait in the queue), beside the compaction;
+  # (or its chain) runs, where it waits for the summary. With images or reports
+  # it starts at once (they cannot wait in the queue), beside the compaction;
   # pass 89a gate C (GCS1): not a send that asked never to wait (`ncode -p`,
   # `"queue" => false`), which is refused there with or without images.
   defp without_chat(state, id, params) do
     if turns_before(state, params) != [] and
-         (params["queue"] == false or
-            (params["attachment_refs"] == [] and state.attachment_ids == [])),
+         (params["queue"] == false or text_alone?(state, params)),
        do: enqueue_or_refuse(state, id, params),
        else: start_turn(state, id, params)
   end
+
+  # The queue keeps a message's text and nothing else.
+  defp text_alone?(state, params),
+    do:
+      params["attachment_refs"] == [] and state.attachment_ids == [] and state.research_ids == []
 
   # pass 89a gate C (GCS2): a send of `ncode -p` (`"queue" => false`). Its
   # `--image` files come first, each as an `/attach` whose image is staged
@@ -3189,11 +3196,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
         {:error, _not_running} ->
           # The turn finished between the check and the steer: the message
-          # waits for the turn's end, or (with images, which cannot wait)
-          # starts its own turn; never `ncode -p`'s behind a compaction.
-          if turns_before(state, params) != [] and (refs == [] or params["queue"] == false),
-            do: enqueue_or_refuse(state, id, params),
-            else: start_turn(state, id, params)
+          # waits for the turn's end, or (with images or reports, which cannot
+          # wait) starts its own turn; never `ncode -p`'s behind a compaction.
+          without_chat(state, id, params)
       end
     else
       true -> {refuse(id, {:approval_mismatch, @approval_mismatch}, text), state}
@@ -8904,6 +8909,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     invalid_workflow_arguments: "The workflow's arguments did not fit; /workflows shows them.",
     attachments_not_queued:
       "An image cannot wait on the queue; send it without Tab and it goes to the running turn.",
+    reports_not_queued:
+      "A research report cannot wait on the queue; send this after the running turn ends " <>
+        "and the report goes with it.",
     client_only: "That command works in the terminal itself; send it there.",
     too_many_attachments: "At most four images go with one message.",
     operation_failed: "That did not work; cli.log has the details.",
