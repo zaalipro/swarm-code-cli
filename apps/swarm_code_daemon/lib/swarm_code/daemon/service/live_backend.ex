@@ -9,7 +9,9 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
   """
   use GenServer
   alias SwarmCode.Daemon.Runtime.Run
+  alias SwarmCode.Daemon.Service.ApprovalCall
   alias SwarmCode.Domain.Attachments
+  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
   alias SwarmCode.Protocol.ServiceRequest
   @commands [:dispatch_send, :run_control, :run_steer, :approval_resolve, :conversation_open]
   @terminal [:completed, :failed, :cancelled, :interrupted]
@@ -1118,8 +1120,14 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
 
   defp attachment_ids(_), do: []
 
-  defp approval(event, run, state),
-    do: %{
+  # An unsaved session has no way to open the whole call: a long one shows as the
+  # engine's card, which says what it leaves out.
+  defp approval(event, run, state) do
+    text = ApprovalText.build(event.tool, event.arguments)
+    args = PendingInteractions.args_json(event.arguments)
+    call = ApprovalCall.card(Map.merge(text, %{tool: event.tool, args: args}))
+
+    %{
       "id" => event.id,
       "run_id" => run.id,
       "node_id" => run.node_id,
@@ -1131,7 +1139,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
       "approval" => %{
         "tool" => event.tool,
         "permission" => Atom.to_string(event.permission),
-        "arguments_preview" => preview(Jason.encode!(event.arguments)),
+        "arguments_preview" => call.preview,
         "arguments_detail_ref" => nil
       },
       "allowed_actions" => ["approve", "deny"],
@@ -1139,6 +1147,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
       "deadline" => 0,
       "created_at" => run.revision
     }
+  end
 
   defp reconcile_approval(state, id, nil), do: update_in(state.runs[id], &%{&1 | approval: nil})
 

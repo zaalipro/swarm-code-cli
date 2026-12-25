@@ -513,7 +513,7 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   defp ask_rows(run, inner, state) do
     question =
       case Model.pending(state, run) do
-        [%{text: text} | _] -> text |> words() |> Draw.wrap(inner, 2, state)
+        [ask | _] -> Model.ask_rows(ask, words(ask.text), inner, 2, state)
         [] -> []
       end
 

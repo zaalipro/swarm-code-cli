@@ -11,6 +11,9 @@ defmodule SwarmCode.Domain.Engine.RunServerPendingInteractionsTest do
     :permission,
     :tool,
     :args,
+    # The text of the whole call as the engine made it, and that call's size.
+    :card,
+    :bytes,
     :command,
     :cwd,
     :path,
@@ -272,21 +275,51 @@ defmodule SwarmCode.Domain.Engine.RunServerPendingInteractionsTest do
     assert Jason.encode!(rows)
   end
 
-  test "oversized or deeply nested tool input is never reflected raw" do
+  # The node stores the first 8 KiB of a call's arguments: a part of them is not
+  # the call, so the row says it does not know them and carries the engine's text.
+  test "arguments that are not all there are not passed on; the engine's text is" do
     id = Ecto.UUID.generate()
+    approval = %{permission: :write, card: "a.txt\n⋯", bytes: 300_000, path: "a.txt"}
 
     for input <- [
           String.duplicate("x", 50_000),
-          String.duplicate("{\"a\":", 1000) <> "0" <> String.duplicate("}", 1000),
-          "not JSON SECRET"
-        ] do
-      state =
-        state(%{id => %{permission: :write}}, %{}, %{id => %{input: input, op_type: "write_file"}})
-
+          binary_part(Jason.encode!(%{"command" => String.duplicate("a", 9_000)}), 0, 8_192),
+          "not JSON SECRET",
+          nil
+        ],
+        tool <- ["write_file", "run_command"] do
+      state = state(%{id => approval}, %{}, %{id => %{input: input, op_type: tool}})
       assert {:reply, [row], ^state} = RunServer.handle_call(:pending_interactions, nil, state)
-      assert byte_size(row.args) <= 8192
-      refute row.args =~ "SECRET"
+      assert %{args: nil, command: nil, reason: nil, path: "a.txt"} = row
+      assert %{card: "a.txt\n⋯", bytes: 300_000} = row
+      # Where the command runs is in its arguments too.
+      assert row.cwd == if(tool == "run_command", do: nil, else: "/work/project")
+      assert Map.keys(row) |> Enum.sort() == Enum.sort(@row_keys)
     end
+  end
+
+  test "arguments that are all there stay whole and valid, however they are nested" do
+    id = Ecto.UUID.generate()
+    deep = Enum.reduce(1..40, "the bottom", &%{"level-#{&1}" => &2})
+
+    args = %{
+      "list" => Enum.to_list(1..300),
+      "deep" => deep,
+      "text" => String.duplicate("é", 2_000),
+      "quoted" => ~s(say password="open sesame"),
+      "max_tokens" => 4096,
+      "token" => nil
+    }
+
+    state =
+      state(%{id => %{permission: :write}}, %{}, %{
+        id => %{input: Jason.encode!(args), op_type: "mcp__a__b"}
+      })
+
+    assert {:reply, [row], ^state} = RunServer.handle_call(:pending_interactions, nil, state)
+    shown = Jason.decode!(row.args)
+    assert Map.drop(shown, ["quoted"]) == Map.drop(args, ["quoted"])
+    refute row.args =~ "open"
   end
 
   # pass76: only an ask with its own explicit timeout has a clock; its deadline

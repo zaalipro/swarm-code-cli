@@ -877,14 +877,42 @@ defmodule SwarmCodeCLI.UI.Keymap do
   @doc false
   # pass73 finisher (V1's request K1): Enter on the approval card with the
   # draft blank shows every line of a command the card cut ("… N more lines
-  # · Enter shows all"), and folds it back once shown.
+  # · Enter shows all"), and folds it back once shown. Of a call the service
+  # sent only a part of, it opens the whole.
   def modal_activate({:approval, id}, state, table) when is_binary(id) do
-    if show_all?(state, id),
-      do: result({:approval_show_all, id}),
-      else: modal_focus_activate({:approval, id}, state, table)
+    whole = whole_call(state, id)
+
+    cond do
+      whole != nil -> result(whole)
+      show_all?(state, id) -> result({:approval_show_all, id})
+      true -> modal_focus_activate({:approval, id}, state, table)
+    end
   end
 
   def modal_activate(layer, state, table), do: modal_focus_activate(layer, state, table)
+
+  @doc "Whether Enter is the approval card's: it is the open layer and no message is typed."
+  @spec enter_on_card?(map(), binary()) :: boolean()
+  def enter_on_card?(state, id),
+    do: match?([{:approval, ^id} | _], state.layers) and String.trim(draft_text(state)) == ""
+
+  @doc """
+  What opens the whole call the approval card `id` shows a part of, when Enter on
+  the card does; nil when the card shows all of it, a decision has the focus, or
+  the approval is drawn as a dialog, which has a row for it.
+  """
+  @spec whole_call(map(), binary()) :: {:open_detail, binary(), binary()} | nil
+  def whole_call(state, id) do
+    with true <- enter_on_card?(state, id) and state.focus in ["cancel", "approval_details"],
+         %{run_id: run, approval: %{arguments_detail_ref: %{id: ref}}} <-
+           Map.get(state.read_model.interactions, id),
+         %{} <- state.size,
+         %{} <- Map.get(Layout.for_state(state).rects, :composer) do
+      {:open_detail, run, ref}
+    else
+      _ -> nil
+    end
+  end
 
   @doc """
   pass73 finisher: whether Enter on the open approval card `id` shows (or
@@ -896,6 +924,7 @@ defmodule SwarmCodeCLI.UI.Keymap do
     with [{:approval, ^id} | _] <- state.layers,
          "" <- String.trim(draft_text(state)),
          %{} = item <- Map.get(state.read_model.interactions, id),
+         nil <- item.approval && item.approval.arguments_detail_ref,
          %{} <- state.size do
       width = Layout.for_state(state).rects.main.width
 

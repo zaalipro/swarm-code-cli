@@ -276,19 +276,19 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   defp asks([%{"kind" => "question"} | _], _ops, _roots), do: "has a question for you"
 
   defp asks([%{"approval" => %{"tool" => tool} = card} | _], _ops, roots),
-    do: wants(tool, card["arguments_preview"], roots)
+    do: wants(tool, named_by(card), roots)
 
   defp asks(_none, ops, roots) do
     case Enum.find(newest_first(ops), &(&1.status in @waiting_you)) do
       %{status: "awaiting_answer"} -> "has a question for you"
-      %{op_type: type} = op -> wants(type, nil, roots, op)
+      %{op_type: type} = op -> wants(type, %{}, roots, op)
       nil -> "waiting for you"
     end
   end
 
   defp wants(tool, args, roots, op \\ nil) do
     path =
-      case decode(args) do
+      case args do
         %{"path" => p} when is_binary(p) and p != "" -> scrub(p, roots)
         _ -> op && title_rest(op.title, roots)
       end
@@ -948,9 +948,33 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
 
   defp header_or_fallback(_), do: "Question 1"
 
+  @one_file ~w(edit_file write_file delete_file)
+
+  # What a request is named by: its arguments, or what the card of a call that is
+  # too long for them begins with (`ApprovalCall`).
+  defp named_by(%{"arguments_preview" => preview, "tool" => tool}) when is_binary(preview) do
+    case {decode(preview), preview, tool} do
+      {args, _preview, _tool} when args != %{} -> args
+      {_none, "{" <> _, _tool} -> %{}
+      {_none, _preview, "run_command"} -> %{"command" => preview}
+      {_none, "name: " <> name, "workflow_run"} -> %{"name" => first_line(name)}
+      {_none, _preview, t} when t in @one_file -> %{"path" => first_line(preview)}
+      _other -> %{}
+    end
+  end
+
+  defp named_by(_card), do: %{}
+
+  defp first_line(text) do
+    case String.split(text, "\n", parts: 3) do
+      [line, "⋯ " <> _ | _] -> line <> "…"
+      [line | _] -> line
+    end
+  end
+
   # The literal request: the command itself, else the tool and its path.
   defp approval_text(card, roots) do
-    args = decode(card["arguments_preview"])
+    args = named_by(card)
     command = card["command"] || (card["tool"] == "run_command" && args["command"])
 
     cond do
@@ -968,7 +992,7 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
           String.trim(args["name"]) != "" ->
         "/" <> (args["name"] |> String.trim() |> String.trim_leading("/") |> literal())
 
-      card["tool"] == "workflow_run" ->
+      card["tool"] == "workflow_run" and card["arguments_detail_ref"] == nil ->
         "a one-off workflow"
 
       true ->

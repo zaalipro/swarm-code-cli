@@ -190,8 +190,6 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.Schema do
 
   def relations?(%{__struct__: DTO.Approval} = approval) do
     String.trim(approval.tool) != "" and
-      (is_nil(approval.arguments_detail_ref) or
-         byte_size(approval.arguments_preview) < approval.arguments_detail_ref.total_bytes) and
       Enum.uniq(approval.allowed_decisions) == approval.allowed_decisions and
       (:always_prefix not in approval.allowed_decisions or
          (is_binary(approval.command_family) and String.trim(approval.command_family) != ""))

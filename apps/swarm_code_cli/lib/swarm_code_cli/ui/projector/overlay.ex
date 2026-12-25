@@ -28,7 +28,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
   alias SwarmCodeCLI.UI.{Drafts, Keymap, MainView, SafeText, Theme, Width}
   alias SwarmCodeCLI.UI.Projector.{ApprovalCard, Density, Support}
   alias SwarmCodeCLI.UI.Projector.Panel.Model, as: PanelModel
-  alias SwarmCodeCLI.UI.Projector.Panel.Name
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Name}
   alias SwarmCodeCLI.UI.Reducer.Hint
   alias SwarmCodeCLI.UI.Reducer.Overlay, as: OverlayState
   alias SwarmCodeCLI.UI.Scene.{Block, Cursor, Rect, Region, Span}
@@ -637,34 +637,32 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
     age = if asked, do: "asked " <> seconds(state.now - asked) <> " ago · ", else: ""
     reason = (approval && approval.reason) || ""
 
-    verb =
-      case approval && {approval.tool, approval.permission} do
-        # pass73 G2 (QA Q2-07): a workflow run is named, not "a command".
-        {"workflow_run", _} -> " wants to " <> ApprovalCard.verb(ApprovalCard.facts(item))
-        {_, :execute} -> " wants to run a command"
-        {_, :read} -> " wants to read"
-        _ -> " wants to change a file"
+    # pass73 G2 (QA Q2-07): a workflow run is named, not "a command".
+    verb = " wants to " <> ApprovalCard.verb(ApprovalCard.facts(item))
+
+    left = [
+      {if(focus?, do: one_cell(state, "▌", "|"), else: " "), st(state, :accent)},
+      {"! NEEDS YOU", bold(state, :warning)},
+      {"   " <> agent_name(state, agent) <> verb, st(state, :text_primary)}
+    ]
+
+    right = [{age <> "#{waiting} waiting ", st(state, :text_faint)}]
+    why = [{"   " <> reason, st(state, :text_muted)}]
+
+    # A reason with no room beside the title is quoted with the call.
+    {left, call} =
+      cond do
+        reason == "" -> {left, ApprovalCard.call_text(item)}
+        cells(state, left ++ why ++ right) < width -> {left ++ why, ApprovalCard.call_text(item)}
+        true -> {left, ApprovalCard.call_text(item) <> "\n— " <> reason}
       end
 
-    title =
-      spread(
-        state,
-        [
-          {if(focus?, do: one_cell(state, "▌", "|"), else: " "), st(state, :accent)},
-          {"! NEEDS YOU", bold(state, :warning)},
-          {"   " <> agent_name(state, agent) <> verb, st(state, :text_primary)},
-          {if(reason == "", do: "", else: "   " <> reason), st(state, :text_muted)}
-        ],
-        [{age <> "#{waiting} waiting ", st(state, :text_faint)}],
-        width
-      )
-
-    literal = literal(approval)
+    title = spread(state, left, right, width)
+    total = approval && approval.arguments_detail_ref
 
     request =
-      literal
-      |> wrap(state, width - 6)
-      |> Enum.take(3)
+      call
+      |> Draw.quoted(width - 6, 3, state, total && total.total_bytes)
       |> Enum.with_index()
       |> Enum.map(fn {text, i} ->
         prefix =
@@ -714,16 +712,6 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
   end
 
   defp band_rows(_state, _agent, _item, _width), do: []
-
-  defp literal(nil), do: ""
-
-  defp literal(approval) do
-    Enum.find(
-      [approval.command, approval.arguments_preview, approval.tool],
-      "",
-      &(is_binary(&1) and String.trim(&1) != "")
-    )
-  end
 
   defp asked_at(%{requested_at: at}, _item) when is_integer(at) and at > 0, do: at
   defp asked_at(_approval, %{created_at: at}) when is_integer(at) and at > 0, do: at
@@ -1307,7 +1295,7 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
           [
             [],
             [
-              {"! asked to " <> short_request(approval), st(state, :warning)},
+              {"! asked to " <> short_request(item), st(state, :warning)},
               {"   " <> age, st(state, :text_faint)}
             ]
           ]
@@ -1328,8 +1316,10 @@ defmodule SwarmCodeCLI.UI.Projector.Overlay do
     waiting ++ now
   end
 
-  defp short_request(%{permission: :execute} = approval), do: "run " <> literal(approval)
-  defp short_request(approval), do: "change " <> literal(approval)
+  defp short_request(%{approval: %{permission: :execute}} = item),
+    do: "run " <> PanelModel.request(item)
+
+  defp short_request(item), do: PanelModel.request(item)
 
   defp now_sentence(state) do
     agent = OverlayState.agent(state)

@@ -21,7 +21,7 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   """
   alias SwarmCodeCLI.UI.{ActionTarget, Layout, SafeText, Width}
   alias SwarmCodeCLI.UI.Projector.{RunRow, Support}
-  alias SwarmCodeCLI.UI.Projector.Panel.Name
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Name}
 
   # Decisions in the order the keys are read, with the key that makes each.
   # `:always_allow` is the legacy name the service reads as "for this run"
@@ -36,6 +36,8 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   ]
 
   @scroll_key "dialog_scroll"
+  @one_file ~w(edit_file write_file delete_file)
+  @path_keys ~w(path file_path file filename)
 
   # --- decisions --------------------------------------------------------------------
 
@@ -84,23 +86,35 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   # --- facts ------------------------------------------------------------------------
 
-  @doc "What the approval would do, where and why, from the daemon's facts and the arguments."
+  @doc """
+  What the approval would do, where and why, from the daemon's facts and the
+  arguments. `text` is the call as the service wrote it out, for one too long to
+  send its arguments: the command or the file first, then the rest, with a line
+  `⋯ N bytes not shown ⋯` where it leaves something out. A short call has its
+  `arguments`, whole, and no `text`.
+  """
   def facts(item) do
     approval = item.approval || %{}
     preview = Map.get(approval, :arguments_preview) || ""
     arguments = decode(preview)
     tool = Map.get(approval, :tool) || ""
+    text = text(approval)
 
-    # A command tool whose preview is not JSON previews the command itself.
+    # An older service cut the arguments themselves: what is there of them is
+    # shown as it is.
     command =
       first_present([
         Map.get(approval, :command),
         string(arguments["command"]),
         string(arguments["cmd"]),
-        if(tool == "run_command" and arguments == %{}, do: preview)
+        if(tool == "run_command" and arguments == %{} and preview != "{}", do: preview)
       ])
 
-    path = first_present(Enum.map(~w(path file_path file filename), &string(arguments[&1])))
+    path =
+      first_present([
+        if(text && tool in @one_file, do: text |> lines() |> hd())
+        | Enum.map(@path_keys, &string(arguments[&1]))
+      ])
 
     %{
       tool: tool,
@@ -108,10 +122,12 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       command: command,
       path: path,
       arguments: arguments,
+      text: text,
       preview: preview,
       subject: command || path || compact(preview),
       cwd: first_present([Map.get(approval, :cwd), string(arguments["workdir"])]),
-      reason: first_present([Map.get(approval, :reason), string(arguments["justification"])]),
+      # The arguments have all of it.
+      reason: first_present([string(arguments["justification"]), Map.get(approval, :reason)]),
       family: first_present([Map.get(approval, :command_family)]),
       classification: Map.get(approval, :classification),
       agent: first_present([Map.get(approval, :agent_name)]),
@@ -119,6 +135,17 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       # time by the engine; nil from an older daemon).
       read_only?: Map.get(approval, :approval_mode) in ["read_only", :read_only]
     }
+  end
+
+  # Arguments are a JSON object, whole or cut by an older service; the service's
+  # own text never starts like one.
+  defp text(approval) do
+    preview = Map.get(approval, :arguments_preview) || ""
+    start = String.trim_leading(preview)
+
+    if start != "" and not String.starts_with?(start, "{") and
+         first_present([Map.get(approval, :command)]) == nil,
+       do: preview
   end
 
   defp decode(preview) do
@@ -198,9 +225,11 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   # pass73 G1 (QA Q1-07): "run the workflow /format-check", not "run
   # workflow run".
-  def verb(%{tool: "workflow_run", arguments: arguments}) do
-    case string(arguments["name"]) do
-      name when is_binary(name) and name != "" -> "run the workflow /" <> String.trim(name)
+  def verb(%{tool: "workflow_run", arguments: arguments} = facts) do
+    case {string(arguments["name"]), Map.get(facts, :text)} do
+      {name, _} when is_binary(name) and name != "" -> "run the workflow /" <> String.trim(name)
+      {_, "name: " <> rest} -> "run the workflow /" <> (rest |> lines() |> hd())
+      {_, text} when is_binary(text) -> "run a workflow"
       _ -> "run a one-off workflow"
     end
   end
@@ -213,80 +242,136 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   # --- the body -----------------------------------------------------------------------
 
+  @doc """
+  The call in lines of text, as the card shows it before wrapping: all of it, or
+  with a line that says how much is left out. For the surfaces that quote a request.
+  """
+  def call_text(item), do: item |> facts() |> body() |> Enum.map_join("\n", &elem(&1, 0))
+
+  @doc "How long the whole call is when the card leaves some of it out, in words, else nil."
+  def size_words(%{approval: %{arguments_detail_ref: %{total_bytes: total}}}), do: bytes(total)
+  def size_words(_item), do: nil
+
   # The source lines the card shows about the call, before wrapping, each with
   # its kind: the command (shell-coloured on the code surface), the file and
-  # the change as a small diff, or the arguments one per line.
+  # the change as a small diff, or the arguments one per line. Whatever else the
+  # call says comes after it: an argument that is not drawn is one the user does
+  # not know of.
   defp body(facts) do
     cond do
+      facts.text ->
+        text_lines(facts)
+
+      facts.arguments == %{} and facts.command == nil and facts.preview not in ["", "{}"] ->
+        [{compact(facts.preview), :plain}]
+
       # The workflow's name is in the title and `continue` is how the agent
       # hears back: neither is the user's decision. What is left (its args,
       # a one-off's source and budget) is.
       # pass73 G2 (QA Q2-04): nor are empty args, which read "args: {}".
       facts.tool == "workflow_run" ->
         facts.arguments
-        |> Map.drop(["name", "continue"])
-        |> Enum.reject(fn {_key, value} -> value in [%{}, [], nil, ""] end)
-        |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.flat_map(fn {key, value} -> argument_lines(key, value) end)
+        |> Map.drop(if(long_name?(facts.arguments["name"]), do: [], else: ["name"]))
+        |> Map.delete("continue")
+        |> Map.reject(fn {_key, value} -> value in [%{}, [], nil, ""] end)
+        |> others(facts)
 
       facts.command ->
-        facts.command
-        |> String.trim_trailing()
-        |> String.split(["\r\n", "\n"])
-        |> Enum.map(&{&1, :command})
+        command =
+          facts.command
+          |> String.trim_trailing()
+          |> lines()
+          |> Enum.map(&{&1, :command})
 
-      facts.path != nil and facts.read_only? ->
-        [{facts.path, :path}] ++ ask_lines(facts.tool, facts.arguments)
+        # Where it runs and why have their own rows on the card.
+        command ++
+          (facts.arguments
+           |> without("command", facts.command)
+           |> without("cmd", facts.command)
+           |> without("workdir", facts.cwd)
+           |> without("justification", facts.reason)
+           |> others(facts))
 
       facts.path ->
-        [{facts.path, :path}] ++ change_lines(facts.arguments)
+        key = Enum.find(@path_keys, &(facts.arguments[&1] == facts.path))
+        {edits, rest} = edits(Map.delete(facts.arguments, key))
 
-      facts.arguments != %{} ->
-        facts.arguments
-        |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.flat_map(fn {key, value} -> argument_lines(key, value) end)
-
-      facts.preview != "" ->
-        [{compact(facts.preview), :plain}]
+        [{one_line(facts.path), :path}] ++
+          Enum.flat_map(edits, &edit(&1, facts)) ++ others(rest, facts)
 
       true ->
-        []
+        others(facts.arguments, facts)
     end
   end
 
-  # cli020 E14: what a read-only ask would change, in at most @ask_lines
-  # lines: `edit_file` as a line diff of each edit's old → new text (the
-  # bounded arguments; `List.myers_difference/2`, as `UI.UnifiedDiff` only
-  # reads git's text), `write_file` as the first lines of its content.
-  @ask_lines 12
+  # The service's text: the command and then the reason, or a first line that names
+  # the file or the tool. Its line about a cut is no part of the call.
+  defp text_lines(facts) do
+    [first | rest] = lines(facts.text)
 
-  defp ask_lines("write_file", arguments) do
-    case string(arguments["content"]) do
-      nil -> []
-      content -> content |> String.split(["\r\n", "\n"]) |> Enum.map(&{&1, :plain}) |> capped()
-    end
+    {command, others} =
+      if facts.tool == "run_command",
+        do: Enum.split_while(rest, &(not String.starts_with?(&1, "— "))),
+        else: {[], rest}
+
+    # A command that starts like JSON has the tool's name on a line before it.
+    named? = facts.tool != "run_command" or first == facts.tool
+
+    [{first, if(named?, do: :path, else: :command)}] ++
+      Enum.map(command, &{&1, text_kind(&1, :command)}) ++
+      Enum.map(others, &{&1, text_kind(&1, :plain)})
   end
 
-  defp ask_lines(_tool, arguments) do
-    edits =
-      case arguments["edits"] do
-        edits when is_list(edits) -> Enum.filter(edits, &is_map/1)
-        _ -> [arguments]
+  defp text_kind("⋯ " <> _, _kind), do: :omitted
+  defp text_kind(_line, kind), do: kind
+
+  # More than the title has room for.
+  defp long_name?(name), do: is_binary(name) and (byte_size(name) > 40 or name =~ ~r/\n/)
+
+  defp lines(text), do: String.split(text, ["\r\n", "\n"])
+
+  # `arguments` without `key` when its value is drawn elsewhere, as it is there.
+  defp without(arguments, key, value),
+    do: if(arguments[key] == value, do: Map.delete(arguments, key), else: arguments)
+
+  defp one_line(text), do: if(text =~ ~r/[\r\n]/, do: Jason.encode!(text), else: text)
+
+  # The edits of one call, and the arguments that belong to none of them.
+  defp edits(%{"edits" => [_ | _] = edits} = arguments) do
+    if Enum.all?(edits, &is_map/1),
+      do: {edits, Map.delete(arguments, "edits")},
+      else: {[], arguments}
+  end
+
+  defp edits(arguments), do: {[arguments], %{}}
+
+  # One edit: its old and its new text as a small diff (`List.myers_difference/2`
+  # in a read-only ask, as `UI.UnifiedDiff` only reads git's text; the first lines
+  # of the content for `write_file`), then what else it says.
+  defp edit(edit, facts) do
+    old = Enum.find(~w(old_string old), &is_binary(edit[&1]))
+    new = Enum.find(~w(new_string new content), &is_binary(edit[&1]))
+    rest = Map.drop(edit, [old, new])
+
+    change =
+      cond do
+        not facts.read_only? ->
+          marked(edit[old], "- ", :del) ++ marked(edit[new], "+ ", :add)
+
+        facts.tool == "write_file" and old == nil ->
+          Enum.map(lines(edit[new] || ""), &{&1, :plain})
+
+        true ->
+          line_diff(edit[old] || "", edit[new] || "")
       end
 
-    edits
-    |> Enum.flat_map(fn edit ->
-      old = string(edit["old_string"]) || string(edit["old"]) || ""
-      new = string(edit["new_string"]) || string(edit["new"]) || string(edit["content"]) || ""
-      line_diff(old, new)
-    end)
-    |> capped()
+    change ++ others(rest, facts)
   end
 
   defp line_diff(old, new) do
     split = fn
       "" -> []
-      text -> String.split(text, ["\r\n", "\n"])
+      text -> lines(text)
     end
 
     split.(old)
@@ -298,53 +383,40 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     end)
   end
 
-  defp capped(lines) do
-    case Enum.split(lines, @ask_lines) do
-      {shown, []} -> shown
-      {shown, rest} -> shown ++ [{"… #{length(rest)} more", :omitted}]
-    end
-  end
-
-  defp change_lines(arguments) do
-    edits =
-      case arguments["edits"] do
-        edits when is_list(edits) -> Enum.filter(edits, &is_map/1)
-        _ -> [arguments]
-      end
-
-    Enum.flat_map(edits, fn edit ->
-      old = string(edit["old_string"]) || string(edit["old"])
-      new = string(edit["new_string"]) || string(edit["new"]) || string(edit["content"])
-
-      marked(old, "- ", :del) ++ marked(new, "+ ", :add)
-    end)
-  end
-
   defp marked(nil, _mark, _kind), do: []
+  defp marked(text, mark, kind), do: text |> lines() |> Enum.map(&{mark <> &1, kind})
 
-  defp marked(text, mark, kind),
-    do: text |> String.split(["\r\n", "\n"]) |> Enum.map(&{mark <> &1, kind})
+  # Arguments one per line, each with its name.
+  defp others(arguments, facts) do
+    arguments
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {key, value} -> argument_lines(name(key), value, facts) end)
+  end
 
-  defp argument_lines(key, value) when is_binary(value) do
-    case String.split(value, ["\r\n", "\n"]) do
-      [one] -> [{key <> ": " <> one, :plain}]
-      many -> [{key <> ":", :plain} | Enum.map(many, &{"  " <> &1, :plain})]
+  # `a: b` as a name would read as the name `a` with a value.
+  defp name(key), do: if(key =~ ~r/\A[\w.-]+\z/, do: key, else: Jason.encode!(key))
+
+  defp argument_lines(name, value, facts) when is_binary(value) do
+    case lines(value) do
+      # A server is sent the text "false" or the value false: not the same call.
+      [one] ->
+        [{name <> ": " <> if(quoted?(one, facts), do: Jason.encode!(one), else: one), :plain}]
+
+      many ->
+        [{name <> ":", :plain} | Enum.map(many, &{"  " <> &1, :plain})]
     end
   end
 
-  defp argument_lines(key, value) do
-    case Jason.encode(value) do
-      {:ok, json} -> [{key <> ": " <> json, :plain}]
-      _ -> []
-    end
-  end
+  defp argument_lines(name, value, _facts), do: [{name <> ": " <> Jason.encode!(value), :plain}]
+
+  defp quoted?(text, %{tool: "mcp__" <> _}), do: match?({:ok, _value}, Jason.decode(text))
+  defp quoted?(_text, _facts), do: false
 
   # The card redraws on every frame, so a body past a few KiB keeps its start
-  # and its end and says, in the card, how much of the middle it leaves to
-  # the full arguments (the palette's "Full arguments" when the daemon sent a
-  # reference). Commands and file changes are far under the budget.
-  @head_bytes 3_072
-  @tail_bytes 1_024
+  # and its end and says, in the card, how much of the middle it leaves out.
+  # What the service sends is under the budget, even as a diff of empty lines.
+  @head_bytes 12_288
+  @tail_bytes 4_096
 
   defp bounded(lines) do
     size = Enum.reduce(lines, 0, fn {line, _}, sum -> sum + byte_size(line) + 1 end)
@@ -518,6 +590,8 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   # --- layout -------------------------------------------------------------------------
 
   @command_rows 6
+  # A read-only ask: the file, and about a dozen lines of the change.
+  @ask_rows 13
 
   @doc """
   The card for the approval waiting in the composer slot, at `width` cells
@@ -538,7 +612,9 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
   a header with the glyph, the agent, the verb and the risk word in its
   colour; the reason on its own line; the command in a code block wrapped
   between shell words, at most six lines until Enter shows all (K's
-  `selection["approval_all"]`, paged with PgUp/PgDn in either form); the
+  `selection["approval_all"]`, paged with PgUp/PgDn in either form); of a call
+  the service sent only a part of, as many as there is room for, until Enter
+  opens the whole call; the
   decisions as key chips with even spacing; and one blank row under it, so
   the card never touches the composer. Every row of it is drawn in main:
 
@@ -576,7 +652,12 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   defp waiting(state), do: SwarmCodeCLI.UI.Projector.Composer.waiting_approvals(state)
 
-  defp build(item, rest, state, width, main_rows) do
+  # The reason has rows of its own, up to three. One that is longer, or for which
+  # the rows are missing, is there with its start, and with the call's own lines
+  # whole, where all of them can be read.
+  @reason_rows 3
+
+  defp build(item, rest, state, width, main_rows, reason_below? \\ false) do
     policy = state.capabilities.ambiguous_width
     facts = facts(item)
     frame = frame(state)
@@ -590,8 +671,7 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     limits = %{SafeText.Limits.content() | ambiguous_width: policy}
 
     lines =
-      facts
-      |> body()
+      (body(facts) ++ elsewhere(facts, reason_below?, inner, policy))
       |> bounded()
       |> Enum.map(fn {line, kind} ->
         {line |> SwarmCodeCLI.UI.Projector.Density.external(limits) |> SafeText.value(), kind}
@@ -599,28 +679,86 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
       |> display_lines(room, policy)
 
     total = length(lines)
-    expanded? = expanded?(state, item)
+    whole? = size_words(item) != nil
+    expanded? = expanded?(state, item) and not whole?
     keys = key_rows(keys(item, facts, state), inner - 1, state)
     reason = reason_text(facts, state)
+    wrapped = Draw.wrap(reason, max(1, inner - 1), @reason_rows + 1, state)
+    reason = if reason_below?, do: [reason], else: wrapped
 
     # Rows the card may take from main: most of it, never all of it.
     budget = max(6, div(main_rows * 2, 3))
-    fixed = 1 + length(keys) + 1 + 1
-    # cli020 E14: a read-only ask shows its whole bounded change (the path,
-    # @ask_lines lines and the count).
+    fixed = 1 + length(keys) + 1 + length(reason)
+
     limit =
       cond do
         expanded? -> total
-        facts.read_only? and facts.path != nil -> min(total, @ask_lines + 2)
+        whole? or (facts.read_only? and facts.path != nil) -> min(total, @ask_rows)
         true -> min(total, @command_rows)
       end
 
-    {spacer?, gaps?, reason?, shown} = fit(fixed, limit, total, budget)
-    first = scroll(state, item, total, shown)
-    more = more_words(first, shown, total, expanded?, state)
-    visible = lines |> Enum.drop(first) |> Enum.take(shown)
+    {spacer?, gaps?, reason?, shown} = fit(fixed, limit, total, budget, whole?)
 
-    gap = if gaps?, do: [blank_row(frame, card, state)], else: []
+    fits? =
+      reason? and length(reason) <= @reason_rows and (length(reason) == 1 or shown == limit)
+
+    {lines, total} = if whole?, do: {ends(lines, shown), shown}, else: {lines, total}
+
+    if facts.reason && not reason_below? && not fits?,
+      do: build(item, rest, state, width, main_rows, true),
+      else:
+        rows(item, rest, facts, state, width, %{
+          card: card,
+          frame: frame,
+          lines: lines,
+          keys: keys,
+          reason: if(reason?, do: reason, else: []),
+          gaps?: gaps?,
+          spacer?: spacer?,
+          expanded?: expanded?,
+          shown: shown,
+          total: total
+        })
+  end
+
+  # Of a call that can be opened whole the card shows how it begins and how it
+  # ends, in the rows there are. A long reason cannot take the rows the end of the
+  # command is in.
+  defp ends(lines, shown) do
+    {command, others} =
+      Enum.split_while(lines, fn {_, _, kind} -> kind in [:command, :omitted] end)
+
+    rows = if command == [], do: shown, else: min(length(others), div(shown, 4))
+    middle_out(command, shown - rows) ++ middle_out(others, rows)
+  end
+
+  defp middle_out(lines, rows) when length(lines) <= rows, do: lines
+  defp middle_out(lines, rows) when rows < 2, do: Enum.take(lines, rows)
+
+  defp middle_out(lines, rows) do
+    tail = div(rows - 1, 2)
+    middle = {"", "⋯ the middle is not shown here ⋯", :omitted}
+    Enum.take(lines, rows - 1 - tail) ++ [middle] ++ Enum.take(lines, -tail)
+  end
+
+  # What the card's own rows may not have room for.
+  defp elsewhere(facts, reason_below?, inner, policy) do
+    where = facts.cwd && facts.arguments["workdir"] && where_words(facts)
+
+    if(reason_below?, do: [{"— " <> compact(facts.reason), :plain}], else: []) ++
+      if(where && Width.cells(where, policy) > div(inner, 3),
+        do: [{"workdir: " <> one_line(facts.cwd), :plain}],
+        else: []
+      )
+  end
+
+  defp rows(item, rest, facts, state, width, drawn) do
+    %{card: card, frame: frame, shown: shown, total: total, expanded?: expanded?} = drawn
+    first = scroll(state, item, total, shown)
+    more = more_words(first, shown, total, expanded?, item, state)
+    visible = drawn.lines |> Enum.drop(first) |> Enum.take(shown)
+
+    gap = if drawn.gaps?, do: [blank_row(frame, card, state)], else: []
 
     # A call with nothing to show (a saved workflow without args) keeps one
     # gap between the header and the keys, not two.
@@ -634,12 +772,12 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     # A blank row above the card, when there is room, keeps the transcript
     # off its top border; the one under it is never given up.
     rows =
-      if(spacer?, do: [separator()], else: []) ++
+      if(drawn.spacer?, do: [separator()], else: []) ++
         [top_row(item, facts, frame, card, state)] ++
-        if(reason?, do: [text_row(reason, :text_muted, frame, card, state)], else: []) ++
+        Enum.map(drawn.reason, &text_row(&1, :text_muted, frame, card, state)) ++
         gap ++
         code ++
-        Enum.map(keys, &keys_row(&1, frame, card, state)) ++
+        Enum.map(drawn.keys, &keys_row(&1, frame, card, state)) ++
         [bottom_row(item, rest, facts, frame, card, state), separator()]
 
     growth = length(rows)
@@ -655,9 +793,10 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   # What fits `budget` rows, as `{spacer?, gaps?, reason?, shown}`: the
   # blank row above the card goes first, then the gaps inside it, then
-  # command lines down to one (with its "more" line), then the reason.
-  defp fit(fixed, limit, total, budget) do
-    more = fn shown -> if shown < total, do: 1, else: 0 end
+  # command lines down to one (with its "more" line), then the reason. A call to
+  # open whole has that line however much of it the card shows.
+  defp fit(fixed, limit, total, budget, whole?) do
+    more = fn shown -> if whole? or shown < total, do: 1, else: 0 end
     need = fn spacer, gaps, shown -> fixed + spacer + gaps + 1 + shown + more.(shown) end
 
     cond do
@@ -687,17 +826,45 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
     first |> min(max(0, total - shown)) |> max(0)
   end
 
-  defp more_words(_first, shown, total, _expanded?, _state) when shown >= total, do: nil
+  # What is not on the card, and what Enter does about it now.
+  defp more_words(first, shown, total, expanded?, item, state) do
+    size = size_words(item)
+    typing? = String.trim(SwarmCodeCLI.UI.Keymap.draft_text(state)) != ""
 
-  defp more_words(0, shown, total, false, state) do
-    n = total - shown
-    "#{ellipsis(state)} #{n} more #{if n == 1, do: "line", else: "lines"} · Enter shows all"
-  end
+    hidden =
+      cond do
+        shown >= total ->
+          nil
 
-  defp more_words(first, shown, total, expanded?, state) do
-    dash = if state.capabilities.ascii?, do: "-", else: "–"
-    tail = if expanded?, do: "", else: " · Enter shows all"
-    "lines #{first + 1}#{dash}#{first + shown} of #{total} · PgUp PgDn" <> tail
+        first == 0 and not expanded? ->
+          n = total - shown
+          "#{ellipsis(state)} #{n} more #{if n == 1, do: "line", else: "lines"}"
+
+        true ->
+          dash = if state.capabilities.ascii?, do: "-", else: "–"
+          "lines #{first + 1}#{dash}#{first + shown} of #{total} · PgUp PgDn"
+      end
+
+    enter =
+      cond do
+        SwarmCodeCLI.UI.Keymap.whole_call(state, item.id) ->
+          "Enter opens the whole call · " <> size
+
+        size ->
+          "the whole call is " <> size
+
+        # Enter sends a message that is being typed.
+        hidden == nil or expanded? or typing? ->
+          nil
+
+        true ->
+          "Enter shows all"
+      end
+
+    case Enum.reject([hidden, enter], &is_nil/1) do
+      [] -> nil
+      words -> Enum.join(words, " · ")
+    end
   end
 
   # --- rows ---------------------------------------------------------------------------
@@ -794,7 +961,7 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
         :path -> [{text, tint(:text_primary, state, [:bold])}]
         :add -> [{text, tint(:success, state)}]
         :del -> [{text, tint(:error, state)}]
-        :omitted -> [{text, tint(:text_faint, state)}]
+        :omitted -> [{dots(text, state), tint(:text_faint, state)}]
         _ -> [{text, tint(:text_muted, state)}]
       end
       |> clip(inner - 2, state)
@@ -1207,6 +1374,9 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   defp ellipsis(%{capabilities: %{ascii?: true}}), do: "..."
   defp ellipsis(_state), do: "…"
+
+  defp dots(text, %{capabilities: %{ascii?: true}}), do: String.replace(text, "⋯", "...")
+  defp dots(text, _state), do: text
 
   defp plain(state), do: tint(:text_primary, state)
 

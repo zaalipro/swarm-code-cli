@@ -12,7 +12,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
   alias SwarmCodeCLI.UI.DataSource.Lane
   alias SwarmCodeCLI.UI.MainView
   alias SwarmCodeCLI.UI.Projector.Support
-  alias SwarmCodeCLI.UI.Projector.Panel.{Glyph, Name}
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Glyph, Name}
   alias SwarmCodeCLI.UI.Projector.Inspector.{Hive, Words}
 
   # `:turn_limit` is the client's own (pass 75): the wire says `done` with
@@ -511,9 +511,12 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
   def request(%{approval: %{command: command}}) when is_binary(command) and command != "",
     do: flat(command)
 
-  def request(%{approval: %{tool: tool, arguments_preview: preview}})
-      when tool in ["edit_file", "write_file", "edit_files"],
-      do: "edit " <> path_of(preview)
+  def request(%{approval: %{tool: tool, arguments_preview: preview}} = item)
+      when tool in ["edit_file", "write_file", "edit_files"] do
+    # The text of a call too long for its arguments begins with its files.
+    facts = SwarmCodeCLI.UI.Projector.ApprovalCard.facts(item)
+    "edit " <> (facts.path || (facts.text && first_line(facts.text)) || path_of(preview))
+  end
 
   def request(%{approval: %{tool: "run_command", arguments_preview: preview}})
       when is_binary(preview) do
@@ -521,8 +524,12 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
       {:ok, %{"command" => command}} when is_binary(command) ->
         flat(command)
 
+      # The service's own text of a long call, whatever that quotes.
+      _ when binary_part(preview, 0, 1) != "{" ->
+        flat(preview)
+
       _ ->
-        # The closing quote may be past the preview's cut.
+        # The closing quote may be past an older service's cut.
         case Regex.run(~r/"command"\s*:\s*"((?:[^"\\]|\\.)*)/, preview) do
           [_, command] -> command |> unescape() |> flat()
           _ -> flat(preview)
@@ -531,8 +538,13 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
   end
 
   # pass73 G2 (QA Q2-07): the workflow by its command, not "workflow_run {…}".
-  def request(%{approval: %{tool: "workflow_run"}} = item),
-    do: workflow_request(SwarmCodeCLI.UI.Projector.ApprovalCard.facts(item).arguments["name"])
+  def request(%{approval: %{tool: "workflow_run"}} = item) do
+    case SwarmCodeCLI.UI.Projector.ApprovalCard.facts(item) do
+      %{text: "name: " <> name} -> workflow_request(first_line(name))
+      %{text: text} when is_binary(text) -> "a workflow"
+      %{arguments: arguments} -> workflow_request(arguments["name"])
+    end
+  end
 
   def request(%{approval: %{arguments_preview: preview, tool: tool}}) when is_binary(preview),
     do: String.trim(tool <> " " <> first_line(preview))
@@ -544,6 +556,25 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Model do
     do: "/" <> (name |> String.trim() |> String.trim_leading("/"))
 
   defp workflow_request(_name), do: "a one-off workflow"
+
+  @doc "What an ask says, in at most `rows` rows; of a request that says how much is missing."
+  def ask_rows(%{verb: :question}, text, cells, rows, state),
+    do: Draw.wrap(text, cells, rows, state)
+
+  # The run's own list has only the start of a long command; the approval has more
+  # of it, or the size of all of it.
+  def ask_rows(ask, text, cells, rows, state) do
+    item =
+      if ask.verb == :command,
+        do:
+          state.read_model.interactions
+          |> Map.values()
+          |> Enum.find(&(&1.kind == :approval and &1.id == ask.id))
+
+    ref = item && item.approval && item.approval.arguments_detail_ref
+    text = if item, do: request(item), else: text
+    Draw.quoted(text, cells, rows, state, ref && ref.total_bytes)
+  end
 
   @doc "`text` on one line: its lines joined by a space, runs of blanks as one."
   def flat(text) when is_binary(text),

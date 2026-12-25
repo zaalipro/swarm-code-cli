@@ -1,0 +1,283 @@
+defmodule SwarmCodeCLI.UI.WholeCallTest do
+  @moduledoc """
+  An approval card shows the whole call, or it says how much of it is not there and
+  Enter opens the whole: read page by page, back with Esc, answered as before.
+  """
+  use ExUnit.Case, async: true
+
+  import SwarmCodeCLI.Cli020EHelpers, only: [screen_text: 1]
+
+  alias SwarmCodeCLI.Companion
+  alias SwarmCodeCLI.Test.Pass73Scenes
+  alias SwarmCodeCLI.UI.{Composer, Init, Input, Keymap, Reducer}
+  alias SwarmCodeCLI.UI.DataSource.{AdmissionError, Delivery, DTO}
+  alias SwarmCodeCLI.UI.Projector.{ApprovalCard, Status}
+  alias SwarmCodeCLI.UI.Projector.Panel.{Draw, Model}
+
+  @id "demo-approval-80"
+  @ref "demo-op-80:arguments"
+  @mark "⋯ 298,112 bytes not shown ⋯"
+
+  defp state(approval, opts \\ []) do
+    {columns, rows} = Keyword.get(opts, :size, {120, 44})
+    state = Pass73Scenes.screenshot_11(columns, rows, Keyword.take(opts, [:draft, :ascii?]))
+    item = state.read_model.interactions[@id]
+
+    approval =
+      struct!(
+        %DTO.Approval{
+          permission: :write,
+          classification: :normal,
+          allowed_decisions: [:approve, :deny, :deny_stop]
+        },
+        approval
+      )
+
+    state = put_in(state.read_model.interactions[@id], %{item | approval: approval})
+    if opts[:open?] == false, do: state, else: open(state)
+  end
+
+  defp open(state) do
+    {fresh, _} =
+      Reducer.init(%Init{
+        size: state.size,
+        capabilities: state.capabilities,
+        source_epoch: "epoch",
+        destination: state.destination
+      })
+
+    %{state | watches: fresh.watches, layers: [{:approval, @id}], focus: "cancel"}
+  end
+
+  defp item(state), do: state.read_model.interactions[@id]
+
+  defp call(tool, args, opts \\ []) do
+    fields = Keyword.get(opts, :fields, [])
+
+    state(
+      [tool: tool, arguments_preview: Jason.encode!(args)] ++ fields,
+      Keyword.delete(opts, :fields)
+    )
+  end
+
+  defp long_write(opts \\ []) do
+    body = Enum.map_join(1..20, "\n", &"head #{&1}")
+    tail = Enum.map_join(1..12, "\n", &"tail #{&1}") <> "\nthe very last line"
+    text = "docs/long.md\ncontent · 7,501 lines · 300,000 bytes\n#{body}\n#{@mark}\n#{tail}"
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 300_012}
+    state([tool: "write_file", arguments_preview: text, arguments_detail_ref: ref], opts)
+  end
+
+  defp press(state, input) do
+    {:ok, action} = Keymap.resolve(input, state, %{})
+    Reducer.update(state, action)
+  end
+
+  defp answer(state, effects, fields) do
+    {:query, request} =
+      Enum.find(effects, &match?({:query, %{kind: {:query_detail, _, _, _}}}, &1))
+
+    delivery = %Delivery{
+      kind: :response,
+      request_id: request.request_id,
+      watch_ref: nil,
+      scope: request.scope,
+      generation: request.generation,
+      revision: nil,
+      sequence: nil,
+      body: struct!(%DTO.DetailWindow{request_id: request.request_id}, fields)
+    }
+
+    {state, _} = Reducer.update(state, {:data, delivery})
+    {state, request}
+  end
+
+  test "every argument of a call that fits is on its card" do
+    text =
+      call(
+        "run_command",
+        %{"command" => "mix test", "timeout_ms" => 900_000, "background" => false},
+        fields: [command: "mix test", cwd: "."]
+      )
+      |> screen_text()
+
+    assert text =~ "$ mix test"
+    assert text =~ "timeout_ms: 900000"
+    assert text =~ "background: false"
+    refute text =~ "whole call"
+
+    edits = [
+      %{"old_string" => "a", "new_string" => "b", "replace_all" => true},
+      %{"old_string" => "c", "new_string" => "d"}
+    ]
+
+    text =
+      call("edit_file", %{"path" => "a.ex", "edits" => edits, "note" => "n"}) |> screen_text()
+
+    for part <- ["a.ex", "- a", "+ b", "replace_all: true", "- c", "+ d"],
+        do: assert(text =~ part)
+
+    # A server gets the text or the value: they do not look the same.
+    text =
+      call("mcp__x__y", %{"path" => "p", "force" => "true", "dry" => false, "a: b" => 1})
+      |> screen_text()
+
+    for part <- ["force: \"true\"", "dry: false", "\"a: b\": 1"], do: assert(text =~ part)
+  end
+
+  # The service writes them out; what it did not is written out here.
+  test "characters that hide or reorder text are drawn as their names" do
+    args = %{"command" => "ls a\u202Eb\u{E0041}c\rd"}
+
+    for state <- [
+          call("run_command", args),
+          state(tool: "run_command", arguments_preview: args["command"])
+        ] do
+      text = screen_text(state)
+      assert text =~ "U+202E"
+      assert text =~ "U+E0041"
+      assert text =~ "CR"
+      refute text =~ ~r/[\x{202E}\x{E0041}\r]/u
+    end
+  end
+
+  test "a reason too long for its rows can be read to its end" do
+    why = Enum.map_join(1..60, " ", &"because#{&1}") <> " and THE-REASON-ENDS"
+    args = %{"command" => "ls", "justification" => why}
+    state = call("run_command", args, fields: [command: "ls", reason: String.slice(why, 0, 300)])
+    assert screen_text(state) =~ "Enter shows all"
+    {state, []} = press(state, Input.key(:enter))
+    assert screen_text(state) =~ "THE-REASON-ENDS"
+  end
+
+  test "a long call shows how it begins and ends, its size, and what Enter does" do
+    for size <- [{120, 44}, {80, 24}] do
+      state = long_write(size: size)
+      text = screen_text(state)
+      assert text =~ "docs/long.md"
+      assert text =~ "the very last line"
+      assert text =~ ~r/⋯ .* ⋯/
+      assert text =~ "Enter opens the whole call · 293.0 KB"
+      assert Composer.enter_action(state) == :open_call
+      assert Status.enter_words(:open_call) == "open the whole call"
+      refute Keymap.show_all?(state, @id)
+    end
+
+    # Enter sends a message that is being typed, so the card does not claim it.
+    state = long_write(draft: "wait for me")
+    assert screen_text(state) =~ "the whole call is 293.0 KB"
+    refute screen_text(state) =~ "Enter opens"
+    refute Composer.enter_action(state) == :open_call
+    refute long_write(ascii?: true) |> screen_text() =~ "⋯"
+  end
+
+  test "a long command is shell text, and its own words cannot pass for the arguments" do
+    text = ~s(echo '{"command":"ls"}'\n#{@mark}\necho THE-DANGEROUS-END > danger.txt)
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 10_100}
+    state = state(tool: "run_command", arguments_preview: text, arguments_detail_ref: ref)
+    shown = screen_text(state)
+    assert shown =~ "$ echo '{"
+    assert shown =~ "THE-DANGEROUS-END"
+    assert Model.request(item(state)) =~ "THE-DANGEROUS-END"
+    assert ApprovalCard.facts(item(state)).arguments == %{}
+
+    # Nor does a long reason take the rows its end is in.
+    why = Enum.map_join(1..40, "\n", &"reason #{&1}")
+    lines = Enum.map_join(1..40, "\n", &"echo #{&1}")
+    text = "#{lines}\n#{text}\n— #{why}"
+    state = state(tool: "run_command", arguments_preview: text, arguments_detail_ref: ref)
+    shown = screen_text(state)
+    for part <- ["$ echo 1", "THE-DANGEROUS-END", "— reason 1"], do: assert(shown =~ part)
+  end
+
+  test "Enter opens the whole call, pages read on, Esc comes back to a card that y answers" do
+    state = long_write()
+    {opened, effects} = press(state, Input.key(:enter))
+    assert [{:detail, _run, @ref}, {:approval, @id}] = opened.layers
+
+    # The text to read has another length than the call it was made of.
+    total = 300_020
+    page = String.duplicate("a", 16_383) <> "\n"
+    ref = %DTO.DetailRef{id: @ref, total_bytes: total}
+
+    {opened, _} =
+      answer(opened, effects, detail_ref: ref, offset: 0, text: page, next_offset: 16_384)
+
+    assert opened.detail.window.text == page
+    assert screen_text(opened) =~ "The whole call"
+
+    answered = put_in(opened.read_model.interactions, %{})
+    assert screen_text(answered) =~ "This call was answered"
+
+    {next, effects} = Reducer.update(opened, {:detail_page, :next})
+
+    {next, request} =
+      answer(next, effects,
+        detail_ref: ref,
+        offset: 16_384,
+        text: String.duplicate("b", 16_384),
+        next_offset: 32_768
+      )
+
+    assert {:query_detail, @ref, 16_384, _} = request.kind
+    assert next.detail.window.offset == 16_384
+
+    {back, _} = press(next, Input.key(:escape))
+    assert [{:approval, @id}] = back.layers
+    assert screen_text(back) =~ "Enter opens the whole call"
+
+    assert {:ok, {:invoke, {:resolve_approval, _, _, @id, _, :approve}, _}} =
+             Keymap.resolve(Input.text_fragment(:press, "y", []), back, %{})
+  end
+
+  test "a window that does not open says why" do
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 5_242_880}
+
+    for {code, words} <- [
+          stale_revision: "no longer waits",
+          capacity_exceeded: "5.0 MB, too large to open here",
+          source_unavailable: "could not be loaded"
+        ] do
+      state = long_write()
+      state = put_in(state.read_model.interactions[@id].approval.arguments_detail_ref, ref)
+      {opened, effects} = press(state, Input.key(:enter))
+      {failed, _} = answer(opened, effects, state: :error, error: AdmissionError.new(code))
+      assert screen_text(failed) =~ words
+    end
+  end
+
+  test "what quotes a request in a few rows says how much is missing" do
+    long = String.duplicate("word ", 400)
+    state = state(tool: "run_command", arguments_preview: "ls")
+
+    assert ["ls -la"] = Draw.quoted("ls -la", 40, 2, state)
+    assert [_, last] = Draw.quoted(long, 40, 2, state)
+    assert last =~ ~r/… \+1\.\d KB$/u
+    assert [one] = Draw.quoted("ls -la", 40, 2, state, 10_000)
+    assert one =~ ~r/^ls -la \+9\.8 KB$/
+
+    # The run's own list has the start of the command only.
+    command = String.duplicate("echo a ", 400)
+    state = call("run_command", %{"command" => command}, fields: [command: command])
+    ask = %{verb: :command, id: @id}
+    assert [_, last] = Model.ask_rows(ask, "echo a …", 40, 2, state)
+    assert last =~ ~r/… \+2\.\d KB$/u
+  end
+
+  test "a card may be longer than the call it was made of" do
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 20}
+    written_out = "a<U+202E>b<U+202E>c<U+202E>d"
+    state = state(tool: "write_file", arguments_preview: written_out, arguments_detail_ref: ref)
+    assert {:ok, _} = DTO.PendingInteraction.validate(item(state))
+  end
+
+  test "the companion page has the call as the card does" do
+    [need] = long_write() |> companion_needs()
+    assert need.command =~ "docs/long.md\ncontent · 7,501 lines"
+    assert need.command =~ @mark
+    [need] = call("run_command", %{"command" => "ls", "timeout_ms" => 5}) |> companion_needs()
+    assert need.command == "ls\ntimeout_ms: 5"
+  end
+
+  defp companion_needs(state), do: Companion.View.build(state, 5).needs
+end

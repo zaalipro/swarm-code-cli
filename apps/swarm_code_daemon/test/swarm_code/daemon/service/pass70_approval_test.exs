@@ -208,6 +208,24 @@ defmodule SwarmCode.Daemon.Service.Pass70ApprovalTest do
     assert pending(c) == []
   end
 
+  test "the card of a long command is one the terminal takes, with the whole to open", c do
+    command = Enum.map_join(1..600, "\n", &"touch file-#{&1}.txt")
+    {run, approval} = start_turn(c, command)
+
+    assert {:ok, %DTO.PendingInteraction{approval: %DTO.Approval{} = card}} =
+             DTO.PendingInteraction.decode(approval)
+
+    assert {card.command, card.cwd, card.reason} == {nil, nil, nil}
+    assert card.arguments_preview =~ "touch file-600.txt"
+    assert card.arguments_detail_ref.id == approval["node_id"] <> ":arguments"
+    assert card.arguments_detail_ref.total_bytes > byte_size(card.arguments_preview)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             resolve(c, "deny-long", run, approval, "deny")
+
+    assert eventually(fn -> Conversations.get_run(run).status == "done" end)
+  end
+
   test "deny and stop settles the request, stops the run and leaves no waiting words", c do
     {run, approval} = start_turn(c, "touch pass70-denied.txt")
 

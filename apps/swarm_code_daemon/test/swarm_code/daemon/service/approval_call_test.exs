@@ -1,0 +1,321 @@
+defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
+  @moduledoc """
+  What a person reads before a tool call is approved is the whole call, or it says
+  how much of it is not shown, and the whole call can then be opened and read to
+  its last byte.
+  """
+  use ExUnit.Case, async: false
+
+  alias SwarmCode.Daemon.Service.ApprovalCall
+  alias SwarmCode.Domain.Engine
+  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
+  alias SwarmCode.Domain.{Cache, Conversations}
+  alias SwarmCode.Domain.Tools.Ref
+  alias SwarmCode.Test.C020Backend, as: B
+
+  @danger "echo THE-DANGEROUS-END > danger.txt"
+
+  # -------------------------------------------------- the texts, without a run
+
+  defp row(tool, args, name \\ nil) do
+    text = ApprovalText.build(name || tool, args)
+    node = %{op_type: tool, input: Jason.encode!(args) |> binary_slice(0, 8_192)}
+    approval = Map.merge(text, %{permission: :execute, safety: :normal, mode: "auto"})
+    [row] = PendingInteractions.rows(%{"n" => approval}, %{}, %{"n" => node}, "/work")
+    row
+  end
+
+  defp whole(tool, args, name \\ nil),
+    do: ApprovalCall.whole(ApprovalText.build(name || tool, args).full, tool)
+
+  defp mcp(server, tool),
+    do: %Ref{kind: :mcp, name: "mcp__#{server}__#{tool}", server_name: server, tool_name: tool}
+
+  test "a call that fits is its arguments, every one of them whole" do
+    args = %{
+      "list" => Enum.to_list(1..40),
+      "map" => Map.new(1..20, &{"key-#{&1}", &1}),
+      "deep" => %{"a" => %{"b" => %{"c" => %{"d" => %{"e" => %{"f" => "the bottom"}}}}}},
+      "text" => String.duplicate("x", 2_500) <> " the end"
+    }
+
+    card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
+    assert Jason.decode!(card.preview) == args
+    assert card.total == nil
+  end
+
+  test "a call that does not fit is the text that says what is missing, and has a size" do
+    command = Enum.map_join(1..400, "\n", &"echo step number #{&1}") <> "\n" <> @danger
+    card = ApprovalCall.card(row("run_command", %{"command" => command}))
+
+    assert card.command == nil
+    assert String.starts_with?(card.preview, "echo step number 1\n")
+    assert String.ends_with?(card.preview, @danger)
+    assert ApprovalText.cut?(card.preview)
+    assert card.total == byte_size(command)
+  end
+
+  # A client that knows of no text would take one that reads as JSON for the
+  # arguments of another call.
+  test "a cut command that starts like JSON is not taken for the arguments" do
+    command = ~s({"command": "ls"}) <> String.duplicate(" ", 9_000) <> "; rm -rf build"
+    card = ApprovalCall.card(row("run_command", %{"command" => command}))
+    assert String.starts_with?(card.preview, "run_command\n{")
+    assert String.ends_with?(card.preview, "; rm -rf build")
+  end
+
+  test "the short form, the long form and the whole call hide the same secrets" do
+    secrets = %{
+      "password" => "pw-SECRET-1",
+      "env" => %{"DATABASE_URL" => "postgres://u:SECRET-2@db/x", "PORT" => 4000},
+      "headers" => %{"X-Auth" => "SECRET-3" <> String.duplicate("z", 300), "Accept" => "json"},
+      "note" => "run it with password=SECRET-4 and api_key: SECRET-5",
+      "auth" => "Bearer SECRET-6-abcdefgh",
+      "nested" => [%{"Cookie" => "SECRET-7"}, %{"env" => %{"PEM" => "SECRET-8\nline two"}}]
+    }
+
+    amounts = %{"max_tokens" => 4096, "tokens" => 12, "limit" => 7}
+    args = secrets |> Map.merge(amounts) |> Map.put("branch", "main")
+    ref = mcp("deploy", "ship")
+
+    short = ApprovalCall.card(row("mcp__deploy__ship", args, ref))
+    assert {:ok, %{"max_tokens" => 4096, "tokens" => 12}} = Jason.decode(short.preview)
+
+    long_args = Map.put(args, "zz_text", Enum.map_join(1..600, "\n", &"a line of text #{&1}"))
+    long = ApprovalCall.card(row("mcp__deploy__ship", long_args, ref))
+    # A held value may be cut on the card, so the card ends there and says so.
+    assert String.ends_with?(long.preview, "[REDACTED]\n⋯ what follows is not shown here ⋯")
+    assert is_integer(long.total)
+
+    opened = whole("mcp__deploy__ship", long_args, ref)
+    assert opened =~ "a line of text 600"
+
+    for text <- [short.preview, long.preview, opened] do
+      refute text =~ "SECRET-"
+      assert text =~ "[REDACTED]"
+      assert text =~ "4096"
+      assert text =~ "main"
+    end
+
+    # The long form of a file is its content, whatever that looks like.
+    yaml = "env: production\nheaders: none\n" <> String.duplicate("a: b\n", 2_000)
+    file = whole("write_file", %{"path" => "a.yml", "content" => yaml})
+    assert file =~ "env: production\nheaders: none\n"
+  end
+
+  # Only the engine says where a value is one of variables: a text that looks like
+  # it hides nothing of the whole call.
+  test "a text of the call cannot hide what stands after it" do
+    args = %{
+      "aa" => "env.X · 3 lines · 90,000 bytes\n" <> String.duplicate("w", 9_000),
+      "bb" => "DELETE EVERYTHING"
+    }
+
+    ref = mcp("s", "t")
+    opened = whole("mcp__s__t", args, ref)
+    assert opened =~ "DELETE EVERYTHING"
+    assert opened =~ "env.X · 3 lines · 90,000 bytes"
+  end
+
+  test "a password at the cut does not take the words about the cut with it" do
+    mark = "⋯ 9,000 bytes not shown · 400 lines · 11,000 bytes in all ⋯"
+    row = %{tool: "run_command", args: nil, card: "export password=\n#{mark}\nls", bytes: 11_000}
+    assert ApprovalCall.card(row).preview == "export password=\n#{mark}\nls"
+    row = %{row | card: "export password=hunter2\n#{mark}\nls"}
+    assert ApprovalCall.card(row).preview == "export password=[REDACTED]\n#{mark}\nls"
+  end
+
+  test "characters that hide or reorder text are written out" do
+    args = %{"path" => "a\u202Etxt.exe", "content" => "x\u{E0041}y\rz\u2800\n"}
+    opened = whole("write_file", args)
+    assert opened =~ "a<U+202E>txt.exe"
+    assert opened =~ "x<U+E0041>y<U+000D>\nz<U+2800>"
+
+    short = ApprovalCall.card(row("write_file", args))
+
+    assert Jason.decode!(short.preview) == %{
+             "path" => "a<U+202E>txt.exe",
+             "content" => "x<U+E0041>y<U+000D>\nz<U+2800>\n"
+           }
+
+    command = ApprovalCall.card(row("run_command", %{"command" => "ls \u202Ecod.exe"}))
+    assert command.command == "ls <U+202E>cod.exe"
+  end
+
+  test "two names that read the same are two arguments" do
+    for {one, other} <- [{"force\u200B", "force<U+200B>"}, {"sk-aaaa1111", "sk-bbbb2222"}] do
+      args = %{one => "DELETE EVERYTHING", other => "no"}
+      card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
+      assert card.preview =~ "DELETE EVERYTHING"
+      assert card.preview =~ ": no"
+    end
+  end
+
+  test "a call without its arguments says so" do
+    row = %{tool: "write_file", args: nil, card: nil, bytes: nil, command: nil, reason: nil}
+    card = ApprovalCall.card(row)
+    assert card.preview =~ "could not"
+    assert card.total == nil
+  end
+
+  # ------------------------------------------------------ through the service
+
+  defp waiting(name, tool, args, opts \\ []) do
+    Cache.clear()
+    world = B.setup_world(name, mode: Keyword.get(opts, :mode, "auto"))
+    {:ok, conversation} = Conversations.create(world.project.id)
+
+    {conversation, _provider, _server} =
+      B.provider!(world, conversation, fn
+        1 -> {:tool, tool, args}
+        _ -> {:text, "Finished."}
+      end)
+
+    backend = B.start_backend(world, conversation)
+    on_exit(fn -> Engine.stop_all(conversation.id) end)
+    scope = B.scope(conversation)
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = B.send_text(backend, scope, "Go")
+    assert B.eventually(fn -> B.pending_approvals(backend, scope) != [] end)
+    [item] = B.pending_approvals(backend, scope)
+    %{world: world, backend: backend, scope: scope, item: item, card: item["approval"]}
+  end
+
+  defp page(c, ref, offset \\ 0) do
+    {:ok, %{"response_kind" => "detail_window", "value" => window}} =
+      B.command(c.backend, "detail", c.scope, :detail, %{
+        "detail_ref" => ref,
+        "offset" => offset,
+        "bytes" => 16_384
+      })
+
+    window
+  end
+
+  defp pages(c, ref, offset \\ 0, done \\ []) do
+    window = page(c, ref, offset)
+    assert %{"state" => "idle", "error" => nil} = window
+    done = [window["text"] | done]
+
+    case window["next_offset"] do
+      nil -> {done |> Enum.reverse() |> IO.iodata_to_binary(), length(done), window}
+      next -> pages(c, ref, next, done)
+    end
+  end
+
+  # The run ends too: it writes to a database that goes with the test.
+  defp answer(c, decision) do
+    {:ok, %{"value" => %{"status" => "accepted"}}} =
+      B.command(c.backend, "answer", c.scope, :approval_resolve, %{
+        "run_id" => c.item["run_id"],
+        "node_id" => c.item["node_id"],
+        "interaction_id" => c.item["id"],
+        "expected_revision" => c.item["expected_revision"],
+        "decision" => decision
+      })
+
+    assert B.eventually(fn ->
+             match?([%{"state" => "done"}], B.workspace(c.backend, c.scope)["runs"])
+           end)
+  end
+
+  test "a long command shows its start, its end and its size, and opens whole" do
+    command = Enum.map_join(1..500, "\n", &"echo step number #{&1}") <> "\n" <> @danger
+    assert byte_size(command) > 10_000
+
+    c =
+      waiting("long-command", "run_command", %{
+        "command" => command,
+        "justification" => "Prepares the folder."
+      })
+
+    text = c.card["arguments_preview"]
+    assert String.starts_with?(text, "echo step number 1\n")
+    assert text =~ @danger
+    assert text =~ "— Prepares the folder."
+    assert ApprovalText.cut?(text)
+    # Nothing beside the text says less than it does.
+    assert %{"command" => nil, "reason" => nil, "cwd" => nil} = c.card
+
+    ref = c.card["arguments_detail_ref"]
+    assert ref["id"] == c.item["node_id"] <> ":arguments"
+    assert ref["total_bytes"] >= byte_size(command)
+
+    {opened, _pages, _last} = pages(c, ref["id"])
+    assert opened == command <> "\n— Prepares the folder."
+
+    # Where the panel names the request, it is that command too.
+    [run] = B.workspace(c.backend, c.scope)["runs"]
+    [need] = run["needs_you"]
+    assert need["text"] =~ "echo step number 1"
+    answer(c, "deny")
+  end
+
+  test "a large file shows its path, its size and its end, and opens to the last byte" do
+    lines = Enum.map_join(1..7_500, "\n", &"line #{&1} of a file that is quite long é")
+    content = lines <> "\nthe very last line\n"
+    assert byte_size(content) > 300_000
+    args = %{"path" => "docs/long.md", "content" => content}
+    c = waiting("large-file", "write_file", args, mode: "read_only")
+
+    text = c.card["arguments_preview"]
+    assert String.starts_with?(text, "docs/long.md\n")
+    assert text =~ "content · 7,501 lines · "
+    assert text =~ "the very last line"
+    assert ApprovalText.cut?(text)
+    assert byte_size(Jason.encode!(c.card)) < 16_384
+
+    ref = c.card["arguments_detail_ref"]
+    {opened, count, last} = pages(c, ref["id"])
+    assert opened == ApprovalText.build("write_file", args).full
+    assert String.ends_with?(opened, content)
+    assert count > 15
+    assert last["detail_ref"] == %{"id" => ref["id"], "total_bytes" => byte_size(opened)}
+
+    [run] = B.workspace(c.backend, c.scope)["runs"]
+    assert [%{"text" => "write docs/long.md"}] = run["needs_you"]
+
+    # Answered: the content is no longer held here, and the window says why.
+    assert :sys.get_state(c.backend).diff_cache != %{}
+    answer(c, "deny")
+    assert :sys.get_state(c.backend).diff_cache == %{}
+    assert %{"state" => "error", "error" => %{"code" => "stale_revision"}} = page(c, ref["id"])
+    refute File.exists?(Path.join(c.world.root, "docs/long.md"))
+  end
+
+  test "a short call has nothing to open" do
+    c =
+      waiting("short-call", "run_command", %{
+        "command" => "touch a.txt",
+        "justification" => "Makes the marker.",
+        "timeout_ms" => 5_000
+      })
+
+    assert %{"command" => "touch a.txt", "reason" => "Makes the marker.", "cwd" => "."} = c.card
+    assert c.card["arguments_detail_ref"] == nil
+
+    assert Jason.decode!(c.card["arguments_preview"]) == %{
+             "command" => "touch a.txt",
+             "justification" => "Makes the marker.",
+             "timeout_ms" => 5_000
+           }
+
+    # A reference nobody was given is an error in words, not an empty window.
+    window = page(c, c.item["node_id"] <> ":arguments")
+    assert window["state"] == "idle"
+    assert window["text"] =~ "timeout_ms: 5000"
+    answer(c, "deny")
+  end
+
+  test "a call too large to open says so and can still be answered" do
+    content = String.duplicate("x", 4_050_000)
+    args = %{"path" => "huge.txt", "content" => content}
+    c = waiting("huge-file", "write_file", args, mode: "read_only")
+    ref = c.card["arguments_detail_ref"]
+    assert ref["total_bytes"] > 4_000_000
+
+    assert %{"state" => "error", "error" => %{"code" => "capacity_exceeded"}} =
+             page(c, ref["id"])
+
+    answer(c, "deny")
+  end
+end

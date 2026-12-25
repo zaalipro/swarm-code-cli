@@ -172,6 +172,7 @@
   #needs .card.question.current { border-color: #5f5980; box-shadow: 0 0 0 1px #2a2735 inset; }
   #needs .cmd { color: var(--text); font-weight: 600; word-break: break-word; }
   #needs .cmd span { color: var(--dim); font-weight: 400; margin-left: 10px; }
+  #needs .cmd .what { white-space: pre-wrap; }
   #needs .why { color: var(--dim); font-style: italic; margin: 4px 0 8px; }
   #needs .risk { color: var(--amber); font-size: 12px; }
   #needs .keys { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -792,7 +793,8 @@
       el.classList.toggle('question', q);
       el.classList.toggle('current', i === currentNeed);
       el.classList.toggle('future', isFuture(needSeq(n)));
-      const what = str(n.command) ? `$ ${n.command}` : str(n.title, 'needs an answer');
+      const tool = str(n.title, 'needs an answer');
+      const what = !str(n.command) ? tool : tool === 'run_command' ? `$ ${n.command}` : `${tool} ${n.command}`;
       setText($('.what', el), what);
       const tab = tabsById.get(n.run_id);
       const where = [];

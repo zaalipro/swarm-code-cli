@@ -17,13 +17,19 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     * `permission` — `:read | :write | :execute`, nil for a question.
     * `tool` — the op type (`"run_command"`, `"edit_file"`, an MCP tool …), nil
       for a question.
-    * `args` — the call's arguments as JSON (≤ 8 KiB, secrets redacted).
-    * `command` — the shell command of a `run_command` (≤ 2 000 bytes,
-      redacted), else nil.
+    * `args` — all the call's arguments as JSON (≤ 8 KiB, secrets redacted), or
+      nil when they are longer: the node stores only their first 8 KiB, and a
+      part of them is never passed on as if it were the call.
+    * `card`, `bytes` — the text the engine shows for the whole call
+      (`ApprovalText`'s `:card`, which says what it leaves out) and the size of
+      that call's full text; nil for a question. The card is not redacted here:
+      nothing is formatted inside the RunServer's call.
+    * `command` — the shell command of a `run_command` (redacted), else nil; nil
+      too, like `reason` and the `cwd` of a command, when `args` is nil.
     * `cwd` — where a `run_command` runs (the project root joined with its
       `workdir`), the project root for any other approval, nil for a question.
-    * `path` — the `path` argument of a file tool, else nil.
-    * `reason` — the model's `justification` argument (≤ 500 bytes), or nil.
+    * `path` — the one file the call names, else nil.
+    * `reason` — the model's `justification` argument, or nil.
     * `command_family` — the family `"Always allow"` would remember (the
       server-computed `approval_prefix`), nil when nothing may be remembered
       (a dangerous command, any tool other than `run_command`).
@@ -43,9 +49,11 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
       header, total}`), `[]` for an approval.
   """
 
+  alias SwarmCode.Domain.MCP.Server
   alias SwarmCode.Domain.Tools.CommandSafety
 
   @max_rows 64
+  @args_bytes 8_192
 
   @doc "The rows for a run's pending approvals and questions, at most #{@max_rows}."
   @spec rows(map(), map(), map(), String.t() | nil) :: [map()]
@@ -73,8 +81,9 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     node = node || %{}
     tool = bound_text(Map.get(node, :op_type), 128)
     input = decoded_input(Map.get(node, :input))
+    known = input || %{}
     family = bound_nonempty(Map.get(node, :approval_prefix), 500)
-    classification = classification(approval, tool, input)
+    classification = classification(approval, tool, known)
     mode = bound_nonempty(Map.get(approval, :mode), 32)
 
     %{
@@ -83,11 +92,13 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
       kind: :approval,
       permission: Map.get(approval, :permission),
       tool: tool,
-      args: bound_args(Map.get(node, :input)),
-      command: if(tool == "run_command", do: string_arg(input, "command", 2_000)),
+      args: input && args_json(input),
+      card: Map.get(approval, :card),
+      bytes: Map.get(approval, :bytes),
+      command: if(tool == "run_command", do: string_arg(known, "command")),
       cwd: cwd(tool, input, project_root),
-      path: string_arg(input, "path", 1_000),
-      reason: string_arg(input, "justification", 500),
+      path: bound_nonempty(Map.get(approval, :path) || known["path"], 1_000),
+      reason: string_arg(known, "justification"),
       command_family: family,
       classification: classification,
       allowed_decisions: allowed_decisions(mode, family, classification),
@@ -109,6 +120,8 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
       permission: nil,
       tool: nil,
       args: "{}",
+      card: nil,
+      bytes: nil,
       command: nil,
       cwd: nil,
       path: nil,
@@ -207,6 +220,9 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   defp cwd(_tool, _input, root) when not is_binary(root) or root == "", do: nil
 
+  # The `workdir` may be in the part of the call the node does not store.
+  defp cwd("run_command", nil, _root), do: nil
+
   defp cwd("run_command", input, root) do
     case Map.get(input, "workdir") do
       workdir when is_binary(workdir) and workdir != "" ->
@@ -219,9 +235,10 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   defp cwd(_tool, _input, root), do: bound_text(root, 1_000)
 
-  defp string_arg(input, key, max) do
+  # Whole: it is one of at most #{@args_bytes} bytes of arguments.
+  defp string_arg(input, key) do
     case Map.get(input, key) do
-      value when is_binary(value) and value != "" -> bound_text(value, max)
+      value when is_binary(value) and value != "" -> redact_text(value)
       _other -> nil
     end
   end
@@ -231,16 +248,15 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   defp bound_nonempty(_value, _max), do: nil
 
-  # The node input is already an 8 KiB JSON prefix; a longer (corrupted/legacy)
-  # value is not decoded at all.
-  defp decoded_input(input) when is_binary(input) and byte_size(input) <= 8_192 do
+  # The node input is an 8 KiB JSON prefix, so what decodes is the whole call.
+  defp decoded_input(input) when is_binary(input) and byte_size(input) <= @args_bytes do
     case Jason.decode(input) do
       {:ok, map} when is_map(map) -> map
-      _other -> %{}
+      _other -> nil
     end
   end
 
-  defp decoded_input(_input), do: %{}
+  defp decoded_input(_input), do: nil
 
   # -- question fields ---------------------------------------------------------
 
@@ -300,42 +316,54 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   # -- bounding and redaction ----------------------------------------------------
 
-  # Do not return truncated raw JSON that could include credentials: decode,
-  # redact, re-encode, then bound.
-  defp bound_args(input) do
-    case decoded_input(input) do
-      map when map_size(map) == 0 -> "{}"
-      map -> map |> bound_value(0) |> Jason.encode!() |> bound_text(8_192)
-    end
+  @doc """
+  A call's arguments as JSON, secrets redacted, or nil when that is over
+  #{@args_bytes} bytes. Nothing is cut: a value is there whole or not at all.
+  """
+  @spec args_json(map()) :: String.t() | nil
+  def args_json(args) do
+    with %{} = shown <- redact_args(args),
+         {:ok, json} when byte_size(json) <= @args_bytes <- Jason.encode(shown),
+         do: json,
+         else: (_ -> nil)
   end
 
-  defp bound_value(_, depth) when depth > 4, do: "[TRUNCATED]"
-  defp bound_value(value, _) when is_binary(value), do: bound_text(value, 2_000)
+  @doc "The same arguments, whole, with every credential in them written `[REDACTED]`."
+  @spec redact_args(term()) :: term()
+  def redact_args(map) when is_map(map) and not is_struct(map) do
+    shown =
+      Map.new(map, fn {key, value} ->
+        key = redact_text(to_string(key))
+        {key, if(secret?(key, value), do: "[REDACTED]", else: redact_args(value))}
+      end)
 
-  defp bound_value(value, depth) when is_list(value),
-    do: value |> Enum.take(16) |> Enum.map(&bound_value(&1, depth + 1))
-
-  defp bound_value(value, depth) when is_map(value) do
-    value
-    |> Enum.take(16)
-    |> Map.new(fn {key, item} ->
-      key = to_string(key)
-      normalized = String.downcase(key) |> String.replace(~r/[^a-z0-9]/, "")
-
-      secret? =
-        Enum.any?(
-          ~w(apikey token secret authorization password credential cookie headers env privatekey),
-          &String.contains?(normalized, &1)
-        )
-
-      {bound_text(key, 128), if(secret?, do: "[REDACTED]", else: bound_value(item, depth + 1))}
-    end)
+    # Two names that read the same now would be one, and a value gone unsaid.
+    if map_size(shown) == map_size(map), do: shown, else: "[REDACTED]"
   end
 
-  defp bound_value(value, _) when is_number(value) or is_boolean(value) or is_nil(value),
-    do: value
+  def redact_args(list) when is_list(list), do: Enum.map(list, &redact_args/1)
+  def redact_args(text) when is_binary(text), do: redact_text(text)
+  def redact_args(value), do: value
 
-  defp bound_value(_, _), do: nil
+  @doc """
+  Whether the argument `name` holds a credential that is not shown. The names of
+  `MCP.Server.secret_name?/1`, and maps of variables or headers, whose own names
+  need not say so. An amount (`max_tokens: 4096`) and an empty value are shown.
+  """
+  @spec secret?(String.t(), term()) :: boolean()
+  def secret?(_name, value) when value in [nil, true, false, "", %{}, []], do: false
+
+  def secret?(name, value) when is_number(value),
+    do: name |> String.replace(~r/token/i, "") |> secret_name?()
+
+  def secret?(name, _value), do: secret_name?(name)
+
+  defp secret_name?(name) do
+    normalized = name |> String.downcase() |> String.replace(~r/[^a-z0-9]/, "")
+
+    Server.secret_name?(name) or
+      Enum.any?(~w(apikey privatekey cookie headers env), &String.contains?(normalized, &1))
+  end
 
   @doc false
   @spec bound_text(term(), pos_integer()) :: String.t()
@@ -344,15 +372,17 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     prefix = binary_part(value, 0, min(byte_size(value), max))
 
     case :unicode.characters_to_binary(prefix) do
-      result when is_binary(result) -> result |> redact_preview() |> byte_prefix(max)
-      {:incomplete, valid, _} -> valid |> redact_preview() |> byte_prefix(max)
-      {:error, valid, _} -> valid |> redact_preview() |> byte_prefix(max)
+      result when is_binary(result) -> result |> redact_text() |> byte_prefix(max)
+      {:incomplete, valid, _} -> valid |> redact_text() |> byte_prefix(max)
+      {:error, valid, _} -> valid |> redact_text() |> byte_prefix(max)
     end
   end
 
   def bound_text(_, _), do: ""
 
-  defp redact_preview(text) do
+  @doc "`text` without the credentials it spells out (a bearer token, a key, `password=…`)."
+  @spec redact_text(String.t()) :: String.t()
+  def redact_text(text) do
     text
     |> SwarmCode.Domain.LLM.HTTP.redact()
     |> String.replace(

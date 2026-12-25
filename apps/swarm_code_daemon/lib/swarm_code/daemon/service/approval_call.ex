@@ -1,0 +1,243 @@
+defmodule SwarmCode.Daemon.Service.ApprovalCall do
+  @moduledoc """
+  What a client shows of a tool call that waits for approval.
+
+  A call that fits is its arguments, all of them and whole, which the client draws
+  as it likes. Any other is the engine's card (`ApprovalText`): the command or the
+  path first, the head and the tail of every long text, and between them a line
+  that says how much is not shown. `whole/2` is what the client then opens.
+
+  All forms hide the same credentials, those `PendingInteractions` hides, and write
+  out what a terminal would hide (`ApprovalText.visible/1`). Pure.
+  """
+
+  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
+
+  # What a terminal draws of one call before it cuts for itself.
+  @inline 4_096
+  # What a wire reference may say of a text's size.
+  @max_total 16_777_216
+  @redacted "[REDACTED]"
+  @stopped @redacted <> "\n⋯ what follows is not shown here ⋯"
+
+  @type card :: %{
+          preview: String.t(),
+          command: String.t() | nil,
+          reason: String.t() | nil,
+          total: pos_integer() | nil
+        }
+
+  @doc """
+  The card of one row of `PendingInteractions.rows/4`. `total` is the size of the
+  whole call when the card leaves something of it out, else nil. A card in the
+  engine's words carries no `command` or `reason` beside them.
+  """
+  @spec card(map()) :: card()
+  def card(row) do
+    case inline(row[:args]) do
+      nil ->
+        text_card(to_string(row[:tool]), row[:card], row[:bytes])
+
+      json ->
+        %{preview: json, command: seen(row[:command]), reason: seen(row[:reason]), total: nil}
+    end
+  end
+
+  defp inline(json) when is_binary(json) do
+    with {:ok, %{} = args} <- Jason.decode(json),
+         shown = written_out(args),
+         # Two names that read the same once written out would be one argument.
+         true <- weight(shown) <= @inline and entries(shown) == entries(args),
+         do: Jason.encode!(shown),
+         else: (_ -> nil)
+  end
+
+  defp inline(_unknown), do: nil
+
+  defp seen(nil), do: nil
+  defp seen(text), do: ApprovalText.visible(text)
+
+  defp written_out(%{} = map), do: Map.new(map, fn {k, v} -> {seen(k), written_out(v)} end)
+  defp written_out(list) when is_list(list), do: Enum.map(list, &written_out/1)
+  defp written_out(text) when is_binary(text), do: seen(text)
+  defp written_out(value), do: value
+
+  defp weight(%{} = map), do: Enum.reduce(map, 0, fn {k, v}, n -> n + weight(k) + weight(v) end)
+  defp weight(list) when is_list(list), do: Enum.reduce(list, 0, &(&2 + weight(&1)))
+  defp weight(text) when is_binary(text), do: byte_size(text)
+  defp weight(_value), do: 8
+
+  defp entries(%{} = map),
+    do: Enum.reduce(map, map_size(map), fn {_key, value}, n -> n + entries(value) end)
+
+  defp entries(list) when is_list(list), do: Enum.reduce(list, 0, &(&2 + entries(&1)))
+  defp entries(_value), do: 0
+
+  defp text_card(tool, card, bytes) when is_binary(card) do
+    {text, held?} = hold_back(card, tool, :card)
+    text = text |> redact_card() |> not_json(tool)
+
+    %{
+      preview: text,
+      command: nil,
+      reason: nil,
+      total:
+        if(held? or ApprovalText.cut?(card),
+          do: (bytes || 0) |> max(byte_size(text) + 1) |> min(@max_total)
+        )
+    }
+  end
+
+  defp text_card(tool, _none, _bytes) do
+    words = "⋯ its arguments could not be read, so they are not shown ⋯"
+    %{preview: tool <> "\n" <> words, command: nil, reason: nil, total: nil}
+  end
+
+  # A client takes a preview that starts like JSON for the arguments of the call.
+  defp not_json(text, tool) do
+    json? = text |> String.trim_leading() |> String.starts_with?("{")
+    if json?, do: tool <> "\n" <> text, else: text
+  end
+
+  @doc """
+  All of a call as it is read; `full` is what `RunServer.approval_text/2` answers.
+  """
+  @spec whole(String.t(), String.t()) :: String.t()
+  def whole(full, tool) do
+    {text, _held?} = hold_back(full, tool, :whole)
+    text |> PendingInteractions.redact_text() |> ApprovalText.visible()
+  end
+
+  # The engine's line about a cut is no part of what stands before it. No text of a
+  # call has a `⋯` on the card: `ApprovalText.visible/1` writes it out.
+  defp redact_card(text) do
+    ~r/^⋯ [^\n]* ⋯$/mu
+    |> Regex.split(text, include_captures: true)
+    |> Enum.map_join(fn
+      "⋯ " <> _ = mark -> mark
+      part -> PendingInteractions.redact_text(part)
+    end)
+  end
+
+  # ------------------------------------------------ variables and headers
+
+  # The engine hides what stands under a secret name. A map of variables or headers
+  # holds credentials under any name, so all of it is hidden here, as it is in a
+  # call's arguments. Only calls with free arguments have one. The texts write its
+  # values as `env.NAME: value`, or as `env.NAME · 2 lines · 90 bytes` with the
+  # value below; in the whole call that size says where it ends. On the card, where
+  # the value may be cut, nothing does, and the card stops there.
+  defp hold_back(text, "mcp__" <> _, form) do
+    # The first line names the server and its tool.
+    {first, rest} = line(text)
+    {rest, held?} = hold_lines(rest, form, [])
+    {first <> rest, held?}
+  end
+
+  defp hold_back(text, "workflow_run", form), do: hold_lines(text, form, [])
+  defp hold_back(text, _tool, _form), do: {text, false}
+
+  defp hold_lines("", _form, done), do: {joined(done), false}
+
+  defp hold_lines(text, form, done) do
+    {line, rest} = line(text)
+
+    case label(line) do
+      {:sized, names, bytes} ->
+        held? = held?(names, "text")
+
+        cond do
+          held? and form == :card ->
+            {joined([@stopped, line | done]), true}
+
+          form == :card ->
+            hold_lines(rest, form, [line | done])
+
+          true ->
+            {value, rest} = value(rest, bytes)
+            hold_lines(rest, form, [if(held?, do: @redacted <> "\n", else: value), line | done])
+        end
+
+      {:short, names, label, value} ->
+        cut? = form == :card and String.starts_with?(rest, "⋯ ")
+
+        cond do
+          held?(names, value) and cut? -> {joined([@stopped, label | done]), true}
+          held?(names, value) -> hold_lines(rest, form, [hidden(value), label | done])
+          cut? and value =~ ~r/\A[\[{].*{/ -> {joined([@stopped, label | done]), true}
+          true -> hold_lines(rest, form, [json(value), label | done])
+        end
+
+      nil ->
+        hold_lines(rest, form, [line | done])
+    end
+  end
+
+  defp joined(done), do: done |> Enum.reverse() |> IO.iodata_to_binary()
+
+  # A line with the break it ends in.
+  defp line(text) do
+    case String.split(text, "\n", parts: 2) do
+      [line, rest] -> {line <> "\n", rest}
+      [line] -> {line, ""}
+    end
+  end
+
+  defp value(text, bytes) do
+    case text do
+      <<value::binary-size(^bytes), "\n", rest::binary>> -> {value <> "\n", rest}
+      _the_last_one -> {text, ""}
+    end
+  end
+
+  # `a.b[0]."odd name": value`, or the name with the size of what is below it.
+  defp label(line) do
+    name = ~S/(?:[\w-]+|"(?:[^"\\]|\\.)*")/
+    path = "#{name}(?:\\.#{name}|\\[\\d+\\])*"
+
+    case Regex.run(~r/\A(#{path})(?:: | · [\d,]+ lines? · ([\d,]+) bytes?\n\z)/u, line) do
+      [_line, path, bytes] ->
+        {:sized, names(path), bytes |> String.replace(",", "") |> String.to_integer()}
+
+      [label, path] ->
+        {:short, names(path), label, String.replace_prefix(line, label, "")}
+
+      nil ->
+        nil
+    end
+  end
+
+  defp names(path), do: Enum.map(Regex.scan(~r/[\w-]+|"(?:[^"\\]|\\.)*"/u, path), &hd/1)
+
+  # Below such a name everything is held back; the last name speaks for its value.
+  defp held?(names, value) do
+    {above, [last]} = Enum.split(names, -1)
+
+    Enum.any?(above, &PendingInteractions.secret?(&1, "text")) or
+      PendingInteractions.secret?(last, plain(String.trim_trailing(value, "\n")))
+  end
+
+  defp plain(value) when value in ["null", "true", "false", ~s(""), "{}", "[]"], do: nil
+
+  defp plain(value) do
+    case Float.parse(value) do
+      {number, ""} -> number
+      _text -> value
+    end
+  end
+
+  defp hidden(value),
+    do: if(String.ends_with?(value, "\n"), do: @redacted <> "\n", else: @redacted)
+
+  # A value deep in a call is written as JSON.
+  defp json(<<first, _::binary>> = value) when first in [?{, ?[] do
+    with {:ok, term} <- Jason.decode(value),
+         hidden when hidden != term <- PendingInteractions.redact_args(term) do
+      Jason.encode!(hidden) <> if(String.ends_with?(value, "\n"), do: "\n", else: "")
+    else
+      _nothing_to_hide -> value
+    end
+  end
+
+  defp json(value), do: value
+end

@@ -93,9 +93,11 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
         detail = %{detail | status: :error, request_id: nil, error: window.error}
         {%{state | detail: detail, requests: Map.delete(state.requests, request.request_id)}, []}
 
+      # The first page says how long the text is: a call's size is known before the
+      # text to read is made of it, and that has other bytes.
       is_nil(window.detail_ref) or window.detail_ref.id != ref or
-        window.detail_ref.total_bytes != detail.ref.total_bytes or window.offset != offset or
-          byte_size(window.text) > bytes ->
+        (detail.window != nil and window.detail_ref.total_bytes != detail.ref.total_bytes) or
+        window.offset != offset or byte_size(window.text) > bytes ->
         {state, []}
 
       true ->
@@ -116,6 +118,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
           | status: :idle,
             request_id: nil,
             error: nil,
+            ref: window.detail_ref,
             window: window,
             history: history
         }

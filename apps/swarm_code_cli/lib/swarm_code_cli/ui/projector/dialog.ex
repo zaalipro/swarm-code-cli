@@ -371,11 +371,20 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
   end
 
   # What a detail is, from its ref's suffix (`<id>:diff`, `<id>:reasoning`).
+  # The text of a call stays on screen when the call is answered from elsewhere.
+  defp answered_call?(state, ref) do
+    String.ends_with?(ref, ":arguments") and
+      not Enum.any?(state.read_model.interactions, fn {_id, item} ->
+        item.state == :pending and
+          match?(%{arguments_detail_ref: %{id: ^ref}}, item.approval)
+      end)
+  end
+
   defp detail_words(ref) when is_binary(ref) do
     cond do
       String.ends_with?(ref, ":diff") -> "Diff"
       String.ends_with?(ref, ":reasoning") -> "Reasoning"
-      String.ends_with?(ref, ":arguments") -> "Arguments"
+      String.ends_with?(ref, ":arguments") -> "The whole call"
       true -> "Full text"
     end
   end
@@ -862,12 +871,24 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
       |> Enum.with_index()
       |> Enum.map(fn {line, index} -> {"line-#{index}", Density.external(line, limits), nil} end)
 
+    failed = detail && detail.status == :error
+
     options =
-      if options == [], do: [{"loading", SafeText.chrome(:status_loading), nil}], else: options
+      cond do
+        failed ->
+          words = SwarmCodeCLI.UI.DataSource.DTO.Details.failure(detail.error, detail.ref)
+          [{"failed", Density.safe(words, state, rect.width * 4), nil} | options]
+
+        options == [] ->
+          [{"loading", SafeText.chrome(:status_loading), nil}]
+
+        true ->
+          options
+      end
 
     next =
       cond do
-        detail && detail.status == :error ->
+        failed ->
           [control("next", SafeText.chrome(:retry), {:local, {:detail_page, :next}})]
 
         detail && detail.status == :idle && window && window.next_offset ->
@@ -893,7 +914,8 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
         next ++ [control("cancel", SafeText.chrome(:cancel), {:local, :close_top_layer})]
 
     offset = if window, do: window.offset, else: 0
-    words = detail_words(elem(hd(state.layers), 2))
+    ref = elem(hd(state.layers), 2)
+    words = if answered_call?(state, ref), do: "This call was answered", else: detail_words(ref)
     words = if offset > 0, do: words <> " · continued", else: words
     title = Density.safe(words, state, rect.width - 2)
 
@@ -1668,7 +1690,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
     full =
       if item.approval && item.approval.arguments_detail_ref do
         [
-          {"approval_details", Density.safe("Full arguments", state, 40),
+          {"approval_details", Density.safe("The whole call", state, 40),
            {:local, {:open_detail, item.run_id, item.approval.arguments_detail_ref.id}}}
         ]
       else

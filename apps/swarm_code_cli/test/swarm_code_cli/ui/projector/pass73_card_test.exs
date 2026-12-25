@@ -96,7 +96,9 @@ defmodule SwarmCodeCLI.UI.Projector.Pass73CardTest do
       assert body =~ "$ cd apps/ailogic_web && curl -s"
       assert body =~ "import json,sys"
       refute body =~ "print(d['owner'])"
-      assert body =~ ~r/… \d+ more lines · Enter shows all/
+      # Enter sends the message that is being typed, so the card does not claim it.
+      assert body =~ ~r/… \d+ more lines +│/u
+      refute body =~ "Enter shows all"
 
       # At most six command lines: the prompt line and what follows it, up to
       # the "more" line.

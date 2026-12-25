@@ -342,7 +342,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `r` | Retry the selected failed or stopped run |
 | `y` | Copy the selected item's text to the clipboard |
 | `o` | Open the full text of the selected item |
-| `Enter` | Activate what is focused; on an approval card that cuts its command, show all of it |
+| `Enter` | Activate what is focused; on an approval card that cuts its call, show all of it |
 | `Alt-Enter` | Queue the draft instead of sending it |
 | `n` | Open the next approval or question waiting on you, across every run |
 | `N` | Open the previous approval or question waiting on you |
@@ -429,7 +429,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 | `a` | Open the action menu for what is selected |
 | `y` | Copy the selected item's text to the clipboard |
 | `o` | Open the full text of the selected item |
-| `Enter` | Activate what is focused; on an approval card that cuts its command, show all of it |
+| `Enter` | Activate what is focused; on an approval card that cuts its call, show all of it |
 | `Alt-Enter` | Queue the draft instead of sending it |
 | `n` | Open the next approval or question waiting on you, across every run |
 | `N` | Open the previous approval or question waiting on you |
@@ -498,7 +498,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `Enter` | Activate what is focused; on an approval card that cuts its command, show all of it |
+| `Enter` | Activate what is focused; on an approval card that cuts its call, show all of it |
 | `Alt-Enter` | Queue the draft instead of sending it |
 
 ### Layers
@@ -553,7 +553,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `Enter` | Activate what is focused; on an approval card that cuts its command, show all of it |
+| `Enter` | Activate what is focused; on an approval card that cuts its call, show all of it |
 | `Alt-Enter` | Queue the draft instead of sending it |
 
 ### Layers
@@ -638,7 +638,7 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `Enter` | Activate what is focused; on an approval card that cuts its command, show all of it |
+| `Enter` | Activate what is focused; on an approval card that cuts its call, show all of it |
 | `Alt-Enter` | Queue the draft instead of sending it |
 | `y` | Confirm: yes; on an approval, allow it once |
 | `Y` | Allow it for the rest of this run |

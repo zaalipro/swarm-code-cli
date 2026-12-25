@@ -174,6 +174,30 @@ defmodule SwarmCodeCLI.UI.Projector.Panel.Draw do
     end
   end
 
+  @doc """
+  `wrap/4` for a request that is quoted, not summed up: when it does not fit, its
+  last row ends in how much of it is missing. `total` is the size of the whole
+  when `text` itself is only a part of it.
+  """
+  def quoted(text, n, rows, state, total \\ nil) do
+    lines = wrap(text, n, rows, state)
+    all = max(total || 0, byte_size(text))
+
+    if total == nil and lines == wrap(text, n, rows + 1, state) do
+      lines
+    else
+      {kept, [last | _]} = Enum.split(lines, -1)
+      # The room its longest words take; what is shown decides the number.
+      room = max(1, n - cells(" " <> more(all), state))
+      last = if cells(last, state) > room, do: elide(last, room, state), else: last
+      shown = byte_size(Enum.join(kept ++ [last], " "))
+      kept ++ [last <> " " <> more(max(1, all - shown))]
+    end
+  end
+
+  defp more(bytes) when bytes >= 1_024, do: "+#{Float.round(bytes / 1_024, 1)} KB"
+  defp more(bytes), do: "+#{bytes} bytes"
+
   # Greedy word wrap by cells; a word wider than the row is cut by cells.
   defp words(text, n, state) do
     policy = state.capabilities.ambiguous_width

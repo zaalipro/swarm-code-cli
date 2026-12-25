@@ -648,13 +648,13 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace do
           for {_decision, _key, words, target} <- Composer.approval_decisions(state, item),
               do: Support.action(Density.safe(words, state, 40), target)
 
-        # The whole arguments, when the preview is only their start.
+        # The whole call, when the card shows only a part of it.
         full =
           case item.approval && item.approval.arguments_detail_ref do
             %{id: ref} ->
               [
                 Support.action(
-                  Density.safe("Full arguments", state, 40),
+                  Density.safe("The whole call", state, 40),
                   {:local, {:open_detail, item.run_id, ref}}
                 )
               ]

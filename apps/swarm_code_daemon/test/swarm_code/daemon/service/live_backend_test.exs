@@ -353,6 +353,72 @@ defmodule SwarmCode.Daemon.Service.LiveBackendTest do
              request(tool_backend, "foreign-tool", foreign, detail(ref, 0, 4))
   end
 
+  test "the card of a long call says what it leaves out", %{opts: opts, scope: scope} do
+    content = Enum.map_join(1..2_000, "\n", &"line #{&1}") <> "\nthe very last line"
+
+    server =
+      HTTP.start(fn socket, _request, _turn ->
+        call = %{
+          "index" => 0,
+          "id" => "call-1",
+          "type" => "function",
+          "function" => %{
+            "name" => "write_file",
+            "arguments" => Jason.encode!(%{"path" => "long.md", "content" => content})
+          }
+        }
+
+        HTTP.stream(socket, [
+          HTTP.sse(%{
+            "choices" => [
+              %{
+                "index" => 0,
+                "delta" => %{"tool_calls" => [call]},
+                "finish_reason" => "tool_calls"
+              }
+            ]
+          })
+        ])
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+
+    {:ok, provider} =
+      Provider.new(
+        name: "write",
+        base_url: server.url,
+        api_key: "secret",
+        default_model: "fixture"
+      )
+
+    {:ok, backend} =
+      start_supervised(
+        Supervisor.child_spec({LiveBackend, Keyword.put(opts, :provider, provider)}, id: :writes)
+      )
+
+    {:ok, _} = request(backend, "write-run", scope, send_request("write it"))
+    card = wait_card(backend, scope, 200)
+    assert "long.md\ncontent · 2,001 lines · " <> _ = card["arguments_preview"]
+    assert card["arguments_preview"] =~ ~r/^⋯ [\d,]+ bytes not shown ⋯$/mu
+    assert String.ends_with?(card["arguments_preview"], "the very last line")
+    assert card["arguments_detail_ref"] == nil
+  end
+
+  defp wait_card(backend, scope, tries) when tries > 0 do
+    {:ok, %{"value" => %{"items" => items}}} = query(backend, scope, "pending")
+
+    case items do
+      [%{"approval" => card}] ->
+        card
+
+      [] ->
+        receive do
+        after
+          20 -> wait_card(backend, scope, tries - 1)
+        end
+    end
+  end
+
   test "request capacity rejects before a run can start", %{backend: backend, scope: scope} do
     :sys.replace_state(backend, fn state ->
       %{state | requests: Map.new(1..4096, &{Integer.to_string(&1), {:occupied, :occupied}})}

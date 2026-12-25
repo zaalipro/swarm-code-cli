@@ -1374,12 +1374,19 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   end
 
   defp describe(%DTO.PendingInteraction{approval: %DTO.Approval{} = approval}) do
-    subject = approval.command || argument(approval.arguments_preview)
-    label = String.trim(approval.tool <> " " <> first_line(subject || ""))
+    subject = approval.command || argument(approval.arguments_preview) || ""
+    total = approval.arguments_detail_ref && approval.arguments_detail_ref.total_bytes
+    first = first_line(subject)
+
+    # The line names the call; what it leaves out of it has a size.
+    more = if total || first != subject, do: " … (#{total || byte_size(subject)} bytes in all)"
+    label = String.trim(approval.tool <> " " <> first <> (more || ""))
 
     %{
       tool: approval.tool,
-      command: approval.command,
+      # Of a long command the service sends its own text, which says what it cuts.
+      command:
+        approval.command || if(approval.tool == "run_command" and subject != "", do: subject),
       label: if(label == "", do: "a tool call", else: label)
     }
   end

@@ -22,7 +22,7 @@ defmodule SwarmCodeCLI.Companion.View do
 
   alias SwarmCodeCLI.UI.{ReadModel, State}
   alias SwarmCodeCLI.UI.DataSource.DTO
-  alias SwarmCodeCLI.UI.Projector.{Shell, Support}
+  alias SwarmCodeCLI.UI.Projector.{ApprovalCard, Shell, Support}
 
   @max_items 200
   @max_changes 200
@@ -476,8 +476,8 @@ defmodule SwarmCodeCLI.Companion.View do
   defp need(%DTO.PendingInteraction{kind: :approval} = need, state) do
     approval = need.approval || %DTO.Approval{}
 
-    # pass70 C1: the command itself, where it runs, why, and the daemon's
-    # verdict on it when it has one; the argument preview otherwise.
+    # pass70 C1: the call itself, as the terminal's card writes it, where it
+    # runs, why, and the daemon's verdict on it when it has one.
     risk =
       case Map.get(approval, :classification) do
         classification when classification in [:dangerous, :safe] -> word(classification)
@@ -487,8 +487,7 @@ defmodule SwarmCodeCLI.Companion.View do
     base(need, state)
     |> Map.merge(%{
       title: blank_to_nil(approval.tool) || "approval",
-      command:
-        blank_to_nil(Map.get(approval, :command)) || blank_to_nil(approval.arguments_preview),
+      command: blank_to_nil(ApprovalCard.call_text(need)),
       risk: risk,
       cwd: blank_to_nil(Map.get(approval, :cwd)),
       reason: blank_to_nil(Map.get(approval, :reason)),

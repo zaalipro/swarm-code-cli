@@ -52,6 +52,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @terminal [:completed, :failed, :cancelled, :interrupted, :superseded]
   @stream_events [:assistant_delta, :assistant_reset, :reasoning_delta, :reasoning_reset]
   alias SwarmCode.Daemon.Service.AgentStatus
+  alias SwarmCode.Daemon.Service.ApprovalCall
   alias SwarmCode.Daemon.Service.ContextWindow
   alias SwarmCode.Daemon.Service.{ConversationActs, ConversationPages}
   alias SwarmCode.Daemon.Service.Elsewhere
@@ -2379,18 +2380,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp execute(%{operation: :detail, params: params}, scope, id, state) do
     next = refresh(state)
 
-    case uncached_diff(next, params["detail_ref"], scope) do
+    case uncached_text(next, params["detail_ref"], scope) do
       # pass71 S2: a diff not in the cache is computed by a job, then paged
-      # from the cache like any other.
-      {:ok, diff_id} ->
-        conversation = next.opts[:conversation_id]
-        diff = next.work.diff
-
-        work = fn -> bounded_diff(diff_text(diff_id, scope, conversation, diff)) end
+      # from the cache like any other. So is the whole call an approval asks
+      # about, which its run server may be slow to answer.
+      {:ok, key, read} ->
+        work = fn -> bounded_diff(read.()) end
 
         finish = fn
           {:ok, text}, state ->
-            state = cache_diff(state, {diff_id, scope.kind, scope.id}, text)
+            state = if wanted_text?(state, key), do: cache_diff(state, key, text), else: state
             {result("detail_window", detail(params, scope, id, state)), state}
 
           {:error, :too_large}, state ->
@@ -7189,8 +7188,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # row without them.
   defp approval_card(detail, p, run, state) do
     tool = bound(detail[:tool], 200) || "agent operation"
-    args = decode_args(detail[:args])
-    command = detail_text(detail, :command) || (tool == "run_command" && args["command"]) || nil
+    call = ApprovalCall.card(detail)
     classification = classification(detail[:classification])
     family = detail_text(detail, :command_family)
     agent = approval_agent(p.node_id, run)
@@ -7198,11 +7196,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     %{
       "tool" => tool,
       "permission" => permission(detail[:permission]),
-      "arguments_preview" => bound(to_string(detail[:args] || "{}"), 65_536) || "{}",
-      "arguments_detail_ref" => nil,
-      "command" => bound(command, 4096),
-      "cwd" => approval_cwd(detail, args, tool, state),
-      "reason" => bound(detail_text(detail, :reason) || args["justification"], 1024),
+      "arguments_preview" => call.preview,
+      # Only when the preview leaves something out.
+      "arguments_detail_ref" =>
+        if(call.total, do: %{"id" => p.node_id <> ":arguments", "total_bytes" => call.total}),
+      "command" => call.command,
+      "cwd" => approval_cwd(detail, state),
+      "reason" => call.reason && shortened(call.reason, 1024),
       "command_family" => if(classification != "dangerous", do: bound(family, 200)),
       "classification" => classification,
       "agent_id" => agent && agent["id"],
@@ -7248,27 +7248,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  defp decode_args(args) when is_binary(args) do
-    case Jason.decode(args) do
-      {:ok, %{} = map} -> map
-      _ -> %{}
-    end
-  end
-
-  defp decode_args(%{} = args), do: args
-  defp decode_args(_), do: %{}
-
   # The working directory as the user reads it: relative to the project root,
-  # "." for the root itself.
-  defp approval_cwd(detail, args, tool, state) do
-    raw =
-      detail_text(detail, :cwd) ||
-        case args["workdir"] do
-          dir when is_binary(dir) and dir != "" -> dir
-          _ -> if tool == "run_command", do: "."
-        end
-
-    case raw do
+  # "." for the root itself; nil when the row does not know it.
+  defp approval_cwd(detail, state) do
+    case detail_text(detail, :cwd) do
       nil ->
         nil
 
@@ -7302,7 +7285,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp bound(_, _), do: nil
 
   defp publish_changes(old, state) do
-    state = git_triggers(old, state)
+    state = old |> git_triggers(state) |> drop_answered_calls()
     state = if old.metadata != state.metadata, do: broadcast_metadata(state), else: state
     state = publish_entities(old, state)
 
@@ -8688,26 +8671,25 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         # pass70 C8: an edit's or a change's unified diff, cut into windows.
         [entity_id, "diff"] ->
           case cached_diff(state, entity_id, scope) do
-            {:ok, text} ->
-              %{
-                text:
-                  binary_part(
-                    text,
-                    min(offset, byte_size(text)),
-                    max(min(params["bytes"], byte_size(text) - offset), 0)
-                  ),
-                total: byte_size(text)
-              }
-
-            _ ->
-              nil
+            {:ok, text} -> text_window(text, offset, params["bytes"])
+            _ -> nil
           end
+
+        # The whole call an approval asks about, for as long as it waits.
+        [entity_id, "arguments"] ->
+          with key when key != nil <- call_key(state, entity_id, scope),
+               {:ok, text} <- Map.fetch(state.diff_cache, key),
+               do: text_window(text, offset, params["bytes"]),
+               else: (_ -> :stale)
 
         _ ->
           nil
       end
 
     case found do
+      :stale ->
+        %{base | "error" => error(:stale_revision)}
+
       %{text: raw, total: total} when total > offset ->
         text = preview(raw, params["bytes"])
 
@@ -8725,6 +8707,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       _ ->
         base
     end
+  end
+
+  defp text_window(text, offset, bytes) do
+    from = min(offset, byte_size(text))
+    %{text: binary_part(text, from, min(bytes, byte_size(text) - from)), total: byte_size(text)}
   end
 
   defp files_page(items, p, id, state) do
@@ -8777,19 +8764,81 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @diff_cache_entries 8
   @diff_cache_bytes 4_000_000
 
-  defp uncached_diff(state, ref, scope) when is_binary(ref) do
+  # The key of a text that is not in the cache yet, and what reads it.
+  defp uncached_text(state, ref, scope) when is_binary(ref) do
     case String.split(ref, ":", parts: 2) do
       [id, "diff"] ->
-        if Map.has_key?(state.diff_cache, {id, scope.kind, scope.id}),
-          do: :cached,
-          else: {:ok, id}
+        conversation = state.opts[:conversation_id]
+        diff = state.work.diff
+        read = fn -> diff_text(id, scope, conversation, diff) end
+        uncached_text(state, {id, scope.kind, scope.id}, read, true)
+
+      [id, "arguments"] ->
+        {run_id, tool} = waiting_call(state, id, scope) || {nil, nil}
+
+        read = fn ->
+          with {:ok, full} <- RunServer.approval_text(run_id, id),
+               {:ok, full} <- bounded_diff({:ok, full}),
+               do: {:ok, ApprovalCall.whole(full, tool)}
+        end
+
+        uncached_text(state, call_key(state, id, scope), read, run_id != nil)
 
       _ ->
         :cached
     end
   end
 
-  defp uncached_diff(_state, _ref, _scope), do: :cached
+  defp uncached_text(_state, _ref, _scope), do: :cached
+
+  defp uncached_text(state, key, read, true) when not is_map_key(state.diff_cache, key),
+    do: {:ok, key, read}
+
+  defp uncached_text(_state, _key, _read, _known?), do: :cached
+
+  # The whole text of a call can hold the user's files: it is kept under the one
+  # approval that asks about it, and only while that waits.
+  defp call_key(state, node_id, scope) do
+    with %{} = item <- waiting_approval(state, node_id, scope),
+         do: {{:call, node_id, item["expected_revision"]}, scope.kind, scope.id}
+  end
+
+  defp waiting_call(state, node_id, scope) do
+    with %{} = item <- waiting_approval(state, node_id, scope),
+         do: {item["run_id"], item["approval"]["tool"]}
+  end
+
+  defp waiting_approval(state, node_id, scope) do
+    Enum.find_value(state.runs, fn {run_id, run} ->
+      if scope.kind != :run or scope.id == run_id,
+        do: Enum.find(run.interactions, &(&1["node_id"] == node_id and &1["kind"] == "approval"))
+    end)
+  end
+
+  defp wanted_text?(state, {{:call, node_id, revision}, _kind, _id}) do
+    Enum.any?(state.runs, fn {_run_id, run} ->
+      Enum.any?(
+        run.interactions,
+        &(&1["node_id"] == node_id and &1["expected_revision"] == revision)
+      )
+    end)
+  end
+
+  defp wanted_text?(_state, _diff), do: true
+
+  defp drop_answered_calls(state) do
+    case Enum.reject(state.diff_order, &wanted_text?(state, &1)) do
+      [] ->
+        state
+
+      answered ->
+        %{
+          state
+          | diff_cache: Map.drop(state.diff_cache, answered),
+            diff_order: state.diff_order -- answered
+        }
+    end
+  end
 
   # One diff never takes more than the whole cache: bigger is refused whole.
   defp bounded_diff({:ok, text}) when byte_size(text) > @diff_cache_bytes,

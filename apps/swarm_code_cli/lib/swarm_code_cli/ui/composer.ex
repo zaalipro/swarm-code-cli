@@ -24,6 +24,8 @@ defmodule SwarmCodeCLI.UI.Composer do
       request K1).
     * `:fold`: the same, once the card shows them all: Enter folds it back
       (pass73 G1, QA Q1-05).
+    * `:open_call`: the same, on a card that shows a part of a long call: Enter
+      opens the whole.
 
   pass73 finisher: under an approval card (G2: opened by itself or
   focused), a draft with text is still the composer's (`Keymap.typing_under_card?/1`), so
@@ -44,6 +46,7 @@ defmodule SwarmCodeCLI.UI.Composer do
           | :complete
           | :show_all
           | :fold
+          | :open_call
           | :shell
           | :none
   @type esc_action ::
@@ -79,6 +82,7 @@ defmodule SwarmCodeCLI.UI.Composer do
   # pass73 G1 (QA Q1-05): once the card shows every line, Enter folds it.
   defp blank_action(%{layers: [{:approval, id} | _]} = state) when is_binary(id) do
     cond do
+      Keymap.whole_call(state, id) != nil -> :open_call
       not Keymap.show_all?(state, id) -> :none
       Map.get(state.selection, "approval_all") == id -> :fold
       true -> :show_all

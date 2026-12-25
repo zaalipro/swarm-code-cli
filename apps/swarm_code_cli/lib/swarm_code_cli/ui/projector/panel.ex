@@ -525,8 +525,8 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     {text, reason} = band_words(ask, run, ctx)
 
     body =
-      text
-      |> Draw.wrap(inner, 2, state)
+      ask
+      |> Model.ask_rows(text, inner, 2, state)
       |> Enum.map(&row(ctx, [bar, {"   " <> &1, :text_primary}], [], band: true))
 
     why =

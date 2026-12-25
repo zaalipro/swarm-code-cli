@@ -616,6 +616,13 @@ defmodule SwarmCodeCLI.Plain.Presenter do
     {p, [record(["OUTCOME ", o.request_id, " ", Atom.to_string(o.status)]) | records]}
   end
 
+  defp body(p, %DTO.DetailWindow{state: :error, error: %{code: :stale_revision} = error}),
+    do: {p, [record(DTO.Details.failure(error, nil), :stderr)]}
+
+  defp body(p, %DTO.DetailWindow{state: :error, error: %{code: :capacity_exceeded}}),
+    do:
+      {p, [record("It is too large to open here, or ncode is busy; use detail retry.", :stderr)]}
+
   defp body(p, %DTO.DetailWindow{state: :error}),
     do: {p, [record("Detail could not be loaded; use detail retry.", :stderr)]}
 
