@@ -26,7 +26,7 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
   @moduletag :capture_log
 
   alias SwarmCode.Daemon.Service.{CommandLedger, PersistedBackend, RunProcesses}
-  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers, Repo}
+  alias SwarmCode.Domain.{Conversations, Engine, Projects, Providers, Repo, Research}
   alias SwarmCode.Test.C020Backend, as: Fixture
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
@@ -607,6 +607,21 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
     id
   end
 
+  defp report!(c) do
+    {:ok, row} = Research.create(%{"question" => "fixture", "project_id" => c.world.project.id})
+    {:ok, row} = Research.update(row, %{status: "done"})
+    File.write!(Research.result_path(row), "report")
+    row.id
+  end
+
+  # The image and report ids of the user message with these words.
+  defp sent_with(c, text) do
+    [message] =
+      Enum.filter(Conversations.list_messages(c.conversation.id), &(&1.content == text))
+
+    {Enum.map(message.attachments || [], & &1["id"]), message.research_ids || []}
+  end
+
   describe "gate C: an ncode -p send with images" do
     # GCS1: README says an attached -p prompt sent while a compaction runs is
     # refused and not stored; with an image it used to start a turn beside
@@ -702,6 +717,62 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
                send_text(backend, c.scope, "/swarm SWARM-MARK", %{"queue" => false})
 
       assert staged(c, backend) == {[draft], [draft]}
+      settle(c)
+    end
+
+    # What the screen left staged is not the -p's to send or to drop, whatever
+    # its prompt starts: a goal, a turn or a message said to the running turn.
+    test "its prompt takes its own image only, never the screen's draft or report", c do
+      c = provider!(c, [:turn])
+      backend = Fixture.start_backend(c.world, c.conversation)
+      draft = attach!(backend, c.scope, png!(c, "draft.png"), %{})
+      report = report!(c)
+
+      assert %{"status" => "accepted"} =
+               send_text(backend, c.scope, "/deep_research #{report}")
+
+      for text <- ["/goal GOAL-MARK", "MESSAGE-MARK"] do
+        own = attach!(backend, c.scope, png!(c, "own.png"), %{"queue" => false})
+
+        assert %{"status" => "accepted", "disposition" => "started"} =
+                 send_text(backend, c.scope, text, %{"queue" => false})
+
+        assert sent_with(c, text) == {[own], []}
+        assert staged(c, backend) == {[draft], [draft]}
+        assert :sys.get_state(backend).research_ids == [report]
+        assert Fixture.eventually(fn -> all_done?(c) end)
+        settle(c)
+      end
+
+      assert %{"disposition" => "started"} = send_text(backend, c.scope, "HOLD-MARK")
+      assert_receive {:held, :turn, turn}, 30_000
+      # The screen's own turn took its draft; it stages another.
+      later = attach!(backend, c.scope, png!(c, "later.png"), %{})
+
+      assert %{"status" => "accepted", "disposition" => "steered"} =
+               send_text(backend, c.scope, "STEER-MARK", %{"queue" => false})
+
+      assert sent_with(c, "STEER-MARK") == {[], []}
+      assert staged(c, backend) == {[later], [later]}
+      send(turn, :release)
+      settle(c)
+
+      # A new backend reads the draft back; it is still the screen's.
+      :ok = GenServer.stop(backend)
+      fresh = Fixture.start_backend(c.world, c.conversation)
+
+      for text <- ["/goal FRESH-GOAL", "FRESH-MESSAGE"] do
+        assert %{"status" => "accepted", "disposition" => "started"} =
+                 send_text(fresh, c.scope, text, %{"queue" => false})
+
+        assert sent_with(c, text) == {[], []}
+        assert staged(c, fresh) == {[later], [later]}
+        assert Fixture.eventually(fn -> all_done?(c) end)
+        settle(c)
+      end
+
+      assert %{"disposition" => "started"} = send_text(fresh, c.scope, "SCREEN-MARK")
+      assert sent_with(c, "SCREEN-MARK") == {[later], []}
       settle(c)
     end
 

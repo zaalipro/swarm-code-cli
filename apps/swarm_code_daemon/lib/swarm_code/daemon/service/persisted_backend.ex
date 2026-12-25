@@ -3178,21 +3178,22 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp steer_or_queue(state, id, params, runs) do
     conversation_id = state.opts[:conversation_id]
     text = params["text"]
-    refs = Enum.uniq(state.attachment_ids ++ params["attachment_refs"])
+    {images, _reports} = staged_for(state, params, true)
 
-    with {:ok, attachments} <- attachment_payloads(refs),
+    with {:ok, attachments} <-
+           attachment_payloads(Enum.uniq(images ++ params["attachment_refs"])),
          target = newest_run(runs),
          false <- foreign_turn?(state, target) do
       case Engine.steer(conversation_id, text, attachments, run_id: target) do
         :ok ->
-          consume_staged(state, state.attachment_ids)
+          consume_staged(state, images)
 
           {accepted(
              id,
              [target],
              removed_notice(state) || notice("Steer", "Sent to the running turn."),
              "steered"
-           ), refresh(%{state | attachment_ids: []})}
+           ), refresh(%{state | attachment_ids: state.attachment_ids -- images})}
 
         {:error, _not_running} ->
           # The turn finished between the check and the steer: the message
@@ -3432,7 +3433,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # staged for that one stay where they are.
   defp start_turn(state, id, params, options \\ [], staged? \\ true) do
     text = params["text"]
-    {images, reports} = staged_for(state, staged?)
+    {images, reports} = taken = staged_for(state, params, staged?)
 
     answer =
       with :ok <- if(state.opts[:managed], do: :ok, else: usable_chat_provider(state)),
@@ -3447,11 +3448,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       end
 
     state = note_chain(state, answer, state.opts[:conversation_id], text)
-    settle_send(answer, id, text, state, staged?)
+    settle_send(answer, id, text, state, taken)
   end
 
-  defp staged_for(state, true), do: {state.attachment_ids, state.research_ids}
-  defp staged_for(_state, false), do: {[], []}
+  # The staged images and reports a send takes with it: the composer's next
+  # message all of them, `ncode -p` only the images it staged itself (the rest is
+  # the screen's draft, not the -p's to send or to drop), a retry none.
+  defp staged_for(_state, _params, false), do: {[], []}
+
+  defp staged_for(state, %{"queue" => false}, true) do
+    shown = state.opts[:conversation_id]
+    {Enum.filter(state.attachment_ids, &({shown, &1} in state.one_shot_staged)), []}
+  end
+
+  defp staged_for(state, _params, true), do: {state.attachment_ids, state.research_ids}
 
   # cli020 B23 + F8: the session's `--approval` mode for the runs it starts
   # (in memory, those runs only); none outside `ncode -p --approval`.
@@ -3618,45 +3628,29 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp dispatch_unblocked(state, id, params, staged?) do
     text = params["text"]
+    {images, reports} = taken = staged_for(state, params, staged?)
 
-    # `ncode -p` answers for the images it brought: one the screen left staged
-    # here does not hold back its swarm (which takes none), and stays staged.
-    not_its_own? =
-      params["queue"] == false and params["attachment_refs"] == [] and state.one_shot_staged == []
-
-    {answer, staged?} =
-      case dispatch_text(state, params, staged?) do
-        {:error, {:text_only, _words}} when not_its_own? ->
-          {dispatch_text(state, params, false), false}
-
-        answer ->
-          {answer, staged?}
+    answer =
+      with {:ok, attachments} <-
+             attachment_payloads(Enum.uniq(images ++ params["attachment_refs"])) do
+        # pass 89a: a `/model` here ends a serve's override for this conversation only.
+        SessionConfiguration.on_behalf(state.opts[:conversation_id], fn ->
+          CommandDispatcher.dispatch(
+            state.opts[:conversation_id],
+            text,
+            [research_ids: reports, attachments: attachments] ++
+              approval_opts(state) ++ extra_roots_opts(state)
+          )
+        end)
       end
 
     # pass 89a (E36): a command's chat turn can be chained onto an automatic
     # compaction too (`/plan`, `/review`, `/goal`, a custom command, …).
     state = note_chain(state, answer, state.opts[:conversation_id], text)
-    settle_send(answer, id, text, state, staged?)
+    settle_send(answer, id, text, state, taken)
   end
 
-  defp dispatch_text(state, params, staged?) do
-    {images, reports} = staged_for(state, staged?)
-
-    with {:ok, attachments} <-
-           attachment_payloads(Enum.uniq(images ++ params["attachment_refs"])) do
-      # pass 89a: a `/model` here ends a serve's override for this conversation only.
-      SessionConfiguration.on_behalf(state.opts[:conversation_id], fn ->
-        CommandDispatcher.dispatch(
-          state.opts[:conversation_id],
-          params["text"],
-          [research_ids: reports, attachments: attachments] ++
-            approval_opts(state) ++ extra_roots_opts(state)
-        )
-      end)
-    end
-  end
-
-  defp settle_send(answer, id, text, state, staged?) do
+  defp settle_send(answer, id, text, state, taken) do
     state =
       if match?({:ok, run_id} when is_binary(run_id), answer) or
            match?({:ok, %{type: :started}}, answer),
@@ -3667,15 +3661,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     case answer do
       {:ok, run_id} when is_binary(run_id) ->
-        settle_started(state, id, run_id, staged?)
+        settle_started(state, id, run_id, taken)
 
       # These two start a run without a new message.
       {:ok, %{type: :started, command: command, run_id: run_id}}
       when command in ["compact", "resume-run"] ->
-        settle_started(state, id, run_id, false)
+        settle_started(state, id, run_id, {[], []})
 
       {:ok, %{type: :started, run_id: run_id}} ->
-        settle_started(state, id, run_id, staged?)
+        settle_started(state, id, run_id, taken)
 
       {:ok, %{type: :attached, research_id: research_id}} ->
         {accepted(id, []), %{state | research_ids: Enum.uniq([research_id | state.research_ids])}}
@@ -3797,17 +3791,17 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  # A run started. The message that started it took what was staged; without
-  # one (`staged?` false) that stays for the next message.
-  defp settle_started(state, id, run_id, staged?) do
-    answer = accepted(id, [run_id], removed_notice(state), "started")
+  # A run started: what its message took is staged no more, the rest stays for
+  # the next message.
+  defp settle_started(state, id, run_id, {images, reports}) do
+    consume_staged(state, images)
 
-    if staged? do
-      consume_staged(state, state.attachment_ids)
-      {answer, refresh(%{state | research_ids: [], attachment_ids: []})}
-    else
-      {answer, refresh(state)}
-    end
+    {accepted(id, [run_id], removed_notice(state), "started"),
+     refresh(%{
+       state
+       | attachment_ids: state.attachment_ids -- images,
+         research_ids: state.research_ids -- reports
+     })}
   end
 
   # pass73 T3/T8: a prompt or a conversation-level command waits for the
@@ -4226,7 +4220,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           id,
           row.prompt || "",
           state,
-          false
+          {[], []}
         )
 
       # A turn waits for the summary of a compaction, as a typed message does (the
