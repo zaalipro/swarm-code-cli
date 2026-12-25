@@ -260,7 +260,7 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
               PasteTarget.replacement_started(state, result.task && result.task.task_id)
           end
 
-        text = Map.get(opts, :toast) || result.message
+        text = accepted_words(Map.get(opts, :toast), result)
 
         state =
           if is_binary(text) and status == :accepted, do: toast(state, text, opts), else: state
@@ -384,6 +384,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Settings.Responses do
   # QA F-2 (§3.7.10): a section command with an inverse op (a toggle, a move,
   # a price) is one undo step; the redo re-sends the command as it was sent.
   # An undo or redo of a step moves the step and pushes none.
+  # What was saved, and why a part of it was not (a profile's model that no
+  # provider lists, while its effort applied).
+  defp accepted_words(toast, %SettingsResult{message: why, results: results})
+       when is_binary(toast) and is_binary(why) do
+    if Enum.any?(results || [], &(Map.get(&1, :status) == :rejected)),
+      do: toast <> " · " <> why,
+      else: toast
+  end
+
+  defp accepted_words(toast, result), do: toast || result.message
+
   defp command_step(state, _meta, %{undo_step: _}, _text, _result), do: state
 
   defp command_step(

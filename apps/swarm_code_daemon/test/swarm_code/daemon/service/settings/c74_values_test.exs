@@ -12,7 +12,7 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
 
   alias SwarmCode.Daemon.Service.Settings
   alias SwarmCode.Daemon.Service.Settings.{Result, Values}
-  alias SwarmCode.Domain.{Conversations, Projects, Repo}
+  alias SwarmCode.Domain.{Conversations, Projects, Providers, Repo}
   alias SwarmCode.Domain.Settings.Setting
   alias SwarmCode.Settings.Registry
   alias SwarmCode.Test.C74S1
@@ -347,6 +347,87 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
                C74S1.command("profile.apply", attributes: %{"name" => "slow"}),
                ctx
              )
+  end
+
+  # A model no provider lists fails every turn of the conversation, so the
+  # profile's other values apply and the model's row says why it did not.
+  describe "a profile that names a model" do
+    defp profile!(fixture, fields) do
+      File.mkdir_p!(Path.join(fixture.ailogic.root_path, ".swarm_code"))
+
+      File.write!(
+        Path.join(fixture.ailogic.root_path, ".swarm_code/config.json"),
+        Jason.encode!(%{"profiles" => %{"fast" => fields}})
+      )
+    end
+
+    defp apply_fast(fixture, opts \\ []) do
+      Settings.command(
+        C74S1.command("profile.apply",
+          attributes: %{"name" => "fast"},
+          dry_run: Keyword.get(opts, :dry_run, false)
+        ),
+        C74S1.context(fixture)
+      )
+    end
+
+    defp by_target(rows), do: Map.new(rows, &{&1.target, &1})
+
+    test "no provider lists: its row is rejected, the rest applies, dry and real", fixture do
+      profile!(fixture, %{
+        "effort" => "low",
+        "model" => "gone-1",
+        "swarm_model" => "qwen3-coder"
+      })
+
+      before = Conversations.get(fixture.conversation.id)
+
+      for dry_run <- [true, false] do
+        assert {:ok, %Result{status: :accepted, message: message, results: rows}} =
+                 apply_fast(fixture, dry_run: dry_run)
+
+        assert message == "no provider lists gone-1"
+        rows = by_target(rows)
+        assert %{status: :accepted, value: "low"} = rows["session.effort"]
+        assert %{status: :accepted, value: "qwen3-coder"} = rows["session.sub_agent_model"]
+        assert %{status: :rejected, value: nil, message: ^message} = rows["session.model"]
+
+        if dry_run, do: assert(Conversations.get(fixture.conversation.id) == before)
+      end
+
+      conversation = Conversations.get(fixture.conversation.id)
+      assert conversation.effort == "low"
+      assert conversation.swarm_model == "qwen3-coder"
+      assert conversation.swarm_provider_id == fixture.ollama.id
+      assert conversation.chat_model == "deepseek-v4-pro"
+      assert conversation.chat_provider_id == fixture.deepseek.id
+    end
+
+    test "no provider lists, and nothing else: the profile is rejected", fixture do
+      # A provider is named, but its list does not have the model.
+      profile!(fixture, %{"model" => "#{fixture.ollama.id}|gone-1"})
+
+      assert {:ok, %Result{status: :rejected, message: "no provider lists gone-1"}} =
+               apply_fast(fixture)
+
+      assert Conversations.get(fixture.conversation.id).chat_model == "deepseek-v4-pro"
+    end
+
+    test "a provider without a model list says nothing: its model is kept", fixture do
+      {:ok, _} = Providers.update(fixture.deepseek, %{models: []})
+
+      # The conversation's own provider has no list, so the bare name is its.
+      profile!(fixture, %{"model" => "new-1", "swarm_model" => "#{fixture.deepseek.id}|new-2"})
+      assert {:ok, %Result{status: :accepted, message: nil}} = apply_fast(fixture)
+
+      conversation = Conversations.get(fixture.conversation.id)
+
+      assert {conversation.chat_provider_id, conversation.chat_model} ==
+               {fixture.deepseek.id, "new-1"}
+
+      assert {conversation.swarm_provider_id, conversation.swarm_model} ==
+               {fixture.deepseek.id, "new-2"}
+    end
   end
 
   test "C-FEAT-15: session.effort reads NCODE_EFFORT (SWARM_EFFORT) as an env layer below the conversation's own",

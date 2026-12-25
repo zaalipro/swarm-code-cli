@@ -1214,29 +1214,23 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
     end
   end
 
+  # The values a profile names apply one by one: a model its provider does not
+  # list would fail every turn, so its row is rejected with the reason and the
+  # other rows still apply.
   defp apply_profile(conversation, profile, dry_run?) do
-    fields =
-      for {field, {column, key}} <- @profile_columns,
-          value = profile[field],
-          is_binary(value),
-          do: {column, key, value}
-
-    rows =
-      Enum.map(fields, fn {_column, key, value} -> Result.row(key, :accepted, value: value) end)
+    {rows, attrs} = profile_changes(conversation, profile)
 
     cond do
-      fields == [] ->
+      rows == [] ->
         {:ok, %Result{status: :unchanged}}
 
+      attrs == %{} ->
+        {:ok, %Result{status: :rejected, results: rows, message: first_message(rows)}}
+
       dry_run? ->
-        {:ok, %Result{status: :accepted, results: rows}}
+        {:ok, %Result{status: :accepted, results: rows, message: first_message(rows)}}
 
       true ->
-        attrs =
-          fields
-          |> Map.new(fn {column, _key, value} -> {column, value} end)
-          |> resolve_profile_providers()
-
         case Repo.retry(:settings_values, fn -> Conversations.update(conversation, attrs) end) do
           {:ok, _} ->
             if Map.has_key?(attrs, :chat_model),
@@ -1245,7 +1239,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
             if Map.has_key?(attrs, :swarm_model),
               do: SessionConfiguration.release(:swarm, conversation.id)
 
-            {:ok, %Result{status: :accepted, results: rows}}
+            {:ok, %Result{status: :accepted, results: rows, message: first_message(rows)}}
 
           {:error, %Ecto.Changeset{}} ->
             {:error, Error.new(:invalid, "that profile has values this conversation can't take")}
@@ -1256,45 +1250,72 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
     end
   end
 
-  defp resolve_profile_providers(attrs) do
-    providers = safe(fn -> Providers.list() end, [])
+  @profile_providers %{chat_model: :chat_provider_id, swarm_model: :swarm_provider_id}
 
-    attrs
-    |> put_profile_provider(:chat_model, :chat_provider_id, providers)
-    |> put_profile_provider(:swarm_model, :swarm_provider_id, providers)
-  end
+  # The result rows and the conversation's attributes of the accepted ones.
+  defp profile_changes(conversation, profile) do
+    fields =
+      for {field, {column, key}} <- @profile_columns,
+          value = profile[field],
+          is_binary(value),
+          do: {column, key, value}
 
-  defp put_profile_provider(attrs, model_key, provider_key, providers) do
-    case Map.get(attrs, model_key) do
-      value when is_binary(value) ->
-        case find_profile_provider(providers, value) do
-          {provider_id, model} ->
-            attrs |> Map.put(provider_key, provider_id) |> Map.put(model_key, model)
+    models? = Enum.any?(fields, fn {column, _, _} -> is_map_key(@profile_providers, column) end)
+    providers = if models?, do: Providers.list(), else: []
 
-          nil ->
-            attrs
+    Enum.map_reduce(fields, %{}, fn
+      {column, key, value}, attrs when is_map_key(@profile_providers, column) ->
+        case profile_model(providers, own_provider(conversation, column), value) do
+          {:ok, provider_id, model} ->
+            attrs =
+              Map.merge(attrs, %{column => model, @profile_providers[column] => provider_id})
+
+            {Result.row(key, :accepted, value: value), attrs}
+
+          {:error, model} ->
+            {Result.row(key, :rejected, message: "no provider lists #{model}"), attrs}
         end
 
-      _ ->
-        attrs
-    end
+      {column, key, value}, attrs ->
+        {Result.row(key, :accepted, value: value), Map.put(attrs, column, value)}
+    end)
   end
 
-  defp find_profile_provider(providers, value) do
+  # The provider the conversation uses for that model now: its own, else the
+  # default one (read as it is, no settings row is written for it).
+  defp own_provider(conversation, model_field) do
+    {own, default} =
+      case model_field do
+        :chat_model -> {:chat_provider_id, :default_chat_provider_id}
+        :swarm_model -> {:swarm_provider_id, :default_swarm_provider_id}
+      end
+
+    Map.get(conversation, own) || get(settings_row(), default)
+  end
+
+  # `provider_id|model` or a bare name. A provider with an empty list says
+  # nothing about its models, so a model it is asked for is kept: the named
+  # provider's, or for a bare name nobody lists the conversation's own.
+  defp profile_model(providers, own, value) do
     case Providers.parse_option(value) do
       {provider_id, model} ->
-        case Enum.find(providers, &(&1.id == provider_id and model in (&1.models || []))) do
-          %{id: id} -> {id, model}
-          nil -> nil
-        end
+        provider = Enum.find(providers, &(&1.id == provider_id))
+
+        if provider && (lists?(provider, model) or no_list?(provider)),
+          do: {:ok, provider_id, model},
+          else: {:error, model}
 
       nil ->
-        case Enum.find(providers, &(value in (&1.models || []))) do
-          %{id: id} -> {id, value}
-          nil -> nil
-        end
+        provider =
+          Enum.find(providers, &lists?(&1, value)) ||
+            Enum.find(providers, &(&1.id == own and no_list?(&1)))
+
+        if provider, do: {:ok, provider.id, value}, else: {:error, value}
     end
   end
+
+  defp lists?(provider, model), do: model in (provider.models || [])
+  defp no_list?(provider), do: provider.models in [nil, []]
 
   ## ------------------------------------------------------ attention, hygiene
 

@@ -157,6 +157,41 @@ defmodule SwarmCodeCLI.UI.Settings.C74ModelsEffortTest do
     assert [{:toast, _, :info}] = Sections.act(:models_effort, empty, row, :open_row)
   end
 
+  test "a profile applied without one of its models says so" do
+    {state, _fake} = opened(:models_effort)
+
+    {state, effects} =
+      SwarmCodeCLI.UI.Reducer.Settings.Ops.run(
+        state,
+        Sections.picked(:models_effort, Nav.ctx(state), :profile, "fast")
+      )
+
+    [request] = sent(effects)
+
+    row = %{target: "", status: :accepted, value: "low", current: nil, message: nil}
+    why = "no provider lists gone-1"
+
+    answer = %SwarmCodeCLI.UI.DataSource.DTO.SettingsResult{
+      request_id: request.request_id,
+      status: :accepted,
+      message: why,
+      results: [
+        %{row | target: "session.effort"},
+        %{row | target: "session.model", status: :rejected, value: nil, message: why}
+      ]
+    }
+
+    {after_part, _} = deliver(state, request, answer)
+
+    assert after_part.settings.status.text ==
+             "Applied profile fast to this conversation · no provider lists gone-1"
+
+    {after_all, _} =
+      deliver(state, request, %{answer | message: nil, results: Enum.take(answer.results, 1)})
+
+    assert after_all.settings.status.text == "Applied profile fast to this conversation"
+  end
+
   test "Fetch every provider's models starts the task" do
     {state, _fake} = opened(:models_effort)
     ctx = Nav.ctx(state)
