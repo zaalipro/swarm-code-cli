@@ -226,6 +226,23 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
       assert staged(c, backend, conv) == {[], [], []}
     end
 
+    # It takes no report, so nothing is lost while it waits.
+    test "/compact is queued beside a staged report, which stays", c do
+      {conv, _, _} = provider!(c, c.conversation, fn _ -> :hang end)
+      backend = start_backend(c, conv)
+      {:ok, _} = send_text(backend, scope(conv), "Something long")
+      report = report!(c)
+      {:ok, _} = send_text(backend, scope(conv), "/deep_research #{report}")
+
+      for text <- ["/compact", "/compact the tests"] do
+        assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "queued"}}} =
+                 send_text(backend, scope(conv), text, "queue")
+      end
+
+      assert Conversations.get!(conv.id).queued == ["/compact", "/compact the tests"]
+      assert staged(c, backend, conv) == {[], [], [report]}
+    end
+
     test "a message with a report does not wait behind a compaction without it", c do
       {conv, _, _} =
         provider!(c, c.conversation, fn

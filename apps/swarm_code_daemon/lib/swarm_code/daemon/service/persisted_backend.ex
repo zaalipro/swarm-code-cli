@@ -2236,7 +2236,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           state
         )
 
-      state.research_ids != [] ->
+      # What waits there goes out without the report (`/compact` takes none).
+      state.research_ids != [] and command_name(params["text"]) not in @waits_for_turn ->
         {refuse(id, :reports_not_queued), state}
 
       true ->
