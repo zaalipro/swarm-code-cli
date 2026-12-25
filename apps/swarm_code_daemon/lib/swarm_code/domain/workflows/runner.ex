@@ -14,7 +14,7 @@ defmodule SwarmCode.Domain.Workflows.Runner do
   use GenServer, restart: :temporary
   require Logger
 
-  alias SwarmCode.Domain.Engine.{Events, RunServer}
+  alias SwarmCode.Domain.Engine.{CrashReport, Events, RunServer, Telemetry}
   alias SwarmCode.Domain.Workflows
   alias SwarmCode.Domain.Workflows.API
 
@@ -53,6 +53,7 @@ defmodule SwarmCode.Domain.Workflows.Runner do
     # and only a trapping process runs `terminate/2` for it — where the script
     # Task is killed. The catch-all `handle_info/2` swallows the `{:EXIT, _, _}`.
     Process.flag(:trap_exit, true)
+    Telemetry.put_run_metadata(args.run_id)
 
     defaults = %{
       journal: %{},
@@ -782,6 +783,10 @@ defmodule SwarmCode.Domain.Workflows.Runner do
     do: {:stop, reason, state}
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  # The state holds the program, its arguments and the journal, a message what an agent said.
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status, [:run_id])
 
   defp handle_outcome(_outcome, %{finished?: true} = state), do: {:noreply, state}
 

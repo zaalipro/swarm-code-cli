@@ -23,7 +23,13 @@ defmodule SwarmCode.Domain.AtomicFile do
   so the write goes to the file the link points at, exactly as `File.write/2`
   would have done.
 
-  There is no lock. `replace/3` is atomic per call, and `update/4` has the same
+  **Whose file.** A file that is already there keeps its mode. A new one is
+  0600, because most callers write ncode's own data. A caller that writes into
+  the user's project passes `new_mode: :user`: the file is then like any other
+  new file there (0666, and 0777 for the folders made on the way, minus the
+  user's umask).
+
+  There is no lock. `replace/4` is atomic per call, and `update/4` has the same
   read-modify-write window it had before — a serializer belongs at the level that
   knows what a conflict *means*, not under every write. `SwarmCode.Domain.Memory`, where
   two agents really do append at the same time, keeps its `O_APPEND` writes for
@@ -44,6 +50,10 @@ defmodule SwarmCode.Domain.AtomicFile do
   # The temp is unreadable to anyone else while it is being written: content on
   # its way into a mode-0600 file must not be world-readable in the meantime.
   @temp_mode 0o600
+
+  # The umask of whoever started a program that itself runs under `umask 077`
+  # (the terminal app sets it, `Tools.RunCommand` hands it to commands).
+  @user_umask "SWARM_USER_UMASK"
 
   @doc """
   The real, confined file this write lands on.
@@ -67,19 +77,33 @@ defmodule SwarmCode.Domain.AtomicFile do
     end
   end
 
-  @doc "Replaces the whole content of `path`, atomically."
-  @spec replace(String.t(), String.t(), iodata()) :: :ok | {:error, reason()}
-  def replace(root, path, data) do
-    with {:ok, target} <- target(root, path), do: write(target, data)
+  @doc """
+  Replaces the whole content of `path`, atomically.
+
+  `new_mode: :user` is for a file of the user's project: when the file is not
+  there yet, it and the folders made for it get the user's normal permissions.
+  Without it a new file is 0600.
+  """
+  @spec replace(String.t(), String.t(), iodata(), keyword()) :: :ok | {:error, reason()}
+  def replace(root, path, data, opts \\ []) do
+    with {:ok, target} <- target(root, path), do: write(target, data, opts)
   end
+
+  @doc """
+  Makes the missing folders of `dir`, a folder of the user's project, with the
+  user's normal permissions. Folders that are there are left as they are.
+  """
+  @spec mkdir_p(String.t()) :: :ok | {:error, File.posix()}
+  def mkdir_p(dir), do: make_dir(dir, :user)
 
   @doc """
   Stages `data` in an exclusive private temp file beside the resolved confined
   target without renaming it into place (pass 78 SAFE-5).
 
   Writes, syncs, closes, applies the target's mode (or `:mode` masked with
-  `0o7777`), and records the staged file's `{major_device, inode}` identity.
-  On any error the temporary file is removed before returning.
+  `0o7777`; `:new_mode` is as in `replace/4`), and records the staged file's
+  `{major_device, inode}` identity. On any error the temporary file is removed
+  before returning.
   """
   @spec stage(String.t(), String.t(), iodata(), keyword()) :: {:ok, staged()} | {:error, reason()}
   def stage(root, path, data, opts \\ []) do
@@ -89,7 +113,7 @@ defmodule SwarmCode.Domain.AtomicFile do
       desired_mode =
         case Keyword.fetch(opts, :mode) do
           {:ok, m} when is_integer(m) -> Bitwise.band(m, 0o7777)
-          :error -> mode(target)
+          :error -> mode(target, opts)
         end
 
       stage_target(target, data, desired_mode, mkdir_p?)
@@ -164,7 +188,8 @@ defmodule SwarmCode.Domain.AtomicFile do
   @doc """
   Reads `path`, hands the content to `fun` and replaces it with what comes back.
 
-  `missing: :empty` treats an absent file as `""` instead of failing.
+  `missing: :empty` treats an absent file as `""` instead of failing;
+  `:new_mode` is as in `replace/4`.
   """
   @spec update(
           String.t(),
@@ -176,7 +201,7 @@ defmodule SwarmCode.Domain.AtomicFile do
     with {:ok, target} <- target(root, path),
          {:ok, current} <- current(target, Keyword.get(opts, :missing, :error)),
          {:ok, replacement} <- fun.(current) do
-      write(target, replacement)
+      write(target, replacement, opts)
     end
   end
 
@@ -253,8 +278,8 @@ defmodule SwarmCode.Domain.AtomicFile do
     end
   end
 
-  defp write(target, data) do
-    with {:ok, staged} <- stage_target(target, data, mode(target), true) do
+  defp write(target, data, opts) do
+    with {:ok, staged} <- stage_target(target, data, mode(target, opts), true) do
       try do
         publish(staged)
       after
@@ -268,12 +293,12 @@ defmodule SwarmCode.Domain.AtomicFile do
   defp stage_target(target, data, desired_mode, mkdir_p?) do
     dir = Path.dirname(target)
 
-    with :ok <- if(mkdir_p?, do: File.mkdir_p(dir), else: :ok),
-         {:ok, temp} <- open_temp(dir, Path.basename(target)) do
+    with :ok <- if(mkdir_p?, do: make_dir(dir, desired_mode), else: :ok),
+         {:ok, temp} <- open_temp(dir, Path.basename(target), desired_mode) do
       # pass 78 fix R13: the temp is this call's from the moment it is opened until it is handed
       # over — it goes on a returned error and on anything raised or thrown as well.
       try do
-        populate_staged(temp, data, desired_mode)
+        populate_staged(temp, data)
       catch
         kind, reason ->
           File.close(temp.io)
@@ -285,7 +310,7 @@ defmodule SwarmCode.Domain.AtomicFile do
            %{
              target: target,
              temp_path: temp.path,
-             mode: desired_mode,
+             mode: temp.mode,
              identity: identity
            }}
 
@@ -296,9 +321,9 @@ defmodule SwarmCode.Domain.AtomicFile do
     end
   end
 
-  defp populate_staged(temp, data, desired_mode) do
+  defp populate_staged(temp, data) do
     with :ok <- fill(temp, data),
-         :ok <- File.chmod(temp.path, desired_mode),
+         :ok <- File.chmod(temp.path, temp.mode),
          {:ok, %File.Stat{major_device: dev, inode: ino}} <- File.lstat(temp.path) do
       {:ok, {dev, ino}}
     end
@@ -307,15 +332,16 @@ defmodule SwarmCode.Domain.AtomicFile do
   defp temp_name(dir, basename),
     do: Path.join(dir, ".#{basename}.swarm-code-#{System.unique_integer([:positive])}.tmp")
 
-  defp open_temp(dir, basename, attempt \\ 0) do
+  # `mode` is what the file gets once it has its content.
+  defp open_temp(dir, basename, desired_mode, attempt \\ 0) do
     path = temp_name(dir, basename)
 
     case File.open(path, [:write, :binary, :exclusive]) do
       {:ok, io} ->
-        case File.chmod(path, @temp_mode) do
-          :ok ->
-            {:ok, %{path: path, io: io}}
-
+        with {:ok, mode} <- final_mode(desired_mode, path),
+             :ok <- File.chmod(path, @temp_mode) do
+          {:ok, %{path: path, io: io, mode: mode}}
+        else
           {:error, reason} ->
             File.close(io)
             File.rm(path)
@@ -323,7 +349,7 @@ defmodule SwarmCode.Domain.AtomicFile do
         end
 
       {:error, :eexist} when attempt < 5 ->
-        open_temp(dir, basename, attempt + 1)
+        open_temp(dir, basename, desired_mode, attempt + 1)
 
       {:error, reason} ->
         {:error, reason}
@@ -348,12 +374,60 @@ defmodule SwarmCode.Domain.AtomicFile do
     end
   end
 
-  # A file that is already there keeps its permissions; a new one is the
-  # user's own.
-  defp mode(target) do
+  # A file that is already there keeps its permissions; a new one is ncode's
+  # own (0600) or, with `new_mode: :user`, an ordinary file of the user's.
+  defp mode(target, opts) do
     case File.stat(target) do
       {:ok, %File.Stat{type: :regular, mode: mode}} -> Bitwise.band(mode, 0o7777)
-      _other -> @temp_mode
+      _other -> if opts[:new_mode] == :user, do: :user, else: @temp_mode
     end
+  end
+
+  # The umask belongs to the whole process and can only be read by changing it.
+  # Where nobody says what the user's is, this process has it, and the
+  # just-opened `path` shows what it leaves of 0666.
+  defp final_mode(:user, path) do
+    case user_umask() do
+      nil ->
+        with {:ok, %File.Stat{mode: mode}} <- File.lstat(path),
+             do: {:ok, Bitwise.band(mode, 0o7777)}
+
+      umask ->
+        {:ok, without(0o666, umask)}
+    end
+  end
+
+  defp final_mode(mode, _path), do: {:ok, mode}
+
+  defp make_dir(dir, :user) do
+    if umask = user_umask() do
+      dir
+      |> Stream.iterate(&Path.dirname/1)
+      |> Enum.take_while(&(not File.dir?(&1)))
+      |> Enum.reverse()
+      |> Enum.each(&mkdir(&1, without(0o777, umask)))
+    end
+
+    # Makes them all where the umask is this process's own, and says what is
+    # wrong where one could not be made.
+    File.mkdir_p(dir)
+  end
+
+  defp make_dir(dir, _mode), do: File.mkdir_p(dir)
+
+  # Only a folder this call made gets the mode. The bits above 0777 are the
+  # system's (a folder inherits its parent's group bit on Linux).
+  defp mkdir(folder, mode) do
+    with :ok <- File.mkdir(folder),
+         {:ok, %File.Stat{mode: made}} <- File.lstat(folder) do
+      File.chmod(folder, Bitwise.bor(Bitwise.band(made, 0o7000), mode))
+    end
+  end
+
+  defp without(mode, umask), do: Bitwise.band(mode, Bitwise.bnot(umask))
+
+  defp user_umask do
+    value = System.get_env(@user_umask, "")
+    if value =~ ~r/\A0?[0-7]{3}\z/, do: String.to_integer(value, 8)
   end
 end

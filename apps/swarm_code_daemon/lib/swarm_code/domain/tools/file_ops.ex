@@ -192,7 +192,7 @@ defmodule SwarmCode.Domain.Tools.FileOps do
       # both endpoints' confinement and lstat entry types right before rename.
       rename = fn ->
         with {:ok, _parent} <- Path.resolve_write(root, Elixir.Path.dirname(to)),
-             :ok <- File.mkdir_p(Elixir.Path.dirname(to)),
+             :ok <- SwarmCode.Domain.AtomicFile.mkdir_p(Elixir.Path.dirname(to)),
              {:ok, ^from, ^to} <- FileOps.resolve_pair(root, from, to),
              :ok <- FileOps.validate_move_endpoints(from, from_rel, to, to_rel, overwrite?),
              :ok <- File.rename(from, to) do

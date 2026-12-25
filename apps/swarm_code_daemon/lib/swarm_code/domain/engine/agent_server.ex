@@ -16,7 +16,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     RunServer
   }
 
-  alias SwarmCode.Domain.Engine.Telemetry
+  alias SwarmCode.Domain.Engine.{CrashReport, Telemetry}
   alias SwarmCode.Domain.Projects.Project
   alias SwarmCode.Domain.LLM
   alias SwarmCode.Domain.{Pricing, Tools}
@@ -437,6 +437,10 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   end
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  # The state is the agent's whole history, a message can be a steer or an answer.
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status, [:run_id, :node_id, :role])
 
   defp shutdown_reason?(:shutdown), do: true
   defp shutdown_reason?({:shutdown, _}), do: true

@@ -168,8 +168,11 @@ defmodule SwarmCode.Domain.Workflows.API do
 
     Task.Supervisor.async_stream_nolink(
       SwarmCode.Domain.TaskSupervisor,
-      Enum.with_index(items),
-      fn {item, index} ->
+      # A slot is a function: the report of a crashed task prints its arguments, and an item
+      # is often what an agent of an earlier phase said.
+      items |> Enum.with_index() |> Enum.map(&slot/1),
+      fn slot ->
+        {item, index} = slot.()
         bound_heap()
         if track_tasks?, do: GenServer.call(ctx.runner, {:panel_task, self()}, :infinity)
 
@@ -220,6 +223,8 @@ defmodule SwarmCode.Domain.Workflows.API do
         nil
     end)
   end
+
+  defp slot({_item, _index} = slot), do: fn -> slot end
 
   # How many items this panel may read, plus the one overflow sentinel the
   # caller adds. A panel that has already been admitted (a resume after a gate
@@ -372,8 +377,7 @@ defmodule SwarmCode.Domain.Workflows.API do
       rel = Path.join([".swarm_code", "workflows", "runs", to_string(ctx.display_name), name])
 
       with {:ok, abs} <- SwarmCode.Domain.Tools.Path.resolve(ctx.root, rel),
-           :ok <- File.mkdir_p(Path.dirname(abs)),
-           :ok <- SwarmCode.Domain.AtomicFile.replace(ctx.root, abs, text) do
+           :ok <- SwarmCode.Domain.AtomicFile.replace(ctx.root, abs, text, new_mode: :user) do
         %{"path" => rel, "hash" => hash}
       else
         {:error, reason} when is_binary(reason) ->

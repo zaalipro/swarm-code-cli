@@ -617,7 +617,7 @@ defmodule SwarmCode.Domain.Engine do
         # message needing a run: the turn starts either way, against whatever
         # history there is — unless the chain itself was cancelled.
         case await_chain(compact_run_id, @auto_compact_wait_ms) do
-          :cancelled -> chain_stopped(conversation, text, user)
+          :cancelled -> chain_stopped(conversation, text, user, opts[:goal_id])
           _done_or_timeout -> run_chained_turn(conversation, text, attachments, opts, user)
         end
       end)
@@ -633,6 +633,7 @@ defmodule SwarmCode.Domain.Engine do
 
       {:error, reason} ->
         chain_failed(conversation, text, user, {:error, reason})
+        opts[:goal_id] |> goal_without_run() |> withdraw_goal()
     end
 
     :ok
@@ -646,14 +647,50 @@ defmodule SwarmCode.Domain.Engine do
       fresh ->
         fresh = apply_overlay(fresh, opts)
         opts = opts |> Keyword.delete(:conversation_overlay) |> Keyword.put(:user_message, user)
+        added = goal_without_run(opts[:goal_id])
 
         case do_start_chat_turn(fresh, text, attachments, opts) do
-          {:ok, _run_id} -> :ok
+          {:ok, _run_id} ->
+            :ok
+
           # `start_run/1` already paired a failed run and said why.
-          {:error, {:start_failed, _reason}} -> :ok
-          other -> chain_failed(fresh, text, user, other)
+          {:error, {:start_failed, _reason}} ->
+            withdraw_goal(added)
+
+          other ->
+            chain_failed(fresh, text, user, other)
+            withdraw_goal(added)
         end
     end
+  end
+
+  # A goal no run has worked on yet was added for this launch. An open goal is told to every
+  # later turn, so it goes with a turn that could not start, as the caller clears it when the
+  # turn is not behind a compaction. One that was there before stays open.
+  defp goal_without_run(goal_id) do
+    case Conversations.get_goal(goal_id) do
+      %{run_id: nil} = goal -> goal
+      _none_or_older -> nil
+    end
+  end
+
+  defp withdraw_goal(nil), do: :ok
+
+  defp withdraw_goal(%{id: id}),
+    do: settle_goal(id, ["active", "paused"], &Conversations.clear_goal/1)
+
+  # `settle` for the goal as it is now, when it is still in one of these states.
+  defp settle_goal(goal_id, statuses, settle) do
+    settled =
+      Conversations.with_busy_retry(fn ->
+        goal = Conversations.get_goal(goal_id)
+        if goal && goal.status in statuses, do: settle.(goal), else: {:ok, goal}
+      end)
+
+    with {:error, reason} <- settled,
+         do: Logger.warning("swarm_code: a goal is still open: " <> inspect(reason))
+
+    :ok
   end
 
   # pass 77 C-BUG-12: a caller that launched with in-memory overrides (the CLI's --model /
@@ -690,15 +727,21 @@ defmodule SwarmCode.Domain.Engine do
   @chain_stopped_text "Stopped before the turn after the automatic compaction started."
 
   # A cancelled chain (a quit, a delete, `/stop`) leaves the message with a
-  # `stopped` run, not with none.
-  defp chain_stopped(conversation, text, user) do
-    if Conversations.get(conversation.id),
-      do: end_chain(conversation, text, user, "stopped", @chain_stopped_text)
+  # `stopped` run, not with none. Its goal waits for ▶, like that of a stopped turn.
+  defp chain_stopped(conversation, text, user, goal_id) do
+    if Conversations.get(conversation.id) do
+      ended = end_chain(conversation, text, user, "stopped", @chain_stopped_text, goal_id)
+      link = with {:ok, %{run: run}} <- ended, do: %{run_id: run.id}, else: (_ -> %{})
+      paused = Map.put(link, :status, "paused")
+      settle_goal(goal_id, ["active"], &Conversations.update_goal(&1, paused))
+    end
 
     :ok
   end
 
-  defp end_chain(conversation, text, %Conversations.Message{} = user, status, content) do
+  defp end_chain(conversation, text, user, status, content, goal_id \\ nil)
+
+  defp end_chain(conversation, text, %Conversations.Message{} = user, status, content, goal_id) do
     now = now()
 
     SwarmCode.Domain.Conversations.Writes.resume_turn(
@@ -711,6 +754,7 @@ defmodule SwarmCode.Domain.Engine do
         status: status,
         prompt: text,
         mode: conversation.mode || "build",
+        goal_id: goal_id,
         started_at: now,
         finished_at: now
       }
@@ -719,7 +763,8 @@ defmodule SwarmCode.Domain.Engine do
     error -> {:error, error}
   end
 
-  defp end_chain(_conversation, _text, _no_user, _status, _content), do: {:error, :no_message}
+  defp end_chain(_conversation, _text, _no_user, _status, _content, _goal_id),
+    do: {:error, :no_message}
 
   defp chain_reason({:error, :not_configured}),
     do: "no model is configured — add a provider in Settings"

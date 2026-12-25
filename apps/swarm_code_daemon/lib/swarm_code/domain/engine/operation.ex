@@ -4,7 +4,7 @@ defmodule SwarmCode.Domain.Engine.Operation do
   Task.Supervisor, with its own node, progress reporting, approval gate and result delivery.
   """
 
-  alias SwarmCode.Domain.Engine.{Policy, Rules, RunServer, Telemetry}
+  alias SwarmCode.Domain.Engine.{ApprovalText, Policy, Rules, RunServer, Telemetry}
   alias SwarmCode.Domain.Hooks
   alias SwarmCode.Domain.LLM
   alias SwarmCode.Domain.LLM.Speed
@@ -381,7 +381,10 @@ defmodule SwarmCode.Domain.Engine.Operation do
   defp rule_allow(_mode, _permission, _safety), do: :allow
 
   defp ask_then_run(run_id, id, {permission, safety, mode}, ref, args, ctx, progress) do
-    case RunServer.request_approval(run_id, id, permission, safety, mode) do
+    # The arguments the tool will really get, not the 8 KB of them on the node.
+    text = ApprovalText.build(ref, args)
+
+    case RunServer.request_approval(run_id, id, permission, safety, mode, text) do
       # spec 70 D3: pre_tool_use hook (spec 73 T6: `:project_root`).
       :approved -> hooked_run(ref, args, ctx, progress)
       :denied -> {:error, "denied by user"}

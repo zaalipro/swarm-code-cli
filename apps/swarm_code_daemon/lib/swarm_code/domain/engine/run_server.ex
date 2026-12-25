@@ -22,7 +22,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Node
-  alias SwarmCode.Domain.Engine.{AgentsSup, Events, Isolation, ProjectContext, Prompts, Telemetry}
+  alias SwarmCode.Domain.Engine.{AgentsSup, ApprovalText, CrashReport, Events, Isolation}
+  alias SwarmCode.Domain.Engine.{ProjectContext, Prompts, Telemetry}
   alias SwarmCode.Domain.LLM.Chunks
   alias SwarmCode.Domain.{Pricing, Providers, Tools}
   alias SwarmCode.Domain.Tools.IntegrateAgent
@@ -205,19 +206,22 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # pass 72 F1: `mode` is the approval mode the op was decided in. In
   # `"read_only"` nothing remembered (a run-wide "always", a command family, a
   # mission's plan) skips the ask, and the answer is never remembered.
+  # `text` is what the user reads (`ApprovalText.build/2`), made by the caller
+  # from the whole call; without it the node's stored input has to do.
   @spec request_approval(
           String.t(),
           String.t(),
           :read | :write | :execute | :private_network,
           atom(),
-          String.t() | nil
+          String.t() | nil,
+          ApprovalText.t() | nil
         ) ::
           :approved | :denied
-  def request_approval(run_id, node_id, permission, safety, mode),
+  def request_approval(run_id, node_id, permission, safety, mode, text \\ nil),
     do:
       GenServer.call(
         via(run_id),
-        {:request_approval, node_id, permission, safety, mode},
+        {:request_approval, node_id, permission, safety, mode, text},
         :infinity
       )
 
@@ -245,6 +249,15 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         ) :: :ok
   def resolve_approval(run_id, node_id, decision),
     do: GenServer.cast(via(run_id), {:resolve_approval, node_id, decision})
+
+  @doc """
+  The whole text of a call that waits for approval (`ApprovalText`'s `:full`).
+  It is held only until the call is answered; then, or once its agent was
+  stopped, the answer is `:not_waiting`.
+  """
+  @spec approval_text(String.t(), String.t()) ::
+          {:ok, String.t()} | {:error, :not_waiting | :not_running}
+  def approval_text(run_id, node_id), do: patient_call(run_id, {:approval_text, node_id})
 
   @doc """
   Interview mode (spec 10 §1): blocks the calling tool until the user answers
@@ -1357,10 +1370,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     {:reply, :ok, %{state | message_waiters: kept}}
   end
 
-  def handle_call({:request_approval, node_id, permission, safety}, from, state),
-    do: handle_call({:request_approval, node_id, permission, safety, nil}, from, state)
+  def handle_call({:approval_text, node_id}, _from, state) do
+    case state.approvals do
+      %{^node_id => %{full: full}} -> {:reply, {:ok, full}, state}
+      _answered -> {:reply, {:error, :not_waiting}, state}
+    end
+  end
 
-  def handle_call({:request_approval, node_id, permission, safety, mode}, from, state) do
+  def handle_call({:request_approval, node_id, permission, safety, mode, text}, from, state) do
     cond do
       # spec 74 BUGS-48: an approval queued behind a stop revived the stopped
       # op (`awaiting_approval`), left a Questions row and pinged the user.
@@ -1379,21 +1396,26 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         {:reply, :approved, state}
 
       true ->
+        # `card`, `full`, `path` and `bytes` (`ApprovalText`) go with the answer.
+        text = text || approval_text_of(state, node_id)
+
         state =
           state
-          |> put_in([:approvals, node_id], %{
-            from: from,
-            permission: permission,
-            safety: safety,
-            mode: mode,
-            requested_at: DateTime.utc_now()
-          })
+          |> put_in(
+            [:approvals, node_id],
+            Map.merge(text, %{
+              from: from,
+              permission: permission,
+              safety: safety,
+              mode: mode,
+              requested_at: DateTime.utc_now()
+            })
+          )
           # spec 66 T3: the card used to render the node title alone — "run: " and
           # 60 characters of the command — and `detail` said "awaiting approval".
-          # The arguments were on the node the whole time.
           |> put_node(node_id, %{
             status: "awaiting_approval",
-            detail: approval_detail(state, node_id),
+            detail: text.card,
             approval_prefix: approval_prefix(state, node_id, safety),
             approval_mode: mode
           })
@@ -2730,6 +2752,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     do: {:stop, reason, state}
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  # The state holds the run's nodes and the answer so far, a message the text of a stream.
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status, [:root_node_id])
 
   defp handle_task_down(ref, reason, state) do
     case pending_task(state.pending_isolation, ref) do
@@ -6297,25 +6323,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # T21: the same teardown `handle_call(:stop, …)` does, from a cast.
   defp stop_after_deny(state), do: state |> stop_everything() |> stop_or_retry()
 
-  # T3: what the user is actually being asked to approve — the command (or the
-  # path, the query, the url) and the model's one-line justification for it. The
-  # arguments were already on the node (`Operation.input_of/1`, 8 KB of JSON);
-  # nothing rendered them, so the card showed 60 characters of title.
-  defp approval_detail(state, node_id) do
+  # What an approval asked for without its text shows: the node's stored input,
+  # which is whole only up to 8 KB. The operations send the text of the whole call.
+  defp approval_text_of(state, node_id) do
     case Jason.decode(node_input(state, node_id)) do
       {:ok, %{} = args} ->
-        body = args["command"] || args["path"] || args["query"] || args["url"]
-
-        [body && String.slice(to_string(body), 0, @approval_detail_chars), args["justification"]]
-        |> Enum.reject(&(&1 in [nil, ""]))
-        |> Enum.join("\n— ")
-        |> case do
-          "" -> "awaiting approval"
-          text -> text
-        end
+        ApprovalText.build(state.nodes[node_id].op_type || "", args)
 
       _other ->
-        "awaiting approval"
+        words = "awaiting approval"
+        %{card: words, full: words, path: nil, bytes: byte_size(words)}
     end
   end
 

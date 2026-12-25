@@ -52,7 +52,10 @@ defmodule SwarmCode.Domain.Memory do
     path = file(scope, root)
 
     with :ok <- ensure_parent(scope, root, path) do
-      case AtomicFile.replace(allowed_root(scope, root), path, text) do
+      # A project's memory is one of the project's files; the global one is ncode's.
+      mode = if scope == :project and is_binary(root), do: [new_mode: :user], else: []
+
+      case AtomicFile.replace(allowed_root(scope, root), path, text, mode) do
         :ok -> :ok
         {:error, reason} -> {:error, "cannot write #{path}: #{AtomicFile.format_error(reason)}"}
       end

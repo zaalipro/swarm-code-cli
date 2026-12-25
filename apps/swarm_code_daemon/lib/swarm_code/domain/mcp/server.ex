@@ -127,7 +127,7 @@ defmodule SwarmCode.Domain.MCP.Server do
   # A configured value is a credential when its *key* says so, or when the value
   # itself looks like one. `content-type: application/json` is neither.
   # spec 60 T13: `cookie` is a credential name too.
-  @secret_key ~r/(authorization|cookie|api[-_ ]?key|apikey|token|secret|password|credential)/i
+  @secret_key ~r/(authorization|cookie|api[-_ ]?key|apikey|private[-_ ]?key|token|secret|passw(or)?d|passphrase|credential)/i
   @secret_value ~r/^(sk-[A-Za-z0-9_\-]{4,}|Bearer\s+\S{4,})$/i
 
   @doc """
@@ -143,8 +143,12 @@ defmodule SwarmCode.Domain.MCP.Server do
     |> Enum.uniq()
   end
 
+  @doc "Whether a name says that its value is a credential."
+  @spec secret_name?(String.t()) :: boolean()
+  def secret_name?(key), do: Regex.match?(@secret_key, key)
+
   defp secret?(key, value) do
-    value != "" and (Regex.match?(@secret_key, key) or Regex.match?(@secret_value, value))
+    value != "" and (secret_name?(key) or Regex.match?(@secret_value, value))
   end
 
   @doc "The namespace prefix of this server's tools."

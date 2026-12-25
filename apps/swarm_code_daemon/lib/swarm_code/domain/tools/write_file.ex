@@ -54,7 +54,7 @@ defmodule SwarmCode.Domain.Tools.WriteFile do
         case SwarmCode.Domain.Checkpoints.with_edit_snapshots(ctx, [abs], fn ->
                # Spec 32 §1: temp beside the target, then rename. A write that fails
                # halfway used to leave the file truncated.
-               case AtomicFile.replace(ctx.project_root, abs, content) do
+               case AtomicFile.replace(ctx.project_root, abs, content, mode(ctx, abs)) do
                  :ok ->
                    progress.(100, "#{byte_size(content)} bytes")
                    {:ok, "wrote #{byte_size(content)} bytes to #{rel}"}
@@ -74,5 +74,13 @@ defmodule SwarmCode.Domain.Tools.WriteFile do
         end
       end
     end
+  end
+
+  # A new file of the user's project gets the user's normal permissions. One that was deleted
+  # before comes back private, since a rewind writes its old text into it.
+  defp mode(ctx, abs) do
+    if not File.exists?(abs) and SwarmCode.Domain.Checkpoints.holds_text?(ctx, abs),
+      do: [],
+      else: [new_mode: :user]
   end
 end

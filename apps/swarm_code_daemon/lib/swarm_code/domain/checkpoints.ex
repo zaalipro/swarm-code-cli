@@ -317,6 +317,31 @@ defmodule SwarmCode.Domain.Checkpoints do
   def error_message(other),
     do: "could not record a checkpoint (#{inspect(other)}) — the file was not changed"
 
+  @doc """
+  Whether a checkpoint of any conversation holds old text of `abs_path`. A rewind puts it into
+  the file that is there then, whose mode it takes, and no snapshot says which mode the old file
+  had: one that was deleted and is written again must not become readable by others. Like
+  `snapshot/3`, nothing is looked up for a direct call, which belongs to no run or conversation.
+  """
+  @spec holds_text?(map(), String.t()) :: boolean()
+  def holds_text?(ctx, abs_path) do
+    held =
+      if Map.get(ctx, :conversation_id) || Map.get(ctx, :run_id) do
+        Repo.retry(:checkpoint, fn ->
+          Repo.exists?(
+            from(c in Checkpoint,
+              where: c.path == ^abs_path and c.restorable and not is_nil(c.previous_content)
+            )
+          )
+        end)
+      else
+        false
+      end
+
+    # Not known counts as held.
+    held != false
+  end
+
   # The run's row for the path — its `restorable` flag — or nil when the run
   # has none (or there is no run: a manual edit keeps one row per write).
   defp existing_restorable(run_id, abs_path) when is_binary(run_id) do
@@ -818,6 +843,8 @@ defmodule SwarmCode.Domain.Checkpoints do
     end
   end
 
+  # A file that is still there keeps its mode. A deleted one comes back private: the snapshot
+  # has no mode, and the file may have been one that nobody else could read.
   defp apply_checkpoint(root, %Checkpoint{previous_content: content, path: path}) do
     case AtomicFile.replace(root, path, content) do
       :ok -> {:ok, path}

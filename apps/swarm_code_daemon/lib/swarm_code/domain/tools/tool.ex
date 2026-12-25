@@ -17,7 +17,7 @@ defmodule SwarmCode.Domain.Tools.Tool do
   the same time? Default **true** — today's behaviour, every call in a batch as
   its own concurrent `Operation`. A tool that returns `false` is run one at a
   time, in the order the model emitted the calls, because two `edit_file`s of
-  one path in one response used to race through `AtomicFile.replace/3` and one
+  one path in one response used to race through `AtomicFile.replace/4` and one
   of them silently won.
   """
   @callback parallel?() :: boolean()

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "176afd235d9f6ff30ad1d3949e157052bfd1b814",
+  "upstream_commit": "f9238cb0da650ad30e5fd5d338a1beb2422b178e",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -128,8 +128,10 @@
       "files": [
         "atomic_file_test.exs",
         "commands_test.exs",
+        "engine/approval_text_test.exs",
         "engine/consensus_test.exs",
         "engine/context_test.exs",
+        "engine/crash_report_test.exs",
         "engine/pass60_prompts_test.exs",
         "engine/pass77_flush_batch_test.exs",
         "engine/pass77_live_runs_test.exs",

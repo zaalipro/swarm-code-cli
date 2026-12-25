@@ -394,7 +394,10 @@ defmodule SwarmCode.Domain.Workflows do
                 [] ->
                   # Spec 32 §1: a half-written workflow is a workflow that will
                   # not parse, and the watcher would pick it up.
-                  case SwarmCode.Domain.AtomicFile.replace(dir, path, source) do
+                  # A project's workflow is one of the project's files.
+                  mode = if scope == "project", do: [new_mode: :user], else: []
+
+                  case SwarmCode.Domain.AtomicFile.replace(dir, path, source, mode) do
                     :ok ->
                       Events.ui_broadcast({:workflows_changed})
                       {:ok, definition}

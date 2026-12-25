@@ -9,7 +9,7 @@ defmodule SwarmCode.Domain.Research.Server do
   """
   use GenServer, restart: :temporary
 
-  alias SwarmCode.Domain.Engine.{ProjectContext, RunServer}
+  alias SwarmCode.Domain.Engine.{CrashReport, ProjectContext, RunServer, Telemetry}
   alias SwarmCode.Domain.Research
   alias SwarmCode.Domain.Research.Program
   alias SwarmCode.Domain.{Conversations, Projects, Providers, Settings}
@@ -218,6 +218,8 @@ defmodule SwarmCode.Domain.Research.Server do
 
     case SwarmCode.Domain.Engine.start_run(args) do
       {:ok, _run_id} ->
+        Telemetry.put_run_metadata(run.id)
+
         ctx = %{
           id: research.id,
           run_id: run.id,
@@ -356,6 +358,10 @@ defmodule SwarmCode.Domain.Research.Server do
     do: {:stop, reason, state}
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  # The state holds the question and its interpretation, a message what the program returned.
+  @impl true
+  def format_status(status), do: CrashReport.format_status(status, [:run_id, :root_id])
 
   # Spec 51 §4.5: a shutdown (a quit, a supervisor) closes the research as
   # stopped; anything else failed. `close/3` kills the Program and closes the

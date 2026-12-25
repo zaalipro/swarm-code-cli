@@ -99,7 +99,7 @@ defmodule SwarmCode.Domain.Conversations.Node do
     # approval or answer cleared a waiting detail with `detail: nil`, so the
     # transition was logged as `db write failed` and the node kept its stale
     # status. nil is a legal clear and passes through untouched.
-    |> update_change(:detail, &truncate(&1, 500))
+    |> then(&update_change(&1, :detail, fn text -> truncate(text, detail_limit(&1)) end))
     |> update_change(:result, &truncate(&1, 20_000))
     |> update_change(:prompt, &truncate(&1, 20_000))
     |> update_change(:input, &truncate(&1, 8_192))
@@ -110,6 +110,11 @@ defmodule SwarmCode.Domain.Conversations.Node do
     # then keeps the id owed and the flush's idempotent INSERT settles it).
     |> unique_constraint(:id)
   end
+
+  # The card of a waiting approval (`Engine.ApprovalText`) says itself where it was
+  # cut; a second cut here would hide the end of the call without a word.
+  defp detail_limit(changeset),
+    do: if(get_field(changeset, :status) == "awaiting_approval", do: 2_000, else: 500)
 
   defp truncate(nil, _limit), do: nil
   defp truncate(text, limit) when is_binary(text), do: String.slice(text, 0, limit)
