@@ -352,6 +352,36 @@ defmodule SwarmCode.Daemon.Service.Settings.C74BackendSettingsTest do
     assert {:ok, %{"value" => ^value}} = command(restarted, id, patch(7, 6))
   end
 
+  # What a file names is as long as it likes; the client reads at most 2,048 bytes
+  # of a message, and an answer it cannot read hides that the rest was saved.
+  test "a profile's overlong model is named only as far as the client reads", c do
+    File.mkdir_p!(Path.join(c.ailogic.root_path, ".swarm_code"))
+    config = Path.join(c.ailogic.root_path, ".swarm_code/config.json")
+
+    for model <- [String.duplicate("m", 2_048), String.duplicate("é", 2_000)],
+        named <- [model, "#{c.ollama.id}|#{model}", "#{uuid()}|#{model}"],
+        dry_run <- [true, false] do
+      profile = %{"effort" => "low", "model" => named}
+      File.write!(config, Jason.encode!(%{"profiles" => %{"fast" => profile}}))
+
+      params =
+        command_params("profile.apply", %{
+          "attributes" => %{"name" => "fast"},
+          "dry_run" => dry_run
+        })
+
+      assert {:ok, %{"value" => value}} = command(c.backend, uuid(), params)
+
+      assert {:ok, %{status: :accepted, message: why, results: results}} =
+               SwarmCodeCLI.UI.DataSource.DTO.SettingsResult.decode(value)
+
+      assert Enum.map(results, & &1.status) |> Enum.sort() == [:accepted, :rejected]
+      assert why =~ String.slice(model, 0, 90)
+    end
+
+    assert Conversations.get(c.conversation.id).effort == "low"
+  end
+
   test "a desktop-side change makes one settings_update from elsewhere; a command's is own", c do
     ref = shell_watch(c.backend, "shell")
     {:ok, _} = SwarmCode.Domain.Settings.update(%{max_concurrent_agents: 5})

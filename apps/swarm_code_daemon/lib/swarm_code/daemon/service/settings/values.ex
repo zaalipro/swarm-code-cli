@@ -23,7 +23,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
   import Ecto.Query, only: [from: 2]
   require Logger
 
-  alias SwarmCode.Daemon.Service.SessionConfiguration
+  alias SwarmCode.Daemon.Service.{PanelFacts, SessionConfiguration}
   alias SwarmCode.Daemon.Service.Settings.{Command, Context, Error, Layers, Result}
   alias SwarmCode.Domain.{Cache, Conversations, Projects, Providers, Repo, Research, Settings}
   alias SwarmCode.Domain.Conversations.Conversation
@@ -1272,8 +1272,8 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
             {Result.row(key, :accepted, value: value), attrs}
 
-          {:error, model} ->
-            {Result.row(key, :rejected, message: "no provider lists #{model}"), attrs}
+          {:error, why} ->
+            {Result.row(key, :rejected, message: why), attrs}
         end
 
       {column, key, value}, attrs ->
@@ -1295,24 +1295,37 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
 
   # `provider_id|model` or a bare name. A provider with an empty list says
   # nothing about its models, so a model it is asked for is kept: the named
-  # provider's, or for a bare name nobody lists the conversation's own.
+  # provider's, or for a bare name nobody lists the conversation's own. A named
+  # provider is never swapped for another that lists the model.
   defp profile_model(providers, own, value) do
     case Providers.parse_option(value) do
       {provider_id, model} ->
         provider = Enum.find(providers, &(&1.id == provider_id))
 
-        if provider && (lists?(provider, model) or no_list?(provider)),
-          do: {:ok, provider_id, model},
-          else: {:error, model}
+        cond do
+          provider == nil ->
+            {:error, "no provider has the id given for #{shown(model)}"}
+
+          lists?(provider, model) or no_list?(provider) ->
+            {:ok, provider_id, model}
+
+          true ->
+            {:error, "#{shown(provider.name)} does not list #{shown(model)}"}
+        end
 
       nil ->
         provider =
           Enum.find(providers, &lists?(&1, value)) ||
             Enum.find(providers, &(&1.id == own and no_list?(&1)))
 
-        if provider, do: {:ok, provider.id, value}, else: {:error, value}
+        if provider,
+          do: {:ok, provider.id, value},
+          else: {:error, "no provider lists #{shown(value)}"}
     end
   end
+
+  # A name in a sentence the client reads at most 2,048 bytes of.
+  defp shown(name), do: PanelFacts.clip(name, 200)
 
   defp lists?(provider, model), do: model in (provider.models || [])
   defp no_list?(provider), do: provider.models in [nil, []]

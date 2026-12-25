@@ -403,14 +403,25 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ValuesTest do
       assert conversation.chat_provider_id == fixture.deepseek.id
     end
 
-    test "no provider lists, and nothing else: the profile is rejected", fixture do
-      # A provider is named, but its list does not have the model.
-      profile!(fixture, %{"model" => "#{fixture.ollama.id}|gone-1"})
+    # Another provider may well list it, and it is not taken from there unasked.
+    test "the provider it names does not list, and nothing else: rejected, by that name",
+         fixture do
+      for {named, why} <- [
+            {fixture.ollama.id, "Ollama does not list deepseek-v4-flash"},
+            {Ecto.UUID.generate(), "no provider has the id given for deepseek-v4-flash"}
+          ],
+          dry_run <- [true, false] do
+        profile!(fixture, %{"model" => "#{named}|deepseek-v4-flash"})
 
-      assert {:ok, %Result{status: :rejected, message: "no provider lists gone-1"}} =
-               apply_fast(fixture)
+        assert {:ok, %Result{status: :rejected, message: ^why, results: [row]}} =
+                 apply_fast(fixture, dry_run: dry_run)
 
-      assert Conversations.get(fixture.conversation.id).chat_model == "deepseek-v4-pro"
+        assert %{status: :rejected, message: ^why} = row
+        conversation = Conversations.get(fixture.conversation.id)
+
+        assert {conversation.chat_provider_id, conversation.chat_model} ==
+                 {fixture.deepseek.id, "deepseek-v4-pro"}
+      end
     end
 
     test "a provider without a model list says nothing: its model is kept", fixture do
