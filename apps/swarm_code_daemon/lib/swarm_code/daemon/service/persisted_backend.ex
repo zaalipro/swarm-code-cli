@@ -6059,9 +6059,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   @awaiting "awaiting approval"
 
-  # An op that waits for approval has the engine's text of its call as its detail,
-  # with the credentials the approval hides (`ApprovalCall`): the row only says that
-  # it waits.
+  # An op that waits for approval has the engine's text of its call as its detail. Its
+  # card shows that: the row only says that it waits.
   defp settle_wait(%{source_kind: "op", status: "awaiting_approval"} = r),
     do: %{r | detail: @awaiting, text: @awaiting, text_bytes: byte_size(@awaiting)}
 
@@ -7135,6 +7134,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp pending_interactions([], _run, _state), do: []
 
+  @busy_recheck_ms 1_000
+
   # The run's server is asked once for all that waits in it.
   defp pending_interactions(waiting, run, state) do
     shown = Map.get(state.runs[run.id] || %{}, :interactions, [])
@@ -7144,7 +7145,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # still listed as waiting stays as it was shown.
       :busy ->
         since = Map.new(waiting, &{&1.node_id, stamp(&1.since)})
-        Enum.filter(shown, &(since[&1["node_id"]] == &1["expected_revision"]))
+        kept = Enum.filter(shown, &(since[&1["node_id"]] == &1["expected_revision"]))
+
+        # One that was never shown is asked for again: a run that waits says nothing more.
+        if map_size(since) > kept |> Enum.uniq_by(& &1["node_id"]) |> length(),
+          do: Process.send_after(self(), {:waiting_changed}, @busy_recheck_ms)
+
+        kept
 
       rows ->
         details = Map.new(rows, &{&1.node_id, &1})
@@ -8807,12 +8814,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         uncached_text(state, {id, scope.kind, scope.id}, read, true)
 
       [id, "arguments"] ->
-        {run_id, tool} = waiting_call(state, id, scope) || {nil, nil}
+        run_id = waiting_run(state, id, scope)
 
         read = fn ->
           with {:ok, full} <- RunServer.approval_text(run_id, id),
                {:ok, full} <- bounded_diff({:ok, full}),
-               do: {:ok, ApprovalCall.whole(full, tool)}
+               do: {:ok, ApprovalCall.whole(full)}
         end
 
         uncached_text(state, call_key(state, id, scope), read, run_id != nil)
@@ -8836,9 +8843,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
          do: {{:call, node_id, item["expected_revision"]}, scope.kind, scope.id}
   end
 
-  defp waiting_call(state, node_id, scope) do
-    with %{} = item <- waiting_approval(state, node_id, scope),
-         do: {item["run_id"], item["approval"]["tool"]}
+  defp waiting_run(state, node_id, scope) do
+    with %{} = item <- waiting_approval(state, node_id, scope), do: item["run_id"]
   end
 
   defp waiting_approval(state, node_id, scope) do

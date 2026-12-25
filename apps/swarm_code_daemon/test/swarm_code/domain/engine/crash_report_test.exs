@@ -204,6 +204,32 @@ defmodule SwarmCode.Domain.Engine.CrashReportTest do
       assert CrashReport.clean(called).reason.args == [{:bytes, @bytes}, 1]
     end
 
+    # On its own or in a tuple it is inspected, field by field, not asked for its message.
+    test "an exception that is only passed on loses what its fields hold" do
+      for exception <- [
+            %Jason.DecodeError{position: 3, token: nil, data: @text},
+            %SyntaxError{file: "a.exs", line: 1, column: 1, snippet: @text, description: "no"},
+            %UnicodeConversionError{encoded: @text, message: "invalid"}
+          ],
+          reason <- [
+            exception,
+            {:error, exception},
+            {:exit, exception},
+            {:start_failed, exception}
+          ] do
+        refute text?(CrashReport.format(:exit, reason))
+        report = %{label: {:gen_server, :terminate}, reason: reason, last_message: nil}
+        refute text?(CrashReport.clean(report).reason)
+
+        info = [error_info: {:exit, reason, []}]
+        refute text?(CrashReport.clean(%{label: {:proc_lib, :crash}, report: [info, []]}))
+        refute text?(CrashReport.format_status(%{reason: reason}, []))
+      end
+
+      said = CrashReport.format(:exit, {:error, %RuntimeError{message: "the disk is full"}})
+      assert said == ~s(** (exit\) {:error, %RuntimeError{message: "the disk is full"}})
+    end
+
     test "the exit of a call keeps who was called" do
       call = {GenServer, :call, [:nobody_here, {:say, @text}, 5_000]}
       report = %{label: {:gen_server, :terminate}, reason: {:noproc, call}}

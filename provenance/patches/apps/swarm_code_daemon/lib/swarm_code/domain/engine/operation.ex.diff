@@ -1,0 +1,22 @@
+# CLI-local change to lib/swarm_code/engine/operation.ex at 405f82b, after the rewrite
+# rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
+--- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/operation.ex
++++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/operation.ex
+@@ -4,7 +4,7 @@
+   Task.Supervisor, with its own node, progress reporting, approval gate and result delivery.
+   """
+ 
+-  alias SwarmCode.Domain.Engine.{ApprovalText, Policy, Rules, RunServer, Telemetry}
++  alias SwarmCode.Domain.Engine.{PendingInteractions, Policy, Rules, RunServer, Telemetry}
+   alias SwarmCode.Domain.Hooks
+   alias SwarmCode.Domain.LLM
+   alias SwarmCode.Domain.LLM.Speed
+@@ -382,7 +382,7 @@
+ 
+   defp ask_then_run(run_id, id, {permission, safety, mode}, ref, args, ctx, progress) do
+     # The arguments the tool will really get, not the 8 KB of them on the node.
+-    text = ApprovalText.build(ref, args)
++    text = PendingInteractions.approval_text(ref, args)
+ 
+     case RunServer.request_approval(run_id, id, permission, safety, mode, text) do
+       # spec 70 D3: pre_tool_use hook (spec 73 T6: `:project_root`).

@@ -14,6 +14,7 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
 
   alias SwarmCodeCLI.UI.Scene.{Block, Dialog, Rect, Span}
   alias SwarmCodeCLI.UI.Keymap.Bindings
+  alias SwarmCodeCLI.UI.Reducer.Details
   alias SwarmCodeCLI.UI.Paint.{Metrics, Options}
 
   alias SwarmCodeCLI.UI.Projector.{
@@ -905,32 +906,17 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
           options
       end
 
-    next =
-      cond do
-        failed ->
-          [control("next", SafeText.chrome(:retry), {:local, {:detail_page, :next}})]
+    next = if failed, do: :retry, else: :next_page
 
-        detail && detail.status == :idle && window && window.next_offset ->
-          [control("next", SafeText.chrome(:next_page), {:local, {:detail_page, :next}})]
+    buttons =
+      for id <- Details.buttons(detail) do
+        {words, direction} =
+          if id == "next", do: {next, :next}, else: {:previous_page, :previous}
 
-        true ->
-          []
+        control(id, SafeText.chrome(words), {:local, {:detail_page, direction}})
       end
 
-    previous =
-      if detail && detail.status == :idle && detail.history != [],
-        do: [
-          control(
-            "previous",
-            SafeText.chrome(:previous_page),
-            {:local, {:detail_page, :previous}}
-          )
-        ],
-        else: []
-
-    footer =
-      previous ++
-        next ++ [control("cancel", SafeText.chrome(:cancel), {:local, :close_top_layer})]
+    footer = buttons ++ [control("cancel", SafeText.chrome(:cancel), {:local, :close_top_layer})]
 
     offset = if window, do: window.offset, else: 0
     ref = elem(hd(state.layers), 2)

@@ -2243,7 +2243,8 @@ defmodule SwarmCodeCLI.UI.Reducer do
   def focus_graph(%{layers: [{:model_picker, _, _} = layer | _]} = state),
     do: ModelPicker.focus_graph(state, layer)
 
-  def focus_graph(%{layers: [{:detail, _, _} | _]}), do: ["detail", "previous", "next", "cancel"]
+  def focus_graph(%{layers: [{:detail, _, _} | _]} = state),
+    do: ["detail"] ++ Details.buttons(state.detail) ++ ["cancel"]
 
   def focus_graph(%{layers: [{:library, _} | _]} = state),
     do: SwarmCodeCLI.UI.Library.focus_graph(state)

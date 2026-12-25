@@ -19,7 +19,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   # -------------------------------------------------- the texts, without a run
 
   defp row(tool, args, name \\ nil) do
-    text = ApprovalText.build(name || tool, args)
+    text = PendingInteractions.approval_text(name || tool, args)
     node = %{op_type: tool, input: Jason.encode!(args) |> binary_slice(0, 8_192)}
     approval = Map.merge(text, %{permission: :execute, safety: :normal, mode: "auto"})
     [row] = PendingInteractions.rows(%{"n" => approval}, %{}, %{"n" => node}, "/work")
@@ -27,7 +27,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   end
 
   defp whole(tool, args, name \\ nil),
-    do: ApprovalCall.whole(ApprovalText.build(name || tool, args).full, tool)
+    do: ApprovalCall.whole(PendingInteractions.approval_text(name || tool, args).full)
 
   defp mcp(server, tool),
     do: %Ref{kind: :mcp, name: "mcp__#{server}__#{tool}", server_name: server, tool_name: tool}
@@ -106,11 +106,18 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
 
     long_args = Map.put(args, "zz_text", Enum.map_join(1..600, "\n", &"a line of text #{&1}"))
     long = ApprovalCall.card(row("mcp__deploy__ship", long_args, ref))
-    # A held value may be cut on the card, so the card ends there and says so.
-    assert String.ends_with?(long.preview, "[REDACTED]\n⋯ what follows is not shown here ⋯")
+    opened = whole("mcp__deploy__ship", long_args, ref)
+    assert long.preview =~ "a line of text 600"
     assert is_integer(long.total)
 
-    opened = whole("mcp__deploy__ship", long_args, ref)
+    # What the call sets is named, also where it cannot be shown.
+    for text <- [long.preview, opened] do
+      assert text =~ "env.DATABASE_URL: [REDACTED]\nenv.PORT: [REDACTED]"
+      assert text =~ "headers.X-Auth: [REDACTED]"
+    end
+
+    assert %{"X-Auth" => "[REDACTED]"} = Jason.decode!(short.preview)["headers"]
+
     assert opened =~ "a line of text 600"
 
     for text <- [short.preview, long.preview, opened] do
@@ -126,9 +133,8 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     assert file =~ "env: production\nheaders: none\n"
   end
 
-  # The text of many arguments is cut as one, and what stands after the cut can
-  # begin in the middle of a name: nothing says whose value it is.
-  test "what follows a cut of the whole text is not shown when it could be a secret" do
+  # The text of many arguments is cut as one, wherever that is.
+  test "a card of many arguments ends as the call does, without its secrets" do
     ref = mcp("docker", "up")
 
     for count <- 20..60//2, extra <- [0, 7, 40] do
@@ -142,17 +148,17 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
       card = ApprovalCall.card(row("mcp__docker__up", args, ref))
 
       assert card.preview =~ "a line of the file 1\n"
+      assert String.ends_with?(card.preview, "a line of the file 400")
       refute card.preview =~ "@h"
       refute card.preview =~ "line of a key"
-      assert card.preview =~ ~r/\n⋯ what follows is not shown here( · .* bytes in all)? ⋯\z/u
-      assert ApprovalText.build(ref, args).bytes == card.total
+      assert card.total == byte_size(whole("mcp__docker__up", args, ref))
     end
 
     many = Map.new(1..90, &{"field_#{&1}", "value #{&1}" <> String.duplicate("y", 60)})
     card = ApprovalCall.card(row("mcp__docker__up", many, ref))
-    [head, mark] = String.split(card.preview, "\n⋯ ")
+    [head, tail] = String.split(card.preview, ~r/\n⋯ .* · 90 lines · 7,091 bytes in all ⋯\n/u)
     assert head =~ "field_1: value 1yyy"
-    assert mark == "what follows is not shown here · 90 lines · 7,091 bytes in all ⋯"
+    assert tail =~ "field_9: value 9yyy"
   end
 
   test "a long list keeps its end, and what comes after it is still there" do
@@ -182,8 +188,8 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
       assert card.preview =~ "github: push_files\n#{count} files: #{hd(names)}"
       assert card.preview =~ "#{List.last(names)}\nbranch: main\nmessage: add\n"
       assert card.preview =~ "\nenv.DB_URL: [REDACTED]\nowner: acme\nrepo: payments\n"
-      assert card.preview =~ ~r/\n⋯ what follows is not shown here · .* bytes in all ⋯\z/u
-      assert card.total == ApprovalText.build(ref, args).bytes
+      assert String.ends_with?(card.preview, "end\n")
+      assert card.total == byte_size(whole("mcp__github__push_files", args, ref))
     end
   end
 
@@ -211,19 +217,6 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     opened = whole("mcp__s__t", args, ref)
     assert opened =~ "DELETE EVERYTHING"
     assert opened =~ "env.X · 3 lines · 90,000 bytes"
-  end
-
-  test "a password at the cut does not take the words about the cut with it" do
-    mark = &"⋯ #{&1} bytes not shown · 400 lines · 11,000 bytes in all ⋯"
-    card = &%{tool: "run_command", args: nil, card: &1, bytes: 11_000}
-
-    # The first word after the cut can be the end of the password.
-    for value <- ["", "hun", "hunter2"] do
-      row = card.("export password=#{value}\n#{mark.("9,000")}\nter2 ls\n")
-
-      assert ApprovalCall.card(row).preview ==
-               "export password=[REDACTED]\n#{mark.("9,004")}\n ls\n"
-    end
   end
 
   # The engine cuts a text without looking what is there.
@@ -254,9 +247,10 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     end
   end
 
-  test "the size of what a cut leaves out counts the word it took with it" do
-    for length <- 5_000..5_012 do
-      command = String.duplicate("some ordinary words ", 400) |> binary_part(0, length)
+  test "the size of what a cut leaves out is what is not on the card" do
+    for words <- ["some ordinary words ", "a few\nshort, lines\n\nof it\n"],
+        length <- 5_000..5_024 do
+      command = String.duplicate(words, 400) |> binary_part(0, length)
       card = ApprovalCall.card(row("run_command", %{"command" => command}))
       [head, tail] = String.split(card.preview, ~r/\n⋯ .* ⋯\n/u)
       [_, left] = Regex.run(~r/⋯ ([\d,]+) bytes not shown/u, card.preview)
@@ -266,14 +260,47 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     end
   end
 
+  # The card draws one end of line where the text has two characters.
+  test "the lines of a text cannot give away what stands after it" do
+    ref = mcp("http", "post")
+    pem = String.duplicate("a line of 13b\n", 20)
+
+    for rows <- 2..200,
+        ends <- ["\r\n", "\n"],
+        last <- ["", ends],
+        secrets <- [
+          %{"headers" => %{"A1" => "hunter2", "X-More" => String.duplicate("n", 240)}},
+          %{"env" => %{"DATABASE_URL" => "postgres://app:hunter2@db/x", "PEM" => pem}}
+        ] do
+      body = Enum.map_join(1..rows, ends, &"row #{&1}") <> last
+      args = Map.merge(secrets, %{"body" => body, "zz" => String.duplicate("z", 5_000)})
+      refute ApprovalCall.card(row("mcp__http__post", args, ref)).preview =~ "hunter2"
+      refute whole("mcp__http__post", args, ref) =~ "hunter2"
+    end
+  end
+
+  test "a text that ends in blanks does not take the name of the next argument with it" do
+    text = Enum.map_join(1..400, "\n", &"line #{&1}")
+
+    for blanks <- [String.duplicate(" ", 900), String.duplicate("\n", 900)] do
+      args = %{"text" => text <> blanks, "zz_delete" => String.duplicate("everything ", 200)}
+      card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
+      assert card.preview =~ "\nzz_delete · 1 line · "
+
+      args = %{"command" => text <> blanks, "justification" => "Because it is needed."}
+      card = ApprovalCall.card(row("run_command", args))
+      assert String.ends_with?(card.preview, "\n— Because it is needed.")
+    end
+  end
+
   # A text without a blank is one word, and what stands after it is another argument.
-  test "a tail that is one word goes whole, and takes no label with it" do
+  test "a text of one word keeps its end, and the label after it" do
     text = String.duplicate("QUJD", 1_000) <> "QQ="
     args = %{"path" => "a.b64", "old_string" => text, "new_string" => text}
     card = ApprovalCall.card(row("edit_file", args))
 
-    assert card.preview =~ ~r/ ⋯\nnew_string · 1 line · 4,003 bytes\n/u
-    assert String.ends_with?(card.preview, " ⋯")
+    assert card.preview =~ ~r/ ⋯\n(QUJD|UJD|JD|D)[QUJD]+QQ=\nnew_string · 1 line · 4,003 bytes\n/u
+    assert String.ends_with?(card.preview, "QUJDQQ=")
   end
 
   test "names with a key's first letters in them are read as they are" do
@@ -296,18 +323,23 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
 
   test "a word under a name like environment is read, variables are not" do
     ref = mcp("deploy", "release")
-    shown = %{"environment" => "production", "env" => "staging", "env_url" => "https://a.test"}
+    shown = %{"environment" => "production", "env" => "staging", "env_url" => "https://a.test:80"}
 
     hidden = %{
       "env" => "DB=postgres://u:hunter2@h",
       "environment" => ["DB=hunter2"],
       "environment_file" => "A: b\nDB: hunter2",
-      "headers" => "X-Auth: hunter2"
+      "headers" => "X-Auth: hunter2",
+      "http_headers" => "X-Auth:hunter2",
+      "json_headers" => ~s({"X-Auth": "hunter2"}),
+      "docker_env" => ~s({"DATABASE_URL":"postgres://app:hunter2@db/x"}),
+      "env_list" => ~s(["DB=hunter2"]),
+      "quoted_env" => "'DB_URL=postgres://u:hunter2@h'"
     }
 
     pad = %{"zz" => String.duplicate("a line\n", 1_000)}
 
-    for {args, seen} <- [{shown, ~w(production staging https://a.test)}, {hidden, []}],
+    for {args, seen} <- [{shown, ~w(production staging https://a.test:80)}, {hidden, []}],
         args <- [args, Map.merge(args, pad)] do
       texts = [
         ApprovalCall.card(row("mcp__deploy__release", args, ref)).preview,
@@ -359,11 +391,13 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
   end
 
   test "two names that read the same are two arguments" do
-    for {one, other} <- [{"force\u200B", "force<U+200B>"}, {@key, @key <> "b2"}] do
+    for {one, other, names} <- [
+          {"force\u200B", "force<U+200B>", [~s("force<U+200B>": DEL), ~s("force<U+200B>": no)]},
+          {@key, @key <> "b2", [~S|"sk-***":"DEL|, ~S|"sk-*** (2)":"no"|]}
+        ] do
       args = %{one => "DELETE EVERYTHING", other => "no"}
       card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
-      assert card.preview =~ "DELETE EVERYTHING"
-      assert card.preview =~ ": no"
+      for name <- names, do: assert(card.preview =~ name)
     end
   end
 
@@ -513,7 +547,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
         input: Jason.encode!(args)
       })
 
-    text = ApprovalText.build(ref, args)
+    text = PendingInteractions.approval_text(ref, args)
 
     spawn(fn ->
       RunServer.request_approval(run_id, node.id, :execute, :normal, "auto", text)
@@ -666,6 +700,39 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     answer(c, "deny")
   end
 
+  test "a call that waited while its run was busy is shown once the run answers" do
+    c = waiting("busy-open", "run_command", %{"command" => "touch a.txt"})
+    run_id = c.item["run_id"]
+    [{pid, _}] = Registry.lookup(SwarmCode.Domain.Registry, {:run, run_id})
+    held = fn backend -> :sys.get_state(backend).runs[run_id].interactions end
+
+    # Another session of the conversation opens now, and nobody asks it anything. All it
+    # does by itself when it starts is over before the run answers, and the run has
+    # written all it had to write.
+    receive do: (:nothing -> :ok), after: (1_000 -> :ok)
+    :sys.suspend(pid)
+    backend = B.start_backend(c.world, Conversations.get!(c.scope.id))
+    Process.send_after(self(), :resume, 1_500)
+    receive do: (:resume -> assert(held.(backend) == []))
+    :sys.resume(pid)
+    assert B.eventually(fn -> match?([%{"approval" => _}], held.(backend)) end)
+    answer(c, "deny")
+  end
+
+  # The engine cuts the title of a step, at 60 characters.
+  test "the title of a step has no start of a key its card hides" do
+    for before <- 30..60 do
+      command = String.duplicate("x", before) <> " KEY=sk-proj-A1b2C3d4E5f6G7h8I9j0K1 ./go"
+      title = SwarmCode.Domain.Tools.RunCommand.title(%{"command" => command, "workdir" => "a"})
+      shown = SwarmCode.Daemon.Service.PanelFacts.op_title(title)
+      refute shown =~ "proj", shown
+      assert shown =~ "xxx"
+    end
+
+    assert SwarmCode.Daemon.Service.PanelFacts.op_title("run: git switch sk-fix-login") ==
+             "run: git switch sk-fix-login"
+  end
+
   test "the step that waits hides in its title what its card hides" do
     command = "export password=hunter2 && ./deploy.sh"
     c = waiting("title", "run_command", %{"command" => command})
@@ -683,16 +750,15 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     answer(c, "deny")
   end
 
-  test "a file whose name begins like JSON is named, not the tool" do
-    args = %{
-      "path" => "{{cookiecutter.slug}}/README.md",
-      "content" => String.duplicate("a line\n", 1_000)
-    }
-
-    c = waiting("template", "write_file", args, mode: "read_only")
-    [run] = B.workspace(c.backend, c.scope)["runs"]
-    assert [%{"text" => "write {{cookiecutter.slug}}/README.md"}] = run["needs_you"]
-    answer(c, "deny")
+  for {name, path} <- [{"template", "{{cookiecutter.slug}}/a.md"}, {"blank", " {{x}}/a.md"}] do
+    test "a file whose name begins like JSON is named, not the tool: #{name}" do
+      args = %{"path" => unquote(path), "content" => String.duplicate("a line\n", 1_000)}
+      c = waiting(unquote(name), "write_file", args, mode: "read_only")
+      [run] = B.workspace(c.backend, c.scope)["runs"]
+      assert [%{"text" => text}] = run["needs_you"]
+      assert text =~ String.trim(unquote(path))
+      answer(c, "deny")
+    end
   end
 
   test "a call too large to open says so and can still be answered" do

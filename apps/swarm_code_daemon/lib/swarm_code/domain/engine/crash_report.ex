@@ -58,7 +58,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     Map.new(status, fn
       {:state, %{} = state} -> {:state, sizes(state, keep)}
       {:message, message} -> {:message, outline(message)}
-      {:reason, reason} -> {:reason, reason(reason)}
+      {:reason, reason} -> {:reason, ended(reason)}
       # The events of `:sys.log/2` are messages and states.
       {:log, _events} -> {:log, []}
       {key, value} -> {key, outline(value)}
@@ -86,13 +86,13 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     report
     |> Map.replace_lazy(:last_message, &outline/1)
     |> Map.replace_lazy(:state, &outline/1)
-    |> Map.replace_lazy(:reason, &reason/1)
+    |> Map.replace_lazy(:reason, &ended/1)
     |> Map.replace(:log, [])
   end
 
   defp cleaned(%{label: {:gen_statem, :terminate}} = report) do
     {class, reason, stack} = report.reason
-    {reason, stack} = failure(reason, stack)
+    {reason, stack} = failure(class, reason, stack)
 
     report
     |> Map.put(:reason, {class, reason, stack})
@@ -107,7 +107,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     task =
       report.report
       |> Map.replace_lazy(:args, &arguments/1)
-      |> Map.replace_lazy(:reason, &reason/1)
+      |> Map.replace_lazy(:reason, &ended/1)
 
     %{report | report: task}
   end
@@ -141,7 +141,7 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
   """
   @spec format(Exception.kind(), term(), Exception.stacktrace()) :: String.t()
   def format(kind, reason, stack \\ []) do
-    {reason, stack} = failure(reason, stack)
+    {reason, stack} = failure(kind, reason, stack)
     Exception.format(kind, reason, stack)
   rescue
     _unexpected -> "** (#{kind}) a failure that could not be read"
@@ -179,10 +179,10 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
   defp keyed(info) when is_proper(info) do
     Enum.map(info, fn
       {:reason, reason} ->
-        {:reason, reason(reason)}
+        {:reason, ended(reason)}
 
       {:error_info, {class, reason, stack}} ->
-        {reason, stack} = failure(reason, stack)
+        {reason, stack} = failure(class, reason, stack)
         {:error_info, {class, reason, stack}}
 
       {:messages, messages} ->
@@ -212,6 +212,11 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
     do: events |> Enum.take(@events) |> Enum.map(&outline/1)
 
   defp events(events), do: outline(events)
+
+  # Only what was raised is asked for its message.
+  defp failure(:error, reason, stack), do: failure(reason, stack)
+  defp failure(_kind, %{__exception__: true} = e, stack), do: {ended(e), stack(stack)}
+  defp failure(_kind, reason, stack), do: failure(reason, stack)
 
   defp failure(reason, stack) do
     reason = reason(reason)
@@ -246,6 +251,23 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
 
   defp size(text), do: "(#{byte_size(text)} bytes)"
 
+  # The reason of a process that ended. An exception without a stacktrace, on its own or in a
+  # tuple, is printed with all its fields, and any of them can hold what it is about.
+  defp ended(%{__exception__: true} = exception) do
+    :maps.map(
+      fn
+        field, value when field in [:__struct__, :__exception__, :message, :args, :changeset] ->
+          value
+
+        _field, value ->
+          outline(value)
+      end,
+      reason(exception)
+    )
+  end
+
+  defp ended(reason), do: reason(reason)
+
   # With its stacktrace, an exception, or an error of the runtime such as `{:badmatch, value}`.
   defp reason({reason, [{m, f, _args, location} | _] = stack})
        when is_atom(m) and is_atom(f) and is_list(location),
@@ -258,14 +280,14 @@ defmodule SwarmCode.Domain.Engine.CrashReport do
   defp reason({%{__exception__: true} = exception, []}), do: {reason(exception), []}
 
   # A child whose start raised, and the same below another supervisor.
-  defp reason({:EXIT, reason}), do: {:EXIT, reason(reason)}
+  defp reason({:EXIT, reason}), do: {:EXIT, ended(reason)}
 
   defp reason({:shutdown, {:failed_to_start_child, id, reason}}),
-    do: {:shutdown, {:failed_to_start_child, id, reason(reason)}}
+    do: {:shutdown, {:failed_to_start_child, id, ended(reason)}}
 
   # What this app wraps a failure in on its way to a log line.
   defp reason({tag, reason}) when tag in [:error, :exit, :start_failed],
-    do: {tag, reason(reason)}
+    do: {tag, ended(reason)}
 
   # A function called with the wrong number of arguments: the message counts them.
   defp reason({:badarity, {fun, args}}) when is_function(fun),

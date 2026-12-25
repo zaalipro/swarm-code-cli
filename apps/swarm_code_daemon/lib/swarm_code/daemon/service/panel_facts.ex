@@ -14,6 +14,8 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   the head of a finished model call's answer.
   """
 
+  alias SwarmCode.Domain.Engine.PendingInteractions
+
   @cell_ms 5_000
   @cells 12
   @now_bytes 80
@@ -468,9 +470,17 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   end
 
   @doc "An operation's title without the credentials its command spells out."
-  def op_title(title) when is_binary(title),
-    do: SwarmCode.Domain.Engine.PendingInteractions.redact_text(title)
+  def op_title("run: " <> command) do
+    # Of a longer command it has the first 60 characters, and after them the folder
+    # (`RunCommand.title/1`).
+    {start, rest} = String.split_at(command, 60)
 
+    if String.length(start) == 60 and (rest == "" or String.starts_with?(rest, " (in ")),
+      do: "run: " <> PendingInteractions.redact_start(start) <> rest,
+      else: "run: " <> PendingInteractions.redact_text(command)
+  end
+
+  def op_title(title) when is_binary(title), do: PendingInteractions.redact_text(title)
   def op_title(title), do: title
 
   @doc "What an operation is doing, as a present-participle phrase."
@@ -968,7 +978,7 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
         %{}
 
       {_none, _preview, "run_command"} ->
-        %{"command" => preview}
+        %{"command" => untitled(preview, "run_command")}
 
       {_none, "name: " <> name, "workflow_run"} ->
         %{"name" => first_line(name)}
@@ -985,8 +995,10 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
 
   # A text that starts like JSON has the tool's name on a line before it.
   defp untitled(preview, tool) do
-    case String.split(preview, "\n", parts: 2) do
-      [^tool, "{" <> _ = text] -> text
+    with [^tool, text] <- String.split(preview, "\n", parts: 2),
+         "{" <> _ <- String.trim_leading(text) do
+      text
+    else
       _ -> preview
     end
   end

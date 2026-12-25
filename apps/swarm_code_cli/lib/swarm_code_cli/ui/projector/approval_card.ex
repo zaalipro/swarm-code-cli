@@ -157,9 +157,11 @@ defmodule SwarmCodeCLI.UI.Projector.ApprovalCard do
 
   # A text that starts like JSON has the tool's name on a line before it.
   defp call_lines(text, tool) do
-    case lines(text) do
-      [^tool, "{" <> _ = first | rest] -> [first | rest]
-      lines -> lines
+    with [^tool, rest] <- String.split(text, "\n", parts: 2),
+         "{" <> _ <- String.trim_leading(rest) do
+      lines(rest)
+    else
+      _ -> lines(text)
     end
   end
 

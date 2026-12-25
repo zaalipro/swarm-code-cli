@@ -1,4 +1,4 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at 9286031, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at 405f82b, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
@@ -152,3 +152,15 @@
        |> put_node(node_id, %{status: "awaiting_answer", detail: first})
  
      SwarmCode.Domain.Engine.Questions.put(state.conversation.id, state.run.id, node_id)
+@@ -6240,7 +6337,10 @@
+   defp approval_text_of(state, node_id) do
+     case Jason.decode(node_input(state, node_id)) do
+       {:ok, %{} = args} ->
+-        ApprovalText.build(state.nodes[node_id].op_type || "", args)
++        SwarmCode.Domain.Engine.PendingInteractions.approval_text(
++          state.nodes[node_id].op_type || "",
++          args
++        )
+ 
+       _other ->
+         words = "awaiting approval"

@@ -118,7 +118,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `92860316` (pass 93, approval texts and crash reports; before it `176afd23`, pass 92, reliability fixes, `8f97fff2`, pass 91, archived sessions, desktop 1.2.0, `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `405f82b8` (pass 93, approval texts and crash reports; before it `176afd23`, pass 92, reliability fixes, `8f97fff2`, pass 91, archived sessions, desktop 1.2.0, `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -192,7 +192,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration), `176afd23` (pass 92, no migration) and `92860316` (pass 93, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration), `176afd23` (pass 92, no migration) and `405f82b8` (pass 93, no migration); its schema contract is
   `desktop-8f97fff` (62 migrations, `apps/swarm_code_daemon/priv/schema/desktop-8f97fff.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329`, `20261125051910`,
@@ -1175,7 +1175,7 @@ older `ncode serve` closes the connection on the new operations, so update the t
 
 ## Pass 93 (see what you approve, keep what you wrote) facts
 
-- Pin: `provenance/sync-rules.json` pins desktop `92860316` (no migration, schema contract still
+- Pin: `provenance/sync-rules.json` pins desktop `405f82b8` (no migration, schema contract still
   `desktop-8f97fff`). New synced files: `engine/approval_text.ex` and `engine/crash_report.ex`.
 - **What an approval shows is true**: the whole call, or how much of it is left out.
   `Daemon.Service.ApprovalCall` (CLI-local) decides: the arguments whole as JSON (at most 4,096
@@ -1185,15 +1185,16 @@ older `ncode serve` closes the connection on the new operations, so update the t
 - The whole call is read by the backend's detail job (`RunServer.approval_text/2`, which may wait for
   a busy run), never in the 250 ms `pending_interactions` call. Its cached text goes when the call
   is answered (`stale_revision` afterwards); over 4,000,000 bytes it is `capacity_exceeded`.
-- `RunServer.pending_interactions/1` returns a call as it is stored, credentials included. Only
-  `ApprovalCall` hides them, once for each waiting call, the same on the card and in the whole call
-  (`PendingInteractions.redact_args/1`). A step that waits has the engine's card as its node's
-  detail: never pass that on, `settle_wait/1` replaces it, and a step's title goes out through
-  `PanelFacts.op_title/1`. It answers `:busy` after 250 ms: what still waits then stays as shown.
+- A call's credentials are hidden in its arguments, before a text is made of them
+  (`PendingInteractions.approval_text/2`, the recorded patch on `engine/operation.ex`): a cut then
+  cannot leave a part of one, and the card and the whole call say the same. Never make the text
+  first and hide after. `args`, `command` and `reason` of `RunServer.pending_interactions/1` still
+  have them; `ApprovalCall.card/1` hides those by the same rule (`redact_args/1`).
+- A step that waits has the card as its node's detail, which `settle_wait/1` replaces, and a step's
+  title goes out through `PanelFacts.op_title/1`. `pending_interactions/1` answers `:busy` after
+  250 ms: what still waits then stays as shown, and what was not shown yet is asked for again.
 - What is hidden is a credential, never a name the user has to read (`task-1042-login`,
-  `environment: production`). The engine cuts a text without looking, so a cut can go through a
-  credential: `ApprovalCall.redact_card/1` hides both of its ends, and the line about the cut counts
-  what it took. A new pattern in `PendingInteractions.credentials/1` needs its name in `@starts`.
+  `environment: production`). Under `env` and `headers` the names stay and the values go.
 - An MCP call's card names every argument (`name: value`, an empty one as `""`): only ncode's own
   tools have the forms with `$`, a path and a diff.
 - A new surface that quotes a request uses `ApprovalCard.call_text/2` or `Panel.Model.ask_rows/5`,

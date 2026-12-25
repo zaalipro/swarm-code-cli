@@ -6337,7 +6337,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp approval_text_of(state, node_id) do
     case Jason.decode(node_input(state, node_id)) do
       {:ok, %{} = args} ->
-        ApprovalText.build(state.nodes[node_id].op_type || "", args)
+        SwarmCode.Domain.Engine.PendingInteractions.approval_text(
+          state.nodes[node_id].op_type || "",
+          args
+        )
 
       _other ->
         words = "awaiting approval"

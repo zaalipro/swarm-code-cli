@@ -47,23 +47,28 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
       (`%{index, question, options: [%{label, description}], multiple,
       header, total}`), `[]` for an approval.
 
-  `args`, `card`, `command` and `reason` still have the credentials the call holds.
-  The RunServer answers within 250 ms however many calls wait, so it looks for none:
+  `card` and `bytes` are of the call without its credentials (`approval_text/2`, made
+  before the RunServer has the call); `args`, `command` and `reason` still have them. The
+  RunServer answers within 250 ms however many calls wait, so it looks for none there:
   `redact_args/1` and `redact_text/1` are for who shows them (`ApprovalCall`).
   """
 
+  alias SwarmCode.Domain.Engine.ApprovalText
   alias SwarmCode.Domain.MCP.Server
   alias SwarmCode.Domain.Tools.CommandSafety
 
   @max_rows 64
   @args_bytes 8_192
 
-  # `NAME=value`, `Name: value`, or more than one line.
-  @assigns ~r/(?:\A|[\s,;&])[\w.-]+(?:\s*=|:\s)|\n/
+  # `NAME=value`, `Name: value`, either of them quoted or as JSON, or more than one line.
+  @assigns ~r/(?:\A|[\s,;&{\["'])[\w.-]+(?:["']?\s*=|["']\s*:|:\s)|\n/
   # As the engine tells a key (`ApprovalText`): `task-1042-login` is what the user has
   # to read, and so is a branch `sk-fix-login`.
   @api_key ~r/(?<![\w-])sk-(?=[\w-]*\d)(?=[\w-]*[A-Za-z0-9]{16})[\w-]+/
   @bearer ~r/Bearer\s+[A-Za-z0-9_\-\.]{4,}/i
+  @redacted "[REDACTED]"
+  # A value that gives nothing away.
+  @nothing [nil, true, false, "", %{}, []]
   @named ~r/((?:api[_-]?key|access[_-]?token|password|secret)\s*[=:]\s*)[^\s,;]+/i
 
   @doc "The rows for a run's pending approvals and questions, at most #{@max_rows}."
@@ -328,39 +333,67 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   # -- bounding and redaction ----------------------------------------------------
 
-  @doc "A call's arguments, whole, with every credential in them written `[REDACTED]`."
+  @doc """
+  What the user reads of a call before it is approved (`ApprovalText.build/2`), without its
+  credentials. They are hidden in the arguments, before the text is made: wherever the card
+  is cut then, it cannot leave a part of one, and the card and the whole call say the same.
+  """
+  @spec approval_text(SwarmCode.Domain.Tools.Ref.t() | String.t(), map()) :: ApprovalText.t()
+  def approval_text(tool, args), do: ApprovalText.build(tool, redact_args(args))
+
+  @doc """
+  A call's arguments, whole, with every credential in them written `[REDACTED]`: what
+  stands under a name of `MCP.Server.secret_name?/1`, variables and headers under any name,
+  and what a text spells out (`redact_text/1`). An amount (`max_tokens: 4096`), an empty
+  value, a word (`environment: production`) and every name are shown.
+  """
   @spec redact_args(term()) :: term()
-  def redact_args(map) when is_map(map) and not is_struct(map) do
-    shown =
-      Map.new(map, fn {key, value} ->
-        key = redact_text(to_string(key))
-        {key, if(secret?(key, value), do: "[REDACTED]", else: redact_args(value))}
-      end)
-
-    # Two names that read the same now would be one, and a value gone unsaid.
-    if map_size(shown) == map_size(map), do: shown, else: "[REDACTED]"
-  end
-
+  def redact_args(map) when is_map(map) and not is_struct(map), do: each_named(map, &hide/2)
   def redact_args(list) when is_list(list), do: Enum.map(list, &redact_args/1)
   def redact_args(text) when is_binary(text), do: redact_text(text)
   def redact_args(value), do: value
 
-  @doc """
-  Whether the argument `name` holds a credential that is not shown. The names of
-  `MCP.Server.secret_name?/1`, and variables or headers, as a map, a list or lines of
-  text, whose own names need not say so. An amount (`max_tokens: 4096`), an empty value
-  and a word (`environment: production`) are shown.
-  """
-  @spec secret?(String.t(), term()) :: boolean()
-  def secret?(_name, value) when value in [nil, true, false, "", %{}, []], do: false
+  # Two names can read the same now. Each is an argument, so the second gets a number.
+  defp each_named(map, show) do
+    map
+    |> Enum.sort()
+    |> Enum.reduce(%{}, fn {key, value}, shown ->
+      name = to_string(key)
+      Map.put(shown, unused(redact_text(name), shown), show.(name, value))
+    end)
+  end
 
-  def secret?(name, value) when is_number(value),
+  defp unused(name, shown) when not is_map_key(shown, name), do: name
+  defp unused(name, shown), do: unused("#{name} (#{map_size(shown) + 1})", shown)
+
+  defp hide(name, value) do
+    cond do
+      secret?(name, value) -> @redacted
+      is_map(value) and variables?(name) -> hide_below(name, value)
+      true -> redact_args(value)
+    end
+  end
+
+  # Of a map of variables, or of headers, the names say what the call sets.
+  defp hide_below(_name, value) when value in @nothing, do: value
+
+  defp hide_below(_name, value) when is_map(value) and not is_struct(value),
+    do: each_named(value, &hide_below/2)
+
+  defp hide_below(_name, _value), do: @redacted
+
+  defp secret?(_name, value) when value in @nothing, do: false
+
+  defp secret?(name, value) when is_number(value),
     do: name |> String.replace(~r/token/i, "") |> secret_name?()
 
-  def secret?(name, value) when is_binary(value),
-    do: secret_name?(name) or (variables?(name) and value =~ @assigns)
+  defp secret?(name, value) when is_binary(value) do
+    secret_name?(name) or named?(name, ["headers"]) or
+      (named?(name, ["env"]) and value =~ @assigns)
+  end
 
-  def secret?(name, _map_or_list), do: secret_name?(name) or variables?(name)
+  defp secret?(name, value) when is_list(value), do: secret_name?(name) or variables?(name)
+  defp secret?(name, _value), do: secret_name?(name)
 
   defp secret_name?(name),
     do: Server.secret_name?(name) or named?(name, ~w(apikey privatekey cookie))
@@ -396,12 +429,14 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     |> String.replace(@named, "\\1[REDACTED]")
   end
 
-  @doc "Where `text` spells out a credential, each with its name: `{start, size}` in bytes."
-  @spec credentials(String.t()) :: [{non_neg_integer(), pos_integer()}]
-  def credentials(text) do
-    Enum.flat_map([@api_key, @bearer, @named], fn pattern ->
-      pattern |> Regex.scan(text, return: :index, capture: :first) |> Enum.concat()
-    end)
+  # A text that was cut can end in the start of a credential, which is hidden as if it went on.
+  @goes_on String.duplicate("a1", 8)
+
+  @doc "`redact_text/1` of a text whose end was cut off."
+  @spec redact_start(String.t()) :: String.t()
+  def redact_start(text) do
+    shown = redact_text(text <> @goes_on)
+    String.replace_suffix(shown, @goes_on, "")
   end
 
   defp byte_prefix(value, max) when byte_size(value) <= max, do: :binary.copy(value)

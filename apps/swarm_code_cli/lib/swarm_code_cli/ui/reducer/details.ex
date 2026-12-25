@@ -61,6 +61,17 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
       end)
   end
 
+  @doc "The buttons the window has besides Cancel: `previous`, and `next` (or a retry)."
+  @spec buttons(map() | nil) :: [String.t()]
+  def buttons(%{status: :error}), do: ["next"]
+
+  def buttons(%{status: :idle} = detail) do
+    more? = detail.window != nil and detail.window.next_offset != nil
+    if(detail.history != [], do: ["previous"], else: []) ++ if(more?, do: ["next"], else: [])
+  end
+
+  def buttons(_loading), do: []
+
   def page(%{detail: nil} = state, _), do: {state, []}
 
   def page(state, direction) do

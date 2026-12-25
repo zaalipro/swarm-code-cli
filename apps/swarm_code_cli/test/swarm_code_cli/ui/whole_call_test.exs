@@ -237,6 +237,33 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
     for part <- ["$ echo 1", "THE-DANGEROUS-END", "— reason 1"], do: assert(shown =~ part)
   end
 
+  # Such a text has the tool's name on a line before it.
+  test "a command that starts like JSON after a blank does not begin with the tool's name" do
+    for blank <- ["", "\n", "  "] do
+      text = "run_command\n#{blank}{ echo a; }\n#{@mark}\necho THE-DANGEROUS-END"
+      ref = %DTO.DetailRef{id: @ref, total_bytes: 10_100}
+      state = state(tool: "run_command", arguments_preview: text, arguments_detail_ref: ref)
+      refute screen_text(state) =~ "$ run_command"
+      assert screen_text(state) =~ "{ echo a; }"
+    end
+  end
+
+  test "Tab goes to the buttons that are drawn, and Enter there does what they say" do
+    ref = %DTO.DetailRef{id: @ref, total_bytes: 300_000}
+    page = String.duplicate("a line\n", 2_000)
+    {opened, effects} = press(long_write(), Input.key(:enter))
+    fields = [detail_ref: ref, offset: 0, text: page, next_offset: 14_000]
+    {first, _} = answer(opened, effects, fields)
+    refute screen_text(first) =~ "Previous page"
+
+    {next, []} = press(first, Input.key(:tab))
+    assert next.focus == "next"
+    {_scene, table} = SwarmCodeCLI.UI.Projector.project(next)
+    assert {:ok, {:detail_page, :next} = action} = Keymap.resolve(Input.key(:enter), next, table)
+    {_, effects} = Reducer.update(next, action)
+    assert Enum.any?(effects, &match?({:query, %{kind: {:query_detail, @ref, 14_000, _}}}, &1))
+  end
+
   test "Enter opens the whole call, pages read on, Esc comes back to a card that y answers" do
     state = long_write()
     {opened, effects} = press(state, Input.key(:enter))
