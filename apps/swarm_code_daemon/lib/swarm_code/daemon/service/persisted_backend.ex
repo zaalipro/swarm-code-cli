@@ -3181,13 +3181,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp steer_or_queue(state, id, params, runs) do
     conversation_id = state.opts[:conversation_id]
     text = params["text"]
-    {images, _reports} = staged_for(state, params, true)
+    {images, reports} = staged_for(state, params, true)
 
     with {:ok, attachments} <-
            attachment_payloads(Enum.uniq(images ++ params["attachment_refs"])),
          target = newest_run(runs),
          false <- foreign_turn?(state, target) do
-      case Engine.steer(conversation_id, text, attachments, run_id: target) do
+      case Engine.steer(conversation_id, text, attachments,
+             run_id: target,
+             research_ids: reports
+           ) do
         :ok ->
           consume_staged(state, images)
 
@@ -3196,7 +3199,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
              [target],
              removed_notice(state) || notice("Steer", "Sent to the running turn."),
              "steered"
-           ), refresh(%{state | attachment_ids: state.attachment_ids -- images})}
+           ),
+           refresh(%{
+             state
+             | attachment_ids: state.attachment_ids -- images,
+               research_ids: state.research_ids -- reports
+           })}
 
         {:error, _not_running} ->
           # The turn finished between the check and the steer: the message
@@ -8926,8 +8934,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     attachments_not_queued:
       "An image cannot wait on the queue; send it without Tab and it goes to the running turn.",
     reports_not_queued:
-      "A research report cannot wait on the queue; send this after the running turn ends " <>
-        "and the report goes with it.",
+      "A research report cannot wait on the queue. A message sent without Tab takes it " <>
+        "along at once.",
     client_only: "That command works in the terminal itself; send it there.",
     too_many_attachments: "At most four images go with one message.",
     operation_failed: "That did not work; cli.log has the details.",

@@ -47,7 +47,7 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
     defp report!(c) do
       {:ok, row} = Research.create(%{"question" => "fixture", "project_id" => c.project.id})
       {:ok, row} = Research.update(row, %{status: "done"})
-      File.write!(Research.result_path(row), "report")
+      File.write!(Research.result_path(row), "What the report found.")
       row.id
     end
 
@@ -152,6 +152,41 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
       assert {:ok, _path, _mime} = Attachments.path(image)
     end
 
+    test "go with a message to the running turn, and a swarm can start then", c do
+      {conv, _, server} =
+        provider!(c, c.conversation, fn
+          1 -> receive(do: (:answer -> {:text, "First."}))
+          _ -> :hang
+        end)
+
+      backend = start_backend(c, conv)
+
+      {:ok, %{"value" => %{"identifiers" => [live]}}} =
+        send_text(backend, scope(conv), "Something long")
+
+      {image, report} = stage!(c, backend, conv)
+
+      assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
+               send_text(backend, scope(conv), "/swarm build it")
+
+      assert words =~ "Send them with a message first"
+
+      assert {:ok, %{"value" => %{"disposition" => "steered", "identifiers" => [^live]}}} =
+               send_text(backend, scope(conv), "Please use them")
+
+      assert sent_with(conv, "Please use them") == {[image], [report]}
+      assert staged(c, backend, conv) == {[], [], []}
+
+      # The model reads it with the turn's next call.
+      send(server.pid, :answer)
+      assert_receive {:http_request, 2, next_call}, 10_000
+      assert next_call.body =~ "Please use them"
+      assert next_call.body =~ "What the report found."
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               send_text(backend, scope(conv), "/swarm build it")
+    end
+
     # The queue keeps text alone, so what is sent with a report is not put there
     # without it (an image is refused the same way).
     test "a queued command is refused while a report is staged, and the report stays", c do
@@ -174,7 +209,7 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
                  send_text(backend, scope(conv), text, "queue")
 
         assert reason["code"] == "reports_not_queued"
-        assert reason["text"] =~ "after the running turn ends"
+        assert reason["text"] =~ "A message sent without Tab takes it along at once"
       end
 
       assert Conversations.get!(conv.id).queued in [nil, []]
