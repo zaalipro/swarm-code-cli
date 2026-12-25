@@ -53,7 +53,7 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   `redact_args/1` and `redact_text/1` are for who shows them (`ApprovalCall`).
   """
 
-  alias SwarmCode.Domain.Engine.ApprovalText
+  alias SwarmCode.Domain.Engine.{ApprovalText, Credentials}
   alias SwarmCode.Domain.MCP.Server
   alias SwarmCode.Domain.Tools.{CommandSafety, Ref}
 
@@ -66,28 +66,6 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   @redacted "[REDACTED]"
   # A value that gives nothing away.
   @nothing [nil, true, false, "", %{}, []]
-
-  # As the engine tells a key (`ApprovalText`): `task-1042-login` is what the user has
-  # to read, and so is a branch `sk-fix-login`.
-  @api_key ~r/(?<![\w-])sk-(?=[\w-]*\d)(?=[\w-]*[A-Za-z0-9]{16})[\w-]+/
-
-  # What a shell would run is never hidden as if it were a value: the user approves it. So a
-  # value ends at a blank, the end of the line, an operator or an expansion, and in
-  # `A=1 make`, `password= make` and `A=password: make` the next word is a command.
-  @assignment ~S/(?<![^\s;&|(])\w+=(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\.|[^\s"'\\])*/
-  @bearer Regex.compile!(
-            @assignment <>
-              ~S/(?<=bearer)(?=[ \t])(*SKIP)(*FAIL)|Bearer[ \t]+[\w.~+\/=-]{4,}/,
-            "i"
-          )
-  @named Regex.compile!(
-           @assignment <>
-             ~S/:(?=[ \t])(*SKIP)(*FAIL)|/ <>
-             ~S/((?:api[_-]?key|access[_-]?token|password|secret)/ <>
-             ~S/(?:=(?!=)|[ \t]+=(?!=)[ \t]*|[ \t]*:=?[ \t]*))/ <>
-             ~S/(?!["']?[$`])[^\s,;&|<>()`$]+/,
-           "i"
-         )
 
   @doc "The rows for a run's pending approvals and questions, at most #{@max_rows}."
   @spec rows(map(), map(), map(), String.t() | nil) :: [map()]
@@ -442,14 +420,9 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   def bound_text(_, _), do: ""
 
-  @doc "`text` without the credentials it spells out (a bearer token, a key, `password=…`)."
+  @doc "`text` without the credentials it spells out (`Credentials`)."
   @spec redact_text(String.t()) :: String.t()
-  def redact_text(text) do
-    text
-    |> String.replace(@api_key, "sk-***")
-    |> String.replace(@bearer, "Bearer ***")
-    |> String.replace(@named, "\\1[REDACTED]")
-  end
+  defdelegate redact_text(text), to: Credentials, as: :hide
 
   defp byte_prefix(value, max) when byte_size(value) <= max, do: :binary.copy(value)
 

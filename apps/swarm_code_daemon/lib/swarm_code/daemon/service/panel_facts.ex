@@ -14,7 +14,7 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
   the head of a finished model call's answer.
   """
 
-  alias SwarmCode.Domain.Engine.PendingInteractions
+  alias SwarmCode.Domain.Engine.Credentials
 
   @cell_ms 5_000
   @cells 12
@@ -471,9 +471,20 @@ defmodule SwarmCode.Daemon.Service.PanelFacts do
 
   @doc """
   An operation's title without the credentials its command spells out. A title made here has
-  none (`PendingInteractions.title/2`); one that the desktop wrote can have them.
+  none (`PendingInteractions.title/2`); one that the desktop wrote can have them, and can end
+  in the start of one.
   """
-  def op_title(title) when is_binary(title), do: PendingInteractions.redact_text(title)
+  def op_title("run: " <> command) do
+    # Of a longer command it has the first 60 characters, and after them the folder
+    # (`RunCommand.title/1`).
+    {start, rest} = String.split_at(command, 60)
+
+    if String.length(start) == 60 and (rest == "" or String.starts_with?(rest, " (in ")),
+      do: "run: " <> Credentials.hide_start(start) <> Credentials.hide(rest),
+      else: "run: " <> Credentials.hide(command)
+  end
+
+  def op_title(title) when is_binary(title), do: Credentials.hide(title)
   def op_title(title), do: title
 
   @doc "What an operation is doing, as a present-participle phrase."

@@ -122,7 +122,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
-  `engine/pending_interactions.ex`, `tools/agent_title.ex`) are never synced (Ecto SQLite Repo via vendored `exqlite`,
+  `engine/pending_interactions.ex`, `engine/credentials.ex`, `tools/agent_title.ex`) are never synced (Ecto SQLite Repo via vendored `exqlite`,
   conversations, `Engine` with run/agent supervisors, LLM adapters, tools, workflows, research,
   scheduler, MCP, settings). `SwarmCode.Daemon.*` wraps it: `FoundationGate` (canonical paths,
   process identity, private directories, signed macOS desktop detector, `CrossAppLease`, audited
@@ -1191,9 +1191,13 @@ older `ncode serve` closes the connection on the new operations, so update the t
   first and hide after. `args`, `command` and `reason` of `RunServer.pending_interactions/1` still
   have them; `ApprovalCall.card/1` hides those by the same rule (`redact_args/1`). A step's title is
   made the same way (`PendingInteractions.title/2`, the patch on `engine/agent_server.ex`).
-- Nothing a shell would run is hidden as if it were a password: a value in `redact_text/1` ends at a
-  blank, a line end, an operator or `$`, and is never the word after `password= `, `A=password: ` or
-  `A=Bearer ` (a command there). `approval_call_test.exs` tries every way to put these together.
+- Nothing a shell would run is hidden as if it were a password (`domain/engine/credentials.ex`, the
+  one place that finds credentials in a text). It lists the places where a value is safe to hide
+  (its moduledoc) and shows every other: `sudo -p password: reboot` has the shape of a sentence with
+  a password in it. A run of 16 letters and digits is hidden anywhere. Do not go back to a pattern
+  over the whole text: three of them hid commands, missed passwords or took seconds on a large call.
+  `credentials_test.exs` asks bash and zsh; after a change run it with
+  `CREDENTIAL_TEXTS=600000 CREDENTIAL_SEED=<n>` and `--timeout 300000`, with some seeds.
 - A step that waits has the card as its node's detail, which `settle_wait/1` replaces.
   `pending_interactions/1` answers `:busy` after 250 ms: what still waits then stays as shown, and
   what was not shown yet is asked for again (`waiting_timer`, one for all runs).
