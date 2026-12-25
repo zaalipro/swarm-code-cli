@@ -176,6 +176,7 @@ defmodule SwarmCodeCLI.Release.PersistedSessionTest do
   # default-handler filters keep only the otp/sasl domains), so a session that
   # closed on "the daemon connection closed" had no reason in the log.
   @tag :tmp_dir
+  @tag :capture_log
   test "the cli.log handler keeps the app's own Logger messages", %{tmp_dir: dir} do
     path = Path.join(dir, "cli.log")
     handler = PersistedSession.log_handler(path)
@@ -189,10 +190,26 @@ defmodule SwarmCodeCLI.Release.PersistedSessionTest do
       require Logger
       Logger.warning("pass72 cli.log probe")
       :ok = :logger_std_h.filesync(id)
-      assert File.read!(path) =~ "[warning] pass72 cli.log probe"
+      assert File.read!(path) =~ ~r/^\d\d:\d\d:\d\d\.\d{3} \[warning\] pass72 cli.log probe$/m
+
+      # A line of a run's own processes names it, so one run can be followed.
+      SwarmCode.Domain.Engine.Telemetry.put_op_metadata("run-1", "agent-2", "op-3")
+      Logger.warning("a command ended badly")
+      :ok = :logger_std_h.filesync(id)
+
+      assert File.read!(path) =~
+               ~r/^[\d:.]+ sc_run_id=run-1 sc_agent_id=agent-2 sc_op_id=op-3 \[warning\] a command ended badly$/m
     after
+      Logger.reset_metadata()
       :logger.remove_handler(id)
     end
+  end
+
+  # At the debug level Elixir's report of a crashed process also prints its whole
+  # state (an agent's conversation), at a level the log keeps.
+  test "the release logs from info on" do
+    config = Path.expand("../../../../config/config.exs", __DIR__)
+    assert Config.Reader.read!(config, env: :prod)[:logger][:level] == :info
   end
 
   test "the test runner entry refuses outside MIX_ENV=test only" do

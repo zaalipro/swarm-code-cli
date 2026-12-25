@@ -9,6 +9,13 @@ config :tzdata, :autoupdate, :disabled
 # `SwarmCode.Domain.Notifications` (`notify_waiting/1`, `notify_finished/1`).
 config :swarm_code_daemon, :engine_notifier, SwarmCode.Domain.Notifications
 
+# The release's log keeps info and above. At the debug level Elixir's report of a
+# crashed process also prints that process's whole state, such as an agent's
+# conversation, into the file.
+if config_env() == :prod do
+  config :logger, level: :info
+end
+
 # The global SwarmCode directory is resolved at run time by
 # `SwarmCode.Domain.Paths.config_dir/0` (never baked into a release's
 # sys.config). Tests get a private scratch directory unless a test sets its own.

@@ -2479,6 +2479,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
   # the otp/sasl domains), which dropped every `Logger` call of the app (domain
   # `[:elixir]`) and left cli.log with nothing but OTP reports, so a session
   # that closed on "the daemon connection closed" never said why.
+  #
+  # A line of a run's own processes names the run, the agent and the operation
+  # (`Engine.Telemetry` sets them), so one run can be followed in the file:
+  # `12:00:00.000 sc_run_id=… sc_agent_id=… sc_op_id=… [warning] …`. Any other
+  # line has none of them: `12:00:00.000 [warning] …`.
   @doc false
   def log_handler(path) do
     %{
@@ -2490,7 +2495,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       level: :info,
       filter_default: :log,
       filters: [remote_gl: {&:logger_filters.remote_gl/2, :stop}],
-      formatter: Logger.default_formatter(colors: [enabled: false])
+      formatter:
+        Logger.default_formatter(
+          colors: [enabled: false],
+          metadata: [:sc_run_id, :sc_agent_id, :sc_op_id]
+        )
     }
   end
 
