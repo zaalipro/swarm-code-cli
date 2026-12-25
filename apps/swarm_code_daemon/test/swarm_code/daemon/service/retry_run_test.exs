@@ -1,21 +1,22 @@
 defmodule SwarmCode.Daemon.Service.RetryRunTest do
   @moduledoc """
   cli020 C6 (ux-live-4): `run.retry` retries a failed or stopped run as the
-  desktop's ↻ Retry does: the user message that launched it goes out again
-  through dispatch; a stale revision is refused.
+  desktop's ↻ Retry does: the user message that launched it goes out again, as
+  a run of its own beside whatever runs; a stale revision is refused.
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
+  alias SwarmCode.Daemon.Service.CommandLedger
   alias SwarmCode.Domain.{Conversations, Engine}
 
   setup_all do
     setup_world("retry")
   end
 
-  defp failed_turn(c, prompt) do
+  defp failed_turn(c, prompt, reply \\ fn _ -> {:text, "Second time lucky."} end) do
     {:ok, conv} = Conversations.create(c.project.id)
     on_exit(fn -> Engine.stop_all(conv.id) end)
-    {conv, _, _} = provider!(c, conv, fn _ -> {:text, "Second time lucky."} end)
+    {conv, _, _} = provider!(c, conv, reply)
 
     {:ok, run} =
       Conversations.create_run(%{
@@ -60,6 +61,104 @@ defmodule SwarmCode.Daemon.Service.RetryRunTest do
 
     assert new_run != run.id
     assert Conversations.get_run(new_run).prompt == "Explain the build"
+  end
+
+  # The retry of `run` with the revision the workspace shows now.
+  defp retry_now(backend, conv, run) do
+    body = Enum.find(workspace(backend, scope(conv))["runs"], &(&1["id"] == run.id))
+    {:ok, %{"value" => value}} = retry(backend, conv, run.id, body["revision"])
+    value
+  end
+
+  # A turn that `text` started and that stays live: its model never answers.
+  defp live_turn!(backend, conv, text) do
+    assert {:ok, %{"value" => %{"disposition" => "started", "identifiers" => [live]}}} =
+             send_text(backend, scope(conv), text)
+
+    live
+  end
+
+  defp said_to(conv, run_id),
+    do: for(m <- Conversations.list_messages(conv.id), m.run_id == run_id, do: m.content)
+
+  describe "beside live work" do
+    for {name, text} <- [{"a goal", "/goal ship it"}, {"another chat turn", "Something else"}] do
+      test "the retry of a chat turn is a turn of its own, never said to #{name}", c do
+        {conv, run} = failed_turn(c, "Explain the build", fn _ -> :hang end)
+        backend = start_backend(c, conv)
+        live = live_turn!(backend, conv, unquote(text))
+
+        assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [new]} =
+                 retry_now(backend, conv, run)
+
+        assert new not in [run.id, live]
+        assert %{prompt: "Explain the build", goal_id: nil} = Conversations.get_run(new)
+        assert "Explain the build" in said_to(conv, new)
+        refute "Explain the build" in said_to(conv, live)
+        assert Enum.sort(Engine.running_runs(conv.id)) == Enum.sort([live, new])
+      end
+    end
+
+    test "the retry waits for a compaction, then starts", c do
+      reply = fn
+        2 -> :hang
+        _ -> {:text, "An answer."}
+      end
+
+      {conv, run} = failed_turn(c, "Explain the build", reply)
+      backend = start_backend(c, conv)
+      live_turn!(backend, conv, "Something to summarise")
+      assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+      compaction = live_turn!(backend, conv, "/compact")
+
+      assert %{"status" => "accepted", "disposition" => "queued"} =
+               retry_now(backend, conv, run)
+
+      assert Conversations.get!(conv.id).queued == ["Explain the build"]
+      # The failed run and the first turn: nothing started beside the compaction.
+      assert length(Conversations.list_runs(conv.id)) == 3
+      assert Engine.running_runs(conv.id) == [compaction]
+    end
+  end
+
+  test "a failed goal turn retries as a goal", c do
+    {conv, run} = failed_turn(c, "/goal ship it", fn _ -> :hang end)
+    backend = start_backend(c, conv)
+    live = live_turn!(backend, conv, "Something else")
+
+    assert %{"disposition" => "started", "identifiers" => [new]} =
+             retry_now(backend, conv, run)
+
+    assert new != live
+    assert Conversations.get_goal(Conversations.get_run(new).goal_id).text == "ship it"
+  end
+
+  test "what is staged for the next message neither goes with a retry nor stops it", c do
+    File.write!(
+      Path.join(c.root, "shot.png"),
+      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0::64>>
+    )
+
+    for prompt <- ["Explain the build", "/swarm explain the build"] do
+      {conv, run} = failed_turn(c, prompt, fn _ -> :hang end)
+      backend = start_backend(c, conv)
+
+      {:ok, %{"value" => %{"status" => "accepted", "identifiers" => [image]}}} =
+        send_text(backend, scope(conv), "/attach shot.png")
+
+      assert %{"disposition" => "started", "identifiers" => [new]} =
+               retry_now(backend, conv, run)
+
+      assert [%{attachments: []}] =
+               Enum.filter(
+                 Conversations.list_messages(conv.id),
+                 &(&1.run_id == new and &1.role == "user")
+               )
+
+      assert :sys.get_state(backend).attachment_ids == [image]
+      assert workspace(backend, scope(conv))["staged_images"] == 1
+      assert CommandLedger.staged_attachments(c.project.id, conv.id) == [image]
+    end
   end
 
   test "a stale revision is refused", c do

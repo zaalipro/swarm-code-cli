@@ -2654,8 +2654,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # cli020 C6 (ux-live-4): ↻ Retry, as the desktop does it
   # (`workspace_live.ex` `retry_run/2`): a failed or stopped run of this
   # conversation whose revision matches goes out again — the user message that
-  # launched it through dispatch (so `/swarm …` stays a swarm), else a swarm
-  # restarts on its prompt, else its prompt starts a chat turn.
+  # launched it (so `/swarm …` stays a swarm), else a swarm restarts on its
+  # prompt, else its prompt starts a chat turn.
   defp execute(%{operation: :run_retry, params: params}, scope, id, state) do
     state = refresh(state)
     run = state.runs[params["run_id"]]
@@ -2671,7 +2671,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         {refuse(id, {:stale, "That run changed · look again."}, "", "run.retry"), state}
 
       true ->
-        retry_run(state, scope, id, run)
+        retry_run(state, id, run)
     end
   end
 
@@ -3423,23 +3423,26 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         do: {chat, compact}
       )
 
-  defp start_turn(state, id, params, options \\ []) do
+  # `staged?` false: not the composer's next message, so the images and reports
+  # staged for that one stay where they are.
+  defp start_turn(state, id, params, options \\ [], staged? \\ true) do
     text = params["text"]
+    {images, reports} = staged_for(state, staged?)
 
     answer =
       with :ok <- if(state.opts[:managed], do: :ok, else: usable_chat_provider(state)),
            {:ok, attachments} <-
-             attachment_payloads(Enum.uniq(state.attachment_ids ++ params["attachment_refs"])) do
+             attachment_payloads(Enum.uniq(images ++ params["attachment_refs"])) do
         Engine.start_chat_turn(
           turn_overlay(state).(Conversations.get!(state.opts[:conversation_id])),
           text,
           attachments,
-          chat_turn_opts(state, options ++ [research_ids: state.research_ids])
+          chat_turn_opts(state, options ++ [research_ids: reports])
         )
       end
 
     state = note_chain(state, answer, state.opts[:conversation_id], text)
-    settle_send(answer, id, text, state, true)
+    settle_send(answer, id, text, state, staged?)
   end
 
   defp staged_for(state, true), do: {state.attachment_ids, state.research_ids}
@@ -3511,9 +3514,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   @doc false
   def chat_turn_opts_for_test(state, extra \\ []), do: chat_turn_opts(state, extra)
 
-  defp send_command(state, id, params) do
+  defp send_command(state, id, params, staged? \\ true) do
     case resume_mismatch(state, state.opts[:conversation_id], params["text"]) do
-      nil -> dispatch_command(state, id, params)
+      nil -> dispatch_command(state, id, params, staged?)
       words -> {refuse(id, {:approval_mismatch, words}, params["text"]), state}
     end
   end
@@ -3593,11 +3596,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     queued: "This conversation has queued messages. Send or remove them first."
   }
 
-  defp dispatch_command(state, id, params) do
+  defp dispatch_command(state, id, params, staged?) do
     text = params["text"]
 
     case delete_blocked(state, state.opts[:conversation_id], text) do
-      nil -> dispatch_unblocked(state, id, params)
+      nil -> dispatch_unblocked(state, id, params, staged?)
       words -> {refuse(id, {:busy, words}, text), state}
     end
   end
@@ -3608,7 +3611,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       do: @delete_blocked[ConversationActs.blocked(conversation_id, act_facts(state))]
   end
 
-  defp dispatch_unblocked(state, id, params) do
+  defp dispatch_unblocked(state, id, params, staged?) do
     text = params["text"]
 
     # `ncode -p` answers for the images it brought: one the screen left staged
@@ -3617,12 +3620,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       params["queue"] == false and params["attachment_refs"] == [] and state.one_shot_staged == []
 
     {answer, staged?} =
-      case dispatch_text(state, params, true) do
+      case dispatch_text(state, params, staged?) do
         {:error, {:text_only, _words}} when not_its_own? ->
           {dispatch_text(state, params, false), false}
 
         answer ->
-          {answer, true}
+          {answer, staged?}
       end
 
     # pass 89a (E36): a command's chat turn can be chained onto an automatic
@@ -4193,21 +4196,20 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  defp retry_run(state, scope, id, run) do
+  # A retry is a run of its own: it is never said to a turn that runs (a goal,
+  # another chat turn), as a typed message could be, and it takes nothing that is
+  # staged for the composer's next message.
+  defp retry_run(state, id, run) do
     row = Conversations.get_run(run.id)
+    text = launch_text(state.opts[:conversation_id], run.id)
+    # What an earlier send said about a staged image is not this one's to say.
+    state = %{state | staged_removed: false}
 
-    case launch_text(state.opts[:conversation_id], run.id) do
-      text when is_binary(text) ->
-        send_params = %{
-          "action" => "send",
-          "text" => text,
-          "target" => %{"kind" => "main", "id" => nil},
-          "attachment_refs" => []
-        }
+    cond do
+      text != nil and command_name(text) != nil ->
+        send_command(state, id, retry_params(text), false)
 
-        execute(%{operation: :dispatch_send, params: send_params}, scope, id, state)
-
-      nil when row.kind == "swarm" ->
+      text == nil and row.kind == "swarm" ->
         conversation = Conversations.get!(state.opts[:conversation_id])
 
         settle_send(
@@ -4219,13 +4221,23 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           id,
           row.prompt || "",
           state,
-          true
+          false
         )
 
-      nil ->
-        start_turn(state, id, %{"text" => row.prompt || "", "attachment_refs" => []})
+      # A turn waits for the summary of a compaction, as a typed message does (the
+      # queue starts it as a turn of its own too).
+      text != nil and compacting?(state.opts[:conversation_id]) ->
+        enqueue(state, id, text)
+
+      true ->
+        start_turn(state, id, retry_params(text || row.prompt || ""), [], false)
     end
   end
+
+  defp retry_params(text), do: %{"text" => text, "attachment_refs" => []}
+
+  defp compacting?(conversation_id),
+    do: runs_of(conversation_id, ["compact"]) ++ LiveRuns.chains(conversation_id) != []
 
   # The user message that launched `run_id` (not a steer, not a side reply).
   defp launch_text(conversation_id, run_id) do
