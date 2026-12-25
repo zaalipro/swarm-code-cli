@@ -4,6 +4,7 @@ defmodule SwarmCode.Daemon.Service.CommandLedger do
   connection with `IF NOT EXISTS`; it is intentionally outside the canonical web
   migration manifest. A processing row is never replayed after a restart.
   """
+  require Logger
   alias SwarmCode.Domain.Repo
   alias Ecto.Adapters.SQL
 
@@ -190,19 +191,49 @@ defmodule SwarmCode.Daemon.Service.CommandLedger do
     end
   end
 
+  # The largest answer a row holds (`existing/3` reads no larger one).
+  @max_response_bytes 131_072
+
+  @doc """
+  Record the answer of a command that has run. The command cannot be taken back,
+  so nothing here fails it: an answer over the size bound completes its row
+  without the answer, and a row that was not written is logged. Either way the
+  same request again has an unknown outcome and never runs a second time.
+  """
+  @spec complete(String.t(), String.t(), {:ok, map()} | {:error, map()}) :: :ok
   def complete(project_id, request_id, response) do
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond) |> DateTime.to_iso8601()
-    encoded = Jason.encode!(pack(response))
-    if byte_size(encoded) > 131_072, do: raise("command outcome exceeds ledger bound")
 
-    {:ok, %{num_rows: 1}} =
-      SQL.query(
-        Repo,
-        "UPDATE cli_command_ledger SET status = 'completed', response_json = ?, updated_at = ? WHERE project_id = ? AND request_id = ? AND status = 'processing'",
-        [encoded, now, project_id, request_id]
+    case SQL.query(
+           Repo,
+           "UPDATE cli_command_ledger SET status = 'completed', response_json = ?, updated_at = ? WHERE project_id = ? AND request_id = ? AND status = 'processing'",
+           [stored(response), now, project_id, request_id]
+         ) do
+      {:ok, %{num_rows: 1}} ->
+        :ok
+
+      {:ok, %{num_rows: rows}} ->
+        Logger.warning("cli ledger: a command's row was not completed (#{rows} rows matched)")
+
+      {:error, error} ->
+        Logger.warning(
+          "cli ledger: a command's row was not completed (#{inspect(error.__struct__)})"
+        )
+    end
+  end
+
+  defp stored(response) do
+    encoded = Jason.encode!(pack(response))
+
+    if byte_size(encoded) <= @max_response_bytes do
+      encoded
+    else
+      Logger.warning(
+        "cli ledger: a command's answer is too large to keep (#{byte_size(encoded)} bytes)"
       )
 
-    :ok
+      nil
+    end
   end
 
   defp pack({:ok, body}), do: %{"tag" => "ok", "body" => body}
@@ -213,7 +244,7 @@ defmodule SwarmCode.Daemon.Service.CommandLedger do
   defp existing(project_id, request_id, fingerprint) do
     case SQL.query(
            Repo,
-           "SELECT fingerprint, status, CASE WHEN length(cast(response_json as blob)) <= 131072 THEN response_json END FROM cli_command_ledger WHERE project_id = ? AND request_id = ?",
+           "SELECT fingerprint, status, CASE WHEN length(cast(response_json as blob)) <= #{@max_response_bytes} THEN response_json END FROM cli_command_ledger WHERE project_id = ? AND request_id = ?",
            [project_id, request_id]
          ) do
       {:ok, %{rows: [[^fingerprint, "completed", json]]}} when is_binary(json) ->

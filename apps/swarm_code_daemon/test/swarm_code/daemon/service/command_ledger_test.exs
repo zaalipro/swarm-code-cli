@@ -1,5 +1,6 @@
 defmodule SwarmCode.Daemon.Service.CommandLedgerTest do
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Daemon.Schema.{CliMetadata, Gate, MigrationManifest, Probe}
   alias SwarmCode.Daemon.Service.CommandLedger
@@ -178,5 +179,53 @@ defmodule SwarmCode.Daemon.Service.CommandLedgerTest do
 
     assert {:conflict, :request_conflict} =
              CommandLedger.admit(project, "stable", scope, "different")
+  end
+
+  # The command has run by the time its answer is recorded, so an answer the
+  # table cannot hold still completes the row: the same request again has an
+  # unknown outcome and is never admitted a second time.
+  test "an answer over the size bound completes its row without the answer" do
+    :ok = CommandLedger.ensure!()
+    project = Ecto.UUID.generate()
+    scope = %Scope{kind: :conversation, id: Ecto.UUID.generate(), generation: 1}
+    :new = CommandLedger.admit(project, "large", scope, "f")
+    large = {:ok, %{"op" => "result", "value" => %{"text" => String.duplicate("x", 140 * 1024)}}}
+
+    assert capture_log(fn -> assert :ok = CommandLedger.complete(project, "large", large) end) =~
+             "too large"
+
+    assert %{rows: [["completed", nil]]} =
+             Ecto.Adapters.SQL.query!(
+               Repo,
+               "SELECT status, response_json FROM cli_command_ledger",
+               []
+             )
+
+    assert {:unresolved, :unknown_outcome} = CommandLedger.admit(project, "large", scope, "f")
+
+    assert {:conflict, :request_conflict} =
+             CommandLedger.admit(project, "large", scope, "different")
+  end
+
+  test "completing a row that is gone or already completed is logged, not raised" do
+    :ok = CommandLedger.ensure!()
+    project = Ecto.UUID.generate()
+    scope = %Scope{kind: :conversation, id: Ecto.UUID.generate(), generation: 1}
+    response = {:ok, %{"op" => "result", "value" => %{"text" => "private words"}}}
+
+    log =
+      capture_log(fn -> assert :ok = CommandLedger.complete(project, "never", response) end)
+
+    assert log =~ "a command's row was not completed"
+    refute log =~ "private words"
+
+    :new = CommandLedger.admit(project, "once", scope, "f")
+    :ok = CommandLedger.complete(project, "once", response)
+    other = {:ok, %{"op" => "result", "value" => %{"text" => "other"}}}
+
+    assert capture_log(fn -> assert :ok = CommandLedger.complete(project, "once", other) end) =~
+             "a command's row was not completed"
+
+    assert {:replay, ^response} = CommandLedger.admit(project, "once", scope, "f")
   end
 end
