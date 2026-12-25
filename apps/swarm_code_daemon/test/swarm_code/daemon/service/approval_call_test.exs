@@ -8,7 +8,7 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
 
   alias SwarmCode.Daemon.Service.ApprovalCall
   alias SwarmCode.Domain.Engine
-  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
+  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions, RunServer}
   alias SwarmCode.Domain.{Cache, Conversations}
   alias SwarmCode.Domain.Tools.Ref
   alias SwarmCode.Test.C020Backend, as: B
@@ -42,6 +42,28 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     card = ApprovalCall.card(row("mcp__s__t", args, mcp("s", "t")))
     assert Jason.decode!(card.preview) == args
     assert card.total == nil
+  end
+
+  test "arguments stay whole and valid, however they are nested and whatever they hide" do
+    args = %{
+      "list" => Enum.to_list(1..300),
+      "deep" => Enum.reduce(1..40, "the bottom", &%{"level-#{&1}" => &2}),
+      "text" => String.duplicate("é", 400),
+      "max_tokens" => 4096,
+      "token" => nil
+    }
+
+    quoted = Map.put(args, "quoted", ~s(say password="open sesame"))
+    card = ApprovalCall.card(row("mcp__a__b", quoted, mcp("a", "b")))
+    assert card.preview |> Jason.decode!() |> Map.delete("quoted") == args
+    refute card.preview =~ "open"
+    assert byte_size(card.preview) <= 8_192
+
+    command = %{"command" => "TOKEN=1 password=hunter2 ./go", "justification" => "sk-abcd1234"}
+    card = ApprovalCall.card(row("run_command", command))
+    assert card.command == "TOKEN=1 password=[REDACTED] ./go"
+    assert card.reason == "sk-***"
+    refute card.preview =~ "hunter2"
   end
 
   test "a call that does not fit is the text that says what is missing, and has a size" do
@@ -280,6 +302,78 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
     assert :sys.get_state(c.backend).diff_cache == %{}
     assert %{"state" => "error", "error" => %{"code" => "stale_revision"}} = page(c, ref["id"])
     refute File.exists?(Path.join(c.world.root, "docs/long.md"))
+  end
+
+  # Another op of the same agent that asks, as a server's tool does.
+  defp also_waiting(c, op_type, ref, args) do
+    run_id = c.item["run_id"]
+    agent = c.card["agent_id"]
+
+    {:ok, node} =
+      RunServer.register_node(run_id, %{
+        kind: "op",
+        op_type: op_type,
+        title: op_type,
+        parent_id: agent,
+        status: "running",
+        input: Jason.encode!(args)
+      })
+
+    text = ApprovalText.build(ref, args)
+
+    spawn(fn ->
+      RunServer.request_approval(run_id, node.id, :execute, :normal, "auto", text)
+    end)
+
+    node.id
+  end
+
+  defp calls(backend, fun) do
+    watched = [{RunServer, :pending_interactions, 1}, {ApprovalCall, :card, 1}]
+    for mfa <- watched, do: 1 = :erlang.trace_pattern(mfa, true, [])
+    1 = :erlang.trace(backend, true, [:call])
+
+    try do
+      fun.()
+      ref = :erlang.trace_delivered(backend)
+      assert_receive {:trace_delivered, ^backend, ^ref}
+    after
+      :erlang.trace(backend, false, [:call])
+      for mfa <- watched, do: :erlang.trace_pattern(mfa, false, [])
+    end
+
+    Enum.frequencies(traced([]))
+  end
+
+  defp traced(seen) do
+    receive do
+      {:trace, _pid, :call, {_module, name, _args}} -> traced([name | seen])
+    after
+      0 -> seen
+    end
+  end
+
+  # Every refresh asks what waits. A call can have hundreds of values to look at for
+  # credentials, so it is read when it starts to wait and not again.
+  test "calls that wait together are each read once, and the run is asked once for all" do
+    c = waiting("many-calls", "run_command", %{"command" => "touch a.txt"})
+    args = %{"rows" => for(i <- 1..90, do: Map.new(1..8, &{"column_#{&1}", "v#{i}"}))}
+
+    more =
+      calls(c.backend, fn ->
+        for _ <- 1..6, do: also_waiting(c, "mcp__db__insert", mcp("db", "insert"), args)
+        assert B.eventually(fn -> length(B.pending_approvals(c.backend, c.scope)) == 7 end)
+      end)
+
+    assert more.card == 6
+
+    # One question asks the run twice, for what the service holds and for the page.
+    again = calls(c.backend, fn -> B.pending_approvals(c.backend, c.scope) end)
+    assert Map.keys(again) == [:pending_interactions]
+    assert again.pending_interactions < 7
+
+    items = B.pending_approvals(c.backend, c.scope)
+    assert Enum.count(items, &(&1["approval"]["arguments_preview"] =~ "column_8")) == 6
   end
 
   test "a short call has nothing to open" do

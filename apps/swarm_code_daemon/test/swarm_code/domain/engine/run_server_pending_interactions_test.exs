@@ -33,7 +33,9 @@ defmodule SwarmCode.Domain.Engine.RunServerPendingInteractionsTest do
     assert [] = RunServer.pending_interactions(nil)
   end
 
-  test "approval output is redacted, byte-bounded and excludes runtime state" do
+  # Hiding credentials takes time: who shows a call does it (`ApprovalCall`), and
+  # not the run's process in the 250 ms it has for the answer.
+  test "an approval row has the stored arguments as they are and excludes runtime state" do
     id = Ecto.UUID.generate()
 
     input =
@@ -60,10 +62,9 @@ defmodule SwarmCode.Domain.Engine.RunServerPendingInteractionsTest do
              questions: []
            } = row
 
-    assert row.args =~ "echo hello"
-    refute row.args =~ "SECRET"
-    refute row.args =~ "credential"
-    assert byte_size(row.args) <= 8192
+    assert row.args == input
+    assert row.command == "echo hello"
+    refute inspect(row) =~ inspect(self())
 
     assert Map.keys(row) |> Enum.sort() == Enum.sort(@row_keys)
   end
@@ -296,30 +297,6 @@ defmodule SwarmCode.Domain.Engine.RunServerPendingInteractionsTest do
       assert row.cwd == if(tool == "run_command", do: nil, else: "/work/project")
       assert Map.keys(row) |> Enum.sort() == Enum.sort(@row_keys)
     end
-  end
-
-  test "arguments that are all there stay whole and valid, however they are nested" do
-    id = Ecto.UUID.generate()
-    deep = Enum.reduce(1..40, "the bottom", &%{"level-#{&1}" => &2})
-
-    args = %{
-      "list" => Enum.to_list(1..300),
-      "deep" => deep,
-      "text" => String.duplicate("é", 2_000),
-      "quoted" => ~s(say password="open sesame"),
-      "max_tokens" => 4096,
-      "token" => nil
-    }
-
-    state =
-      state(%{id => %{permission: :write}}, %{}, %{
-        id => %{input: Jason.encode!(args), op_type: "mcp__a__b"}
-      })
-
-    assert {:reply, [row], ^state} = RunServer.handle_call(:pending_interactions, nil, state)
-    shown = Jason.decode!(row.args)
-    assert Map.drop(shown, ["quoted"]) == Map.drop(args, ["quoted"])
-    refute row.args =~ "open"
   end
 
   # pass76: only an ask with its own explicit timeout has a clock; its deadline

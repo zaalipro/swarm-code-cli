@@ -6749,7 +6749,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         interactions =
           pending
           |> Enum.filter(&(&1.run_id == row.id))
-          |> Enum.flat_map(&pending_interaction(&1, run, state))
+          |> pending_interactions(run, state)
           |> Kernel.++(workflow_gate(row, run, state))
 
         approval = Enum.find(interactions, &(&1["kind"] == "approval"))
@@ -7127,17 +7127,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     first <> mark <> Enum.join(rest, gap)
   end
 
-  defp pending_interaction(p, run, state) do
-    details = RunServer.pending_interactions(run.id)
+  defp pending_interactions([], _run, _state), do: []
 
-    entries =
-      cond do
-        is_list(details) -> details
-        is_map(details) -> List.wrap(details[:approvals]) ++ List.wrap(details[:questions])
-        true -> []
-      end
+  # The run's server is asked once for all that waits in it.
+  defp pending_interactions(waiting, run, state) do
+    details = Map.new(RunServer.pending_interactions(run.id), &{&1.node_id, &1})
+    shown = Map.get(state.runs[run.id] || %{}, :interactions, [])
+    Enum.flat_map(waiting, &pending_interaction(&1, details[&1.node_id], shown, run, state))
+  end
 
-    detail = Enum.find(entries, &(&1[:node_id] == p.node_id))
+  defp pending_interaction(p, detail, shown, run, state) do
     since = stamp(p.since)
 
     base = %{
@@ -7164,7 +7163,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         [
           %{
             base
-            | "approval" => approval_card(detail, p, run, state),
+            | "approval" => approval_card(detail, p, call_card(detail, p, shown), run, state),
               "allowed_actions" => ["approve", "deny"]
           }
         ]
@@ -7184,11 +7183,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # pass70 C2: the card's facts. The RunServer row (A2's frozen contract)
   # carries `command`, `cwd`, `reason`, `command_family`, `classification`,
-  # `allowed_decisions` and `requested_at`; the op's arguments fill in for a
-  # row without them.
-  defp approval_card(detail, p, run, state) do
+  # `allowed_decisions` and `requested_at`; `call` is what `call_card/3` made.
+  defp approval_card(detail, p, call, run, state) do
     tool = bound(detail[:tool], 200) || "agent operation"
-    call = ApprovalCall.card(detail)
     classification = classification(detail[:classification])
     family = detail_text(detail, :command_family)
     agent = approval_agent(p.node_id, run)
@@ -7196,13 +7193,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     %{
       "tool" => tool,
       "permission" => permission(detail[:permission]),
-      "arguments_preview" => call.preview,
-      # Only when the preview leaves something out.
-      "arguments_detail_ref" =>
-        if(call.total, do: %{"id" => p.node_id <> ":arguments", "total_bytes" => call.total}),
-      "command" => call.command,
       "cwd" => approval_cwd(detail, state),
-      "reason" => call.reason && shortened(call.reason, 1024),
       "command_family" => if(classification != "dangerous", do: bound(family, 200)),
       "classification" => classification,
       "agent_id" => agent && agent["id"],
@@ -7212,6 +7203,32 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       # cli020 A'2: the mode the RunServer asked under (`"read_only"`: y / d only).
       "approval_mode" => bound(detail[:approval_mode], 32)
     }
+    |> Map.merge(call)
+  end
+
+  @call_keys ~w(arguments_preview arguments_detail_ref command reason)
+
+  # What the card says of the call does not change while it waits. Every refresh asks
+  # for it again, so it is made once and then taken from the projection before.
+  defp call_card(detail, p, shown) do
+    since = stamp(p.since)
+
+    case Enum.find(shown, &(&1["id"] == p.node_id and &1["expected_revision"] == since)) do
+      %{"approval" => %{} = card} ->
+        Map.take(card, @call_keys)
+
+      _new ->
+        call = ApprovalCall.card(detail)
+
+        %{
+          "arguments_preview" => call.preview,
+          # Only when the preview leaves something out.
+          "arguments_detail_ref" =>
+            if(call.total, do: %{"id" => p.node_id <> ":arguments", "total_bytes" => call.total}),
+          "command" => call.command,
+          "reason" => call.reason && shortened(call.reason, 1024)
+        }
+    end
   end
 
   @decisions ~w(approve approve_run always_prefix deny deny_stop)

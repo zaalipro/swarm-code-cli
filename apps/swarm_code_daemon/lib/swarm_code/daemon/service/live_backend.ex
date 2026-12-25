@@ -11,7 +11,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
   alias SwarmCode.Daemon.Runtime.Run
   alias SwarmCode.Daemon.Service.ApprovalCall
   alias SwarmCode.Domain.Attachments
-  alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
+  alias SwarmCode.Domain.Engine.ApprovalText
   alias SwarmCode.Protocol.ServiceRequest
   @commands [:dispatch_send, :run_control, :run_steer, :approval_resolve, :conversation_open]
   @terminal [:completed, :failed, :cancelled, :interrupted]
@@ -1124,7 +1124,7 @@ defmodule SwarmCode.Daemon.Service.LiveBackend do
   # engine's card, which says what it leaves out.
   defp approval(event, run, state) do
     text = ApprovalText.build(event.tool, event.arguments)
-    args = PendingInteractions.args_json(event.arguments)
+    args = Jason.encode!(event.arguments)
     call = ApprovalCall.card(Map.merge(text, %{tool: event.tool, args: args}))
 
     %{

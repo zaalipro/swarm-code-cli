@@ -7,14 +7,17 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
   path first, the head and the tail of every long text, and between them a line
   that says how much is not shown. `whole/2` is what the client then opens.
 
-  All forms hide the same credentials, those `PendingInteractions` hides, and write
-  out what a terminal would hide (`ApprovalText.visible/1`). Pure.
+  All forms hide the same credentials (`PendingInteractions.redact_args/1`) and write
+  out what a terminal would hide (`ApprovalText.visible/1`). Pure. Both take time for
+  a call of many values, so a card is made once, by who shows it.
   """
 
   alias SwarmCode.Domain.Engine.{ApprovalText, PendingInteractions}
 
   # What a terminal draws of one call before it cuts for itself.
   @inline 4_096
+  # The arguments as JSON that are read for it, as much as a node stores.
+  @json 8_192
   # What a wire reference may say of a text's size.
   @max_total 16_777_216
   @redacted "[REDACTED]"
@@ -39,12 +42,13 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
         text_card(to_string(row[:tool]), row[:card], row[:bytes])
 
       json ->
-        %{preview: json, command: seen(row[:command]), reason: seen(row[:reason]), total: nil}
+        %{preview: json, command: safe(row[:command]), reason: safe(row[:reason]), total: nil}
     end
   end
 
-  defp inline(json) when is_binary(json) do
+  defp inline(json) when is_binary(json) and byte_size(json) <= @json do
     with {:ok, %{} = args} <- Jason.decode(json),
+         %{} = args <- PendingInteractions.redact_args(args),
          shown = written_out(args),
          # Two names that read the same once written out would be one argument.
          true <- weight(shown) <= @inline and entries(shown) == entries(args),
@@ -52,9 +56,11 @@ defmodule SwarmCode.Daemon.Service.ApprovalCall do
          else: (_ -> nil)
   end
 
-  defp inline(_unknown), do: nil
+  defp inline(_long_or_unknown), do: nil
 
-  defp seen(nil), do: nil
+  defp safe(nil), do: nil
+  defp safe(text), do: text |> PendingInteractions.redact_text() |> seen()
+
   defp seen(text), do: ApprovalText.visible(text)
 
   defp written_out(%{} = map), do: Map.new(map, fn {k, v} -> {seen(k), written_out(v)} end)

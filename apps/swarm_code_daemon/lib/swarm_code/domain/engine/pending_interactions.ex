@@ -1,7 +1,7 @@
 defmodule SwarmCode.Domain.Engine.PendingInteractions do
   @moduledoc """
-  CLI-local (not synced from the desktop): the bounded, redacted projection of
-  what a run is waiting on, and the validation of one indexed question answer.
+  CLI-local (not synced from the desktop): the bounded projection of what a run
+  is waiting on, and the validation of one indexed question answer.
   `RunServer.pending_interactions/1` and `RunServer.answer_question/5` are the
   only callers; keeping the pure part here keeps the recorded RunServer patch
   (`provenance/patches/…/run_server.ex.diff`) small.
@@ -17,15 +17,14 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     * `permission` — `:read | :write | :execute`, nil for a question.
     * `tool` — the op type (`"run_command"`, `"edit_file"`, an MCP tool …), nil
       for a question.
-    * `args` — all the call's arguments as JSON (≤ 8 KiB, secrets redacted), or
+    * `args` — all the call's arguments as the JSON the node stores (≤ 8 KiB), or
       nil when they are longer: the node stores only their first 8 KiB, and a
       part of them is never passed on as if it were the call.
     * `card`, `bytes` — the text the engine shows for the whole call
       (`ApprovalText`'s `:card`, which says what it leaves out) and the size of
-      that call's full text; nil for a question. The card is not redacted here:
-      nothing is formatted inside the RunServer's call.
-    * `command` — the shell command of a `run_command` (redacted), else nil; nil
-      too, like `reason` and the `cwd` of a command, when `args` is nil.
+      that call's full text; nil for a question.
+    * `command` — the shell command of a `run_command`, else nil; nil too, like
+      `reason` and the `cwd` of a command, when `args` is nil.
     * `cwd` — where a `run_command` runs (the project root joined with its
       `workdir`), the project root for any other approval, nil for a question.
     * `path` — the one file the call names, else nil.
@@ -47,6 +46,10 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
     * `questions` — for a question row, the unanswered questions
       (`%{index, question, options: [%{label, description}], multiple,
       header, total}`), `[]` for an approval.
+
+  `args`, `card`, `command` and `reason` still have the credentials the call holds.
+  The RunServer answers within 250 ms however many calls wait, so it looks for none:
+  `redact_args/1` and `redact_text/1` are for who shows them (`ApprovalCall`).
   """
 
   alias SwarmCode.Domain.MCP.Server
@@ -80,7 +83,8 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   def approval_row(node_id, approval, node, project_root) do
     node = node || %{}
     tool = bound_text(Map.get(node, :op_type), 128)
-    input = decoded_input(Map.get(node, :input))
+    stored = Map.get(node, :input)
+    input = decoded_input(stored)
     known = input || %{}
     family = bound_nonempty(Map.get(node, :approval_prefix), 500)
     classification = classification(approval, tool, known)
@@ -92,7 +96,7 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
       kind: :approval,
       permission: Map.get(approval, :permission),
       tool: tool,
-      args: input && args_json(input),
+      args: input && stored,
       card: Map.get(approval, :card),
       bytes: Map.get(approval, :bytes),
       command: if(tool == "run_command", do: string_arg(known, "command")),
@@ -238,7 +242,7 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
   # Whole: it is one of at most #{@args_bytes} bytes of arguments.
   defp string_arg(input, key) do
     case Map.get(input, key) do
-      value when is_binary(value) and value != "" -> redact_text(value)
+      value when is_binary(value) and value != "" -> value
       _other -> nil
     end
   end
@@ -316,19 +320,7 @@ defmodule SwarmCode.Domain.Engine.PendingInteractions do
 
   # -- bounding and redaction ----------------------------------------------------
 
-  @doc """
-  A call's arguments as JSON, secrets redacted, or nil when that is over
-  #{@args_bytes} bytes. Nothing is cut: a value is there whole or not at all.
-  """
-  @spec args_json(map()) :: String.t() | nil
-  def args_json(args) do
-    with %{} = shown <- redact_args(args),
-         {:ok, json} when byte_size(json) <= @args_bytes <- Jason.encode(shown),
-         do: json,
-         else: (_ -> nil)
-  end
-
-  @doc "The same arguments, whole, with every credential in them written `[REDACTED]`."
+  @doc "A call's arguments, whole, with every credential in them written `[REDACTED]`."
   @spec redact_args(term()) :: term()
   def redact_args(map) when is_map(map) and not is_struct(map) do
     shown =
