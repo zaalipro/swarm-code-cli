@@ -171,6 +171,37 @@ defmodule SwarmCode.Daemon.Service.RetryRunTest do
     assert :sys.get_state(backend).attachment_ids == [image]
   end
 
+  # An automatic compaction has no message of the user's: only its run says
+  # what it was. Its text is no message to the model.
+  test "the retry of an automatic compaction compacts again", c do
+    reply = fn
+      1 -> {:text, "An answer."}
+      _ -> :hang
+    end
+
+    {conv, _run} = failed_turn(c, "Explain the build", reply)
+    backend = start_backend(c, conv)
+    live_turn!(backend, conv, "Something to summarise")
+    assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+    {:ok, automatic} = Engine.start_compact(Conversations.get!(conv.id), "", auto: true)
+    assert said_to(conv, automatic) == [""]
+    stop!(conv, automatic)
+
+    assert %{"status" => "accepted", "disposition" => "started", "identifiers" => [again]} =
+             retry_now(backend, conv, %{id: automatic})
+
+    assert Conversations.get_run(again).kind == "compact"
+    stop!(conv, again)
+
+    live = live_turn!(backend, conv, "Something else")
+
+    assert %{"status" => "accepted", "disposition" => "queued"} =
+             retry_now(backend, conv, %{id: automatic})
+
+    assert Conversations.get!(conv.id).queued == ["/compact"]
+    assert Engine.running_runs(conv.id) == [live]
+  end
+
   # A resumed run's own message says only `/resume`: what is retried is what was
   # asked at first, however often it was resumed.
   test "the retry of a resumed run sends what the first attempt was asked", c do

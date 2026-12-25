@@ -4231,7 +4231,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp retry_attempt(state, id, row) do
     conversation_id = state.opts[:conversation_id]
-    text = launch_text(conversation_id, row.id)
+    # An automatic compaction has no message, and its prompt is the command it ran.
+    text = launch_text(conversation_id, row.id) || if(row.kind == "compact", do: row.prompt)
     command = command_name(text || "")
 
     cond do
