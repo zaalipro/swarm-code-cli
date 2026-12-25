@@ -1273,7 +1273,8 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
 
   # A swarm or a workflow is given text alone, so it is not started while images or
   # reports wait for the next message: they would be lost. Asked before anything is
-  # written; an error leaves them staged.
+  # written; an error leaves them staged. The words name the assistant: a message
+  # for the agent of a live run (`run.steer`) takes no staged one.
   defp text_only(what, opts) do
     if attachments(opts) == [] and research_ids(opts) == [],
       do: :ok,
@@ -1281,7 +1282,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
         {:error,
          {:text_only,
           "A #{what} takes text only, and an image or a report is attached here. " <>
-            "Send them with a message first, then start the #{what}."}}
+            "Send them with a message to the assistant first, then start the #{what}."}}
   end
 
   # cli020 B23 + F8: the session's `ncode -p --approval` mode, for the runs

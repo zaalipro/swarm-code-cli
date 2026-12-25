@@ -8936,8 +8936,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     attachments_not_queued:
       "An image cannot wait on the queue; send it without Tab and it goes to the running turn.",
     reports_not_queued:
-      "A research report cannot wait on the queue. A message sent without Tab takes it " <>
-        "along at once.",
+      "A research report cannot wait on the queue. A message to the assistant sent " <>
+        "without Tab takes it along at once.",
     client_only: "That command works in the terminal itself; send it there.",
     too_many_attachments: "At most four images go with one message.",
     operation_failed: "That did not work; cli.log has the details.",

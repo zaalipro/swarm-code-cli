@@ -118,7 +118,7 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
 
         assert reason["code"] == "text_only", text
         assert reason["text"] =~ what <> " takes text only", text
-        assert reason["text"] =~ "Send them with a message first", text
+        assert reason["text"] =~ "Send them with a message to the assistant first", text
         assert staged(c, backend, conv) == {[image], [image], [report]}
       end
 
@@ -169,7 +169,7 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
       assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
                send_text(backend, scope(conv), "/swarm build it")
 
-      assert words =~ "Send them with a message first"
+      assert words =~ "Send them with a message to the assistant first"
 
       assert {:ok, %{"value" => %{"disposition" => "steered", "identifiers" => [^live]}}} =
                send_text(backend, scope(conv), "Please use them")
@@ -182,6 +182,49 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
       assert_receive {:http_request, 2, next_call}, 10_000
       assert next_call.body =~ "Please use them"
       assert next_call.body =~ "What the report found."
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               send_text(backend, scope(conv), "/swarm build it")
+    end
+
+    # Beside a goal a message can be for the goal's own agent, which gets its text
+    # alone: the refusal names the one that takes what is staged.
+    test "the refusal beside a live goal names the message that takes the report", c do
+      {conv, _, _} = provider!(c, c.conversation, fn _ -> :hang end)
+      backend = start_backend(c, conv)
+
+      {:ok, %{"value" => %{"identifiers" => [goal]}}} =
+        send_text(backend, scope(conv), "/goal ship it")
+
+      report = report!(c)
+      {:ok, _} = send_text(backend, scope(conv), "/deep_research #{report}")
+
+      assert {:ok, %{"value" => %{"status" => "rejected", "reason" => %{"text" => words}}}} =
+               send_text(backend, scope(conv), "/swarm build it")
+
+      assert words =~ "Send them with a message to the assistant first"
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               command(backend, "steer", scope(conv), :run_steer, %{
+                 "run_id" => goal,
+                 "node_id" => nil,
+                 "text" => "For the goal",
+                 "attachment_refs" => []
+               })
+
+      assert sent_with(conv, "For the goal") == {[], []}
+      assert staged(c, backend, conv) == {[], [], [report]}
+
+      assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
+               command(backend, "assistant", scope(conv), :dispatch_send, %{
+                 "action" => "send",
+                 "text" => "For the assistant",
+                 "target" => %{"kind" => "assistant", "id" => nil},
+                 "attachment_refs" => []
+               })
+
+      assert sent_with(conv, "For the assistant") == {[], [report]}
+      assert staged(c, backend, conv) == {[], [], []}
 
       assert {:ok, %{"value" => %{"status" => "accepted", "disposition" => "started"}}} =
                send_text(backend, scope(conv), "/swarm build it")
@@ -209,7 +252,9 @@ defmodule SwarmCode.Daemon.Service.C020DispatcherTest do
                  send_text(backend, scope(conv), text, "queue")
 
         assert reason["code"] == "reports_not_queued"
-        assert reason["text"] =~ "A message sent without Tab takes it along at once"
+
+        assert reason["text"] =~
+                 "A message to the assistant sent without Tab takes it along at once"
       end
 
       assert Conversations.get!(conv.id).queued in [nil, []]
