@@ -308,18 +308,25 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     assert List.last(notes.events) == "result: " <> String.duplicate("r", 400)
   end
 
-  test "notes/2 leaves out the text of a call that waits for approval" do
-    waits = op("o1", "mcp__docker__create", "awaiting_approval", @t0, nil)
-    runs = op("o2", "read_file", "running", @t0, nil)
+  # The engine leaves that text on a call that was stopped while it waited.
+  test "notes/2 leaves out the text of a call that waits for approval, or was stopped" do
+    card = "docker: create\nenv.KEY: abc123"
 
     ops =
-      for {op, detail} <- [{waits, "docker: create\nenv.KEY: abc123"}, {runs, "12 lines"}],
-          do: Map.put(op, :detail, detail)
+      for {id, type, status, detail} <- [
+            {"o1", "mcp__docker__create", "awaiting_approval", card},
+            {"o2", "mcp__docker__create", "stopped", card},
+            {"o3", "read_file", "running", "12 lines"},
+            {"o4", "llm", "stopped", "The build passes."}
+          ],
+          do: Map.put(op(id, type, status, @t0, nil), :detail, detail)
 
     notes = AgentStatus.notes(%{title: "T", name: "t", prompt_head: "task"}, ops)
-    assert [waiting, running] = notes.events
-    refute waiting =~ "abc123"
-    assert running =~ " — 12 lines"
+
+    assert notes.events ==
+             ["read o1", "read o2", "read o3 — 12 lines", "read o4 — The build passes."]
+
+    refute "abc123" in notes.vocabulary
   end
 
   test "request/2 is small, cold, bounded and low effort on Anthropic only" do
