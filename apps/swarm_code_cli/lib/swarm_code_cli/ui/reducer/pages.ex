@@ -1,6 +1,7 @@
 defmodule SwarmCodeCLI.UI.Reducer.Pages do
   @moduledoc false
   alias SwarmCodeCLI.UI.Projector.Workspace.Turns
+  alias SwarmCodeCLI.UI.Reducer.Details
   alias SwarmCodeCLI.UI.{State, Scroll, ScrollMetrics, PageState}
   alias SwarmCodeCLI.UI.DataSource.Request
 
@@ -18,9 +19,11 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
       when kind in [:approval, :command_report, :question],
       do: scroll_dialog(state, operation)
 
-  # pass73 T9: the wheel over the pager moves its view by lines, clamped to
-  # its body (the pager keeps its line in the inspector scroll's anchor).
-  def scroll(%{layers: [{:detail, _, _} | _]} = state, "detail", operation) do
+  # The window of a long text (a call, an output, a diff), by the wheel and by the keys.
+  # It holds one part of the text at a time: a move on from the end of a part opens the
+  # next one, and a move back from its start the one read before it.
+  def scroll(%{layers: [{:detail, _, _} | _]} = state, region, operation)
+      when region in ["detail", "dialog"] do
     dialog =
       SwarmCodeCLI.UI.Projector.Dialog.project(
         state,
@@ -42,9 +45,12 @@ defmodule SwarmCodeCLI.UI.Reducer.Pages do
             _ -> first
           end
 
-        before = Map.get(state.scrolls, :inspector, %Scroll{})
-        scroll = %{before | anchor: {"detail", line |> min(maximum) |> max(0), :top}}
-        {%{state | scrolls: Map.put(state.scrolls, :inspector, scroll)}, []}
+        cond do
+          state.detail == nil -> {state, []}
+          first == maximum and line > maximum -> Details.page(state, :next)
+          first == 0 and line < 0 -> Details.page(state, :previous)
+          true -> {put_in(state.detail[:line], line |> min(maximum) |> max(0)), []}
+        end
 
       _ ->
         {state, []}

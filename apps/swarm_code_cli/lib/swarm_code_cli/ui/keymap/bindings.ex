@@ -1116,22 +1116,22 @@ defmodule SwarmCodeCLI.UI.Keymap.Bindings do
     %Binding{
       id: :dialog_next,
       keys: [{"j", []}, {:down, []}],
-      action: {:focus_cycle, :next},
+      action: {:special, :dialog_next},
       contexts: [:dialog],
       group: :navigate,
       label: "Down",
-      help: "Focus the next control",
+      help: "Focus the next control; in a long text, a line down",
       hint: 5,
       repeat: true
     },
     %Binding{
       id: :dialog_previous,
       keys: [{"k", []}, {:up, []}],
-      action: {:focus_cycle, :previous},
+      action: {:special, :dialog_previous},
       contexts: [:dialog],
       group: :navigate,
       label: "Up",
-      help: "Focus the previous control",
+      help: "Focus the previous control; in a long text, a line up",
       hint: 4,
       repeat: true
     },

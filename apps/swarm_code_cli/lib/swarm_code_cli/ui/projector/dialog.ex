@@ -157,6 +157,9 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
           :help ->
             "PgUp/PgDn, Ctrl-D/U scroll · #{length(options)} lines"
 
+          {:detail, _, _} ->
+            "PgUp/PgDn scroll · #{length(options)} lines#{part(state.detail)} · Esc closes"
+
           # fix round U5: the queue list's keys are its rows' keys.
           {:queue_list} when items != [] ->
             "#{min(ordinal + 1, length(items))} of #{length(items)} · Enter edits · d drops · Esc closes"
@@ -294,8 +297,9 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
     anchor =
       case layer do
         {:detail, _, _} ->
-          case Map.get(state.scrolls, :inspector) do
-            %{anchor: {_, line, _}} -> line
+          case state.detail do
+            %{line: :last} -> length(rows)
+            %{line: line} -> line
             _ -> 0
           end
 
@@ -369,6 +373,17 @@ defmodule SwarmCodeCLI.UI.Projector.Dialog do
       body_total_count: length(rows)
     }
   end
+
+  # Which part of a long text its window holds.
+  @part_bytes 16_384
+  defp part(%{window: %{offset: offset} = window, ref: %{total_bytes: total}})
+       when offset > 0 or window.next_offset != nil do
+    # A part ends at a character, so it can be a few bytes short.
+    this = round(offset / @part_bytes) + 1
+    " · part #{this} of #{max(this, ceil(total / @part_bytes))}"
+  end
+
+  defp part(_detail), do: ""
 
   # What a detail is, from its ref's suffix (`<id>:diff`, `<id>:reasoning`).
   # The text of a call stays on screen when the call is answered from elsewhere.

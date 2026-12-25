@@ -603,8 +603,8 @@ Mouse: Wheel scrolls; select text with the mouse. /mouse on sends wheel reports 
 
 | Keys | Does |
 |---|---|
-| `j` / `↓` | Focus the next control |
-| `k` / `↑` | Focus the previous control |
+| `j` / `↓` | Focus the next control; in a long text, a line down |
+| `k` / `↑` | Focus the previous control; in a long text, a line up |
 | `→` | Next question, or the next control |
 | `←` | Previous question, or the previous control |
 | `PgDn` | Scroll the dialog down a page |

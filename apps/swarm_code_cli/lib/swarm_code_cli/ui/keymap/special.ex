@@ -475,6 +475,15 @@ defmodule SwarmCodeCLI.UI.Keymap.Special do
   def run(name, _key, _state, _table) when name in [:dialog_right, :dialog_left],
     do: ok({:focus_cycle, if(name == :dialog_right, do: :next, else: :previous)})
 
+  # The window of a long text has two or three controls, which Tab walks: its arrows
+  # read on.
+  def run(name, _key, %{layers: [{:detail, _, _} | _]}, _table)
+      when name in [:dialog_next, :dialog_previous],
+      do: ok({:scroll, "dialog", {:line, if(name == :dialog_next, do: 1, else: -1)}})
+
+  def run(name, _key, _state, _table) when name in [:dialog_next, :dialog_previous],
+    do: ok({:focus_cycle, if(name == :dialog_next, do: :next, else: :previous)})
+
   # ------------------------------------------------------- waiting on you
 
   # `n` and `N` walk the approvals and questions waiting on the user, across

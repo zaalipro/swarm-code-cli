@@ -230,6 +230,63 @@ defmodule SwarmCodeCLI.UI.WholeCallTest do
              Keymap.resolve(Input.text_fragment(:press, "y", []), back, %{})
   end
 
+  test "the keys read a whole call from its first line to its last, and back" do
+    parts = for n <- 1..3, do: Enum.map_join(1..60, "", &"part #{n} line #{&1}\n")
+    [size | _] = sizes = Enum.map(parts, &byte_size/1)
+    ref = %DTO.DetailRef{id: @ref, total_bytes: Enum.sum(sizes)}
+
+    load = fn state, effects ->
+      {:query, %{kind: {_, _, offset, _}}} =
+        Enum.find(effects, &match?({:query, %{kind: {:query_detail, _, _, _}}}, &1))
+
+      n = div(offset, size)
+      next = if n < 2, do: (n + 1) * size
+
+      {state, _} =
+        answer(state, effects,
+          detail_ref: ref,
+          offset: offset,
+          text: Enum.at(parts, n),
+          next_offset: next
+        )
+
+      state
+    end
+
+    {opened, effects} = press(long_write(), Input.key(:enter))
+    first = load.(opened, effects)
+    text = screen_text(first)
+    assert text =~ "part 1 line 1 "
+    assert text =~ "PgUp/PgDn scroll"
+    refute text =~ "Enter chooses"
+
+    {down, []} = press(first, Input.key(:down))
+    refute screen_text(down) =~ "part 1 line 1 "
+    assert screen_text(down) =~ "part 1 line 2 "
+    {up, []} = press(down, Input.key(:up))
+    assert screen_text(up) == text
+
+    # Every line is on the screen once on the way down.
+    walk = fn walk, state, seen ->
+      seen = seen <> screen_text(state)
+
+      case press(state, Input.key(:page_down)) do
+        {^state, []} -> {state, seen}
+        {state, []} -> walk.(walk, state, seen)
+        {state, effects} -> walk.(walk, load.(state, effects), seen)
+      end
+    end
+
+    {last, seen} = walk.(walk, first, "")
+    for n <- 1..3, line <- 1..60, do: assert(seen =~ "part #{n} line #{line} ")
+    assert last.detail.window.offset == 2 * size
+    assert screen_text(last) =~ "part 3 line 60"
+
+    {top, []} = press(last, Input.key(:home))
+    {back, effects} = press(top, Input.key(:page_up))
+    assert load.(back, effects) |> screen_text() =~ "part 2 line 60"
+  end
+
   test "a window that does not open says why" do
     ref = %DTO.DetailRef{id: @ref, total_bytes: 5_242_880}
 

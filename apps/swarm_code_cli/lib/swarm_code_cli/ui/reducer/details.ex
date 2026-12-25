@@ -29,7 +29,8 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
         error: nil,
         history: [],
         requested_offset: 0,
-        direction: :next
+        direction: :next,
+        line: 0
       }
 
       context = %{focus: state.focus, hidden_focus: state.hidden_focus}
@@ -120,7 +121,9 @@ defmodule SwarmCodeCLI.UI.Reducer.Details do
             error: nil,
             ref: window.detail_ref,
             window: window,
-            history: history
+            history: history,
+            # Read back into, a part is read from its end.
+            line: if(detail.direction == :previous, do: :last, else: 0)
         }
 
         {%{state | detail: detail, requests: Map.delete(state.requests, request.request_id)}, []}
