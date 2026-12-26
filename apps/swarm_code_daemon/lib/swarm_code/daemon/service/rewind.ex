@@ -10,21 +10,27 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   (every run of the conversation, superseded ones included, by start, from 1)
   and how many files that turn changed.
 
-  `run/3` rewinds to before a message, in this order: (1) stop the live runs
-  of the conversation launched at or after it, waiting for them (10 s at
-  most); (2) for `:both`/`:conversation`, supersede the message and everything
-  after it (`Conversations.supersede_from/2`, F2; a local stand-in until it is
-  synced); (3) for `:both`/`:files`, `Checkpoints.restore_run_report/2` for the
-  message's run (or the first later run with checkpoints), which takes every
-  file of that turn or a later one back to its earliest snapshot and records
-  the "Rewound N file(s)…" message. The answer carries the message's text and
-  images so they can go back into the composer (nil text for `:files`).
+  `run/4` rewinds to before a message, in this order: (1) stop the live runs
+  of the conversation launched at or after it, all at once, and wait for them
+  together, 10 s at most, until each has written its last rows and changes no
+  file any more; a run launched meanwhile is stopped within the same time, and
+  one that does not end in time refuses the rewind; (2) for
+  `:both`/`:conversation`, supersede the message and everything after it
+  (`Conversations.supersede_from/2`); (3) for `:both`/`:files`,
+  `Checkpoints.restore_run_report/2` for the message's run (or the first later
+  run with checkpoints), which takes every file of that turn or a later one back
+  to its earliest snapshot and records the "Rewound N file(s)…" message. The
+  answer carries the message's text and images so they can go back into the
+  composer (nil text for `:files`).
 
-  Everything here reads and writes the Repo: the backend runs it as owned work.
+  Everything here reads and writes the Repo. `turns/1` is read by a job; `run/4`
+  runs inside the backend, which answers nothing else until it is over.
   """
   import Ecto.Query, only: [from: 2]
+  alias SwarmCode.Daemon.Service.RunProcesses
   alias SwarmCode.Domain.{Checkpoints, Conversations, Engine, Repo}
   alias SwarmCode.Domain.Conversations.{Message, Run}
+  alias SwarmCode.Domain.Engine.RunServer
 
   @limit 200
   @stop_wait_ms 10_000
@@ -102,17 +108,19 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   skipped, superseded}}` or `{:error, reason}` (`:not_found`, `:busy` while a
   compaction runs, `:database_busy`, or a restore sentence when the files
   could not be put back; `superseded` says whether the conversation part was
-  already done).
+  already done). `stop_wait_ms:` is how long the runs may take to end.
   """
-  @spec run(struct(), String.t(), :both | :conversation | :files) ::
+  @spec run(struct(), String.t(), :both | :conversation | :files, keyword()) ::
           {:ok, map()} | {:error, term()}
-  def run(conversation, message_id, scope) when scope in [:both, :conversation, :files] do
+  def run(conversation, message_id, scope, opts \\ [])
+      when scope in [:both, :conversation, :files] do
+    wait = Keyword.get(opts, :stop_wait_ms, @stop_wait_ms)
+
     with %Message{} = message <- target(conversation.id, message_id),
-         :ok <- no_compaction(conversation.id),
-         :ok <- stop_later_runs(conversation.id, message) do
+         :ok <- stop_later_runs(conversation.id, message, deadline(wait)) do
       superseded? = scope in [:both, :conversation]
 
-      with :ok <- if(superseded?, do: supersede(conversation, message), else: :ok),
+      with :ok <- if(superseded?, do: supersede(conversation, message, wait), else: :ok),
            {:ok, restored, skipped} <- restore(conversation.id, message, scope) do
         {:ok,
          %{
@@ -155,12 +163,6 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     Ecto.Query.CastError -> nil
   end
 
-  defp no_compaction(conversation_id) do
-    if Enum.any?(live_runs(conversation_id), &(&1.kind == "compact")),
-      do: {:error, :busy},
-      else: :ok
-  end
-
   defp live_runs(conversation_id) do
     case Engine.running_runs(conversation_id) do
       [] -> []
@@ -168,29 +170,45 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     end
   end
 
-  # (1) Every live run launched at or after the message stops first.
-  defp stop_later_runs(conversation_id, message) do
-    ids =
-      for run <- live_runs(conversation_id),
+  # (1) Every live run launched at or after the message stops first. A run can
+  # launch another one before its stop reaches it, so they are looked for again
+  # until none is left. A compaction is never cut short.
+  defp stop_later_runs(conversation_id, message, deadline) do
+    live = live_runs(conversation_id)
+
+    later =
+      for run <- live,
           run.id == message.run_id or
             DateTime.compare(run.inserted_at, message.inserted_at) != :lt,
           do: run.id
 
-    stop(conversation_id, ids)
+    cond do
+      Enum.any?(live, &(&1.kind == "compact")) ->
+        {:error, :busy}
+
+      later == [] ->
+        :ok
+
+      true ->
+        with :ok <- stop(conversation_id, later, deadline),
+             do: stop_later_runs(conversation_id, message, deadline)
+    end
   end
 
-  defp stop(conversation_id, ids) do
-    Enum.each(ids, &Engine.stop_run/1)
-    wait_stopped(conversation_id, ids, System.monotonic_time(:millisecond) + @stop_wait_ms)
+  # All of them are asked before any is waited for: one that is slow to end does
+  # not let the others go on writing meanwhile.
+  defp stop(conversation_id, ids, deadline) do
+    Enum.each(ids, &RunServer.stop_async/1)
+    wait_stopped(conversation_id, ids, deadline)
   end
 
-  defp wait_stopped(_conversation_id, [], _deadline), do: :ok
-
+  # A run's server ends after its last rows are written, and what the run was doing
+  # in the project can end after that: the files are put back only then.
   defp wait_stopped(conversation_id, ids, deadline) do
     live = Engine.running_runs(conversation_id)
 
     cond do
-      not Enum.any?(ids, &(&1 in live)) ->
+      not Enum.any?(ids, &(&1 in live or RunProcesses.writing?(&1))) ->
         :ok
 
       System.monotonic_time(:millisecond) >= deadline ->
@@ -204,15 +222,18 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     end
   end
 
+  defp deadline(wait), do: System.monotonic_time(:millisecond) + wait
+
   # (2) F2's `Conversations.supersede_from/2` (synced at desktop 7b8f379f):
   # this message, every later one and the runs they launched. A paused workflow
   # among them can have come back by itself since (1) read the live runs; one
   # that comes back from now on sees the mark (`Daemon.WorkflowWatchdog`).
-  defp supersede(conversation, message) do
+  defp supersede(conversation, message, wait) do
     with {:ok, runs} <- Conversations.supersede_from(conversation, message) do
       live = Engine.running_runs(conversation.id)
+      again = for run <- runs, run.id in live, do: run.id
 
-      case stop(conversation.id, for(run <- runs, run.id in live, do: run.id)) do
+      case stop(conversation.id, again, deadline(wait)) do
         {:error, :busy} -> {:error, "A workflow of that turn is still stopping."}
         :ok -> :ok
       end

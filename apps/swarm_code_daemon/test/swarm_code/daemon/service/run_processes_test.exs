@@ -58,6 +58,20 @@ defmodule SwarmCode.Daemon.Service.RunProcessesTest do
     refute RunProcesses.chained?(:run)
   end
 
+  test "a run can still write while its agents live or an edit of it is not finished" do
+    for key <- [:agents_sup, :checkpoint_run] do
+      run_id = Ecto.UUID.generate()
+      refute RunProcesses.writing?(run_id)
+      pid = register({key, run_id}, nil)
+      assert RunProcesses.writing?(run_id)
+      refute RunProcesses.alive?(run_id)
+      finish(pid)
+      refute RunProcesses.writing?(run_id)
+    end
+
+    refute RunProcesses.writing?(nil)
+  end
+
   describe "a turn chained onto a compaction on behalf of a run" do
     test "is pending for that run while the chain task lives, with no server of its own" do
       owner = Ecto.UUID.generate()

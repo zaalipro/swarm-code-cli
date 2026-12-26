@@ -5,7 +5,8 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
-  alias SwarmCode.Domain.{Conversations, Engine}
+  alias SwarmCode.Daemon.Service.Rewind
+  alias SwarmCode.Domain.{Checkpoints, Conversations, Engine}
 
   setup_all do
     setup_world("rewind")
@@ -193,5 +194,146 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
                kind: :builtin,
                action: :select_rewind
              })
+  end
+
+  # A conversation whose one message launched a run, and that run's fake server.
+  defp live_turn(c) do
+    {:ok, conv} = Conversations.create(c.project.id)
+    {:ok, run} = Conversations.create_run(run_attrs(conv))
+
+    {:ok, message} =
+      Conversations.create_message(%{
+        conversation_id: conv.id,
+        role: "user",
+        content: "ship",
+        run_id: run.id
+      })
+
+    %{conv: conv, message: message, run: serve!(run)}
+  end
+
+  defp run_attrs(conv, attrs \\ %{}) do
+    Map.merge(
+      %{
+        conversation_id: conv.id,
+        kind: "chat",
+        prompt: "ship",
+        status: "running",
+        started_at: DateTime.utc_now()
+      },
+      attrs
+    )
+  end
+
+  defp launch!(turn, kind) do
+    attrs = %{kind: kind, launched_by_run_id: turn.run.id}
+    {:ok, run} = Conversations.create_run(run_attrs(turn.conv, attrs))
+    serve!(run)
+  end
+
+  # Stands in for a run's server: registered like one, it says when it was asked
+  # to stop, whichever way, and ends when the test says so.
+  defp serve!(run) do
+    test = self()
+
+    server = fn ->
+      {:ok, _} =
+        Registry.register(
+          SwarmCode.Domain.Registry,
+          {:run, run.id},
+          {run.conversation_id, run.kind}
+        )
+
+      send(test, {:up, run.id})
+
+      receive do
+        {:"$gen_cast", {:stop, _opts}} -> :ok
+        {:"$gen_call", from, {:stop, _opts}} -> GenServer.reply(from, {:ok, :stopping})
+      end
+
+      send(test, {:asked, run.id})
+      receive(do: (:end -> :ok))
+    end
+
+    start_supervised!({Task, server}, id: run.id, restart: :temporary)
+    id = run.id
+    assert_receive {:up, ^id}, 1_000
+    run
+  end
+
+  defp end_run(run) do
+    [{pid, _}] = Registry.lookup(SwarmCode.Domain.Registry, {:run, run.id})
+    send(pid, :end)
+  end
+
+  defp assert_asked(run, wait \\ 1_500) do
+    id = run.id
+    assert_receive {:asked, ^id}, wait
+  end
+
+  test "the later runs are asked to stop together and waited for once", c do
+    turn = live_turn(c)
+    runs = [turn.run, launch!(turn, "swarm"), launch!(turn, "workflow")]
+    rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :both) end)
+
+    # None of them has ended yet.
+    Enum.each(runs, &assert_asked/1)
+    assert Task.yield(rewind, 200) == nil
+    assert live_prompts(turn.conv) == ["ship"]
+
+    Enum.each(runs, &end_run/1)
+    assert {:ok, %{superseded: true, text: "ship"}} = Task.await(rewind)
+    assert live_prompts(turn.conv) == []
+  end
+
+  test "a run that one of them launches in the meantime is stopped too", c do
+    turn = live_turn(c)
+    rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :files) end)
+    assert_asked(turn.run)
+    late = launch!(turn, "swarm")
+    end_run(turn.run)
+
+    assert_asked(late)
+    assert Task.yield(rewind, 200) == nil
+    end_run(late)
+    assert {:ok, %{superseded: false}} = Task.await(rewind)
+  end
+
+  test "a run that does not end in time leaves the conversation as it is", c do
+    turn = live_turn(c)
+    other = launch!(turn, "swarm")
+
+    assert {:error, :busy} = Rewind.run(turn.conv, turn.message.id, :both, stop_wait_ms: 300)
+    for run <- [turn.run, other], do: assert_asked(run, 0)
+    assert live_prompts(turn.conv) == ["ship"]
+  end
+
+  # An edit is finished by a process of its own, which can outlive the run's server.
+  test "the files come back after a stopped run's last edit is over", c do
+    turn = live_turn(c)
+    file = Path.join(c.root, "edited-#{System.unique_integer([:positive])}.txt")
+    File.write!(file, "before")
+    test = self()
+    ctx = %{run_id: turn.run.id, conversation_id: turn.conv.id, node_id: nil}
+
+    edit =
+      Task.async(fn ->
+        Checkpoints.with_edit_snapshots(ctx, [file], fn ->
+          send(test, :editing)
+          receive(do: (:write -> :ok))
+          File.write!(file, "after")
+        end)
+      end)
+
+    assert_receive :editing, 5_000
+    rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :both) end)
+    assert_asked(turn.run)
+    end_run(turn.run)
+    assert Task.yield(rewind, 300) == nil
+
+    send(edit.pid, :write)
+    assert Task.await(edit) == :ok
+    assert {:ok, %{restored: 1}} = Task.await(rewind)
+    assert File.read!(file) == "before"
   end
 end

@@ -57,6 +57,26 @@ defmodule SwarmCode.Daemon.Service.RunProcesses do
 
   def chained?(_run_id), do: false
 
+  @doc """
+  True while something of the run can still change a file, which can be after its
+  server is gone: its agents and what they started (a command needs a moment to
+  end), or an edit that is finished by a process of its own. That one holds the
+  run's checkpoints from before it records the old file until the new one is
+  written (`Checkpoints.with_edit_snapshots/4`).
+  """
+  @spec writing?(term()) :: boolean()
+  def writing?(run_id) when is_binary(run_id) do
+    Enum.any?([:agents_sup, :checkpoint_run], fn key ->
+      SwarmCode.Domain.Registry
+      |> Registry.lookup({key, run_id})
+      |> Enum.any?(fn {pid, _value} -> Process.alive?(pid) end)
+    end)
+  rescue
+    ArgumentError -> false
+  end
+
+  def writing?(_run_id), do: false
+
   @doc "True while the run's server lives or a turn is chained on its behalf."
   @spec pending?(term()) :: boolean()
   def pending?(run_id), do: alive?(run_id) or chained?(run_id)
