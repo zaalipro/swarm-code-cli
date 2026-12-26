@@ -2160,6 +2160,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
             {response, next} =
               with {:ok, _} <- ServiceRequest.encode(request, scope),
                    true <- member?(state, scope) do
+                # First, since the serve can begin to close while this waits.
+                state = after_stopped_shell(state, request)
+
                 if serve_closed?(state) and launches?(request),
                   do: {refuse(id, {:busy, @serve_closing}, "", op_name(request)), state},
                   else: execute(request, scope, id, state)
@@ -2226,6 +2229,13 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     do: {f, a} in @launching_features
 
   defp launches?(_request), do: false
+
+  # What starts a turn or rewinds comes after a `!cmd` stopped before it.
+  defp after_stopped_shell(state, request) do
+    if request.operation == :rewind_apply or launches?(request),
+      do: join_stopped_shell(state, state.opts[:conversation_id]),
+      else: state
+  end
 
   defp op_name(%{operation: operation}) when is_atom(operation), do: Atom.to_string(operation)
 
@@ -2840,7 +2850,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # Its task ends the command and answers with what it had printed: the message is
-  # stored then, as when a command ends by itself.
+  # stored then, as when a command ends by itself, or before the next turn of the
+  # conversation, whichever comes first (`join_stopped_shell/2`).
   defp execute(%{operation: :shell_stop}, _scope, id, state) do
     if shell_in?(state, state.opts[:conversation_id]) do
       ShellEscape.interrupt(state.shell.task)
@@ -4145,6 +4156,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     if closing?(state) do
       state
     else
+      state = join_stopped_shell(state, conversation_id)
+
       case Conversations.pop_queued(conversation_id) do
         {:ok, text, conversation} ->
           if closing?(state),
@@ -5484,18 +5497,37 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :ok
   end
 
+  # A stopped command takes a moment to end, and a second or two when something else
+  # holds its output open. The next turn reads the message and a rewind folds it, so
+  # both wait for it here; a command that takes longer than this to answer is given up
+  # without its output.
+  @stopped_shell_wait_ms 4_000
+
+  defp join_stopped_shell(
+         %{shell: %{stopping?: true, conversation_id: id, task: task}} = state,
+         id
+       ) do
+    {output, exit} = stopped_answer(task, @stopped_shell_wait_ms)
+    ShellEscape.stop(state.task_supervisor, task)
+    finish_shell(state, output, exit)
+  end
+
+  defp join_stopped_shell(state, _conversation_id), do: state
+
+  defp stopped_answer(task, wait) do
+    case Task.yield(task, wait) do
+      {:ok, answer} -> answer
+      _none -> {"", :stopped}
+    end
+  end
+
   @stopped_shell_join_ms 2_000
 
   # A command the user stopped right before the session ends: its message is stored
   # as it would have been a moment later. At `terminate/2` the database may already
   # be gone; nothing else there may be skipped for it.
   defp keep_stopped_shell(%{stopping?: true, task: task} = shell) do
-    {output, exit} =
-      case Task.yield(task, @stopped_shell_join_ms) do
-        {:ok, answer} -> answer
-        _none -> {"", :stopped}
-      end
-
+    {output, exit} = stopped_answer(task, @stopped_shell_join_ms)
     save_shell(shell, output, exit)
   rescue
     _ -> :ok

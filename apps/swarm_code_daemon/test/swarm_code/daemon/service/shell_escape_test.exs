@@ -6,7 +6,7 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
   alias SwarmCode.Daemon.Service.ShellEscape
-  alias SwarmCode.Domain.{Conversations, OSProcess}
+  alias SwarmCode.Domain.{Conversations, Engine, OSProcess}
 
   setup_all do
     setup_world("shell")
@@ -229,12 +229,83 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
     assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
 
     assert {:ok, %{"value" => %{"status" => "accepted"}}} =
-             send_text(c.backend, scope(c.conversation), "/resume #{other.id}")
+             command(c.backend, id("open"), scope(c.conversation), :conversation_open, %{
+               "conversation_id" => other.id
+             })
 
     assert eventually(fn -> shell_messages(c) != [] end)
     assert [%{content: content}] = shell_messages(c)
     assert String.ends_with?(content, "\nup\n[exit stopped by the user]")
     assert shell_messages(%{conversation: other}) == []
+  end
+
+  # Does not end when it is asked to, and leaves a program that holds its output open:
+  # the output is there only a second or two after the stop is answered.
+  defp slow_to_stop!(c) do
+    file = pid_file(c)
+    left = "(sleep 30 & echo $! > #{file})"
+    stubborn = ~s[sh -c 'trap "" TERM; echo up; echo $$ >> "$0"; exec sleep 30' #{file}]
+    assert {:ok, _} = run(c, left <> "; " <> stubborn)
+    pids!(file, 2)
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
+  end
+
+  defp with_model(c) do
+    provider!(c, c.conversation, fn _ -> {:text, "ok"} end)
+    on_exit(fn -> Engine.stop_all(c.conversation.id) end)
+  end
+
+  defp say!(c, text) do
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             send_text(c.backend, scope(c.conversation), text)
+  end
+
+  defp answered?(c),
+    do:
+      Engine.running_runs(c.conversation.id) == [] and
+        match?(%{role: "assistant", content: "ok"}, List.last(messages(c)))
+
+  defp messages(c), do: Conversations.list_messages(c.conversation.id)
+
+  test "a message sent right after the stop comes after the command and its output", c do
+    with_model(c)
+    slow_to_stop!(c)
+    say!(c, "why did it hang?")
+    assert eventually(fn -> answered?(c) end)
+
+    assert [%{role: "shell", content: shell}, %{role: "user"}, %{role: "assistant"}] = messages(c)
+    assert shell =~ "\nup\n"
+    assert String.ends_with?(shell, "[exit stopped by the user]")
+  end
+
+  test "a queued message that starts right after the stop comes after the command too", c do
+    with_model(c)
+    slow_to_stop!(c)
+    {:ok, _} = Conversations.requeue_head(c.conversation.id, "why did it hang?")
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             command(c.backend, id("resume"), scope(c.conversation), :queue_resume, %{})
+
+    assert eventually(fn -> answered?(c) end)
+    assert ["shell", "user", "assistant"] = Enum.map(messages(c), & &1.role)
+  end
+
+  test "a rewind right after the stop takes the command away with its turn", c do
+    with_model(c)
+    say!(c, "first")
+    assert eventually(fn -> answered?(c) end)
+    [%{id: first} | _] = messages(c)
+    slow_to_stop!(c)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             command(c.backend, id("rewind"), scope(c.conversation), :rewind_apply, %{
+               "message_id" => first,
+               "scope" => "conversation"
+             })
+
+    assert eventually(fn -> shell_messages(c) != [] end)
+    assert Enum.filter(messages(c), &is_nil(&1.superseded_at)) == []
+    assert shells(c) == []
   end
 
   test "a session that closes right after the stop keeps the output too", c do
