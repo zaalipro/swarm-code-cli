@@ -146,8 +146,6 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
     :erlang.suspend_process(task)
     for _ <- 1..2, do: assert({:ok, %{"value" => %{"status" => "accepted"}}} = stop(c))
     assert [%{"state" => "running"}] = shells(c)
-    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => reason}}} = run(c, "echo no")
-    assert reason["text"] == "The last shell command is still ending · try again in a moment."
     assert OSProcess.alive?(pid)
     :erlang.resume_process(task)
 
@@ -248,6 +246,34 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
     assert {:ok, _} = run(c, left <> "; " <> stubborn)
     pids!(file, 2)
     assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
+  end
+
+  test "a command sent right after the stop starts once the stopped one has ended", c do
+    slow_to_stop!(c)
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = run(c, "echo next")
+    assert eventually(fn -> length(shell_messages(c)) == 2 end)
+    assert [%{content: stopped}, %{content: next}] = shell_messages(c)
+    assert next == "$ echo next\nnext\n[exit 0]"
+    assert stopped =~ "\nup\n"
+    assert String.ends_with?(stopped, "[exit stopped by the user]")
+  end
+
+  test "so does one sent in another conversation, and each output stays in its own", c do
+    {:ok, other} = Conversations.create(c.project.id)
+    slow_to_stop!(c)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             command(c.backend, id("open"), scope(c.conversation), :conversation_open, %{
+               "conversation_id" => other.id
+             })
+
+    there = %{c | conversation: other}
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = run(there, "echo next")
+    assert eventually(fn -> shell_messages(there) != [] end)
+    assert [%{content: "$ echo next\nnext\n[exit 0]"}] = shell_messages(there)
+    assert [%{content: stopped}] = shell_messages(c)
+    assert stopped =~ "\nup\n"
+    assert String.ends_with?(stopped, "[exit stopped by the user]")
   end
 
   defp with_model(c) do

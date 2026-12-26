@@ -2230,7 +2230,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   defp launches?(_request), do: false
 
-  # What starts a turn or rewinds comes after a `!cmd` stopped before it.
+  # What starts a turn or rewinds comes after a `!cmd` stopped before it, and so does
+  # the next `!cmd`, wherever the stopped one was typed: only one runs at a time.
+  defp after_stopped_shell(%{shell: %{conversation_id: id}} = state, %{operation: :shell_run}),
+    do: join_stopped_shell(state, id)
+
   defp after_stopped_shell(state, request) do
     if request.operation == :rewind_apply or launches?(request),
       do: join_stopped_shell(state, state.opts[:conversation_id]),
@@ -2808,15 +2812,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # (`shell.conversation_id`): a switch away keeps that conversation's claim
   # until it ends (`settle_claim/2`), its output is saved there
   # (`finish_shell/3`), and only that conversation shows or stops it. This
-  # process runs one at a time, so one started elsewhere refuses another.
+  # process runs one at a time, so one started elsewhere refuses another. One that
+  # was stopped has ended by now (`after_stopped_shell/2`).
   defp execute(%{operation: :shell_run, params: %{"command" => text}}, _scope, id, state) do
     cond do
       shell_in?(state, state.opts[:conversation_id]) ->
-        words =
-          if state.shell.stopping?,
-            do: "The last shell command is still ending · try again in a moment.",
-            else: "A shell command is still running · Esc stops it."
-
+        words = "A shell command is still running · Esc stops it."
         {refuse(id, {:busy, words}, "", "shell.run"), state}
 
       state.shell != nil ->
@@ -2851,7 +2852,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   # Its task ends the command and answers with what it had printed: the message is
   # stored then, as when a command ends by itself, or before the next turn of the
-  # conversation, whichever comes first (`join_stopped_shell/2`).
+  # conversation or the next command, whichever comes first (`join_stopped_shell/2`).
   defp execute(%{operation: :shell_stop}, _scope, id, state) do
     if shell_in?(state, state.opts[:conversation_id]) do
       ShellEscape.interrupt(state.shell.task)
@@ -5498,9 +5499,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # A stopped command takes a moment to end, and a second or two when something else
-  # holds its output open. The next turn reads the message and a rewind folds it, so
-  # both wait for it here; a command that takes longer than this to answer is given up
-  # without its output.
+  # holds its output open. The next turn reads the message, a rewind folds it and the
+  # next command takes its place, so they wait for it here; a command that takes longer
+  # than this to answer is given up without its output.
   @stopped_shell_wait_ms 4_000
 
   defp join_stopped_shell(
