@@ -782,6 +782,51 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       assert_receive {:http_request, 2, _}, 5_000
     end
 
+    # A server that refuses a field of the request is asked again without it.
+    for {kind, field, refusal} <- [
+          {"openai_compatible", "temperature", "Unsupported value: 'temperature'"},
+          {"anthropic", "thinking", "thinking: Extra inputs are not permitted"}
+        ] do
+      @tag kind: kind, field: field, refusal: refusal
+      test "#{kind}: a refused call is not repeated when its last terminal has gone", c do
+        test = self()
+        session_model!(c, &refuse_when_told(test, &1, &2, &3, c.refusal), c.kind)
+        backend = unwatched!(c, [])
+        client = client!(backend, c.scope)
+        assert_receive {:http_request, 1, %{body: body}}, 5_000
+        assert Map.has_key?(Jason.decode!(body), c.field)
+
+        leave!(backend, client)
+        assert_receive {:refusing, server}, 5_000
+        send(server, :refuse)
+        until!(backend, &(&1.agent_status.pending == %{}))
+        refute_receive {:http_request, _, _}, 200
+
+        # What the server refused is known by now.
+        client!(backend, c.scope)
+        assert_receive {:http_request, 2, %{body: body}}, 5_000
+        refute Map.has_key?(Jason.decode!(body), c.field)
+      end
+    end
+
+    test "a refused call is repeated for a terminal that is still there", c do
+      test = self()
+      refusal = "Unsupported value: 'temperature'"
+      session_model!(c, &refuse_when_told(test, &1, &2, &3, refusal))
+      backend = unwatched!(c, [])
+      client!(backend, c.scope)
+      assert_receive {:refusing, server}, 5_000
+      send(server, :refuse)
+      assert_receive {:http_request, 2, _}, 5_000
+
+      until!(
+        backend,
+        &match?({"reading the repo", _}, AgentStatus.summary(&1.agent_status, c.sub.id))
+      )
+
+      assert :sys.get_state(backend).agent_status.calls == %{c.run.id => 1}
+    end
+
     test "who opens one run pays for the lines of that run's agents only", c do
       test = self()
 
@@ -830,11 +875,12 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
 
   # A session started with `--model`, on a loopback model that answers one line;
   # the conversation itself still names another one.
-  defp session_model!(c, answer \\ &answer_line/3) do
+  defp session_model!(c, answer \\ &answer_line/3, kind \\ "openai_compatible") do
     prior = Application.get_env(:swarm_code_daemon, :llm_providers)
 
     Application.put_env(:swarm_code_daemon, :llm_providers, %{
-      "openai_compatible" => SwarmCode.Domain.LLM.OpenAI
+      "openai_compatible" => SwarmCode.Domain.LLM.OpenAI,
+      "anthropic" => SwarmCode.Domain.LLM.Anthropic
     })
 
     server = HTTP.start(answer)
@@ -852,7 +898,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     {:ok, asked} =
       Providers.create(%{
         name: "c75-session-#{c.conv.id}",
-        kind: "openai_compatible",
+        kind: kind,
         base_url: server.url <> "/v1",
         models: ["session-model"],
         default_model: "session-model"
@@ -869,6 +915,16 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
 
     asked
   end
+
+  # The first call is refused as soon as the test says so.
+  defp refuse_when_told(test, socket, _request, 1, refusal) do
+    send(test, {:refusing, self()})
+    receive(do: (:refuse -> :ok))
+    HTTP.respond(socket, 400, Jason.encode!(%{"error" => %{"message" => refusal}}))
+  end
+
+  defp refuse_when_told(_test, socket, request, index, _refusal),
+    do: answer_line(socket, request, index)
 
   defp answer_line(socket, _request, _index) do
     HTTP.stream(socket, [

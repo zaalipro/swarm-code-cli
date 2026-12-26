@@ -220,13 +220,18 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   usage. A call can wait minutes for its turn; it goes out only if `seen?` says
   then that the line still has somebody to see it, and is `{:error, :unseen}`
   otherwise. The slot it was given ends with its process. A call that fails is
-  not repeated: the agent's next step asks for a line of its own.
+  not repeated: the agent's next step asks for a line of its own. Only a server
+  that refused a field of the request is asked again without it, and then `seen?`
+  is asked again too.
   """
   @spec summarize(map(), %{provider: struct(), model: String.t()}, (-> boolean())) ::
           {:ok, String.t(), Result.usage()} | {:error, term()}
   def summarize(notes, model, seen?) do
+    # The adapters drop what was streamed (`:reasoning_reset`) right before they
+    # send a request once more, whatever made them do it.
     on_event = fn event ->
-      if elem(event, 0) == :gate_acquired and not seen?.(), do: throw(:unseen)
+      if elem(event, 0) in [:gate_acquired, :reasoning_reset] and not seen?.(),
+        do: throw(:unseen)
     end
 
     case LLM.stream_once(request(notes, model), on_event) do
@@ -376,9 +381,9 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   end
 
   @doc """
-  The call behind `ref` did not go out: the decision that made it is forgotten,
-  so the same facts can ask for their line again, and at once, and it is none of
-  the calls of `run_id`.
+  The call behind `ref` did not go out, or not again after a refusal: the decision
+  that made it is forgotten, so the same facts can ask for their line again, and
+  at once, and it is none of the calls of `run_id`.
   """
   @spec withdraw(t(), reference(), String.t(), String.t()) :: t()
   def withdraw(%__MODULE__{refs: refs} = status, ref, _agent_id, _run_id)
