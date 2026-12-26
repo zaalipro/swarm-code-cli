@@ -576,6 +576,66 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     assert Conversations.run_status(run_id) == "stopped"
   end
 
+  # The process of a run goes on from the totals that its resume read before, so
+  # what is charged in between has to wait for it.
+  test "a status line paid for while its run comes back is in the run's totals", c do
+    start_held(self())
+    prices = %{"fixture" => %{"input" => 1000.0, "output" => 1000.0}}
+    {:ok, _} = Settings.update(%{pricing: prices})
+    {conversation, _message, run_id} = launched!(c)
+
+    {:ok, worker} =
+      Conversations.insert_node(%{
+        run_id: run_id,
+        kind: "agent",
+        role: "worker",
+        name: "build-verify",
+        title: "Build check",
+        status: "running",
+        depth: 1,
+        started_at: DateTime.utc_now()
+      })
+
+    send(start!(), :tick)
+    assert_receive {:starting, ^run_id, resume}, 5_000
+
+    test = self()
+    Application.put_env(:swarm_code_daemon, :summarize_agents, true)
+    on_exit(fn -> Application.put_env(:swarm_code_daemon, :summarize_agents, false) end)
+
+    # Only the agent that was there before costs something.
+    summarize = fn
+      %{title: "Build check"}, _model, _seen? ->
+        send(test, :asked)
+        {:ok, "reading the repo", %{input: 1_500, output: 40}}
+
+      _notes, _model, _seen? ->
+        {:error, :no_line}
+    end
+
+    backend = Fixture.start_backend(c.world, conversation, work: %{summarize: summarize})
+    scope = %Scope{kind: :conversation, id: conversation.id, generation: 1}
+    assert :watch = elem(watch!(backend, scope, "workspace"), 0)
+    assert_receive :asked, 5_000
+
+    line = fn -> AgentStatus.summary(:sys.get_state(backend).agent_status, worker.id) end
+    assert Fixture.eventually(fn -> match?({"reading the repo", _}, line.()) end)
+    # Time enough for a charge that does not wait for the process.
+    Fixture.eventually(fn -> Conversations.get_run(run_id).tokens_in > 0 end, 25)
+
+    send(resume, :go_on)
+    assert Fixture.eventually(fn -> is_pid(run_server(run_id)) end)
+    :ok = AgentStatus.bill(run_id, "fixture", %{input: 11, output: 1})
+
+    totals = fn ->
+      run = Conversations.get_run(run_id)
+      {run.tokens_in, run.tokens_out, run.cost_usd && Float.round(run.cost_usd, 6)}
+    end
+
+    Fixture.eventually(fn -> totals.() == {1_511, 41, 1.552} end, 100)
+    assert totals.() == {1_511, 41, 1.552}
+  end
+
   test "a resume that takes too long is cut off by the stop and starts nothing later", c do
     start_held(self())
 
