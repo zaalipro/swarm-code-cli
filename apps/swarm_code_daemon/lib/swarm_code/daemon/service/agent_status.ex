@@ -215,17 +215,28 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
       notes.task <> "\nrecent:\n" <> Enum.map_join(notes.events, "\n", &("- " <> &1))
   end
 
-  @doc "The default `work.summarize`: one model call, the text it answered and its usage."
-  @spec summarize(map(), %{provider: struct(), model: String.t()}) ::
+  @doc """
+  The default `work.summarize`: one model call, the text it answered and its
+  usage. A call can wait minutes for its turn or for its next attempt; it goes
+  out only if `seen?` says then that the line still has somebody to see it, and
+  is `{:error, :unseen}` otherwise. The slot it was given ends with its process.
+  """
+  @spec summarize(map(), %{provider: struct(), model: String.t()}, (-> boolean())) ::
           {:ok, String.t(), Result.usage()} | {:error, term()}
-  def summarize(notes, model) do
-    case LLM.stream(request(notes, model), fn _ -> :ok end) do
+  def summarize(notes, model, seen?) do
+    on_event = fn event ->
+      if elem(event, 0) in [:gate_acquired, :retry] and not seen?.(), do: throw(:unseen)
+    end
+
+    case LLM.stream(request(notes, model), on_event) do
       {:ok, %Result{text: text, usage: usage}} when is_binary(text) -> {:ok, text, usage}
       {:error, reason} -> {:error, reason}
       # A classified provider error; its message stays out of the log line.
       {:error, kind, _message} -> {:error, kind}
       other -> {:error, {:unexpected, other}}
     end
+  catch
+    :throw, :unseen -> {:error, :unseen}
   end
 
   @doc """
@@ -362,6 +373,22 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
       {_seq, ^ref, _pid} -> Map.delete(status.pending, agent_id)
       _ -> status.pending
     end
+  end
+
+  @doc """
+  The call behind `ref` did not go out: the decision that made it is forgotten,
+  so the same facts can ask for their line again, and at once.
+  """
+  @spec withdraw(t(), reference(), String.t()) :: t()
+  def withdraw(%__MODULE__{} = status, ref, agent_id) do
+    {_agent_id, status} = down(status, ref)
+
+    %{
+      status
+      | keys: Map.delete(status.keys, agent_id),
+        last_call_ms: Map.delete(status.last_call_ms, agent_id),
+        frozen: MapSet.delete(status.frozen, agent_id)
+    }
   end
 
   @doc "The task behind `ref` died without answering: its agent is free again."

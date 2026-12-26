@@ -1246,6 +1246,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass 89a (T8-F1): see `quiesce/2`.
   def handle_call(:quiesce, _from, state), do: {:reply, :ok, %{state | closing: true}}
 
+  # Whether an agent's status line has somebody to see it (`start_summary/4`).
+  def handle_call(:lines_seen, _from, state), do: {:reply, lines_seen?(state), state}
+
   # pass 89a: what `retirable?/2` needs from this process's memory.
   # Any queue entry (a drain of this or a conversation switched away from, a
   # held prompt among them), a running `!cmd`, a settings job, a settings
@@ -1326,6 +1329,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         |> put_in([Access.key(:watches), key], entry)
         |> sync_vitals()
         |> track_client(connection)
+        |> summarize_agents()
 
       state = if entry.slot == "shell", do: read_researches(state), else: state
       {:reply, {:watch, 0, revision, kind, body}, state}
@@ -1363,6 +1367,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
   def handle_info({:service_unwatch, connection, ref}, state),
     do: {:noreply, unwatch(state, {connection, ref})}
+
+  # The call had to wait, and when its turn came nobody saw the line any more:
+  # it did not go out. Whoever watches by now gets it.
+  def handle_info(
+        {ref, {:agent_summary, agent_id, _seq, {:error, :unseen}}},
+        %{agent_status: %{refs: refs}} = state
+      )
+      when is_reference(ref) and is_map_key(refs, ref) do
+    Process.demonitor(ref, [:flush])
+    status = AgentStatus.withdraw(state.agent_status, ref, agent_id)
+    {:noreply, summarize_due(%{state | agent_status: status}, agent_id)}
+  end
 
   # pass75: a status line's outcome re-projects only its agent; a crashed
   # call frees the agent; a timer (debounce or quiet) re-runs the decision.
@@ -3121,10 +3137,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
        when is_map_key(clients, connection),
        do: state
 
-  defp track_client(state, connection) do
-    clients = Map.put(state.clients, connection, Process.monitor(connection))
-    summarize_agents(%{state | clients: clients})
-  end
+  defp track_client(state, connection),
+    do: %{state | clients: Map.put(state.clients, connection, Process.monitor(connection))}
 
   # The last connection that watched here ended. An `ncode -p` sends nothing
   # after it leaves (its source never connects again), so the images its
@@ -4899,7 +4913,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # live run may get one AI status line (AgentStatus decides); the agents of
   # a run that ended lose their call in flight and timer. Never on a page.
   # Each line is a model call, so none is asked for while nobody sees it: the
-  # first client that watches (`track_client/2`) starts them.
+  # next watch that shows it starts them again.
   defp summarize_agents(%{inputs: nil} = state), do: state
 
   defp summarize_agents(state) do
@@ -4931,7 +4945,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  defp lines_seen?(state), do: state.agent_lines and state.clients != %{}
+  # A line goes to the watches that hear of agents. A connection whose terminal
+  # closed has none, though it stays until its last request is answered.
+  defp lines_seen?(state) do
+    state.agent_lines and
+      Enum.any?(state.watches, fn {_key, entry} -> routed?(entry.slot, "agent_update") end)
+  end
 
   defp summarize_one(state, node, row, now) do
     ops = Map.get(Map.get(state.inputs, :panel_ops) || %{}, node.id, [])
@@ -4975,7 +4994,11 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     work = state.work
     conversation_id = state.opts[:conversation_id]
     supervisor = state.task_supervisor
+    backend = self()
     %{id: agent_id, run_id: run_id} = node
+
+    # Asked by a call that had to wait: its last watch may be gone by then.
+    seen? = fn -> GenServer.call(backend, :lines_seen, :infinity) end
 
     # What the call used is counted by a task of its own: the end of the run
     # ends this one, and a busy run would hold the line back.
@@ -4985,7 +5008,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     task =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        {:agent_summary, agent_id, seq, run_summarize(work, notes, conversation_id, bill)}
+        {:agent_summary, agent_id, seq, run_summarize(work, notes, conversation_id, seen?, bill)}
       end)
 
     %{
@@ -4994,14 +5017,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     }
   end
 
-  defp run_summarize(work, notes, conversation_id, bill) do
+  defp run_summarize(work, notes, conversation_id, seen?, bill) do
     with true <- cli_summaries_on?(),
          %SwarmCode.Domain.Conversations.Conversation{} = conversation <-
            Conversations.get(conversation_id),
          # The model this session runs, `--model` included.
          conversation = SessionConfiguration.overlay(conversation),
          {:ok, model} <- SwarmCode.Domain.Providers.effective_model(conversation, :chat),
-         {:ok, text, usage} <- work.summarize.(notes, model) do
+         {:ok, text, usage} <- work.summarize.(notes, model, seen?) do
       bill.(model.model, usage)
       AgentStatus.accept(text, notes)
     else
@@ -9256,7 +9279,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       diff: &change_or_op_diff/2,
       change_diff: &SwarmCode.Domain.FeatureCatalog.change_diff/2,
       feature_query: &SwarmCode.Daemon.Service.FeatureRequest.execute/4,
-      summarize: &AgentStatus.summarize/2,
+      summarize: &AgentStatus.summarize/3,
       # orbit S4: `project |> build.(options, month, revision)` answers
       # `{body, [{run_id, pid}]}` (DAEMON-F3: the registry rows it read).
       home_overview: &HomeOverview.build_watched/4,

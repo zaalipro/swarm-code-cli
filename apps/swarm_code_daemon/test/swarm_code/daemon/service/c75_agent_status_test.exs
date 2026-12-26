@@ -18,6 +18,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
   alias SwarmCode.Daemon.Service.SessionConfiguration
   alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Providers, Repo, Settings}
+  alias SwarmCode.Domain.LLM.Gate
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
@@ -500,7 +501,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     # projection, so it ends no call of an agent outside the page.
     test "a page query keeps the call in flight of an agent outside the page", c do
       backend =
-        backend_with!(c, fn _notes, _model ->
+        backend_with!(c, fn _notes, _model, _seen? ->
           receive do
             :go -> {:ok, "reading the repo", %{input: 0, output: 0}}
           end
@@ -581,7 +582,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       backend =
         unwatched!(c,
           work: %{
-            summarize: fn notes, _model ->
+            summarize: fn notes, _model, _seen? ->
               send(test, {:notes, notes})
               @line
             end
@@ -620,7 +621,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
         unwatched!(c,
           agent_lines: false,
           work: %{
-            summarize: fn notes, _model ->
+            summarize: fn notes, _model, _seen? ->
               send(test, {:notes, notes})
               @line
             end
@@ -639,60 +640,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     end
 
     test "a line is asked of the session's model, and its tokens join the run's", c do
-      prior = Application.get_env(:swarm_code_daemon, :llm_providers)
-
-      Application.put_env(:swarm_code_daemon, :llm_providers, %{
-        "openai_compatible" => SwarmCode.Domain.LLM.OpenAI
-      })
-
-      server =
-        HTTP.start(fn socket, _request, _index ->
-          HTTP.stream(socket, [
-            HTTP.sse(%{
-              "choices" => [
-                %{
-                  "index" => 0,
-                  "delta" => %{"content" => "reading the repo"},
-                  "finish_reason" => "stop"
-                }
-              ]
-            }),
-            HTTP.sse(%{
-              "choices" => [],
-              "usage" => %{"prompt_tokens" => 2_000, "completion_tokens" => 500}
-            })
-          ])
-        end)
-
-      on_exit(fn ->
-        HTTP.stop(server)
-        SessionConfiguration.clear_override()
-        Application.delete_env(:swarm_code_daemon, :session_model_override)
-
-        if prior,
-          do: Application.put_env(:swarm_code_daemon, :llm_providers, prior),
-          else: Application.delete_env(:swarm_code_daemon, :llm_providers)
-      end)
-
-      {:ok, asked} =
-        Providers.create(%{
-          name: "c75-session-#{c.conv.id}",
-          kind: "openai_compatible",
-          base_url: server.url <> "/v1",
-          models: ["session-model"],
-          default_model: "session-model"
-        })
-
-      # `ncode --model`: the conversation itself still names another one.
-      Application.put_env(:swarm_code_daemon, :session_model_override, %{
-        provider_id: asked.id,
-        model: "session-model",
-        source: :flag
-      })
-
-      {:ok, _} =
-        Settings.update(%{pricing: %{"session-model" => %{"input" => 1.0, "output" => 4.0}}})
-
+      session_model!(c)
       {:ok, _} = Conversations.update_run(c.run, %{tokens_in: 100, tokens_out: 10, cost_usd: 0.5})
 
       backend = unwatched!(c, [])
@@ -720,9 +668,151 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       run = Conversations.get_run(c.run.id)
       assert {run.tokens_in, run.tokens_out} == {30, 7}
     end
+
+    # A connection drops its watches first when its terminal closes, and ends
+    # only after the requests still in flight were answered.
+    test "a connection without a watch pays for no line until it watches again", c do
+      test = self()
+
+      backend =
+        unwatched!(c,
+          work: %{
+            summarize: fn notes, _model, _seen? ->
+              send(test, {:notes, notes})
+              @line
+            end
+          }
+        )
+
+      client = client!(backend, c.scope)
+      assert_receive {:notes, _}, 5_000
+      until!(backend, &(AgentStatus.summary(&1.agent_status, c.sub.id) != {nil, nil}))
+
+      send(client, :unwatch)
+      until!(backend, &(&1.watches == %{}))
+      news!(c, backend)
+      state = full!(backend)
+      assert Map.has_key?(state.clients, client)
+      refute_receive {:notes, _}, 200
+
+      send(client, :watch)
+      assert_receive {:notes, %{events: ["read the repo", "read the tests"]}}, 5_000
+    end
+
+    test "a call that had to wait goes out only if a terminal is still there", c do
+      provider = session_model!(c)
+      prior = Application.get_env(:swarm_code_daemon, :llm_max_concurrent_per_provider)
+      Application.put_env(:swarm_code_daemon, :llm_max_concurrent_per_provider, 1)
+
+      on_exit(fn ->
+        if prior,
+          do: Application.put_env(:swarm_code_daemon, :llm_max_concurrent_per_provider, prior),
+          else: Application.delete_env(:swarm_code_daemon, :llm_max_concurrent_per_provider)
+      end)
+
+      {:ok, slot} = Gate.acquire(provider.id)
+      waiting? = fn _state -> match?(%{waiting: 1}, Gate.stats()[provider.id]) end
+
+      backend = unwatched!(c, [])
+      client = client!(backend, c.scope)
+      until!(backend, waiting?)
+
+      # One terminal goes and another comes: the call keeps its place.
+      leave!(backend, client)
+      client = client!(backend, c.scope)
+      full!(backend)
+      assert waiting?.(nil)
+
+      leave!(backend, client)
+      Gate.release(slot)
+      until!(backend, &(&1.agent_status.pending == %{}))
+      refute_receive {:http_request, _, _}, 200
+
+      # The same facts get their line from the next terminal, at once.
+      client!(backend, c.scope)
+      assert_receive {:http_request, 1, _}, 5_000
+
+      until!(
+        backend,
+        &match?({"reading the repo", _}, AgentStatus.summary(&1.agent_status, c.sub.id))
+      )
+    end
+
+    # Under a rate limit the attempts go on for up to half an hour.
+    test "a call that failed is tried again only while somebody sees the line", c do
+      provider =
+        session_model!(c, fn socket, _request, _index -> HTTP.respond(socket, 500, "") end)
+
+      model = %{provider: provider, model: "session-model"}
+      notes = AgentStatus.notes(c.sub, [])
+
+      assert AgentStatus.summarize(notes, model, fn -> false end) == {:error, :unseen}
+      assert_receive {:http_request, 1, _}
+      refute_receive {:http_request, 2, _}, 200
+    end
   end
 
   # ---------------------------------------------------------------- helpers
+
+  # A session started with `--model`, on a loopback model that answers one line;
+  # the conversation itself still names another one.
+  defp session_model!(c, answer \\ &answer_line/3) do
+    prior = Application.get_env(:swarm_code_daemon, :llm_providers)
+
+    Application.put_env(:swarm_code_daemon, :llm_providers, %{
+      "openai_compatible" => SwarmCode.Domain.LLM.OpenAI
+    })
+
+    server = HTTP.start(answer)
+
+    on_exit(fn ->
+      HTTP.stop(server)
+      SessionConfiguration.clear_override()
+      Application.delete_env(:swarm_code_daemon, :session_model_override)
+
+      if prior,
+        do: Application.put_env(:swarm_code_daemon, :llm_providers, prior),
+        else: Application.delete_env(:swarm_code_daemon, :llm_providers)
+    end)
+
+    {:ok, asked} =
+      Providers.create(%{
+        name: "c75-session-#{c.conv.id}",
+        kind: "openai_compatible",
+        base_url: server.url <> "/v1",
+        models: ["session-model"],
+        default_model: "session-model"
+      })
+
+    Application.put_env(:swarm_code_daemon, :session_model_override, %{
+      provider_id: asked.id,
+      model: "session-model",
+      source: :flag
+    })
+
+    {:ok, _} =
+      Settings.update(%{pricing: %{"session-model" => %{"input" => 1.0, "output" => 4.0}}})
+
+    asked
+  end
+
+  defp answer_line(socket, _request, _index) do
+    HTTP.stream(socket, [
+      HTTP.sse(%{
+        "choices" => [
+          %{
+            "index" => 0,
+            "delta" => %{"content" => "reading the repo"},
+            "finish_reason" => "stop"
+          }
+        ]
+      }),
+      HTTP.sse(%{
+        "choices" => [],
+        "usage" => %{"prompt_tokens" => 2_000, "completion_tokens" => 500}
+      })
+    ])
+  end
 
   defp hold do
     receive do
@@ -750,7 +840,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
   defp backend!(c, answer) do
     test_pid = self()
 
-    backend_with!(c, fn notes, _model ->
+    backend_with!(c, fn notes, _model, _seen? ->
       send(test_pid, {:notes, notes})
       answer
     end)
@@ -777,7 +867,8 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     )
   end
 
-  # A terminal's connection: it watches the conversation until it leaves.
+  # A terminal's connection: it watches the conversation until it leaves, and
+  # can be told to drop its watch and to watch again.
   defp client!(backend, scope) do
     test = self()
     ref = make_ref()
@@ -797,11 +888,8 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       start_supervised!(
         {Task,
          fn ->
-           answer =
-             GenServer.call(backend, {:service_watch, self(), "w-ws", scope, watch}, 30_000)
-
-           send(test, {ref, elem(answer, 0)})
-           receive(do: (:leave -> :ok))
+           send(test, {ref, watch!(backend, scope, watch)})
+           connected(backend, scope, watch)
          end},
         id: {:client, ref}
       )
@@ -810,11 +898,30 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     client
   end
 
+  defp watch!(backend, scope, watch) do
+    elem(GenServer.call(backend, {:service_watch, self(), "w-ws", scope, watch}, 30_000), 0)
+  end
+
+  defp connected(backend, scope, watch) do
+    receive do
+      :leave ->
+        :ok
+
+      :unwatch ->
+        send(backend, {:service_unwatch, self(), "ws"})
+        connected(backend, scope, watch)
+
+      :watch ->
+        :watch = watch!(backend, scope, watch)
+        connected(backend, scope, watch)
+    end
+  end
+
   defp leave!(backend, client) do
     monitor = Process.monitor(client)
     send(client, :leave)
     assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
-    until!(backend, &(&1.clients == %{}))
+    until!(backend, &(&1.clients == %{} and &1.watches == %{}))
   end
 
   # The agent finished another call, long enough after its last line.
