@@ -133,6 +133,22 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       assert {:skip, _} = AgentStatus.decide(s, %{@agent | id: "a121"}, @run, 0)
     end
 
+    test "a call that never went out gives back its place among the 120" do
+      ref = make_ref()
+      s = %AgentStatus{calls: %{"r" => 119, "other" => 5}, call_runs: ["r", "other"]}
+      {:call, s, 1} = AgentStatus.decide(s, @agent, @run, 0)
+      s = AgentStatus.started(s, "a", 1, ref, self())
+      assert {:skip, _} = AgentStatus.decide(s, %{@agent | id: "b"}, @run, 0)
+
+      s = AgentStatus.withdraw(s, ref, "a", "r")
+      assert s.calls == %{"r" => 119, "other" => 5}
+      assert {:call, s, 2} = AgentStatus.decide(s, @agent, @run, 0)
+      assert s.calls["r"] == 120
+
+      # The count of a run that is not among the newest any more is gone.
+      assert AgentStatus.withdraw(s, make_ref(), "a", "old").calls == s.calls
+    end
+
     test "a stopped agent gets one final call, loses its held line and is frozen" do
       ref = make_ref()
       {:call, s, 1} = AgentStatus.decide(%AgentStatus{}, @agent, @run, 0)
@@ -723,14 +739,18 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       full!(backend)
       assert waiting?.(nil)
 
+      # Whoever watches another run only does not see the line either.
       leave!(backend, client)
+      client!(backend, other_run!(c), "inspector")
       Gate.release(slot)
       until!(backend, &(&1.agent_status.pending == %{}))
       refute_receive {:http_request, _, _}, 200
 
-      # The same facts get their line from the next terminal, at once.
+      # The same facts get their line from the next terminal, at once; only the
+      # call that went out counts among those of the run.
       client!(backend, c.scope)
       assert_receive {:http_request, 1, _}, 5_000
+      assert :sys.get_state(backend).agent_status.calls == %{c.run.id => 1}
 
       until!(
         backend,
@@ -738,17 +758,51 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       )
     end
 
-    # Under a rate limit the attempts go on for up to half an hour.
-    test "a call that failed is tried again only while somebody sees the line", c do
-      provider =
-        session_model!(c, fn socket, _request, _index -> HTTP.respond(socket, 500, "") end)
+    # Between two attempts of a call its last watch can go; the agent's next step
+    # asks for a line anyway.
+    test "a line is asked for once: a call that failed is not repeated", c do
+      session_model!(c, fn socket, _request, _index -> HTTP.respond(socket, 500, "") end)
+      prior = Application.get_env(:swarm_code_daemon, :llm_retry_sleep)
+      Application.put_env(:swarm_code_daemon, :llm_retry_sleep, fn _ms -> :ok end)
 
-      model = %{provider: provider, model: "session-model"}
-      notes = AgentStatus.notes(c.sub, [])
+      on_exit(fn ->
+        if prior,
+          do: Application.put_env(:swarm_code_daemon, :llm_retry_sleep, prior),
+          else: Application.delete_env(:swarm_code_daemon, :llm_retry_sleep)
+      end)
 
-      assert AgentStatus.summarize(notes, model, fn -> false end) == {:error, :unseen}
-      assert_receive {:http_request, 1, _}
-      refute_receive {:http_request, 2, _}, 200
+      backend = unwatched!(c, [])
+      client!(backend, c.scope)
+      assert_receive {:http_request, 1, _}, 5_000
+      until!(backend, &(&1.agent_status.pending == %{}))
+      refute_receive {:http_request, _, _}, 200
+
+      news!(c, backend)
+      full!(backend)
+      assert_receive {:http_request, 2, _}, 5_000
+    end
+
+    test "who opens one run pays for the lines of that run's agents only", c do
+      test = self()
+
+      backend =
+        unwatched!(c,
+          work: %{
+            summarize: fn notes, _model, _seen? ->
+              send(test, {:notes, notes})
+              @line
+            end
+          }
+        )
+
+      client!(backend, other_run!(c), "inspector")
+      state = full!(backend)
+      assert state.agent_status.calls == %{}
+      assert state.agent_status.timers == %{}
+      refute_receive {:notes, _}, 200
+
+      client!(backend, %Scope{kind: :run, id: c.run.id, generation: 1}, "inspector")
+      assert_receive {:notes, %{title: "Build check"}}, 5_000
     end
 
     test "tokens without a price leave the cost of an ended run as it was", c do
@@ -887,9 +941,23 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     )
   end
 
-  # A terminal's connection: it watches the conversation until it leaves, and
-  # can be told to drop its watch and to watch again.
-  defp client!(backend, scope) do
+  # Another run of the conversation, as the scope of who has it open.
+  defp other_run!(c) do
+    {:ok, run} =
+      Conversations.create_run(%{
+        conversation_id: c.conv.id,
+        kind: "swarm",
+        prompt: "Review the docs",
+        status: "running",
+        started_at: DateTime.utc_now()
+      })
+
+    %Scope{kind: :run, id: run.id, generation: 1}
+  end
+
+  # A terminal's connection: it watches the conversation, or the run it opened,
+  # until it leaves, and can be told to drop its watch and to watch again.
+  defp client!(backend, scope, slot \\ "workspace") do
     test = self()
     ref = make_ref()
 
@@ -898,7 +966,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       timeout_ms: 5_000,
       params: %{
         "watch_ref" => "ws",
-        "slot" => "workspace",
+        "slot" => slot,
         "page_size" => 50,
         "byte_limit" => 262_144
       }

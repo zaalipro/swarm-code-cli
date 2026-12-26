@@ -218,22 +218,22 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
 
   @doc """
   The default `work.summarize`: one model call, the text it answered and its
-  usage. A call can wait minutes for its turn or for its next attempt; it goes
-  out only if `seen?` says then that the line still has somebody to see it, and
-  is `{:error, :unseen}` otherwise. The slot it was given ends with its process.
+  usage. A call can wait minutes for its turn; it goes out only if `seen?` says
+  then that the line still has somebody to see it, and is `{:error, :unseen}`
+  otherwise. The slot it was given ends with its process. A call that fails is
+  not repeated: the agent's next step asks for a line of its own.
   """
   @spec summarize(map(), %{provider: struct(), model: String.t()}, (-> boolean())) ::
           {:ok, String.t(), Result.usage()} | {:error, term()}
   def summarize(notes, model, seen?) do
     on_event = fn event ->
-      if elem(event, 0) in [:gate_acquired, :retry] and not seen?.(), do: throw(:unseen)
+      if elem(event, 0) == :gate_acquired and not seen?.(), do: throw(:unseen)
     end
 
-    case LLM.stream(request(notes, model), on_event) do
+    case LLM.stream_once(request(notes, model), on_event) do
       {:ok, %Result{text: text, usage: usage}} when is_binary(text) -> {:ok, text, usage}
-      {:error, reason} -> {:error, reason}
-      # A classified provider error; its message stays out of the log line.
-      {:error, kind, _message} -> {:error, kind}
+      # What the provider said stays out of the log line.
+      {:error, message} -> {:error, LLM.Error.classify(nil, nil, message)}
       other -> {:error, {:unexpected, other}}
     end
   catch
@@ -398,15 +398,21 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
 
   @doc """
   The call behind `ref` did not go out: the decision that made it is forgotten,
-  so the same facts can ask for their line again, and at once.
+  so the same facts can ask for their line again, and at once, and it is none of
+  the calls of `run_id`.
   """
-  @spec withdraw(t(), reference(), String.t()) :: t()
-  def withdraw(%__MODULE__{} = status, ref, agent_id) do
+  @spec withdraw(t(), reference(), String.t(), String.t()) :: t()
+  def withdraw(%__MODULE__{refs: refs} = status, ref, _agent_id, _run_id)
+      when not is_map_key(refs, ref),
+      do: status
+
+  def withdraw(%__MODULE__{} = status, ref, agent_id, run_id) do
     {_agent_id, status} = down(status, ref)
 
     %{
       status
-      | keys: Map.delete(status.keys, agent_id),
+      | calls: Map.replace_lazy(status.calls, run_id, &(&1 - 1)),
+        keys: Map.delete(status.keys, agent_id),
         last_call_ms: Map.delete(status.last_call_ms, agent_id),
         frozen: MapSet.delete(status.frozen, agent_id)
     }

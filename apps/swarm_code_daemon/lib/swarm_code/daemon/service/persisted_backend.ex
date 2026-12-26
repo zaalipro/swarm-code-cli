@@ -1246,8 +1246,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass 89a (T8-F1): see `quiesce/2`.
   def handle_call(:quiesce, _from, state), do: {:reply, :ok, %{state | closing: true}}
 
-  # Whether an agent's status line has somebody to see it (`start_summary/4`).
-  def handle_call(:lines_seen, _from, state), do: {:reply, lines_seen?(state), state}
+  # Whether a status line of the run's agents has somebody to see it (`start_summary/4`).
+  def handle_call({:lines_seen, run_id}, _from, state),
+    do: {:reply, lines_seen?(state, run_id), state}
 
   # pass 89a: what `retirable?/2` needs from this process's memory.
   # Any queue entry (a drain of this or a conversation switched away from, a
@@ -1371,19 +1372,19 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # The call had to wait, and when its turn came nobody saw the line any more:
   # it did not go out. Whoever watches by now gets it.
   def handle_info(
-        {ref, {:agent_summary, agent_id, _seq, {:error, :unseen}}},
+        {ref, {:agent_summary, {run_id, agent_id}, _seq, {:error, :unseen}}},
         %{agent_status: %{refs: refs}} = state
       )
       when is_reference(ref) and is_map_key(refs, ref) do
     Process.demonitor(ref, [:flush])
-    status = AgentStatus.withdraw(state.agent_status, ref, agent_id)
+    status = AgentStatus.withdraw(state.agent_status, ref, agent_id, run_id)
     {:noreply, summarize_due(%{state | agent_status: status}, agent_id)}
   end
 
   # pass75: a status line's outcome re-projects only its agent; a crashed
   # call frees the agent; a timer (debounce or quiet) re-runs the decision.
   def handle_info(
-        {ref, {:agent_summary, agent_id, seq, outcome}},
+        {ref, {:agent_summary, {_run_id, agent_id}, seq, outcome}},
         %{agent_status: %{refs: refs}} = state
       )
       when is_reference(ref) and is_map_key(refs, ref) do
@@ -4913,10 +4914,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp summarize_due(%{inputs: nil} = state, _agent_id), do: state
 
   defp summarize_due(state, agent_id) do
-    node = lines_seen?(state) && Enum.find(state.inputs.agents, &(&1.id == agent_id))
+    node = Enum.find(state.inputs.agents, &(&1.id == agent_id))
     row = node && Enum.find(state.inputs.rows, &(&1.id == node.run_id))
 
-    if node && row,
+    if row && lines_seen?(state, row.id),
       do: summarize_one(state, node, row, System.system_time(:millisecond)),
       else: state
   end
@@ -4944,10 +4945,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         | agent_status: AgentStatus.cancel(state.agent_status, ended, state.task_supervisor)
       }
 
-      seen = if lines_seen?(state), do: state.inputs.agents, else: []
+      seen = for {id, row} <- rows, lines_seen?(state, id), into: %{}, do: {id, row}
 
-      Enum.reduce(seen, state, fn node, acc ->
-        case rows[node.run_id] do
+      Enum.reduce(state.inputs.agents, state, fn node, acc ->
+        case seen[node.run_id] do
           nil -> acc
           row -> summarize_one(acc, node, row, now)
         end
@@ -4957,11 +4958,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
-  # A line goes to the watches that hear of agents. A connection whose terminal
-  # closed has none, though it stays until its last request is answered.
-  defp lines_seen?(state) do
+  # A line goes to the watches that get the updates of its run's agents. A
+  # connection whose terminal closed has none, though it stays until its last
+  # request is answered.
+  defp lines_seen?(state, run_id) do
     state.agent_lines and
-      Enum.any?(state.watches, fn {_key, entry} -> routed?(entry.slot, "agent_update") end)
+      Enum.any?(state.watches, fn {_key, entry} ->
+        reaches?(state, entry, "agent_update", run_id)
+      end)
   end
 
   defp summarize_one(state, node, row, now) do
@@ -5010,7 +5014,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     %{id: agent_id, run_id: run_id} = node
 
     # Asked by a call that had to wait: its last watch may be gone by then.
-    seen? = fn -> GenServer.call(backend, :lines_seen, :infinity) end
+    seen? = fn -> GenServer.call(backend, {:lines_seen, run_id}, :infinity) end
 
     # What the call used is counted by a task of its own: the end of the run
     # ends this one, and a busy run would hold the line back.
@@ -5020,7 +5024,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     task =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        {:agent_summary, agent_id, seq, run_summarize(work, notes, conversation_id, seen?, bill)}
+        outcome = run_summarize(work, notes, conversation_id, seen?, bill)
+        {:agent_summary, {run_id, agent_id}, seq, outcome}
       end)
 
     %{
@@ -8018,13 +8023,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
 
     kind = delta["kind"]
 
-    # The cheap checks (route, run scope) come before `hears?/2`, which reads
-    # the database for the watch of a run that is not held here.
     relevant =
       for {key, entry} <- state.watches,
-          routed?(entry.slot, kind),
-          entry.scope.kind != :run or entry.scope.id == delta["run_id"],
-          hears?(state, entry.scope),
+          reaches?(state, entry, kind, delta["run_id"]),
           do: {key, entry}
 
     case relevant do
@@ -8038,6 +8039,14 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           deliver(acc, key, entry, delta, size)
         end)
     end
+  end
+
+  # Whether the watch gets a delta of this kind about the run. The cheap checks
+  # (route, run scope) come before `hears?/2`, which reads the database for the
+  # watch of a run that is not held here.
+  defp reaches?(state, entry, kind, run_id) do
+    routed?(entry.slot, kind) and (entry.scope.kind != :run or entry.scope.id == run_id) and
+      hears?(state, entry.scope)
   end
 
   # Runs in frames: an opened run is watched as long as it is on screen, and its
