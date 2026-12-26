@@ -8,6 +8,7 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
   alias SwarmCode.Daemon.Service.Rewind
   alias SwarmCode.Domain.{Checkpoints, Conversations, Engine}
   alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.Tools.BackgroundProcs
 
   setup_all do
     setup_world("rewind")
@@ -384,5 +385,38 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
     assert {first, second, kept} == {{:error, :busy}, {:error, :busy}, ["ship"]}
     assert {:ok, %{restored: 1}} = rewind.()
     assert File.read!(edit.file) == "before"
+  end
+
+  # What a run left in the background is ended by a process of its own as well.
+  test "a background command of the run that is being ended is waited for", c do
+    turn = live_turn(c)
+    test = self()
+
+    janitor =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             {:stop, _os_pid, from, ref} ->
+               send(test, :ending)
+               receive(do: (:ended -> send(from, {ref, []})))
+           end
+         end},
+        restart: :temporary
+      )
+
+    # No process has this pid; the janitor names none to signal.
+    os_pid = 4_000_000 + System.unique_integer([:positive])
+    BackgroundProcs.put(turn.run.id, [os_pid], "watch", janitor)
+    BackgroundProcs.kill_all_async(turn.run.id)
+    assert_receive :ending, 1_000
+    stop_run!(turn)
+
+    refused = Rewind.run(turn.conv, turn.message.id, :both, stop_wait_ms: 200)
+    rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :both) end)
+    early = Task.yield(rewind, 300)
+    send(janitor, :ended)
+    assert {refused, early} == {{:error, :busy}, nil}
+    assert {:ok, %{superseded: true}} = Task.await(rewind)
   end
 end

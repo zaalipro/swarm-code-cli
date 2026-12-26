@@ -14,10 +14,10 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   of the conversation launched at or after it, all at once, and wait for them
   together, 10 s at most, until each has written its last rows and changes no
   file any more, and so for a run that was stopped before and can still change
-  one; a run launched meanwhile is stopped within the same time, and one that
-  does not end in time refuses the rewind; (2) for
-  `:both`/`:conversation`, supersede the message and everything after it
-  (`Conversations.supersede_from/2`); (3) for `:both`/`:files`,
+  one, or whose background commands are still being ended; a run launched
+  meanwhile is stopped within the same time, and whatever does not end in time
+  refuses the rewind; (2) for `:both`/`:conversation`, supersede the message and
+  everything after it (`Conversations.supersede_from/2`); (3) for `:both`/`:files`,
   `Checkpoints.restore_run_report/2` for the message's run (or the first later
   run with checkpoints), which takes every file of that turn or a later one back
   to its earliest snapshot and records the "Rewound N file(s)…" message. The
@@ -32,6 +32,7 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   alias SwarmCode.Domain.{Checkpoints, Conversations, Engine, Repo}
   alias SwarmCode.Domain.Conversations.{Message, Run}
   alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.Tools.BackgroundProcs
 
   @limit 200
   @stop_wait_ms 10_000
@@ -198,7 +199,7 @@ defmodule SwarmCode.Daemon.Service.Rewind do
         {:error, :busy}
 
       later == [] ->
-        :ok
+        await_background(deadline)
 
       true ->
         with :ok <- stop(conversation_id, later, deadline),
@@ -234,6 +235,13 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     end
   end
 
+  # A stop ends what the run left in the background in processes of their own. They
+  # are waited for all together, those of other runs too.
+  defp await_background(deadline) do
+    left = max(deadline - System.monotonic_time(:millisecond), 0)
+    with {:error, :timeout} <- BackgroundProcs.await_reapers(left), do: {:error, :busy}
+  end
+
   defp deadline(wait), do: System.monotonic_time(:millisecond) + wait
 
   # (2) F2's `Conversations.supersede_from/2` (synced at desktop 7b8f379f):
@@ -244,10 +252,13 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     with {:ok, runs} <- Conversations.supersede_from(conversation, message) do
       live = Engine.running_runs(conversation.id)
       again = for run <- runs, run.id in live, do: run.id
+      until = deadline(wait)
 
-      case stop(conversation.id, again, deadline(wait)) do
+      with :ok <- stop(conversation.id, again, until),
+           :ok <- await_background(until) do
+        :ok
+      else
         {:error, :busy} -> {:error, "A workflow of that turn is still stopping."}
-        :ok -> :ok
       end
     end
   end
