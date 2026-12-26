@@ -8,7 +8,7 @@ defmodule SwarmCode.Domain.Tools.LoadSkill do
   """
   @behaviour SwarmCode.Domain.Tools.Tool
 
-  alias SwarmCode.Domain.Skills
+  alias SwarmCode.Domain.{Projects, Skills}
 
   @max_listed 50
   @desc_chars 160
@@ -57,11 +57,24 @@ defmodule SwarmCode.Domain.Tools.LoadSkill do
 
   @impl true
   def run(args, ctx, _progress) do
-    root = ctx[:project_root]
+    root = root(ctx)
 
     case args["name"] do
       name when is_binary(name) and name != "" -> load(root, String.trim(name))
       _ -> list(root)
+    end
+  end
+
+  # An agent can work in a copy of the project without the `.swarm_code` folder,
+  # which git does not track. The skills it was told about are the project's own.
+  # A research works in a folder of its own that has none.
+  defp root(ctx) do
+    with id when is_binary(id) <- ctx[:project_id],
+         false <- ctx[:run_kind] == "research",
+         %{root_path: root} <- Projects.get_cached(id) do
+      root
+    else
+      _own -> ctx[:project_root]
     end
   end
 

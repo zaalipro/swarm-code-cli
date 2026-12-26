@@ -20,6 +20,11 @@ defmodule SwarmCode.Domain.Engine.Context do
   # Spec 51 §6.5: an image whose `:tokens` was never stamped (a steer built by
   # hand, an older persisted turn) is charged the provider's ceiling.
   @image_token_cap 4_784
+  # The task an agent was given is never dropped. When it is in the way of the work
+  # it is cut to this part of the budget, but never below `@task_min` tokens.
+  @task_share 0.4
+  @task_min 500
+  @task_cut "\n\n[… part of this message was left out to fit the context …]\n\n"
   # Spec 51 §6.7: what is left of a tool result the second pass had to cut.
   @cut_keep 4_000
   @cut_suffix "chars); re-read a range if needed]"
@@ -176,6 +181,120 @@ defmodule SwarmCode.Domain.Engine.Context do
   end
 
   @doc """
+  Marks the task an agent was given, the last user message of its opening
+  history, so that no trim and no summary in place takes it away from the agent.
+
+  The mark is the number of bytes at the end of the content that are the task
+  itself: a research report that is put in front of them later is cut before the
+  user's words are (`fit_task/2`). It stays inside the agent (`unpin/1`).
+  """
+  @spec pin([map()]) :: [map()]
+  def pin(messages) do
+    case messages |> Enum.reverse() |> Enum.split_while(&(&1[:role] != "user")) do
+      {_messages, []} ->
+        messages
+
+      {later, [task | earlier]} ->
+        task = Map.put(task, :pinned, byte_size(to_string(task[:content] || "")))
+        Enum.reverse(earlier, [task | Enum.reverse(later)])
+    end
+  end
+
+  @doc "The messages without the mark of `pin/1`: what a request carries."
+  @spec unpin([map()]) :: [map()]
+  def unpin(messages) do
+    Enum.map(messages, fn
+      %{pinned: _} = task -> Map.delete(task, :pinned)
+      message -> message
+    end)
+  end
+
+  @doc """
+  The marked task cut to its share of `budget` when it is larger, so a very long
+  one leaves room for the work; any other message as it is. Its images go first,
+  the last one first, then the report in front of the task's own words, and only
+  then the middle of the words. Each cut says so in the text.
+  """
+  @spec fit_task(map(), pos_integer()) :: map()
+  def fit_task(%{pinned: _} = task, budget), do: cut_task(task, trunc(budget * @task_share))
+  def fit_task(message, _budget), do: message
+
+  defp cut_task(task, share) do
+    share = max(share, @task_min)
+
+    if (task[:tokens] || tokens_of(task)) <= share,
+      do: task,
+      else: task |> cut_task_images(share) |> cut_task_text(share)
+  end
+
+  defp cut_task_images(%{images: [_ | _] = images} = task, share) do
+    Enum.find_value((length(images) - 1)..0//-1, fn kept ->
+      words =
+        images
+        |> Enum.drop(kept)
+        |> Enum.map_join(&"\n[image #{&1[:name] || "without a name"} omitted to fit the context]")
+
+      cut =
+        %{
+          task
+          | images: Enum.take(images, kept),
+            content: to_string(task[:content] || "") <> words,
+            pinned: task.pinned + byte_size(words)
+        }
+        |> count()
+
+      cond do
+        kept == 0 -> Map.delete(cut, :images)
+        cut.tokens <= share -> cut
+        true -> nil
+      end
+    end)
+  end
+
+  defp cut_task_images(task, _share), do: count(task)
+
+  defp cut_task_text(%{tokens: tokens} = task, share) when tokens <= share, do: task
+
+  defp cut_task_text(task, share) do
+    content = to_string(task[:content] || "")
+    own = min(task.pinned, byte_size(content))
+    front = binary_part(content, 0, byte_size(content) - own)
+    words = binary_part(content, byte_size(content), -own)
+    keep = 4 * (share - tokens_of(%{task | content: ""})) - byte_size(@task_cut)
+
+    {content, own} =
+      if front != "" and own <= keep do
+        {head(front, keep - own) <> @task_cut <> words, own}
+      else
+        cut = head(words, div(keep, 2)) <> @task_cut <> tail(words, div(keep, 2))
+        {cut, byte_size(cut)}
+      end
+
+    count(%{task | content: content, pinned: own})
+  end
+
+  # The first and the last `bytes` of a text, never a part of a character.
+  defp head(text, bytes) when bytes >= byte_size(text), do: text
+
+  defp head(text, bytes) when bytes > 0 do
+    if :binary.at(text, bytes) in 0x80..0xBF,
+      do: head(text, bytes - 1),
+      else: binary_part(text, 0, bytes)
+  end
+
+  defp head(_text, _bytes), do: ""
+
+  defp tail(text, bytes) when bytes >= byte_size(text), do: text
+
+  defp tail(text, bytes) when bytes > 0 do
+    if :binary.at(text, byte_size(text) - bytes) in 0x80..0xBF,
+      do: tail(text, bytes - 1),
+      else: binary_part(text, byte_size(text), -bytes)
+  end
+
+  defp tail(_text, _bytes), do: ""
+
+  @doc """
   Fits `messages` into `budget` estimated tokens.
 
   Old tool output is compressed first (its content is replaced by a short
@@ -200,10 +319,17 @@ defmodule SwarmCode.Domain.Engine.Context do
   that keeps the provider's KV cache warm.
 
   Trimming is from the oldest end only, at whole-exchange boundaries. The
-  compress pass replaces old tool results with placeholders; the drop pass
-  removes whole exchanges from the front. Neither pass rewrites messages
+  compress pass replaces old tool results with placeholders, down to the same
+  low-water mark (stopping just under the budget, it rewrote the history again
+  on every step that followed); the drop pass removes whole exchanges from the
+  front. Neither pass rewrites messages
   that are not being removed or compressed — the prefix of untouched
   messages is byte-identical across calls.
+
+  The marked task (`pin/1`) is never dropped. What came before it goes first;
+  then, before any of the work behind it goes, it is cut if it is larger than
+  its share of the budget (`fit_task/2`). When the newest exchange is so large
+  that it does not fit beside that either, the task gives what is missing.
   """
   def trim(messages, budget \\ @budget) do
     total = estimate_tokens(messages)
@@ -220,7 +346,7 @@ defmodule SwarmCode.Domain.Engine.Context do
 
   @doc """
   spec 74 BUGS-53: `compress/2` then `trim/2`, and whether a message was
-  rewritten on the way (a tool result compressed or cut). Dropping whole
+  rewritten on the way (a tool result compressed or cut, the task cut). Dropping whole
   exchanges from the oldest end is not a rewrite — that is the one removal
   preserved thinking permits — but a rewrite in the middle invalidates every
   later signed thinking block, so the caller strips them (`strip_blocks/1`)
@@ -232,9 +358,10 @@ defmodule SwarmCode.Domain.Engine.Context do
 
     if total > budget do
       {compressed, compressed_total} = compress_with_total(messages, budget, total)
+      trimmed = trim_compressed(compressed, compressed_total, budget)
       # `compress_with_total/3` hands back the very same terms for what it left
       # alone, so this compare is a pointer walk.
-      {trim_compressed(compressed, compressed_total, budget), compressed != messages}
+      {trimmed, compressed != messages or task(trimmed) != task(messages)}
     else
       {drop_leading_orphans(messages), false}
     end
@@ -245,13 +372,14 @@ defmodule SwarmCode.Domain.Engine.Context do
   # more on each trim, leaving headroom that keeps the prefix stable
   # until the next trim event.
   defp trim_compressed(compressed, compressed_total, budget) do
-    if compressed_total > budget do
-      low = trunc(budget * @low_water)
-      drop_oldest(compressed, low)
-    else
-      compressed
-    end
+    if compressed_total > budget,
+      do: drop_oldest(compressed, budget),
+      else: compressed
   end
+
+  defp low_water(budget), do: trunc(budget * @low_water)
+
+  defp task(messages), do: Enum.find(messages, &is_map_key(&1, :pinned))
 
   @doc """
   spec 74 BUGS-53: the history without its provider continuation state
@@ -266,7 +394,10 @@ defmodule SwarmCode.Domain.Engine.Context do
     end)
   end
 
-  @doc "Replaces the content of old tool messages with a placeholder until under budget."
+  @doc """
+  Over `budget`: the content of old tool messages becomes a placeholder, oldest
+  first, until the history is down at the low-water mark.
+  """
   def compress(messages, budget \\ @budget) do
     total = estimate_tokens(messages)
 
@@ -280,19 +411,20 @@ defmodule SwarmCode.Domain.Engine.Context do
 
   defp compress_with_total(messages, budget, total) do
     cutoff = max(length(messages) - @keep_recent, 0)
+    low = low_water(budget)
 
     {compressed, {_loop_total, real_total}} =
       messages
       |> Enum.with_index()
       |> Enum.map_reduce({total, total}, fn {message, index}, {loop_total, real_total} ->
-        if loop_total > budget and index < cutoff do
+        if loop_total > low and index < cutoff do
           # spec 74 EFFICIENCY-40: an old result's screenshots go first —
           # the provider has already stopped sending them (OpenAI names
           # them, Anthropic keeps the newest five), yet each was charged at
           # its full token count and could only leave with its exchange.
           {message, loop_total, real_total} = reclaim_images(message, loop_total, real_total)
 
-          if loop_total > budget and compressible?(message) do
+          if loop_total > low and compressible?(message) do
             old_tokens = message[:tokens] || tokens_of(message)
             replaced = message |> Map.put(:content, placeholder(message[:content])) |> count()
             saved = saving(message[:content], replaced[:content])
@@ -316,7 +448,8 @@ defmodule SwarmCode.Domain.Engine.Context do
   # cut, largest first, until it fits. The assistant message that carries the
   # `tool_calls` is never touched — both providers reject a result whose call is
   # gone — and a content that already ends with the marker is skipped, so a
-  # second `compress/2` is a no-op.
+  # second `compress/2` is a no-op. This pass stops at the budget, not at the
+  # low-water mark: the model may not have read these results yet.
   defp cut_recent(messages, budget, _cutoff, total) when total <= budget, do: {messages, total}
 
   defp cut_recent(messages, budget, cutoff, total) do
@@ -425,23 +558,53 @@ defmodule SwarmCode.Domain.Engine.Context do
     count = Enum.sum(for {_group, _tokens, messages} <- groups, do: messages)
 
     groups
-    |> drop_groups({budget, total, count})
+    |> drop_groups(budget, low_water(budget), {total, count})
     |> Enum.concat()
+    |> make_room(budget)
     |> drop_leading_orphans()
   end
 
-  defp drop_groups([], _state), do: []
-
-  defp drop_groups([{_group, tokens, count} | rest] = groups, {budget, total, remaining}) do
-    behind = remaining - count
-
-    # Never drop below the two most recent messages, as before.
-    if total > budget and behind >= 2 do
-      drop_groups(rest, {budget, total - tokens, behind})
+  # What is always kept can still be too much together: the last two messages, and a task that is
+  # inside its share. A message from before the task goes then, and after that the task is cut to
+  # what the work behind it leaves. That work stays whole.
+  defp make_room(messages, budget) do
+    with true <- estimate_tokens(messages) > budget,
+         {_before, [task | work]} <- Enum.split_while(messages, &(not is_map_key(&1, :pinned))) do
+      [cut_task(task, budget - estimate_tokens(work)) | work]
     else
-      Enum.map(groups, &elem(&1, 0))
+      _fits_or_no_task -> messages
     end
   end
+
+  defp drop_groups(groups, _budget, low, {total, _remaining}) when total <= low,
+    do: Enum.map(groups, &elem(&1, 0))
+
+  defp drop_groups([], _budget, _low, _left), do: []
+
+  # The task keeps its place, so without the messages before it it is the first
+  # one. It is cut to spare the work behind it, or when nothing else can go and
+  # the request is still over the budget.
+  defp drop_groups([{[%{pinned: _} = task], tokens, 1} | rest], budget, low, {total, remaining}) do
+    behind = remaining - 1
+
+    task =
+      if total > budget or droppable?(rest, behind), do: fit_task(task, budget), else: task
+
+    total = total - tokens + estimate_tokens([task])
+    [[task] | drop_groups(rest, budget, low, {total, behind})]
+  end
+
+  defp drop_groups([{group, tokens, count} | rest] = groups, budget, low, {total, remaining}) do
+    behind = remaining - count
+
+    if droppable?(groups, remaining),
+      do: drop_groups(rest, budget, low, {total - tokens, behind}),
+      else: [group | drop_groups(rest, budget, low, {total, behind})]
+  end
+
+  # Never drop below the two most recent messages, as before.
+  defp droppable?([{_group, _tokens, count} | _rest], remaining), do: remaining - count >= 2
+  defp droppable?([], _remaining), do: false
 
   @doc """
   History as atomic exchanges: an assistant message carrying `tool_calls`

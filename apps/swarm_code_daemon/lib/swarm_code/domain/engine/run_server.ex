@@ -22,7 +22,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Node
-  alias SwarmCode.Domain.Engine.{AgentsSup, ApprovalText, CrashReport, Events, Isolation}
+  alias SwarmCode.Domain.Engine.{AgentsSup, ApprovalText, Context, CrashReport, Events, Isolation}
   alias SwarmCode.Domain.Engine.{ProjectContext, Prompts, Telemetry}
   alias SwarmCode.Domain.LLM.Chunks
   alias SwarmCode.Domain.{Pricing, Providers, Tools}
@@ -1690,7 +1690,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         ) <>
           if(output_schema, do: Prompts.structured_output_note(), else: "")
 
-      system = Prompts.sub_agent(state.project, name, prompt_opts(state)) <> system_extra
+      # spec 72 A4: tool allow-list from agent definition
+      kind = %{role: "sub", depth: attrs.depth, tool_allow_list: agent_def && agent_def.tools}
+      system = Prompts.sub_agent(state.project, name, prompt_opts(state, kind)) <> system_extra
 
       # spec 72 A5: prewalk state — start on the strong model, switch to the
       # cheap model at first edit. Only when the definition declares prewalk: true
@@ -1719,8 +1721,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         project_root: parent_root,
         effort: resolved_effort,
         max_turns: resolved_max_turns,
-        # spec 72 A4: tool allow-list from agent definition
-        tool_allow_list: if(agent_def, do: agent_def.tools, else: nil),
+        tool_allow_list: kind.tool_allow_list,
         # spec 72 A5: prewalk state
         prewalk: prewalk?,
         prewalk_model: prewalk_model,
@@ -3906,6 +3907,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       mode: mode(state),
       instructions: Map.get(ctx, :instructions),
       memory: Map.get(ctx, :memory),
+      skills: Map.get(ctx, :skills),
       worktrees: state.worktrees?,
       # Spec 38 §4: one mode at a time — a row that still has both flags on
       # runs as consensus, the precedence the composer shows.
@@ -3941,18 +3943,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # The command the user invoked for this run (spec 12 §5).
   # Spec 54 §5 (54c H7): the names `do_start_agent_process/3` will put in the
   # request, computed here so the prompt and the tool array cannot disagree.
-  defp assistant_tool_names(state) do
-    spec = %{role: "assistant"}
+  defp prompt_opts(state, spec) do
+    names = state |> agent_tools(spec) |> Enum.map(& &1.name) |> Enum.sort()
+    Keyword.put(prompt_opts(state), :tools, names)
+  end
 
-    Tools.for_agent("assistant", 0, state.settings.max_agent_depth, mode(state),
-      project_id: state.project.id,
-      command: command(state),
-      ultra: ultra?(state)
-    )
-    |> Kernel.++(consensus_tools(state, spec))
+  defp agent_tools(state, spec) do
+    (Tools.for_agent(spec.role, spec.depth, state.settings.max_agent_depth, mode(state),
+       project_id: state.project.id,
+       command: command(state),
+       ultra: ultra?(state)
+     ) ++ consensus_tools(state, spec))
+    # spec 72 A4: apply the agent definition's tool allow-list
     |> profile_tools(state)
-    |> Enum.map(& &1.name)
-    |> Enum.sort()
+    |> Tools.filter_tools(Map.get(spec, :tool_allow_list))
   end
 
   # Separate workflow launches cannot inherit a managed session's profile.
@@ -4000,10 +4004,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       # Spec 54 §5 (54c H7): the system prompt names the tools this request will
       # actually carry, never a hand-written list.
       system:
-        Prompts.assistant(
-          state.project,
-          Keyword.put(prompt_opts(state), :tools, assistant_tool_names(state))
-        )
+        Prompts.assistant(state.project, prompt_opts(state, %{role: "assistant", depth: 0}))
         |> with_addendum(Map.get(state, :system_addendum)),
       messages: state.history,
       model: state.chat_model,
@@ -4018,7 +4019,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       role: "lead",
       speed_role: :main,
       system:
-        Prompts.lead(state.project, state.settings.max_concurrent_agents, prompt_opts(state)),
+        Prompts.lead(
+          state.project,
+          state.settings.max_concurrent_agents,
+          prompt_opts(state, %{role: "lead", depth: 0})
+        ),
       messages: [%{role: "user", content: state.prompt}],
       model: state.chat_model,
       # pass 80 E1: the Lead runs on the main model, at the main level.
@@ -4055,9 +4060,11 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
   end
 
+  # The task is marked here (`Context.pin/1`), before a steer can join the opening messages of an
+  # agent that has not started yet and be taken for it.
   defp new_agent(spec),
     do: %{
-      spec: spec,
+      spec: %{spec | messages: Context.pin(spec.messages)},
       sup: nil,
       server: nil,
       ref: nil,
@@ -4126,15 +4133,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       model: spec.model,
       # spec 72 C5: append structured_output ref when output_schema is present.
       tools:
-        (Map.get(spec, :tools) ||
-           (Tools.for_agent(spec.role, spec.depth, settings.max_agent_depth, mode(state),
-              project_id: state.project.id,
-              command: command(state),
-              ultra: ultra?(state)
-            ) ++ consensus_tools(state, spec))
-           # spec 72 A4: apply the agent definition's tool allow-list
-           |> profile_tools(state)
-           |> Tools.filter_tools(Map.get(spec, :tool_allow_list))) ++
+        (Map.get(spec, :tools) || agent_tools(state, spec)) ++
           List.wrap(Map.get(spec, :structured_ref)),
       depth: spec.depth,
       max_turns: Map.get(spec, :max_turns) || settings.max_agent_turns,
@@ -4416,7 +4415,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   # spec 73 T7: the definition body and the structured-output note ride along
   # (`system_extra`); only the base is rebuilt for the isolated root.
   defp agent_system(state, %{role: "sub"} = spec, root, branch) when is_binary(branch) do
-    Prompts.sub_agent(%{state.project | root_path: root}, spec.name, prompt_opts(state)) <>
+    Prompts.sub_agent(%{state.project | root_path: root}, spec.name, prompt_opts(state, spec)) <>
       Map.get(spec, :system_extra, "") <>
       "\nYou work in an isolated git worktree of the project at #{root} (branch #{branch}). " <>
       "Every path is relative to that directory; do not touch files outside it. " <>
@@ -4477,7 +4476,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp same_model?(_a, _b), do: false
 
   defp worker_system(state, project, name, capability, schema, system_extra) do
-    Prompts.worker(project, name, Keyword.merge(prompt_opts(state), capability: capability)) <>
+    tools = for tool <- Tools.for_worker(capability, state.project.id), do: tool.name
+    opts = Keyword.merge(prompt_opts(state), capability: capability, tools: tools)
+
+    Prompts.worker(project, name, opts) <>
       if(schema, do: Prompts.structured_output_note(), else: "") <>
       if(system_extra, do: "\n\n" <> system_extra, else: "")
   end
@@ -5746,12 +5748,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           text =
             cond do
               String.trim(assistant_text) != "" -> assistant_text
+              turn_limit?(run, error_kind) -> ""
               match?({:ok, _}, result) -> elem(result, 1)
               true -> ""
             end
 
           text = if status == "stopped", do: text <> "\n\n_(stopped)_", else: text
           text = with_stopped_note(text, state.stopped_at_end)
+
+          text =
+            if turn_limit?(run, error_kind), do: with_turn_limit_note(text, state), else: text
 
           update =
             if state.assistant_message do
@@ -5828,7 +5834,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     opts =
       [create_messages: creates, touch: conv_id] ++
         if(update, do: [update_message: update], else: []) ++
-        case goal_settlement(run, status) do
+        case goal_settlement(run, status, error_kind) do
           nil -> []
           pair -> [goal: pair]
         end
@@ -5917,16 +5923,19 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
   # Spec 13 §10: nothing used to set a goal to `done`, so the composer kept a
   # goal bar for a goal that had long been reached. A run that finished cleanly
-  # closes its goal; a failed or stopped run only pauses it, so ▶ resumes.
+  # closes its goal; a failed or stopped run only pauses it, so ▶ resumes, and so
+  # does one that ran out of turns: it is stored as done, but was still working.
   #
   # spec 55 T8: what to write for the goal, decided here, written by `Writes.finish_turn/3`.
-  defp goal_settlement(%{goal_id: goal_id} = run, status)
+  defp goal_settlement(run, status, error_kind \\ nil)
+
+  defp goal_settlement(%{goal_id: goal_id} = run, status, error_kind)
        when is_binary(goal_id) and status in ["done", "failed", "stopped"] do
     case Conversations.get_goal(goal_id) do
       # Only the run that is currently pursuing the goal may close it — a
       # stale run finishing late never touches a goal someone re-started.
       %{status: "active", run_id: rid} = goal when rid in [nil, run.id] ->
-        if status == "done",
+        if status == "done" and error_kind != :turn_budget,
           do: {goal, %{status: "done", finished_at: now()}},
           else: {goal, %{status: "paused"}}
 
@@ -5935,7 +5944,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
   end
 
-  defp goal_settlement(_run, _status), do: nil
+  defp goal_settlement(_run, _status, _error_kind), do: nil
 
   # spec 74 BUGS-19: every agent that is neither finished nor the root is
   # stopped (`parent_stopped`) and settled; the names, in tree order, are kept
@@ -5977,6 +5986,19 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         Enum.join(names, ", ") <> ")_"
 
     if String.trim(text) == "", do: note, else: text <> "\n\n" <> note
+  end
+
+  # A chat turn, judged or not, that ran out of turns is stored as done. Its answer
+  # says that it stopped there: the user reads it, and so does the next turn.
+  defp turn_limit?(run, error_kind), do: run.kind == "chat" and error_kind == :turn_budget
+
+  defp with_turn_limit_note(text, state) do
+    turns = state.nodes[state.root_node_id].turn
+
+    if String.trim(text) == "",
+      do:
+        "_(Stopped after #{turns} turns, before an answer was written; send a message to go on.)_",
+      else: text <> "\n\n_(Stopped after #{turns} turns; send a message to go on.)_"
   end
 
   # spec 55 T8: a finish that is waiting for `:finish_retry` keeps the process.

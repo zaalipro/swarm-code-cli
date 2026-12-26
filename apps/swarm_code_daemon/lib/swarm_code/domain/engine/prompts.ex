@@ -15,7 +15,8 @@ defmodule SwarmCode.Domain.Engine.Prompts do
   saved memory and, in plan mode, the read-only instruction.
 
   `opts` accepts `:goal`, `:mode` (`"build"` | `"plan"`), `:instructions` and
-  `:memory` (see `SwarmCode.Domain.Engine.ProjectContext`). `assistant/2` reads three
+  `:memory` (see `SwarmCode.Domain.Engine.ProjectContext`), and `:skills`, which only an
+  agent with `load_skill` among its `:tools` is told. `assistant/2` reads three
   more: `:ultra`, `:command` and `:consensus` (spec 37 §4.3 — the map of
   `SwarmCode.Domain.Engine.Consensus.config/1`, which appends the planner block).
   """
@@ -35,6 +36,13 @@ defmodule SwarmCode.Domain.Engine.Prompts do
       section(
         "Memory (facts saved earlier — trust them, update them with the remember tool when they change):",
         opts[:memory]
+      ),
+      if("load_skill" in (opts[:tools] || []),
+        do:
+          section(
+            "Skills here (load one with load_skill when the task calls for it; without a name it lists all; each line is the skill's own description):",
+            opts[:skills]
+          )
       ),
       if(mode == "plan", do: @plan_mode)
     ]
@@ -577,6 +585,11 @@ defmodule SwarmCode.Domain.Engine.Prompts do
       %Message{role: "user"} = m ->
         m |> user_message(recent) |> mark_research(m.research_ids)
 
+      # What this turn did is added behind its answer by the agent that receives the
+      # history (`Engine.TurnDigest`), so a turn that ended without one is marked too.
+      %Message{role: "assistant", content: content, run_id: run_id} when is_binary(run_id) ->
+        [%{role: "assistant", content: content || "", turn_digest: run_id}]
+
       %Message{role: "assistant", content: content} when content != "" ->
         [%{role: "assistant", content: content}]
 
@@ -653,26 +666,4 @@ defmodule SwarmCode.Domain.Engine.Prompts do
   # history (`Engine.ResearchContext.expand/1`), off the caller's process.
   defp mark_research([message], [_ | _] = ids), do: [Map.put(message, :research_ids, ids)]
   defp mark_research(converted, _ids), do: converted
-
-  @omitted_line ~r/\A\[image .* omitted\]\z/
-
-  @doc """
-  spec 74 BUGS-31: `text` followed by the `[image … omitted]` lines
-  `history_to_messages/1` appended to `converted` — the Engine replaces the
-  newest user message's content with the turn's prompt, and the model must
-  still be told which of its images were left out.
-  """
-  @spec keep_omitted(String.t(), String.t()) :: String.t()
-  def keep_omitted(text, converted) when is_binary(converted) do
-    converted
-    |> String.split("\n")
-    |> Enum.reverse()
-    |> Enum.take_while(&Regex.match?(@omitted_line, &1))
-    |> case do
-      [] -> text
-      lines -> text <> "\n" <> (lines |> Enum.reverse() |> Enum.join("\n"))
-    end
-  end
-
-  def keep_omitted(text, _converted), do: text
 end

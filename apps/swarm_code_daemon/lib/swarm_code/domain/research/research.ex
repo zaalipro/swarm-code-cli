@@ -36,6 +36,8 @@ defmodule SwarmCode.Domain.Research.Research do
     field(:run_id, :binary_id)
     field(:conversation_id, :binary_id)
     field(:project_id, :binary_id)
+    # `finished_at - started_at` is the time the research worked. For one whose
+    # report was written later, the wait in between is not in it.
     field(:started_at, :utc_datetime_usec)
     field(:finished_at, :utc_datetime_usec)
     # Spec 40 §1.0: a model of this research's own, over every Settings tier.
@@ -47,7 +49,9 @@ defmodule SwarmCode.Domain.Research.Research do
     # Spec 48 §2: what `report_path` currently *is* — "rendered" (the instant
     # `HtmlRender` one), "designing" (the designed pass is running in the
     # background), "designed", or "failed" (a design ran and produced nothing;
-    # the rendered report stands). NULL is a row from before pass 42.
+    # the rendered report stands). NULL is a row from before pass 42. "writing"
+    # beside the status "running": the report of a research that had ended
+    # without one is being written from its notes (`Research.writing?/1`).
     field(:design_state, :string)
     # spec 74 EFFICIENCY-60: `length(sources)` on a projected index row, whose
     # `sources` are not loaded (`Research.list(project: true)`).
@@ -69,7 +73,7 @@ defmodule SwarmCode.Domain.Research.Research do
     |> validate_length(:question, max: @question_max)
     |> validate_inclusion(:status, @statuses)
     |> validate_format(:effort, SwarmCode.Domain.LLM.Efforts.key_format())
-    |> validate_inclusion(:design_state, ~w(rendered designing designed failed))
+    |> validate_inclusion(:design_state, ~w(rendered designing designed failed writing))
     |> validate_change(:level, fn :level, level ->
       if Levels.valid?(level), do: [], else: [level: "is not a research level"]
     end)

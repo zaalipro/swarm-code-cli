@@ -3298,8 +3298,8 @@ defmodule SwarmCode.Domain.Conversations do
 
   @doc """
   The children of a node without their results (spec 73 T86): `op_type`,
-  `status`, `title` and `position`, in position order — what a summary needs
-  without the result column, which is most of a node row.
+  `status`, `title`, `detail` and `position`, in position order — what a summary
+  needs without the result column, which is most of a node row.
   """
   @spec child_ops_summary(String.t(), String.t()) :: [map()]
   def child_ops_summary(run_id, parent_id),
@@ -3308,7 +3308,7 @@ defmodule SwarmCode.Domain.Conversations do
         from(n in Node,
           where: n.run_id == ^run_id and n.parent_id == ^parent_id,
           order_by: n.position,
-          select: map(n, [:op_type, :status, :title, :position])
+          select: map(n, [:op_type, :status, :title, :detail, :position])
         )
       )
 

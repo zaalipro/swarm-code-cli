@@ -696,6 +696,34 @@ defmodule SwarmCode.Domain.Workflows do
     )
   end
 
+  @doc """
+  How many journal entries each of `run_ids` has; a run without any is not in the map. Entries
+  only go when the user retries a run, so between two automatic resumes a longer journal is a
+  new entry. Answered from the index: no result is read.
+  """
+  @spec journal_lengths([String.t()]) :: %{String.t() => pos_integer()}
+  def journal_lengths(run_ids) do
+    Repo.all(
+      from(e in JournalEntry,
+        where: e.run_id in ^run_ids,
+        group_by: e.run_id,
+        select: {e.run_id, count()}
+      )
+    )
+    |> Map.new()
+  end
+
+  @doc "Which of `run_ids` are running."
+  @spec running_ids([String.t()]) :: [String.t()]
+  def running_ids(run_ids) do
+    Repo.all(
+      from(r in Conversations.Run,
+        where: r.id in ^run_ids and r.status == "running",
+        select: r.id
+      )
+    )
+  end
+
   @doc "How many runs are running or waiting for the user (rail badge)."
   def active_count do
     Repo.one(
@@ -1249,7 +1277,10 @@ defmodule SwarmCode.Domain.Workflows do
     end
   end
 
+  # Resume and Retry failed, both the user's own; the watchdog's resume does not come here.
   defp claim_resume(wf, run, prior, opts) do
+    SwarmCode.Domain.Workflows.Runner.Watchdog.forget(run.id)
+
     result =
       try do
         do_resume(wf, %{run | status: prior}, Keyword.put(opts, :claimed?, true))
@@ -1321,6 +1352,50 @@ defmodule SwarmCode.Domain.Workflows do
     end
   end
 
+  @doc """
+  Ends the automatic resumes of a run that got no further in `resumes` of them: it stays
+  paused, as `pause_kind: "no_progress"` with why it parked, until the user resumes it. One
+  conditional UPDATE, so a run that was resumed, stopped or deleted meanwhile is left alone.
+  """
+  @spec give_up_parked(String.t(), pos_integer()) :: :ok | {:error, term()}
+  def give_up_parked(run_id, resumes) do
+    paused =
+      from(r in Conversations.Run, where: r.id == ^run_id and r.status == "paused", select: r.id)
+
+    words = "Tried to resume it #{resumes} times without getting any further. "
+
+    given_up =
+      Repo.retry(:workflow_update_run, fn ->
+        Repo.update_all(
+          from(w in Run,
+            where:
+              w.run_id == ^run_id and w.pause_kind == "infrastructure" and
+                w.run_id in subquery(paused),
+            update: [
+              set: [
+                pause_kind: "no_progress",
+                pause_message: fragment("? || coalesce(?, '')", ^words, w.pause_message),
+                updated_at: ^DateTime.utc_now()
+              ]
+            ]
+          ),
+          []
+        )
+      end)
+
+    case given_up do
+      {1, _rows} ->
+        if wf = get_run_row(run_id), do: broadcast(wf.conversation_id, wf)
+        :ok
+
+      {0, _rows} ->
+        {:error, :not_paused}
+
+      {:error, :database_busy} = busy ->
+        busy
+    end
+  end
+
   # Conditional on the status this claim set, so a Stop that landed since is
   # never overwritten (and a settled start failure, already "paused", is left
   # alone). If even "paused" cannot be written, "interrupted" is the fallback
@@ -1337,7 +1412,7 @@ defmodule SwarmCode.Domain.Workflows do
         ),
         set: [
           pause_kind: "infrastructure",
-          pause_message: "could not resume this run automatically; retrying"
+          pause_message: "could not resume this run automatically"
         ]
       )
 

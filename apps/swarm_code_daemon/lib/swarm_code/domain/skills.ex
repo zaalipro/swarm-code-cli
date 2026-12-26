@@ -8,12 +8,20 @@ defmodule SwarmCode.Domain.Skills do
   there is one set of rules to learn for both.
   """
 
+  alias SwarmCode.Domain.Projects
   alias SwarmCode.Domain.Projects.Workspace
   alias SwarmCode.Domain.Skills.Skill
 
   # A skill is prompt text, and prompt text is the scarcest thing an agent has.
   @asset_cap 24_000
   @prompt_cap 80_000
+
+  # What `index/1` gives: this many skills, their whole names and one line of each. A name of
+  # more than 64 bytes takes the rest from its line.
+  @index_max 20
+  @index_name_bytes 64
+  @index_line_bytes 160
+  @index_head_bytes 8_192
 
   @doc "Every skill visible in `project`, shadowed names removed."
   @spec list(map() | nil) :: [Skill.t()]
@@ -34,7 +42,7 @@ defmodule SwarmCode.Domain.Skills do
     # spec 60 T23: only the named skill is read, project → user → builtin (the
     # precedence `list/1` gives), and the name cannot leave the skills dir
     # (RD-2: `.` and `..` match the character class and are refused too).
-    if name =~ ~r/^[A-Za-z0-9._-]+$/ and name not in [".", ".."] do
+    if loadable?(name) do
       Enum.find_value(
         [{project_dir(project), "project", project_root(project)}, {user_dir(), "user", nil}],
         fn {dir, scope, root} ->
@@ -44,6 +52,33 @@ defmodule SwarmCode.Domain.Skills do
     else
       nil
     end
+  end
+
+  defp loadable?(name), do: name =~ ~r/\A[A-Za-z0-9._-]+\z/ and name not in [".", ".."]
+
+  @doc """
+  What an agent is told about the skills there are: `{name, description}` of the
+  project's, then of the user's, each by name, and whether there are more than the
+  #{@index_max} given. The built-in ones are not in it. Only the head of each
+  `SKILL.md` is read.
+
+  Every name loads the skill that is described (`get/2`): a user's skill that a
+  project's hides is left out, also when the project is not trusted and its own
+  skills are therefore not named.
+  """
+  @spec index(map() | nil) :: {[{String.t(), String.t()}], boolean()}
+  def index(project \\ nil) do
+    dir = project_dir(project)
+    root = project_root(project)
+    own = if Projects.trusted?(project), do: heads(dir, root), else: []
+
+    users =
+      user_dir()
+      |> heads(nil)
+      |> Stream.reject(fn {name, _line} -> is_binary(dir) and head(dir, name, root) != nil end)
+
+    found = own |> Stream.concat(users) |> Enum.take(@index_max + 1)
+    {Enum.take(found, @index_max), length(found) > @index_max}
   end
 
   @doc "The built-in skills, parsed once and cached in `:persistent_term`."
@@ -146,18 +181,96 @@ defmodule SwarmCode.Domain.Skills do
     end
   end
 
-  # The first non-blank line that is not the `# title`.
-  defp description(text) do
-    text
-    |> String.split("\n")
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
-    |> List.first()
-    |> case do
-      nil -> ""
-      line -> String.slice(line, 0, 160)
+  defp heads(nil, _root), do: []
+
+  defp heads(dir, root) do
+    case File.ls(dir) do
+      {:ok, entries} ->
+        entries
+        |> Enum.filter(&loadable?/1)
+        |> Enum.sort()
+        |> Stream.map(&head(dir, &1, root))
+        |> Stream.reject(&is_nil/1)
+
+      _other ->
+        []
     end
   end
+
+  defp head(dir, name, root) do
+    skill_md = Path.join([dir, name, "SKILL.md"])
+
+    with true <- confined?(root, Path.join(dir, name)) and confined?(root, skill_md),
+         true <- File.regular?(skill_md),
+         {:ok, data} when is_binary(data) or data == :eof <-
+           File.open(skill_md, [:read, :binary], &IO.binread(&1, @index_head_bytes)) do
+      text = if is_binary(data), do: data, else: ""
+      bytes = @index_line_bytes - max(byte_size(name) - @index_name_bytes, 0)
+      {name, text |> description(byte_size(text) == @index_head_bytes) |> cut(bytes)}
+    else
+      _unreadable -> nil
+    end
+  end
+
+  # One line: the `description:` of a front matter block, else the first line of the
+  # text that is not the `# title`. `part?` says that `text` is only the start of the file.
+  defp description(text, part? \\ false) do
+    {front, body} = text |> String.split(~r/\r?\n/) |> front_matter(part?)
+
+    line =
+      case front_description(front) do
+        "" ->
+          Enum.find(body, "", fn line ->
+            line = String.trim(line)
+            line not in ["", "---"] and not String.starts_with?(line, "#")
+          end)
+
+        line ->
+          line
+      end
+
+    line
+    |> String.replace_invalid("")
+    |> String.replace(~r/\p{Cf}+/u, "")
+    |> String.replace(~r/[\s\p{Cc}\p{Zl}\p{Zp}]+/u, " ")
+    |> String.trim()
+    |> String.slice(0, 160)
+  end
+
+  # A block without its end is one when the rest of the file was not read and it starts with a key.
+  defp front_matter(["---" <> rest | lines] = all, part?) do
+    with "" <- String.trim(rest),
+         {front, ended} <- Enum.split_while(lines, &(String.trim_trailing(&1) != "---")),
+         true <- ended != [] or (part? and List.first(front, "") =~ ~r/\A[\w-]+:/) do
+      {front, Enum.drop(ended, 1)}
+    else
+      _no_block -> {[], all}
+    end
+  end
+
+  defp front_matter(lines, _part?), do: {[], lines}
+
+  # The value can go on in indented lines, after `|` or `>` or by itself.
+  defp front_description(front) do
+    case Enum.drop_while(front, &(not String.starts_with?(&1, "description:"))) do
+      ["description:" <> value | rest] ->
+        value = if value =~ ~r/\A\s*[|>][-+]?\s*\z/, do: "", else: value
+
+        [value | Enum.take_while(rest, &(&1 =~ ~r/\A\s+\S/))]
+        |> Enum.map_join(" ", &String.trim/1)
+        |> String.trim()
+        |> String.replace(~r/\A(["'])(.*)\1\z/s, "\\2")
+
+      [] ->
+        ""
+    end
+  end
+
+  defp cut(line, bytes) when byte_size(line) <= bytes, do: line
+  defp cut(_line, bytes) when bytes < 3, do: ""
+
+  defp cut(line, bytes),
+    do: (line |> binary_part(0, bytes - 3) |> String.replace_invalid("")) <> "…"
 
   defp assets(dir, root) do
     case File.ls(dir) do

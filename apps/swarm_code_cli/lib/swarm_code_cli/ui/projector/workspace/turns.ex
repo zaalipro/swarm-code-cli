@@ -1348,10 +1348,14 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
     end
   end
 
-  @doc "`retrying 2/5 · HTTP 500` while the run retries, or nil."
+  @doc """
+  `retrying 2/5 · HTTP 500` while the run retries, `waiting for the network ·
+  29m left` while its call waits, or nil.
+  """
   def retry_words(run) do
     case Map.get(run, :retry_detail) do
       "retrying" <> _ = detail -> detail
+      "waiting " <> _ = detail -> detail
       detail when is_binary(detail) and detail != "" -> "retrying " <> detail
       _ -> nil
     end

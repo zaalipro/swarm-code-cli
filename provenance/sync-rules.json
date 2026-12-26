@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "3ec50609440d061e998368104965be221748357b",
+  "upstream_commit": "e2de650a9a29706f91235dbb8e61da354bfcf43b",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -163,6 +163,7 @@
         "tools/polish62_output_budget_test.exs",
         "tools/polish63_yield_test.exs",
         "tools/polish74_bo2_command_safety_test.exs",
+        "wave2_engine_perf_test.exs",
         "workflows/host_test.exs",
         "workflows/panel_bound_test.exs",
         "workflows/pass76_host_read_test.exs",
@@ -177,6 +178,7 @@
       "rewrite": true,
       "format": true,
       "files": [
+        "local_name.ex",
         "loopback_http.ex"
       ]
     }

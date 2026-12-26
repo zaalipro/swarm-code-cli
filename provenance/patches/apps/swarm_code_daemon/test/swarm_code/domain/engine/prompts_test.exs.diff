@@ -1,8 +1,8 @@
-# CLI-local change to test/swarm_code/engine/prompts_test.exs at 3ec5060, after the rewrite
+# CLI-local change to test/swarm_code/engine/prompts_test.exs at e2de650, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/test/swarm_code/domain/engine/prompts_test.exs
 +++ b/apps/swarm_code_daemon/test/swarm_code/domain/engine/prompts_test.exs
-@@ -65,56 +65,6 @@
+@@ -82,56 +82,6 @@
      assert Prompts.lead(@project, 2, mode: "plan") =~ "PLAN MODE"
    end
  

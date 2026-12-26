@@ -177,7 +177,7 @@ defmodule SwarmCode.Domain.Engine do
          {:ok, conversation} <- Conversations.set_title_from(conversation, text),
          # Spec 17 §2.6: the message that launched this run points at it, so the
          # pairing never has to guess from timestamps.
-         {:ok, %{user: _user_message, assistant: assistant, run: run}} <-
+         {:ok, %{user: user, assistant: assistant, run: run}} <-
            open_turn(
              conversation.id,
              # spec 67 T9 (B34): the row the compaction chain already stored, or
@@ -220,9 +220,11 @@ defmodule SwarmCode.Domain.Engine do
           conversation.id,
           4 * SwarmCode.Domain.Engine.Context.budget(chat.model, settings)
         )
+        # The empty row this turn's own answer goes into is not history yet.
+        |> Enum.reject(&(&1.id == assistant.id))
+        |> ask_last(user, prompt, opts[:launched_by_run_id])
         |> note_in_flight(in_flight)
         |> Prompts.history_to_messages(&note_in_flight(&1, in_flight))
-        |> replace_last_user(prompt)
 
       # spec 70 D3: the session_start hook's output joins the instructions —
       # spec 73 T8: in the RunServer's boot, as owned work, never in the
@@ -535,6 +537,9 @@ defmodule SwarmCode.Domain.Engine do
   # invisible here alone, so the compactor read a window `start_llm/1` then
   # trimmed the front off — the summary was written from a history that had
   # already lost its beginning, silently (spec 51 §6.6's own regression).
+  #
+  # The notes about what the turns did (`Engine.TurnDigest`) take no room here:
+  # the compactor reads as many of them as fit beside the messages.
   defp compact_window_bytes(model, settings),
     do: 4 * SwarmCode.Domain.Engine.Context.budget(model, settings) - @compact_margin
 
@@ -961,17 +966,19 @@ defmodule SwarmCode.Domain.Engine do
       quoted <> "\"]"
   end
 
-  defp replace_last_user(history, prompt) do
-    case Enum.reverse(history) do
-      # spec 74 BUGS-31: the `[image … omitted]` lines of the newest message
-      # survive the swap to the prompt.
-      [%{role: "user"} = last | rest] ->
-        Enum.reverse([%{last | content: Prompts.keep_omitted(prompt, last.content)} | rest])
-
-      _ ->
-        history
-    end
+  # The rows a turn reads end with the message that launched it, once, with what the model is
+  # asked as its words. It is not always the last one stored: while a turn waited for a
+  # compaction, another one can have been asked and answered.
+  #
+  # The turn after a finished workflow has no message of its own. Its prompt has what the
+  # workflow reported, so that row is left out.
+  defp ask_last(rows, nil, prompt, launched_by) do
+    Enum.reject(rows, &(&1.role == "workflow" and &1.run_id == launched_by)) ++
+      [%Conversations.Message{role: "user", content: prompt}]
   end
+
+  defp ask_last(rows, user, prompt, _launched_by),
+    do: Enum.reject(rows, &(&1.id == user.id)) ++ [%{user | content: prompt}]
 
   @doc """
   Steers the running chat run of `conversation_id`: persists `text` as a user

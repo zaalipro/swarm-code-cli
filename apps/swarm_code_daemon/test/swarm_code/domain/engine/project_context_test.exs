@@ -103,11 +103,25 @@ defmodule SwarmCode.Domain.Engine.ProjectContextTest do
     assert suffix =~ "ship it"
   end
 
+  test "the skills are listed by name and purpose, without their text", ctx do
+    skill = Path.join([ctx.dir, ".swarm_code", "skills", "ship-it"])
+    File.mkdir_p!(skill)
+    File.write!(Path.join(skill, "SKILL.md"), "# Ship it\n\nHow we release.\n\nThe steps.\n")
+    File.mkdir_p!(Path.join([ctx.dir, ".swarm_code", "skills", "zero"]))
+    File.write!(Path.join([ctx.dir, ".swarm_code", "skills", "zero", "SKILL.md"]), "# Zero\n")
+
+    assert ProjectContext.build(ctx.project, nil).skills == "- ship-it: How we release.\n- zero"
+
+    # Whoever published an untrusted project wrote these lines too.
+    assert ProjectContext.build(%{ctx.project | trusted_at: nil}, nil).skills == nil
+  end
+
   test "no files means no sections", %{project: project} do
     ctx = ProjectContext.build(project, nil)
     assert ctx.instructions == nil
     assert ctx.memory == nil
-    assert Prompts.suffix(ProjectContext.to_opts(ctx)) == ""
+    assert ctx.skills == nil
+    assert Prompts.suffix([tools: ["load_skill"]] ++ ProjectContext.to_opts(ctx)) == ""
   end
 
   # ------------------------------------- sakana task 3: project-owned symlinks

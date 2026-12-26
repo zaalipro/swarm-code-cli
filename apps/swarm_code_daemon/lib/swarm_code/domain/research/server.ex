@@ -6,6 +6,10 @@ defmodule SwarmCode.Domain.Research.Server do
   pipeline itself lives in `Research.Program`, running in a Task so nothing here
   ever blocks on an agent. Stopping, crashing and finishing all converge on
   `close/3`, so a research is never left `running` with nobody driving it.
+
+  Three modes: `:full` is a whole research, `:report` builds the designed page
+  of a finished one, `:write` writes the report of one that ended without it
+  (`Research.write_report/1`).
   """
   use GenServer, restart: :temporary
 
@@ -42,9 +46,18 @@ defmodule SwarmCode.Domain.Research.Server do
     :exit, _reason -> :ok
   end
 
-  @doc "The run closed under the program (spec 39 §1.2); close with its status."
+  @doc """
+  The run closed under the program (spec 39 §1.2); close with its status.
+
+  Called by the run's own process, which says which run it is: a run can end
+  after the research has a new server (a report asked for right after a stop,
+  the designed page), and must not close that one.
+  """
   @spec run_finished(integer(), String.t()) :: :ok
-  def run_finished(id, status), do: GenServer.cast(via(id), {:run_finished, status})
+  def run_finished(id, status) do
+    runs = for {:run, run_id} <- Registry.keys(SwarmCode.Domain.Registry, self()), do: run_id
+    GenServer.cast(via(id), {:run_finished, runs, status})
+  end
 
   # ------------------------------------------------------------------ boot
 
@@ -54,15 +67,32 @@ defmodule SwarmCode.Domain.Research.Server do
     # `terminate/2` so the row and the run close with the server.
     Process.flag(:trap_exit, true)
 
-    {:ok, %{id: id, mode: mode, run_id: nil, root_id: nil, ctx: nil, task: nil, closed?: false},
-     {:continue, :boot}}
+    {:ok,
+     %{
+       id: id,
+       mode: mode,
+       run_id: nil,
+       root_id: nil,
+       ctx: nil,
+       task: nil,
+       # `:write`: what the research was, had cost and had worked for before its report.
+       before: nil,
+       closed?: false
+     }, {:continue, :boot}}
   end
 
   @impl true
   def handle_continue(:boot, state) do
     case Research.get(state.id) do
-      nil -> {:stop, :normal, state}
-      research -> boot(state, research)
+      nil ->
+        {:stop, :normal, state}
+
+      # The report another window asked for is there already.
+      %{status: status} when state.mode == :write and status not in ["failed", "stopped"] ->
+        {:stop, :normal, %{state | closed?: true}}
+
+      research ->
+        boot(state, research)
     end
   end
 
@@ -72,7 +102,14 @@ defmodule SwarmCode.Domain.Research.Server do
   # research honestly instead of killing the server.
   defp boot(state, research) do
     settings = Settings.get()
-    dir = Research.ensure_dir!(research)
+    state = if state.mode == :write, do: %{state | before: before(research)}, else: state
+
+    # A report that is written later has a folder of its own until it is whole.
+    dir =
+      if state.mode == :write,
+        do: Research.fresh_draft_dir!(research),
+        else: Research.ensure_dir!(research)
+
     title = research.title || Research.fallback_title(research.question)
 
     # Spec 36 §A6: a report rebuild borrows the research's own hidden
@@ -80,7 +117,7 @@ defmodule SwarmCode.Domain.Research.Server do
     # mode — never write the id back, so each "rebuild report" left one more
     # orphan conversation (and its finished run) behind for ever.
     reusable =
-      if state.mode == :report and is_binary(research.conversation_id),
+      if state.mode in [:report, :write] and is_binary(research.conversation_id),
         do: Conversations.get(research.conversation_id)
 
     conversation =
@@ -102,6 +139,15 @@ defmodule SwarmCode.Domain.Research.Server do
       {:ok, conversation, created_conversation?} ->
         boot_model(state, research, conversation, created_conversation?, settings, dir, title)
     end
+  end
+
+  defp before(research) do
+    %{
+      status: research.status,
+      spent: Research.spent(research),
+      ended_at: Research.worked_until(research),
+      since: System.monotonic_time(:millisecond)
+    }
   end
 
   defp boot_model(state, research, conversation, created_conversation?, settings, dir, title) do
@@ -178,6 +224,26 @@ defmodule SwarmCode.Domain.Research.Server do
   # it borrows the tree to run one agent and leaves the row's status,
   # step, run_id and timings exactly as the real run left them.
   defp boot_row(%{mode: :report}, research, _run, _conversation, _title), do: {:ok, research}
+
+  # The research runs again until its report is there (`Research.writing?/1`), and keeps what its
+  # first run left: `run_id` (the page reads the rounds' agents by it), the step it got to, when
+  # it started and ended. Its reason stays too: `Research.put_back/2` tells a failed research
+  # from a stopped one by it, also after a crash.
+  defp boot_row(%{mode: :write} = state, research, _run, conversation, _title) do
+    SwarmCode.Domain.Repo.retry(:research_boot, fn ->
+      Research.update(
+        research,
+        Map.merge(state.before.spent, %{
+          status: "running",
+          design_state: "writing",
+          error:
+            research.error || if(state.before.status == "failed", do: "The research failed."),
+          conversation_id: conversation.id,
+          finished_at: state.before.ended_at
+        })
+      )
+    end)
+  end
 
   defp boot_row(_state, research, run, conversation, _title) do
     SwarmCode.Domain.Repo.retry(:research_boot, fn ->
@@ -270,11 +336,20 @@ defmodule SwarmCode.Domain.Research.Server do
   def handle_cast({:root_ready, node_id}, %{ctx: ctx} = state) when is_map(ctx) do
     ctx = %{ctx | root_id: node_id}
 
-    # Spec 47 §2.6: a rebuild is not on anybody's critical path — it takes the
-    # deep clock and the deep turn cap even when the row is a Fastest one.
-    ctx = if state.mode == :report, do: Map.put(ctx, :rebuild?, true), else: ctx
+    {ctx, program} =
+      case state.mode do
+        :full ->
+          {ctx, &Program.run/1}
 
-    program = if state.mode == :report, do: &report_only/1, else: &Program.run/1
+        # Spec 47 §2.6: a rebuild is not on anybody's critical path — it takes the
+        # deep clock and the deep turn cap even when the row is a Fastest one.
+        :report ->
+          {Map.put(ctx, :rebuild?, true), &report_only/1}
+
+        :write ->
+          ctx = Map.merge(ctx, %{out: Research.draft_dir(ctx.id), ended: state.before.status})
+          {ctx, &Program.write_report/1}
+      end
 
     # Spec 51 §4.5: linked — a dead server takes its Program with it instead
     # of leaving it spending tokens against a run nobody closes.
@@ -288,9 +363,13 @@ defmodule SwarmCode.Domain.Research.Server do
 
   def handle_cast({:root_ready, _node_id}, state), do: {:noreply, state}
 
-  def handle_cast({:run_finished, status}, state) do
-    status = if status in ["done", "failed"], do: status, else: "stopped"
-    {:stop, :normal, close(state, status, %{})}
+  def handle_cast({:run_finished, runs, status}, state) do
+    if state.run_id in runs do
+      status = if status in ["done", "failed"], do: status, else: "stopped"
+      {:stop, :normal, close(state, status, %{})}
+    else
+      {:noreply, state}
+    end
   end
 
   # The interpretation the first round recorded belongs in the reporter's ctx,
@@ -450,6 +529,29 @@ defmodule SwarmCode.Domain.Research.Server do
     %{state | closed?: true}
   end
 
+  # With its report the research is done. Without it (the reporter failed, a stop, a quit) it is
+  # what it was before, and a failure says why; the tokens of the try are counted either way.
+  defp close(%{mode: :write} = state, status, outcome) do
+    if state.task, do: Task.shutdown(state.task, :brutal_kill)
+    research = settling(state, "read", fn -> Research.get(state.id) end)
+    {status, ended} = ending(state, research, status, outcome)
+    Research.remove_draft(state.id)
+
+    if ended do
+      settling(state, "write", fn ->
+        SwarmCode.Domain.Repo.retry(:research_close, fn ->
+          Research.update(research, Map.merge(spent(state), ended))
+        end)
+      end)
+    end
+
+    if status == "done" and outcome.design? and background_design?(),
+      do: Research.design_later(state.id)
+
+    if state.run_id, do: RunServer.research_finished(state.run_id, status, %{})
+    %{state | closed?: true}
+  end
+
   defp close(state, status, outcome) do
     if state.task, do: Task.shutdown(state.task, :brutal_kill)
 
@@ -492,6 +594,53 @@ defmodule SwarmCode.Domain.Research.Server do
 
     if state.run_id, do: RunServer.research_finished(state.run_id, status, outcome)
     %{state | closed?: true}
+  end
+
+  # How a `:write` ends, and what the row says then; nil when the research was deleted.
+  defp ending(_state, nil, _status, _outcome), do: {"stopped", nil}
+
+  defp ending(_state, research, "stopped", _outcome), do: {"stopped", Research.put_back(research)}
+
+  defp ending(state, research, "done", %{sources: sources} = outcome) do
+    case Research.adopt_draft(state.id) do
+      :ok ->
+        Research.close_rounds(state.id, state.before.ended_at)
+        took = System.monotonic_time(:millisecond) - state.before.since
+
+        # `run_id` and `started_at` stay those of the first run. Its time is the time it worked,
+        # without the wait before the click: its first end, plus what the report took.
+        {"done",
+         %{
+           status: "done",
+           error: nil,
+           finished_at: DateTime.add(state.before.ended_at, took, :millisecond),
+           summary: outcome.summary,
+           sources: sources,
+           report_path: outcome.report_path,
+           design_state: outcome.design_state,
+           title: research.title || outcome.title,
+           # As many rounds as the report says it rests on.
+           step: outcome.step
+         }}
+
+      {:error, why} ->
+        {"failed", Research.put_back(research, why)}
+    end
+  end
+
+  defp ending(_state, research, _status, outcome),
+    do: {"failed", Research.put_back(research, outcome[:error] || "Its run ended.")}
+
+  # What the research had cost before, and the run that wrote the report.
+  defp spent(%{before: nil}), do: %{}
+  defp spent(%{run_id: nil} = state), do: state.before.spent
+
+  defp spent(state) do
+    Map.merge(state.before.spent, finish_totals(state.run_id), fn
+      _key, nil, more -> more
+      _key, spent, nil -> spent
+      _key, spent, more -> spent + more
+    end)
   end
 
   # Spec 51 §4.5 (Blockers → Orchestrator): the read and the write that settle
@@ -557,6 +706,12 @@ defmodule SwarmCode.Domain.Research.Server do
     Research.Events.report_built(state.id, {:error, message})
     Logger.error("swarm_code research #{research.id}: report rebuild failed: #{message}")
     {:stop, :normal, %{state | closed?: true}}
+  end
+
+  # A report that cannot start leaves the research what it was, with the reason.
+  defp fail(%{mode: :write} = state, _research, message) do
+    Logger.error("swarm_code research #{state.id}: its report was not started: #{message}")
+    {:stop, :normal, close(state, "failed", %{error: message})}
   end
 
   defp fail(state, research, message) do

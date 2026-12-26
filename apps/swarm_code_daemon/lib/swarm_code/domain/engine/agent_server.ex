@@ -17,7 +17,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     RunServer
   }
 
-  alias SwarmCode.Domain.Engine.{CrashReport, Telemetry}
+  alias SwarmCode.Domain.Engine.{CrashReport, Telemetry, TurnDigest}
   alias SwarmCode.Domain.Projects.Project
   alias SwarmCode.Domain.LLM
   alias SwarmCode.Domain.{Pricing, Tools}
@@ -108,6 +108,8 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
         # history at, so a tail that is still over the threshold cannot buy a
         # summary call every single turn.
         last_inline_compact_turn: nil,
+        # How many of its own summaries failed in a row (`inline_compact?/2`).
+        inline_compact_failures: 0,
         # spec 67 T26 (G29): the `<environment>` block this agent last sent. The
         # system prompt carries the one that was true at run start; a branch
         # switch or a mode change re-emits it as a user message, never by
@@ -142,6 +144,10 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
         # {tool_name, args_hash} tuples, newest first.
         recent_calls: [],
         doom_notice_sent?: false,
+        # Whether the model wrote any text and asked for any tool so far, for the
+        # answer that turns out to be empty (`final_answer/2`).
+        spoke?: false,
+        worked?: false,
         # Spec 45 §5.2: `paused?` is the request, `held` says a step was
         # actually withheld (`:llm`) and has to be started on continue.
         paused?: Map.get(args, :paused?, false),
@@ -189,15 +195,25 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
 
   # spec 74 BUGS-76: the attached reports of the history (and of a steer
   # that joined a queued agent's opening messages) are read here, in the
-  # agent's own process, before its first think step.
+  # agent's own process, before its first think step. So is what the earlier
+  # turns of the conversation did.
   @impl true
   def handle_continue(:start, state) do
     messages = ResearchContext.expand(state.messages)
+    messages = TurnDigest.expand(messages, state.project_root, room_for_notes(state, messages))
 
     start_llm(
       Map.merge(state, %{messages: messages, cache_anchor: cache_anchor(state, messages)})
     )
   end
+
+  # What a compaction does not read is gone for every later turn. Its prompt says which messages
+  # were left out, and that was counted before the notes were there: they never take the place
+  # of a message.
+  defp room_for_notes(%{run_kind: "compact"} = state, messages),
+    do: think_budget(state) - state.prompt_overhead - Context.estimate_tokens(messages)
+
+  defp room_for_notes(_state, _messages), do: :infinity
 
   # spec 74 EFFICIENCY-43: a root chat agent's opening history is the prefix
   # the next user turn shares (cross-turn history is text only), so its last
@@ -332,7 +348,9 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
         # spec 67 T11 (G27): the exact prompt size of the call that just
         # returned — `input` is history + system prompt + tool schemas + both
         # cache counters — for `auto_compact?/2` to judge against.
-        last_input: result.usage.input
+        last_input: result.usage.input,
+        spoke?: state.spoke? or String.trim(result.text) != "",
+        worked?: state.worked? or result.tool_calls != []
     }
 
     cond do
@@ -715,7 +733,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
       provider: state.model.provider,
       model: state.model.model,
       system: state.system,
-      messages: state.messages,
+      messages: Context.unpin(state.messages),
       tools: state.tool_specs,
       # Spec 45 §3.3: the one effort → request site every agent goes through
       # (chat, swarm, judge, workflow, research tier, scheduled) — a key the
@@ -944,17 +962,21 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   # one request with sixty tool calls silently loses its earliest exchanges to
   # `Context.trim/2` and the agent forgets what it was asked. Over the same
   # threshold the agent now summarises its own history before its think step,
-  # and carries on against the summary plus the last exchanges. The deadline is
-  # 120 s, not the LLM default.
+  # and carries on against its task, the summary and the last exchanges. The
+  # deadline is 120 s, not the LLM default.
   #
   # Messages kept whole after the summary, and the smallest number of turns
   # between two inline compactions of one agent (a tail that is still over the
   # threshold — one 100 000-character tool result — must not buy a summary call
-  # every single turn).
+  # every single turn). A model that failed at it twice in a row is not asked
+  # again: each try is billed for the whole history.
   @inline_keep 6
   @inline_gap 3
+  @inline_failures 2
   @inline_deadline_ms 120_000
-  @inline_max_tokens 4_000
+  # A model that thinks counts its thinking in here; at 4 000 the summary was
+  # cut off. On Anthropic the level of `inline_effort/1` raises it further.
+  @inline_max_tokens 8_192
   @inline_marker "[Summary of this turn so far]\n"
 
   # spec 74 ARCHITECTURE-4: the summary runs as an owned op under this agent's
@@ -982,9 +1004,17 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   defp apply_inline_summary(state, op, {:ok, summary}, before, tokens) do
     # spec 74 BUGS-53: a new summary head is a history edit — the kept
     # tail's signed thinking is invalid behind it.
-    messages =
-      [Context.count(%{role: "user", content: @inline_marker <> summary})] ++
-        Context.strip_blocks(inline_tail(state.messages))
+    tail = inline_tail(state.messages)
+    head = Context.count(%{role: "user", content: @inline_marker <> summary})
+
+    # The task goes in front in its own words, unless the kept tail has it.
+    task =
+      if Enum.any?(tail, &is_map_key(&1, :pinned)),
+        do: [],
+        else:
+          for(%{pinned: _} = m <- state.messages, do: Context.fit_task(m, think_budget(state)))
+
+    messages = task ++ [head | Context.strip_blocks(tail)]
 
     after_tokens = Context.estimate_tokens(messages)
     note = "compacted in place (#{before} → #{after_tokens} tokens)"
@@ -1002,10 +1032,12 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     %{
       state
       | messages: messages,
+        cache_anchor: nil,
         # The reported size belongs to the prompt that has just been
         # thrown away; leaving it would keep the threshold tripped.
         last_input: 0,
-        last_inline_compact_turn: state.turn
+        last_inline_compact_turn: state.turn,
+        inline_compact_failures: 0
     }
   end
 
@@ -1025,7 +1057,8 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
 
     # Carry on with the history as it is — `Context.trim/2` still fits the
     # request — and do not ask again before the gap.
-    %{state | last_inline_compact_turn: state.turn}
+    failures = state.inline_compact_failures + 1
+    %{state | last_inline_compact_turn: state.turn, inline_compact_failures: failures}
   end
 
   defp finish_inline_node(_state, nil, _attrs), do: :ok
@@ -1044,6 +1077,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     # starts from it). This path is for the history the turn itself grew.
     Map.get(state, :run_kind) != "compact" and
       state.turn >= 1 and
+      state.inline_compact_failures < @inline_failures and
       inline_gap_elapsed?(state) and
       length(state.messages) > @inline_keep + 2 and
       length(Context.group(state.messages)) >= 3 and
@@ -1088,11 +1122,23 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
       ],
       tools: [],
       max_tokens: @inline_max_tokens,
-      effort: nil,
+      effort: inline_effort(model),
       deadline_ms: @inline_deadline_ms
     }
 
     {one_shot(request), model.model}
+  end
+
+  # The level of the summary call. A current Claude model thinks by default and
+  # counts its thinking in `max_tokens`: "low" keeps it short, and the level's own
+  # `max_tokens` leaves room for the text. A model without a "low" level, or whose
+  # provider refused it, gets none (`Efforts.level/1` would fall back to a deeper
+  # one). Other providers get none either and answer in `@inline_max_tokens`.
+  defp inline_effort(%{provider: provider, model: model}) do
+    if LLM.provider_module(provider.kind) == LLM.Anthropic and
+         LLM.Efforts.find(provider, model, "low") != nil and
+         not LLM.ProviderCaps.level_rejected?(provider, model, "low"),
+       do: "low"
   end
 
   # spec 74 EFFICIENCY-42: a request whose prompt is never sent again — the
@@ -1376,7 +1422,48 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
         start_llm(%{state | max_turns: state.max_turns + 1, steer_turn?: true})
 
       true ->
-        finish(state, {:ok, text})
+        finish(state, final_answer(state, text))
+    end
+  end
+
+  @nothing "The model answered with nothing. Retry or choose another model."
+  @no_answer "The model ended the turn without an answer. What it did until then is kept. " <>
+               "Retry or choose another model."
+  @check_it "Check what it did before you rely on it.)"
+
+  # A model can end its turn without a word. Who reads the answer decides what
+  # that is: nobody takes silence for "all is well", and nothing is asked again
+  # here, since that would be one more paid request.
+  defp final_answer(state, text) do
+    # The answer of a chat turn is all the text of the turn, not only the last.
+    whole_turn? = state.role == "assistant"
+
+    cond do
+      String.trim(text) != "" ->
+        {:ok, text}
+
+      not state.spoke? and not state.worked? ->
+        {:error, @nothing}
+
+      whole_turn? and state.spoke? ->
+        {:ok, text}
+
+      # A program reads this one, and decides by itself.
+      Map.get(state, :run_kind) in ["workflow", "research"] ->
+        {:ok, text}
+
+      words = state.spoke? && last_words(state) ->
+        {:ok,
+         words <>
+           "\n\n(This agent ended without a report; above is the last thing it wrote. " <>
+           @check_it}
+
+      state.depth == 0 ->
+        {:error, @no_answer}
+
+      # The changes of an agent that failed would not be kept for its Lead.
+      true ->
+        {:ok, "(This agent ended without a report. " <> @check_it}
     end
   end
 
@@ -1658,16 +1745,19 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   end
 
   defp wrap_up_text(state) do
+    case last_words(state) do
+      nil -> "Stopped after #{state.max_turns} turns; no answer was produced."
+      text -> text <> "\n\n_(Stopped after #{state.max_turns} turns; partial result above.)_"
+    end
+  end
+
+  defp last_words(state) do
     state.messages
     |> Enum.reverse()
     |> Enum.find_value(fn m ->
       if m[:role] == "assistant" and is_binary(m[:content]) and String.trim(m[:content]) != "",
         do: m[:content]
     end)
-    |> case do
-      nil -> "Stopped after #{state.max_turns} turns; no answer was produced."
-      text -> text <> "\n\n_(Stopped after #{state.max_turns} turns; partial result above.)_"
-    end
   end
 
   # spec 72 B2: finish/3 carries an optional orchestration stop reason alongside

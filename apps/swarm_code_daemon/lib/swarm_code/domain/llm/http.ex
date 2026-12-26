@@ -11,6 +11,9 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   into an accumulator that the next attempt replaces, so whatever the provider
   may have counted for the attempt that failed is never added to the op's tokens.
 
+  A provider that has answered before is waited for when no connection to it can be
+  made, inside the same half hour as a rate limit (`wait_for_network/5`).
+
   ncode CLI (cli020 L2, the live runtime's copy folded in): the transport runs
   in an owned process so the deadline is exact on a silent socket too; one
   call's attempts share its hard cap (`with_call_clock/1`); a response has a
@@ -23,7 +26,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   # 400/401/403/404/422 and model refusals come straight back.
   require Logger
 
-  alias SwarmCode.Domain.LLM.{Chunks, Error}
+  alias SwarmCode.Domain.LLM
+  alias SwarmCode.Domain.LLM.{Chunks, Error, Gate}
 
   @max_attempts 5
   @retry_delays [1_000, 4_000, 15_000, 60_000]
@@ -38,6 +42,11 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   @hard_ms_per_token 40
   # cli020 L2: the start and hard cap one provider call's attempts share.
   @call_clock_key {__MODULE__, :call_clock}
+  # What became of the connection of the attempt that runs: `:unreached` when it could not be
+  # made, `:sent` once a request went out on one.
+  @connection_key {__MODULE__, :connection}
+  # The state line says that this call waits for the network.
+  @network_line_key {__MODULE__, :network_line}
 
   # Spec 51 §6.2 (b): a name that does not resolve and a port that refuses are
   # not going to answer differently four sleeps later; a TLS alert is a
@@ -47,6 +56,23 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   # Spec 51 §6.2 (a): a `retry-after` far in the future is a signal to stop
   # asking, not to hold the op for an hour.
   @max_sleep 90_000
+
+  # A connection that was not made for one of these reasons may be made later: the network is
+  # away, or the Mac has just woken up and its resolver knows no name yet. A refused TLS
+  # greeting is not among them.
+  @network_reasons [
+    :nxdomain,
+    :econnrefused,
+    :ehostunreach,
+    :ehostdown,
+    :enetunreach,
+    :enetdown,
+    :eaddrnotavail,
+    :etimedout,
+    :timeout
+  ]
+  @max_network_sleep 15_000
+  @network_wait "waiting for the network"
 
   @type on_chunk :: (binary(), term() -> term())
   @typedoc "attempt, of, reason (\"HTTP <status>\" | \"network\" | \"stream ended early\" | …), mid-stream?"
@@ -103,6 +129,9 @@ defmodule SwarmCode.Domain.LLM.HTTP do
       ) do
     # spec 67 G46: a nil deadline (the `%Request{}` default) is resolved here,
     # when the call is made, so `:llm_deadline_ms` set after boot is honoured.
+    # A call that brings a limit of its own (a spoken reply, a summary) has a caller that goes
+    # on without it, so it does not wait for the network.
+    waits_for_network? = is_nil(deadline_ms)
     deadline_ms = deadline_ms || default_deadline_ms()
     started = System.monotonic_time(:millisecond)
 
@@ -113,7 +142,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
         started: started,
         idle_ms: deadline_ms,
         hard: started + hard_cap_ms(deadline_ms, body),
-        rl_spent: 0
+        rl_spent: 0,
+        waits_for_network?: waits_for_network?
       })
 
     result =
@@ -132,6 +162,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
       )
 
     Process.delete(@last_progress_key)
+    Process.delete(@connection_key)
+    Process.delete(@network_line_key)
     result
   end
 
@@ -314,11 +346,14 @@ defmodule SwarmCode.Domain.LLM.HTTP do
     # pass74 (spec 74) BUGS-49: every attempt gets a full idle window to its
     # first token; a retry is judged against the last progress of the one before.
     Process.put(@last_progress_key, System.monotonic_time(:millisecond))
+    Process.delete(@connection_key)
     max_bytes = max_response_bytes()
 
     into = fn {:data, data}, {req, resp} ->
       if resp.status == 200 do
-        Process.put(@got_chunk_key, true)
+        if Process.put(@got_chunk_key, true) != true,
+          do: Gate.answered(cooldown_key, origin(URI.parse(url)))
+
         before = Map.get(resp.private, :acc, init_acc)
         acc = on_chunk.(data, before)
         resp = %{resp | private: Map.put(resp.private, :acc, acc)}
@@ -405,9 +440,7 @@ defmodule SwarmCode.Domain.LLM.HTTP do
       spent = Map.get(clock, :rl_spent, 0)
       patience = rate_limit_patience_ms()
       until = now + planned
-
-      if patient? in [:patient, :signal],
-        do: SwarmCode.Domain.LLM.Gate.cool_down(cooldown_key, until)
+      if patient? in [:patient, :signal], do: Gate.cool_down(cooldown_key, until)
 
       cond do
         # pass76 llm-cooldown-patience: a rate limit or an overload is waited
@@ -521,15 +554,116 @@ defmodule SwarmCode.Domain.LLM.HTTP do
         {:error, kind, failure_text(kind, status, name, body["model"], words)}
 
       {:error, exception} ->
-        retry.(
-          transport_reason(exception),
-          Exception.message(exception),
-          nil,
-          max_for(exception),
-          false
-        )
+        case wait_for_network(exception, url, cooldown_key, name, clock) do
+          # The try cost nothing, so it does not count as one of the attempts.
+          {:ok, clock} ->
+            next.(clock, attempt)
+
+          {:error, _kind, _message} = error ->
+            error
+
+          :no ->
+            retry.(
+              transport_reason(exception),
+              Exception.message(exception),
+              nil,
+              max_for(exception),
+              false
+            )
+        end
     end
   end
+
+  # A provider that has answered before is waited for while no connection to it can be made,
+  # inside the same budget as a rate limit. Nothing was sent then, so trying again costs
+  # nothing. Everything else stays with the attempts above: a connection that broke later may
+  # have been paid for, a provider that never answered may be a mistyped address, and a server
+  # on this machine that is off stays off.
+  #
+  # The sleep is this process's own, so ending the op's task ends the wait at once. The slot of
+  # the gate is free meanwhile. No cooldown is raised: that is the provider's word to all its
+  # callers, and this is only what one of them found.
+  defp wait_for_network(exception, url, key, name, clock) do
+    if waits_for_network?(exception, url, key, clock) do
+      waits = Map.get(clock, :network_waits, 0)
+      planned = min(backoff_ms(waits + 1), @max_network_sleep)
+      # The try itself counts too: one that runs into the connect timeout takes as long as
+      # the sleep after it.
+      tried = System.monotonic_time(:millisecond) - last_progress(clock.started)
+      left = rate_limit_patience_ms() - Map.get(clock, :rl_spent, 0) - tried - planned
+
+      cond do
+        left >= 0 ->
+          Process.put(@network_line_key, true)
+          notice_wait(@network_wait <> " · " <> left_text(left))
+          sleep_without_slot(clock, planned, tried + planned)
+
+        waits > 0 ->
+          {:error, :network, no_network_text(name, exception, clock)}
+
+        true ->
+          :no
+      end
+    else
+      :no
+    end
+  end
+
+  @doc "Whether the detail of a call's node says that the call waits for the network."
+  @spec network_wait?(String.t() | nil) :: boolean()
+  def network_wait?(detail), do: String.starts_with?(detail || "", @network_wait)
+
+  defp waits_for_network?(%{reason: reason}, url, key, clock) when reason in @network_reasons do
+    clock.waits_for_network? and Process.get(@no_retry_key) != true and
+      Process.get(@connection_key) == :unreached and not this_machine?(url) and
+      Gate.answered?(key, origin(URI.parse(url)))
+  end
+
+  defp waits_for_network?(_exception, _url, _key, _clock), do: false
+
+  defp sleep_without_slot(clock, planned, spent) do
+    slept = LLM.without_slot(fn -> sleep_fun().(planned) end)
+
+    with {:ok, queued} <- slept do
+      {:ok,
+       clock
+       # Waiting for a free slot is not the call's own time either, but it is no wait for
+       # the network.
+       |> extend_hard(spent + queued)
+       |> add_spent(spent)
+       |> Map.update(:network_waits, 1, &(&1 + 1))
+       |> Map.update(:network_waited, spent, &(&1 + spent))}
+    end
+  end
+
+  # `Error.classify/3` and `Workflows.Runner.infrastructure?/1` read this text back as a
+  # failure of the network.
+  defp no_network_text(name, exception, clock) do
+    why =
+      if exception.reason in [:timeout, :etimedout],
+        do: "it could not be made in time",
+        else: Exception.message(exception)
+
+    "No network connection to #{name} after waiting #{format_span(clock.network_waited)} " <>
+      "for one: #{why}. Nothing was sent in that time."
+  end
+
+  # A server on this machine: the loopback names and addresses, and the address a server
+  # prints when it listens on all of them.
+  defp this_machine?(url) do
+    host = url |> URI.parse() |> Map.get(:host) |> to_string() |> String.downcase()
+
+    case :inet.parse_strict_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      {:ok, {0, 0, 0, 0}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, last}} -> last in [0, 1]
+      {:ok, {0, 0, 0, 0, 0, 0xFFFF, high, _}} -> div(high, 256) == 127
+      {:ok, _address} -> false
+      {:error, _name} -> host |> String.trim_trailing(".") |> localhost?()
+    end
+  end
+
+  defp localhost?(name), do: name == "localhost" or String.ends_with?(name, ".localhost")
 
   # The kind of an answer that is not a 200. Only the provider's own words are
   # classified: the sentence made of a 404 says "model" whatever was not found.
@@ -601,7 +735,7 @@ defmodule SwarmCode.Domain.LLM.HTTP do
 
   defp cooldown_wait(clock, key, slept_until, waited) do
     now = System.monotonic_time(:millisecond)
-    until = SwarmCode.Domain.LLM.Gate.cooldown_until(key)
+    until = Gate.cooldown_until(key)
 
     cond do
       is_nil(until) or until <= now or (slept_until != nil and until <= slept_until) ->
@@ -729,6 +863,7 @@ defmodule SwarmCode.Domain.LLM.HTTP do
     {worker, monitor} =
       spawn_monitor(fn ->
         transport = self()
+        Process.put(@connection_key, {owner, token})
 
         guardian =
           spawn(fn ->
@@ -778,6 +913,10 @@ defmodule SwarmCode.Domain.LLM.HTTP do
     remaining = max(deadline_at(clock) - System.monotonic_time(:millisecond), 0)
 
     receive do
+      {^token, :connection, state} ->
+        connection_is(state)
+        await_request(worker, monitor, token, callback, clock, held)
+
       # The callback may move the idle deadline; the next wait reads it again.
       {^token, :chunk, data, resp} ->
         {tag, {nil, resp}} = callback.(data, {nil, with_held(resp, held)})
@@ -805,8 +944,52 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   defp with_held(%Req.Response{private: %{held: true}} = resp, held), do: %{resp | private: held}
   defp with_held(resp, _held), do: resp
 
+  # Once a request went out, a later connection that fails (after a redirect) does not take
+  # that back.
+  defp connection_is(:sent) do
+    Process.put(@connection_key, :sent)
+    if Process.delete(@network_line_key), do: notice_wait(nil)
+  end
+
+  defp connection_is(:unreached),
+    do: if(Process.get(@connection_key) != :sent, do: Process.put(@connection_key, :unreached))
+
+  @doc false
+  def connection_watch, do: {__MODULE__, :connection_watch}
+
+  @doc """
+  Makes Finch's own word about each connection reach the call it belongs to; `LLM.Gate` calls
+  this when it starts.
+
+  An error alone does not say whether the request went out: a `:timeout` or an `:ehostunreach`
+  comes from a connection that could not be made and from one that was being read. Finch runs
+  these events in the process that sends the request, so they are told apart there. A request
+  that is not one of `owned_request/4` has no owner to tell.
+  """
+  @spec watch_connections() :: :ok
+  def watch_connections do
+    events = [[:finch, :connect, :stop], [:finch, :send, :start]]
+    _ = :telemetry.attach_many(connection_watch(), events, &__MODULE__.connection_event/4, nil)
+    :ok
+  end
+
+  @doc false
+  def connection_event([:finch, :connect, :stop], _measured, %{error: _reason}, _config),
+    do: tell_owner(:unreached)
+
+  def connection_event([:finch, :send, :start], _measured, _meta, _config), do: tell_owner(:sent)
+  def connection_event(_event, _measured, _meta, _config), do: :ok
+
+  defp tell_owner(state) do
+    case Process.get(@connection_key) do
+      {owner, token} -> send(owner, {token, :connection, state})
+      _none -> :ok
+    end
+  end
+
   defp flush_request(token) do
     receive do
+      {^token, :connection, _} -> flush_request(token)
       {^token, :chunk, _, _} -> flush_request(token)
       {^token, :result, _} -> flush_request(token)
       {^token, :raised, _, _} -> flush_request(token)
@@ -1133,8 +1316,10 @@ defmodule SwarmCode.Domain.LLM.HTTP do
 
     clock = %{deadline: System.monotonic_time(:millisecond) + 30_000}
     options = [headers: headers, retry: false, receive_timeout: 30_000, into: into]
+    result = owned_request(:get, url, options, clock)
+    Process.delete(@connection_key)
 
-    case owned_request(:get, url, options, clock) do
+    case result do
       {:ok, %Req.Response{private: %{response_too_large: true}}} ->
         {:error, "#{name} response exceeded #{max_bytes} bytes"}
 

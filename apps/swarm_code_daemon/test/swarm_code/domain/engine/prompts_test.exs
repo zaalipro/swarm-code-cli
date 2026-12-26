@@ -56,6 +56,23 @@ defmodule SwarmCode.Domain.Engine.PromptsTest do
     refute Prompts.assistant(@project, goal: "   ") =~ "Conversation goal"
   end
 
+  test "suffix/1 names the skills to an agent that can load them" do
+    opts = [skills: "- ship-it: How we release."]
+    can = [tools: ["read_file", "load_skill"]] ++ opts
+
+    for text <- [
+          Prompts.assistant(@project, can),
+          Prompts.lead(@project, 2, can),
+          Prompts.sub_agent(@project, "Sub", can),
+          Prompts.worker(@project, "w", can)
+        ] do
+      assert text =~ ~r/Skills here \(load one with load_skill .+\):\n- ship-it: How we release\./
+    end
+
+    refute Prompts.sub_agent(@project, "Sub", [tools: ["read_file"]] ++ opts) =~ "ship-it"
+    refute Prompts.sub_agent(@project, "Sub", opts) =~ "ship-it"
+  end
+
   test "suffix/1 adds the plan-mode instruction" do
     plan = Prompts.assistant(@project, mode: "plan")
     assert plan =~ "PLAN MODE: do not modify anything"

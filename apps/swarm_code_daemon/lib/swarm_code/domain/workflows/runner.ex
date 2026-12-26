@@ -350,8 +350,11 @@ defmodule SwarmCode.Domain.Workflows.Runner do
 
       # Spec 51 §5.10: the same slot failing twice on infrastructure is the
       # provider being down, whatever the clock says — park now; the Watchdog
-      # brings the run back. (The transport already retried 5× over ~80 s, so
-      # the second failure always lands inside the three-minute window.)
+      # brings the run back. The transport has done its own waiting before each
+      # of the two: five attempts over ~80 s, or, for a provider that has
+      # answered before and cannot be connected to, half an hour. So a short
+      # network loss never comes here, and a long one parks the run within an
+      # hour, whichever of these two clauses it meets.
       MapSet.member?(state.retried, key) ->
         {:reply, :no, infra_pause(%{state | finished?: true}), {:continue, :shutdown}}
 
@@ -635,18 +638,23 @@ defmodule SwarmCode.Domain.Workflows.Runner do
     "overloaded",
     "rate limit",
     "too many requests",
-    "could not start agent",
-    "agent crashed"
+    "could not start agent"
   ]
 
   @infra_window_ms 180_000
 
-  @doc "True when an agent failure looks like the provider/network, not the model."
+  @doc """
+  True when an agent failure looks like the provider/network, not the model.
+
+  A crash never does: its reason is a term of this app that may hold any of the words
+  ("closed", a 429), and no provider coming back makes the next agent do better. It fails
+  its agent like every other failure.
+  """
   @spec infrastructure?(term()) :: boolean()
   def infrastructure?(reason) do
     text = reason |> to_string() |> String.downcase()
 
-    text != "" and
+    text != "" and not Regex.match?(~r/\A(?:agent [^:]*)?crashed: /, text) and
       (Enum.any?(@infra_markers, &String.contains?(text, &1)) or
          Regex.match?(~r/\bhttp 5\d\d\b/, text) or String.contains?(text, "429"))
   end
@@ -665,14 +673,14 @@ defmodule SwarmCode.Domain.Workflows.Runner do
   defp infra_exhausted?(%{infra_since: since}), do: now_ms() - since > @infra_window_ms
 
   # The provider stayed unreachable: park the run so the watchdog can bring it
-  # back on its own (spec 11 §7.4).
+  # back on its own (spec 11 §7.4). The message does not promise that: not every
+  # host of this code has a watchdog, and the desktop's cards say it themselves.
   defp infra_pause(state) do
     state = stop_work(state)
 
     message =
-      "The model provider has been unreachable for over three minutes" <>
-        if(state.last_error, do: " (#{state.last_error})", else: "") <>
-        ". ncode probes it every 30 s and resumes this run by itself."
+      "The model provider could not be reached" <>
+        if(state.last_error, do: " (#{state.last_error})", else: "") <> "."
 
     # spec 60 T47: the caller keeps the flushed state, not the pre-flush one.
     finish(state, "paused", %{pause_kind: "infrastructure", pause_message: message})

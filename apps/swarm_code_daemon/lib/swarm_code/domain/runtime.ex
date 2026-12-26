@@ -33,6 +33,8 @@ defmodule SwarmCode.Domain.Runtime do
       # every LLM call goes through; before the runs that make those calls.
       SwarmCode.Domain.LLM.Gate,
       SwarmCode.Domain.Engine.Questions,
+      # Before the runs whose progress it follows. Does nothing but on macOS.
+      SwarmCode.Domain.Engine.KeepAwake,
       # spec 67 G30: the book of what a run left running, before any run can
       # leave something running.
       SwarmCode.Domain.Tools.BackgroundProcs,

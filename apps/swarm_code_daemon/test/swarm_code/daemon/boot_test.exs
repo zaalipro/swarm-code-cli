@@ -6,7 +6,8 @@ defmodule SwarmCode.Daemon.BootTest do
 
   alias SwarmCode.Daemon.Boot
   alias SwarmCode.Daemon.Service.SessionSelection
-  alias SwarmCode.Domain.{Cache, Conversations, Repo}
+  alias SwarmCode.Domain.{Cache, Conversations, Repo, Research}
+  alias SwarmCode.Domain.Engine.KeepAwake
 
   setup do
     path = SchemaFixture.database!(:current, SwarmCode.Daemon.Test.LeaseFixture.build_root())
@@ -72,6 +73,50 @@ defmodule SwarmCode.Daemon.BootTest do
     assert_received {:slept, 100}
     assert_received {:slept, 250}
     assert_received {:slept, 500}
+  end
+
+  # A research a restart cut off is closed with the engine's own words. One whose report was
+  # being written from its notes gets back what it was, with its own reason and its older
+  # report; the half-written draft goes.
+  test "boot closes a cut-off research, and gives one that only wrote its report back", c do
+    root = Path.join(Path.dirname(c.session.project.root_path), "research")
+    prior = Application.fetch_env(:swarm_code_daemon, :research_root)
+    Application.put_env(:swarm_code_daemon, :research_root, root)
+
+    on_exit(fn ->
+      case prior do
+        {:ok, value} -> Application.put_env(:swarm_code_daemon, :research_root, value)
+        :error -> Application.delete_env(:swarm_code_daemon, :research_root)
+      end
+    end)
+
+    research = fn attrs ->
+      {:ok, row} = Research.create(%{"question" => "Which one?", "level" => "medium"})
+      {:ok, row} = Research.update(row, attrs)
+      row
+    end
+
+    cut_off = research.(%{status: "running"})
+
+    writing =
+      research.(%{
+        status: "running",
+        design_state: "writing",
+        error: "The lead failed.",
+        report_path: "report.html"
+      })
+
+    draft = Research.fresh_draft_dir!(writing)
+    File.write!(Path.join(draft, "result.md"), "half a report")
+
+    assert %{failed: []} = Boot.run(quiet() ++ [sleep: fn _ -> :ok end])
+
+    assert %{status: "failed", error: "interrupted by a restart", finished_at: %DateTime{}} =
+             Research.get(cut_off.id)
+
+    assert %{status: "failed", design_state: "rendered", error: words} = Research.get(writing.id)
+    assert words =~ ~r/^The lead failed\. .*interrupted by a restart$/
+    refute File.exists?(draft)
   end
 
   # cli020 A2: the desktop's boot additions at 4c7c577 (spec 74
@@ -152,6 +197,13 @@ defmodule SwarmCode.Daemon.BootTest do
     assert at.(guards) < at.(SwarmCode.Domain.Engine.RunSupervisor)
     assert is_pid(Process.whereis(guards))
     assert SwarmCode.Domain.OSProcess.tracked_guards() == []
+
+    # It listens to the runs it keeps the Mac awake for, so it is there before them. Under the
+    # suite its supervisor is empty: no test decides whether this Mac sleeps.
+    assert at.(KeepAwake) == at.(SwarmCode.Domain.Engine.Questions) + 1
+    assert at.(KeepAwake) < at.(SwarmCode.Domain.Engine.RunSupervisor)
+    assert Application.get_env(:swarm_code_daemon, :keep_awake) == false
+    assert Process.whereis(KeepAwake) == nil
 
     assert at.(SwarmCode.Domain.Tools.BackgroundProcs) <
              at.(SwarmCode.Domain.Engine.CleanupSupervisor)

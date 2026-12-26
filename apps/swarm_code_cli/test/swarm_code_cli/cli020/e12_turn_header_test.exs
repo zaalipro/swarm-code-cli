@@ -67,6 +67,21 @@ defmodule SwarmCodeCLI.Cli020.E12TurnHeaderTest do
     refute header(state) =~ "thinking"
   end
 
+  # A call that waits is not a retry: its words are shown as they are.
+  test "a call that waits for the network or a free slot says so" do
+    for words <- ["waiting for the network · 29m left", "waiting for a free Acme slot"] do
+      state =
+        chat(
+          :retrying,
+          [item("answer", node_id: "s", text: "", state: :streaming)],
+          %{retry_detail: words}
+        )
+
+      assert header(state) =~ words
+      refute header(state) =~ "retrying"
+    end
+  end
+
   @failure "127.0.0.1 request failed after 5 attempts: HTTP 500"
 
   test "a failed run prints its error once" do

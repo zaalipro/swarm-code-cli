@@ -86,20 +86,13 @@ defmodule SwarmCode.Daemon.Boot do
   end
 
   # Spec 24 §3.5 / 51 §4.6: deep research is not resumable; a research still
-  # marked running after a restart is closed, and a designed pass the restart
-  # cut short reads `rendered` again (spec 74 BUGS-60: its stale designed.html
-  # is deleted; report.html never moved).
+  # marked running after a restart is closed (one that only had its report
+  # written from its notes gets back what it was), and a designed pass the
+  # restart cut short reads `rendered` again (spec 74 BUGS-60: its stale
+  # designed.html is deleted; report.html never moved).
   @doc false
   def sweep_researches do
-    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
-
-    for research <- Research.orphans() do
-      Research.update(research, %{
-        status: "failed",
-        error: "interrupted by a restart",
-        finished_at: now
-      })
-    end
+    for research <- Research.orphans(), do: Research.close_orphan(research)
 
     for research <- Research.list(design_state: "designing"),
         is_nil(Research.Server.whereis(research.id)) do

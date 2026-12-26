@@ -155,7 +155,8 @@ defmodule SwarmCode.Domain.Research.HtmlRender do
   @spec write(map(), String.t(), [map()]) :: String.t() | nil
   def write(ctx, markdown_path, sources) do
     markdown = File.read!(markdown_path)
-    path = Research.report_path(ctx.id)
+    # A report that is written later is rendered beside its draft (`Research.adopt_draft/1`).
+    path = Path.join(ctx[:out] || Research.dir(ctx.id), "report.html")
 
     html =
       render(

@@ -8,6 +8,7 @@ defmodule SwarmCode.Domain.Research do
   """
   import Ecto.Query, warn: false, except: [update: 2, update: 3]
 
+  alias SwarmCode.Domain.Conversations.{Node, Run}
   alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Research.{Events, Levels, Step}
@@ -16,6 +17,7 @@ defmodule SwarmCode.Domain.Research do
   require Logger
 
   @default_root "~/.swarmcode/research"
+  @interrupted "interrupted by a restart"
 
   # ------------------------------------------------------------------ paths
 
@@ -46,6 +48,51 @@ defmodule SwarmCode.Domain.Research do
   served until then.
   """
   def designed_path(research), do: Path.join(dir(research), "designed.html")
+
+  @doc """
+  Where `write_report/1` has its report written: a folder of its own, so the
+  reporter sees no older report and cannot touch one. Only a finished report
+  leaves it (`adopt_draft/1`).
+  """
+  @spec draft_dir(integer() | Row.t()) :: String.t()
+  def draft_dir(research), do: Path.join(dir(research), "draft")
+
+  @doc false
+  @spec fresh_draft_dir!(Row.t()) :: String.t()
+  def fresh_draft_dir!(research) do
+    remove_draft(research)
+    path = draft_dir(research)
+    File.mkdir_p!(path)
+    path
+  end
+
+  @doc false
+  @spec remove_draft(integer() | Row.t()) :: :ok
+  def remove_draft(research) do
+    File.rm_rf(draft_dir(research))
+    :ok
+  end
+
+  # The document first: without it nothing of the older report has moved. A page or a list of
+  # sources the new report has none of would belong to the older one, so it goes.
+  @doc false
+  @spec adopt_draft(integer()) :: :ok | {:error, String.t()}
+  def adopt_draft(id) do
+    draft = draft_dir(id)
+
+    case File.rename(Path.join(draft, "result.md"), result_path(id)) do
+      :ok ->
+        for path <- [sources_path(id), report_path(id)] do
+          with {:error, _reason} <- File.rename(Path.join(draft, Path.basename(path)), path),
+               do: File.rm(path)
+        end
+
+        :ok
+
+      {:error, reason} ->
+        {:error, "The new report could not be saved: #{:file.format_error(reason)}."}
+    end
+  end
 
   @doc "Creates `<root>/<id>` and returns it."
   @spec ensure_dir!(integer() | Row.t()) :: String.t()
@@ -158,6 +205,36 @@ defmodule SwarmCode.Domain.Research do
     |> Enum.group_by(& &1.research_id)
   end
 
+  @doc """
+  Whether a research has a note to write a report from. The notes themselves can
+  be large and are not read.
+  """
+  @spec notes?(integer()) :: boolean()
+  def notes?(research_id) do
+    Repo.exists?(
+      from(s in Step,
+        where: s.research_id == ^research_id and fragment("json_array_length(?) > 0", s.notes)
+      )
+    )
+  end
+
+  @doc "How many of `steps` have a note."
+  @spec noted_rounds([Step.t()]) :: non_neg_integer()
+  def noted_rounds(steps), do: Enum.count(steps, &(&1.notes not in [nil, []]))
+
+  @doc ~S'`"the notes of 2 of 3 rounds"`: what a report written later rests on.'
+  @spec notes_of(non_neg_integer(), pos_integer()) :: String.t()
+  def notes_of(noted, planned),
+    do: "the notes of #{noted} of #{planned} round#{if planned == 1, do: "", else: "s"}"
+
+  @doc """
+  Whether the report of a research that had already ended is being written from
+  its notes (`write_report/1`).
+  """
+  @spec writing?(term()) :: boolean()
+  def writing?(%{status: "running", design_state: "writing"}), do: true
+  def writing?(_research), do: false
+
   @terminal ~w(done failed stopped)
 
   @doc """
@@ -168,8 +245,8 @@ defmodule SwarmCode.Domain.Research do
   `percent` counts completed rounds plus the current round's reported share,
   over `steps_total`, up to 90; the report is the last ten. `phase` is
   `:queued`, `:planning` until the lead's tasks land, `:working` while agents
-  are out, `:reporting` once the last round closed, `:done` for any terminal
-  status.
+  are out, `:reporting` once the last round closed or while the report of an
+  ended research is written, `:done` for any terminal status.
   """
   @spec progress(Row.t(), [Step.t()], keyword()) :: %{
           round: non_neg_integer(),
@@ -193,6 +270,7 @@ defmodule SwarmCode.Domain.Research do
       cond do
         research.status == "queued" -> :queued
         research.status in @terminal -> :done
+        writing?(research) -> :reporting
         closed? and round >= rounds -> :reporting
         closed? or planned == 0 -> :planning
         true -> :working
@@ -214,9 +292,11 @@ defmodule SwarmCode.Domain.Research do
     share = max(by_notes, by_time)
 
     percent =
-      if research.status == "done",
-        do: 100,
-        else: ((completed + share) / rounds * 90) |> trunc() |> min(100)
+      cond do
+        research.status == "done" -> 100
+        writing?(research) -> 90
+        true -> ((completed + share) / rounds * 90) |> trunc() |> min(100)
+      end
 
     %{
       round: round,
@@ -266,7 +346,9 @@ defmodule SwarmCode.Domain.Research do
   @doc """
   The median cost and wall time of the last eight finished researches of a
   level (spec 39 §3.1.1), or `%{runs: 0}` when there are none. A run with no
-  cost is skipped for the cost, not for the count.
+  cost is skipped for the cost, not for the count. One that ended early and got
+  its report from its notes is no measure for a whole one and is left out: its
+  `step` is below `steps_total`.
   """
   @spec estimate(String.t()) :: %{
           runs: non_neg_integer(),
@@ -278,6 +360,7 @@ defmodule SwarmCode.Domain.Research do
     query =
       from(r in Row,
         where: r.status == "done" and r.level == ^level,
+        where: r.step == 0 or r.step >= r.steps_total,
         order_by: [desc: r.pinned_at, desc: r.inserted_at, desc: r.id],
         limit: 8,
         select: struct(r, [:id, :cost_usd, :started_at, :finished_at])
@@ -493,6 +576,159 @@ defmodule SwarmCode.Domain.Research do
   end
 
   @doc """
+  Writes the report of a research that was stopped, failed or was cut off by a
+  restart, from the notes its rounds left. Nothing is researched again: only the
+  reporter runs, and then what follows a report in every research.
+
+  The research reads `running` meanwhile (`writing?/1`) and then `done`. A
+  reporter that fails, a stop and a quit give it back what it was, with the
+  report it had (`put_back/2`).
+
+  `{:error, :busy}` while it runs or its report is being written, `:done` when it
+  has its report, `:no_notes` when there is nothing to write from.
+  """
+  @spec write_report(integer()) ::
+          :ok | {:error, :not_found | :busy | :done | :no_notes | term()}
+  def write_report(id), do: write_report(id, 0)
+
+  # The row says stopped a moment before the research's own process is gone, and a click can
+  # come in between. A process that is not on its way out has made the row say so by then.
+  @closing_ms 1_000
+  @closing_step_ms 20
+
+  defp write_report(id, waited) do
+    case get(id) do
+      nil ->
+        {:error, :not_found}
+
+      %Row{status: "done"} ->
+        {:error, :done}
+
+      %Row{status: status} when status in ["queued", "running"] ->
+        {:error, :busy}
+
+      _ended ->
+        cond do
+          not notes?(id) -> {:error, :no_notes}
+          is_nil(SwarmCode.Domain.Research.Server.whereis(id)) -> start_report(id)
+          waited >= @closing_ms -> {:error, :busy}
+          true -> write_report(id, waited + pause(@closing_step_ms))
+        end
+    end
+  end
+
+  defp pause(ms) do
+    Process.sleep(ms)
+    ms
+  end
+
+  defp start_report(id) do
+    case SwarmCode.Domain.Research.Supervisor.start_research(id, :write) do
+      {:ok, _pid} -> :ok
+      # Another window was faster by a moment.
+      {:error, {:shutdown, {:failed_to_start_child, _, {:already_started, _}}}} -> {:error, :busy}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @unwritten "The report could not be written from the notes: "
+
+  @doc """
+  What gives a research back the state it had before `write_report/1`: failed
+  when it has a reason of its own, else stopped. `why` is said after that reason,
+  in place of what an earlier try said; without it the words stay as they are.
+  """
+  @spec put_back(Row.t(), String.t() | nil) :: map()
+  def put_back(%Row{error: error} = research, why \\ nil) do
+    reason = error |> to_string() |> String.split(@unwritten, parts: 2) |> hd() |> String.trim()
+
+    %{
+      status: if(reason == "", do: "stopped", else: "failed"),
+      error: if(why, do: sentence(reason) <> @unwritten <> why, else: error),
+      design_state: if(research.report_path, do: "rendered")
+    }
+  end
+
+  defp sentence(""), do: ""
+
+  defp sentence(text),
+    do: if(String.ends_with?(text, [".", "!", "?"]), do: text <> " ", else: text <> ". ")
+
+  @doc """
+  What a research has cost so far. The row has it, unless the app was cut off
+  before a run's totals got there; the agents of its hidden conversation have
+  more then.
+  """
+  @spec spent(Row.t()) :: %{
+          tokens_in: non_neg_integer(),
+          tokens_out: non_neg_integer(),
+          cost_usd: float() | nil
+        }
+  def spent(%Row{} = research) do
+    row = %{
+      tokens_in: research.tokens_in || 0,
+      tokens_out: research.tokens_out || 0,
+      cost_usd: research.cost_usd
+    }
+
+    Enum.max_by([row, runs_spent(research.conversation_id)], &(&1.tokens_in + &1.tokens_out))
+  end
+
+  defp runs_spent(nil), do: %{tokens_in: 0, tokens_out: 0, cost_usd: nil}
+
+  defp runs_spent(conversation_id) do
+    Repo.one(
+      from(n in Node,
+        join: r in Run,
+        on: r.id == n.run_id,
+        where: r.conversation_id == ^conversation_id and n.kind == "agent",
+        select: %{
+          tokens_in: coalesce(sum(n.tokens_in), 0),
+          tokens_out: coalesce(sum(n.tokens_out), 0),
+          cost_usd: sum(n.cost_usd)
+        }
+      )
+    )
+  end
+
+  @doc """
+  When an ended research stopped working. One that a restart cut off is dated at
+  the moment the app came back, which can be days later; the last thing its
+  rounds stored is closer.
+  """
+  @spec worked_until(Row.t()) :: DateTime.t()
+  def worked_until(%Row{} = research) do
+    cut_off? =
+      is_binary(research.run_id) and
+        Repo.exists?(from(r in Run, where: r.id == ^research.run_id and r.interrupted == true))
+
+    stored =
+      if cut_off?,
+        do:
+          Repo.one(
+            from(s in Step, where: s.research_id == ^research.id, select: max(s.updated_at))
+          )
+
+    [stored, research.finished_at]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.min(DateTime, fn -> now() end)
+  end
+
+  # A round the end cut short is still marked running, which a finished research must not show.
+  @doc false
+  @spec close_rounds(integer(), DateTime.t()) :: :ok
+  def close_rounds(research_id, at) do
+    open =
+      from(s in Step, where: s.research_id == ^research_id and s.status in ["pending", "running"])
+
+    noted = from(s in open, where: fragment("json_array_length(?) > 0", s.notes))
+
+    Repo.update_all(noted, set: [status: "done", finished_at: at])
+    Repo.update_all(open, set: [status: "failed", finished_at: at])
+    :ok
+  end
+
+  @doc """
   Whether a finished research of this level starts the designed HTML pass by
   itself (spec 48 §2). `"deep"` (the default) leaves Fastest manual.
   """
@@ -628,7 +864,8 @@ defmodule SwarmCode.Domain.Research do
 
   @doc """
   Stops a running research; a row with no live server is marked stopped and,
-  spec 39 §1.2 (F13), its run — if one is still alive — is closed with it.
+  spec 39 §1.2 (F13), its runs — if one is still alive — are closed with it. One
+  whose report is being written from its notes is again what it was before.
   """
   @spec stop(integer()) :: :ok
   def stop(id) do
@@ -636,8 +873,15 @@ defmodule SwarmCode.Domain.Research do
       nil ->
         case get(id) do
           %Row{status: status} = research when status in ["queued", "running"] ->
-            if research.run_id, do: SwarmCode.Domain.Engine.stop_run(research.run_id)
-            update(research, %{status: "stopped", finished_at: now()})
+            # Every run of the hidden conversation is this research's; the one that writes a
+            # report later is not `run_id`.
+            if research.conversation_id,
+              do: SwarmCode.Domain.Engine.stop_all(research.conversation_id)
+
+            if writing?(research),
+              do: end_writing(research, nil),
+              else: update(research, %{status: "stopped", finished_at: now()})
+
             :ok
 
           # Spec 48 §2: a finished research whose designed pass is gone without
@@ -673,7 +917,7 @@ defmodule SwarmCode.Domain.Research do
     end
   end
 
-  # The only `rm_rf` in the module, and it only ever removes `<root>/<id>`: a
+  # The `rm_rf` of a whole research, and it only ever removes `<root>/<id>`: a
   # misconfigured `:research_root` must not be able to delete anything else
   # (spec 39 §1.3).
   defp remove_dir(%Row{id: id} = research) do
@@ -722,6 +966,19 @@ defmodule SwarmCode.Domain.Research do
     for research <- list(status: ["queued", "running"]),
         is_nil(SwarmCode.Domain.Research.Server.whereis(research.id)),
         do: research
+  end
+
+  @doc "Closes one of the `orphans/0` after a restart."
+  @spec close_orphan(Row.t()) :: {:ok, Row.t()} | {:error, Ecto.Changeset.t()}
+  def close_orphan(%Row{} = research) do
+    if writing?(research),
+      do: end_writing(research, @interrupted),
+      else: update(research, %{status: "failed", error: @interrupted, finished_at: now()})
+  end
+
+  defp end_writing(research, why) do
+    remove_draft(research)
+    update(research, Map.merge(spent(research), put_back(research, why)))
   end
 
   defdelegate subscribe(), to: Events

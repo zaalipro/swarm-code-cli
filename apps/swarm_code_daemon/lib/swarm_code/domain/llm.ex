@@ -38,18 +38,24 @@ defmodule SwarmCode.Domain.LLM do
     end
   end
 
+  # The gate's key, the slot this process holds and what to say while it has to queue.
+  @slot_key {__MODULE__, :slot}
+
   # pass76 llm-gate: one slot per provider call, taken before the provider
   # module opens its call clock so a wait never eats the call's deadline.
   defp gated(provider, on_event, fun) do
     name = Map.get(provider, :name) || "provider"
+    key = gate_key(provider)
 
     opts = [
       on_wait: fn -> on_event.({:gate_wait, "waiting for a free #{name} slot"}) end,
       on_acquired: fn -> on_event.({:gate_acquired}) end
     ]
 
-    case Gate.acquire(gate_key(provider), opts) do
+    case Gate.acquire(key, opts) do
       {:ok, ref} ->
+        Process.put(@slot_key, {key, ref, opts})
+
         # pass76 llm-cooldown-patience: a wait for the provider's rate-limit
         # cooldown shows on the node through the same two events as a gate wait.
         Process.put(SwarmCode.Domain.LLM.HTTP.wait_notice_key(), fn
@@ -61,11 +67,43 @@ defmodule SwarmCode.Domain.LLM do
           fun.()
         after
           Process.delete(SwarmCode.Domain.LLM.HTTP.wait_notice_key())
-          Gate.release(ref)
+          # Not always the slot from above: `without_slot/1` takes a new one.
+          {_key, held, _opts} = Process.delete(@slot_key)
+          Gate.release(held)
         end
 
       {:error, :stopped} ->
-        {:error, :provider, "the LLM concurrency gate is not running"}
+        gate_stopped()
+    end
+  end
+
+  defp gate_stopped, do: {:error, :provider, "the LLM concurrency gate is not running"}
+
+  @doc """
+  Runs `wait` without the provider slot this process holds and takes a slot again after it, so
+  calls that only wait do not keep others out for that long. Answers how many ms it queued for
+  the new slot.
+  """
+  @spec without_slot((-> any())) :: {:ok, non_neg_integer()} | {:error, atom(), String.t()}
+  def without_slot(wait) do
+    case Process.get(@slot_key) do
+      nil ->
+        wait.()
+        {:ok, 0}
+
+      {key, ref, opts} ->
+        Gate.release(ref)
+        wait.()
+        asked = System.monotonic_time(:millisecond)
+
+        case Gate.acquire(key, opts) do
+          {:ok, ref} ->
+            Process.put(@slot_key, {key, ref, opts})
+            {:ok, System.monotonic_time(:millisecond) - asked}
+
+          {:error, :stopped} ->
+            gate_stopped()
+        end
     end
   end
 

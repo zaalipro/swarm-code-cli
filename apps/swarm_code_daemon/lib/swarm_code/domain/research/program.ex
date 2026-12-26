@@ -10,6 +10,7 @@ defmodule SwarmCode.Domain.Research.Program do
 
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Engine.{CrashReport, RunServer}
+  alias SwarmCode.Domain.LLM.HTTP
   alias SwarmCode.Domain.Research
   alias SwarmCode.Domain.Research.{HtmlRender, Levels, Prompts}
   alias SwarmCode.Domain.Skills
@@ -66,7 +67,7 @@ defmodule SwarmCode.Domain.Research.Program do
   """
   @spec run(ctx()) :: {:ok, map()} | {:error, String.t()}
   def run(ctx) do
-    start = %{notes: [], headline: nil, stragglers: []}
+    start = %{notes: [], headline: nil, stragglers: [], error: nil}
     state = Enum.reduce(1..ctx.steps_total, start, &round(ctx, &1, &2))
 
     # The last round's stragglers are awaited here: the reporter reads every
@@ -75,7 +76,7 @@ defmodule SwarmCode.Domain.Research.Program do
 
     if state.notes == [] do
       settle_headline(ctx, state.headline)
-      {:error, "no research agent came back with anything"}
+      {:error, "no research agent came back with anything" <> because(state.error)}
     else
       # The last round's headline runs beside the reporter and lands after it.
       result = report(ctx, state.notes)
@@ -84,13 +85,30 @@ defmodule SwarmCode.Domain.Research.Program do
     end
   end
 
+  # The last agent's error is most often the reason of them all: a wrong key, an empty account.
+  defp because(nil), do: ""
+  defp because(error), do: ": " <> error
+
+  @words 300
+
+  # An agent's error for the research's own words: one line, bounded. The provider's key is out
+  # of it since the call; a URL loses its user, its query and its fragment here.
+  defp words(error) do
+    error
+    |> HTTP.redact()
+    |> String.replace(~r{(https?://)(?:[^\s/?#]*@)?([^\s?#]*)\S*}i, "\\1\\2")
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, @words)
+  end
+
   # ------------------------------------------------------------------ a round
 
   defp round(ctx, index, state) do
     Research.update_id(ctx.id, %{step: index})
 
     case plan(ctx, index, state.notes) do
-      nil ->
+      {:error, error} ->
         Research.upsert_step(ctx.id, index, %{
           status: "failed",
           title: "Round #{index}",
@@ -98,7 +116,7 @@ defmodule SwarmCode.Domain.Research.Program do
           finished_at: now()
         })
 
-        state
+        %{state | error: error}
 
       {plan, lead_id} ->
         tasks = tasks(plan, ctx.fanout)
@@ -130,7 +148,9 @@ defmodule SwarmCode.Domain.Research.Program do
           if attrs != %{}, do: Research.update_id(ctx.id, attrs)
         end
 
-        {notes, stragglers} = work(ctx, index, lead_id, tasks)
+        {landed, stragglers} = work(ctx, index, lead_id, tasks)
+        notes = sorted(landed)
+        state = %{state | error: last_error(landed) || state.error}
 
         # Spec 51 §5.15: every note was appended as it landed; the close
         # writes the notes again only when the order or the set differs.
@@ -256,8 +276,14 @@ defmodule SwarmCode.Domain.Research.Program do
 
     # A timed-out lead fails the round like a bad plan does; no retry.
     case await_json(ctx, node_id, timeout_ms(ctx, :lead)) do
-      {:ok, plan} -> {plan, node_id}
-      _error -> nil
+      {:ok, plan} ->
+        {plan, node_id}
+
+      {:error, :timeout} ->
+        {:error, "the lead of round #{index} ran out of time" <> still_waiting(ctx, node_id)}
+
+      {:error, error} ->
+        {:error, error}
     end
   end
 
@@ -347,7 +373,7 @@ defmodule SwarmCode.Domain.Research.Program do
 
     cond do
       still == [] ->
-        {sorted(notes), []}
+        {notes, []}
 
       # Spec 51 §5.9 (c): the quorum counts the workers that came back, with
       # or without a note — a nil note is a finished worker too.
@@ -361,7 +387,7 @@ defmodule SwarmCode.Domain.Research.Program do
         still = Enum.map(still, &with_started_at(ctx, &1))
 
         if close_round?(durations, still),
-          do: {sorted(notes), still},
+          do: {notes, still},
           else: collect(ctx, still, notes, durations, rule)
 
       true ->
@@ -392,7 +418,9 @@ defmodule SwarmCode.Domain.Research.Program do
 
   defp take_note(_ctx, _worker, {:ok, {:exited, reason}}, _notes), do: exit(reason)
   defp take_note(_ctx, _worker, {:exit, reason}, _notes), do: exit(reason)
-  defp take_note(_ctx, _worker, {:ok, {_pos, nil}}, notes), do: notes
+
+  defp take_note(_ctx, _worker, {:ok, {pos, {:failed, _error} = failed}}, notes),
+    do: [{pos, failed} | notes]
 
   defp take_note(ctx, worker, {:ok, {pos, note}}, notes) do
     # Spec 41 §4.4: the note's own task position, so the page pairs it with
@@ -405,7 +433,16 @@ defmodule SwarmCode.Domain.Research.Program do
 
   defp take_note(_ctx, _worker, _other, notes), do: notes
 
-  defp sorted(notes), do: notes |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+  # What landed is `{position, note}` or `{position, {:failed, error}}`, the newest first.
+  defp sorted(landed),
+    do: for({_pos, %{} = note} <- Enum.sort_by(landed, &elem(&1, 0)), do: note)
+
+  defp last_error(landed) do
+    Enum.find_value(landed, fn
+      {_pos, {:failed, error}} -> error
+      _note -> nil
+    end)
+  end
 
   defp age(worker), do: System.monotonic_time(:millisecond) - worker.at
 
@@ -444,12 +481,13 @@ defmodule SwarmCode.Domain.Research.Program do
       |> Enum.map(&{&1, Task.yield(&1.task, if(timeout == 0, do: 0, else: :infinity))})
       |> Enum.split_with(fn {_worker, result} -> result != nil end)
 
-    notes =
+    landed =
       Enum.reduce(landed, [], fn {worker, result}, acc -> take_note(ctx, worker, result, acc) end)
 
     %{
       state
-      | notes: state.notes ++ sorted(notes),
+      | notes: state.notes ++ sorted(landed),
+        error: last_error(landed) || state.error,
         stragglers: Enum.map(still, &elem(&1, 0))
     }
   end
@@ -502,10 +540,10 @@ defmodule SwarmCode.Domain.Research.Program do
 
           await_note(ctx, index, lead_id, task, retry_id, attempt + 1)
         else
-          partial
+          partial_or_failure(ctx, node_id, partial)
         end
 
-      :error ->
+      {:error, error} ->
         # Spec 47 §2.3: a worker that spent its six turns without ever calling
         # `structured_output` used to contribute nothing at all. On Fastest
         # that is a quarter of the research thrown away with no retry to save
@@ -515,7 +553,35 @@ defmodule SwarmCode.Domain.Research.Program do
           ctx
           |> partial_note(task, node_id, attempt, :no_output)
           |> Map.put("node_id", node_id)
+        else
+          {:failed, error}
         end
+    end
+  end
+
+  # An agent that found nothing because its call could not reach the provider has failed, as one
+  # whose call fails at once: no report is written from a note that says only this.
+  defp partial_or_failure(ctx, node_id, partial) do
+    with [] <- partial["sources"],
+         nil <- Conversations.last_child_result(ctx.run_id, node_id, "llm"),
+         ", " <> _ = waiting <- still_waiting(ctx, node_id) do
+      {:failed, "a research agent ran out of time" <> waiting}
+    else
+      _found_something -> partial
+    end
+  end
+
+  # What a stopped agent's last call was waiting for, when that was the network.
+  defp still_waiting(ctx, node_id) do
+    calls =
+      for %{op_type: "llm"} = op <- Conversations.child_ops_summary(ctx.run_id, node_id), do: op
+
+    case List.last(calls) do
+      %{detail: detail} ->
+        if HTTP.network_wait?(detail), do: ", still waiting for the network", else: ""
+
+      nil ->
+        ""
     end
   end
 
@@ -628,18 +694,14 @@ defmodule SwarmCode.Domain.Research.Program do
     # spec 73 T87: same-directory atomic replacement — this task is
     # `brutal_kill`ed by `Server.close/3` on stop or quit, and a truncated
     # sources.json or result.md was read back as the report.
-    write_output(
-      ctx,
-      Research.sources_path(ctx.id),
-      Jason.encode_to_iodata!(sources, pretty: true)
-    )
+    write_sources(ctx, sources)
 
     # pass74 (spec 74) BUGS-61: a reporter that failed or timed out used to
     # leave a `done` research whose result.md held one sentence and the
     # sources — every finding gone — and the designed pass then ran on that.
     {answer, error} = reporter_answer(ctx, notes, sources)
 
-    path = Research.result_path(ctx.id)
+    path = output(ctx, "result.md")
 
     cond do
       # The notes are the research: kept, unsynthesised, beside the error.
@@ -659,24 +721,105 @@ defmodule SwarmCode.Domain.Research.Program do
         :ok
     end
 
+    {:ok, outcome(ctx, answer, sources, error)}
+  end
+
+  @doc """
+  The report of a research that ended without one, from the notes its rounds
+  stored: no plan, no research agent, no headline. Everything is written in
+  `ctx.out` (`Research.draft_dir/1`), and the Server puts it in place with the
+  row, so what the research had stays until the new report is whole.
+  """
+  @spec write_report(ctx()) :: {:ok, map()} | {:error, String.t()}
+  def write_report(ctx) do
+    steps = Research.steps(ctx.id)
+
+    # A round the end cut short has its notes in the order they landed.
+    notes = Enum.flat_map(steps, fn step -> Enum.sort_by(step.notes || [], & &1["pos"]) end)
+    noted = Research.noted_rounds(steps)
+    basis = basis(ctx, noted)
+    sources = sources(notes)
+
+    # The prompt and the rendered page count the rounds the report rests on.
+    ctx = %{ctx | steps_total: noted}
+
+    with {answer, nil} <- reporter_answer(ctx, notes, sources),
+         text when text != "" <- document(ctx, answer, sources),
+         :ok <- write_output(ctx, output(ctx, "result.md"), under_title(text, basis)) do
+      write_sources(ctx, sources)
+      {:ok, ctx |> outcome(answer, sources, nil) |> Map.put(:step, noted)}
+    else
+      {_message, error} -> {:error, error}
+      "" -> {:error, "The reporter came back with nothing."}
+      :error -> {:error, "The new report could not be saved."}
+    end
+  end
+
+  # The app's own words, never the model's: how much of the research the report rests on.
+  defp basis(ctx, noted) do
+    ended = if ctx.ended == "failed", do: "failed", else: "was stopped"
+
+    "> Written from #{Research.notes_of(noted, ctx.steps_total)}; " <>
+      "the research #{ended} before it finished."
+  end
+
+  defp under_title(text, line) do
+    case text |> String.trim_leading() |> String.split("\n", parts: 2) do
+      ["# " <> _ = title | rest] ->
+        title <> "\n\n" <> line <> "\n\n" <> (rest |> Enum.join() |> String.trim_leading())
+
+      _no_title ->
+        line <> "\n\n" <> text
+    end
+  end
+
+  # What the reporter wrote, else its answer as the document. "" is no report, and must not
+  # replace one.
+  defp document(ctx, answer, sources) do
+    written =
+      with false <- fast?(ctx), {:ok, text} <- File.read(output(ctx, "result.md")) do
+        String.trim(text)
+      else
+        _nothing -> ""
+      end
+
+    cond do
+      written != "" -> written <> "\n"
+      answer |> to_string() |> String.trim() == "" -> ""
+      true -> fast_markdown(ctx, answer, sources)
+    end
+  end
+
+  # Where this program writes: the research directory, or the draft folder of a report that is
+  # written later. A deep reporter's `write_file` lands there too, since it is its project.
+  defp output(ctx, name), do: Path.join(ctx[:out] || Research.dir(ctx.id), name)
+
+  defp write_sources(ctx, sources) do
+    write_output(ctx, output(ctx, "sources.json"), Jason.encode_to_iodata!(sources, pretty: true))
+  end
+
+  # What a report leaves for the row, once `result.md` is there.
+  defp outcome(ctx, answer, sources, error) do
+    path = output(ctx, "result.md")
+
     # Spec 48 §2: **every** level renders its report here, in microseconds. The
     # designed pass used to run on this line — 52 s of a measured 259 s research
     # (#9004) for a document that carries no fact `result.md` does not — and now
     # runs in the background, off the clock the user is watching.
     warm_report_cache(ctx.id, path)
-    report_path = if File.exists?(path), do: HtmlRender.write(ctx, path, sources)
+    rendered? = File.exists?(path) and is_binary(HtmlRender.write(ctx, path, sources))
 
     outcome = %{
       summary: summary(answer),
       sources: sources,
-      report_path: report_path,
+      report_path: if(rendered?, do: Research.report_path(ctx.id)),
       title: title_from(path) || Research.fallback_title(ctx.question),
-      design_state: if(report_path, do: "rendered"),
+      design_state: if(rendered?, do: "rendered"),
       # BUGS-61: nothing to design from unsynthesised notes.
       design?: error == nil and auto_design?(ctx)
     }
 
-    {:ok, if(error, do: Map.put(outcome, :error, error), else: outcome)}
+    if error, do: Map.put(outcome, :error, error), else: outcome
   end
 
   # spec 74 UI-SPEED-12: the research page renders `result.md` through
@@ -760,20 +903,21 @@ defmodule SwarmCode.Domain.Research.Program do
         RunServer.stop_agent(ctx.run_id, node_id)
 
         {:error, :timeout,
-         "The reporter timed out after #{div(timeout_ms(ctx, :reporter), 1000)} s."}
+         "The reporter timed out after #{div(timeout_ms(ctx, :reporter), 1000)} s" <>
+           still_waiting(ctx, node_id) <> "."}
 
       {:error, reason} ->
-        message = "The reporter failed: " <> to_string(reason)
+        message = "The reporter failed: " <> words(reason)
         {:error, SwarmCode.Domain.LLM.Error.classify(nil, nil, reason), message}
     end
   end
 
   # A deep reporter that called write_file before it failed left the document:
   # that is the report, whatever happened to its closing answer.
-  defp written?(ctx), do: not fast?(ctx) and File.exists?(Research.result_path(ctx.id))
+  defp written?(ctx), do: not fast?(ctx) and File.exists?(output(ctx, "result.md"))
 
   defp written_answer(ctx) do
-    with {:ok, text} <- File.read(Research.result_path(ctx.id)),
+    with {:ok, text} <- File.read(output(ctx, "result.md")),
          [_all, answer] <- Regex.run(~r/^##\s+Answer\s*\n(.*?)(?=^##\s|\z)/ms, text) do
       case String.trim(answer) do
         "" -> nil
@@ -1071,7 +1215,7 @@ defmodule SwarmCode.Domain.Research.Program do
 
           _other ->
             Logger.info("swarm_code research #{ctx.id}: agent #{node_id} returned no JSON")
-            :error
+            {:error, "an agent's answer could not be read"}
         end
 
       {:error, :timeout} ->
@@ -1084,7 +1228,7 @@ defmodule SwarmCode.Domain.Research.Program do
 
       {:error, reason} ->
         Logger.info("swarm_code research #{ctx.id}: agent #{node_id} failed: #{inspect(reason)}")
-        :error
+        {:error, words(reason)}
     end
   end
 

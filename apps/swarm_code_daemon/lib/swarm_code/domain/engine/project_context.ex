@@ -8,6 +8,7 @@ defmodule SwarmCode.Domain.Engine.ProjectContext do
   """
 
   alias SwarmCode.Domain.Projects.Workspace
+  alias SwarmCode.Domain.Skills
 
   # spec 66 T15: the candidates of **one directory**, most specific first
   # (Codex's `AGENTS.override.md` in front of today's three). The instructions
@@ -29,6 +30,7 @@ defmodule SwarmCode.Domain.Engine.ProjectContext do
   @type t :: %{
           instructions: String.t() | nil,
           memory: String.t() | nil,
+          skills: String.t() | nil,
           goal: String.t() | nil,
           goals: [String.t()],
           mode: String.t(),
@@ -44,6 +46,7 @@ defmodule SwarmCode.Domain.Engine.ProjectContext do
     %{
       instructions: instructions(project),
       memory: memory(project),
+      skills: project && skills(project),
       goal: conversation && Map.get(conversation, :goal),
       goals: goals(conversation),
       mode: (conversation && Map.get(conversation, :mode)) || "build",
@@ -234,6 +237,23 @@ defmodule SwarmCode.Domain.Engine.ProjectContext do
     end
   end
 
+  # One line for each skill of the project and the user: its name and what it is for.
+  defp skills(project) do
+    case Skills.index(project) do
+      {[], _more?} ->
+        nil
+
+      {skills, more?} ->
+        lines =
+          Enum.map(skills, fn
+            {name, ""} -> "- " <> name
+            {name, description} -> "- " <> name <> ": " <> description
+          end)
+
+        Enum.join(lines ++ if(more?, do: ["- … and more"], else: []), "\n")
+    end
+  end
+
   @spec instructions_cap() :: pos_integer()
   def instructions_cap, do: @instructions_cap
 
@@ -242,7 +262,7 @@ defmodule SwarmCode.Domain.Engine.ProjectContext do
   def to_opts(nil), do: []
 
   def to_opts(ctx) do
-    [instructions: ctx[:instructions], memory: ctx[:memory]]
+    [instructions: ctx[:instructions], memory: ctx[:memory], skills: ctx[:skills]]
   end
 
   defp read_project_memory(root) do

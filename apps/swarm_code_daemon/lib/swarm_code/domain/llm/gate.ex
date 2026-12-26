@@ -70,7 +70,8 @@ defmodule SwarmCode.Domain.LLM.Gate do
   # pass76 llm-cooldown-patience: when a provider answers 429/529 every caller
   # of that key waits, not just the one that was told. The table is public so
   # a caller reads and raises its key without a message to this server, and it
-  # holds one `{key, until_monotonic_ms}` row per provider or origin.
+  # holds one `{key, until_monotonic_ms}` row per provider or origin, and one
+  # `{{:answered, key}, origin}` row for each that has answered.
   @cooldown :swarm_code_llm_cooldown
 
   @doc """
@@ -105,6 +106,28 @@ defmodule SwarmCode.Domain.LLM.Gate do
     ArgumentError -> nil
   end
 
+  @doc """
+  Marks that the provider under `key` has answered from `origin` (`{scheme, host, port}`).
+
+  The mark is one row per provider and holds for the address that answered: a provider whose
+  base URL was changed is new until that one answers. It lives as long as this server.
+  """
+  @spec answered(key, term()) :: :ok
+  def answered(key, origin) do
+    if not answered?(key, origin), do: :ets.insert(@cooldown, {{:answered, key}, origin})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc "Whether the provider under `key` has answered from `origin` since this app started."
+  @spec answered?(key, term()) :: boolean()
+  def answered?(key, origin) do
+    :ets.lookup(@cooldown, {:answered, key}) == [{{:answered, key}, origin}]
+  rescue
+    ArgumentError -> false
+  end
+
   @doc "Gives the slot back. Safe to call twice or after the holder's slot is already gone."
   @spec release(ref) :: :ok
   def release(ref), do: GenServer.cast(__MODULE__, {:release, ref})
@@ -125,6 +148,7 @@ defmodule SwarmCode.Domain.LLM.Gate do
       write_concurrency: true
     ])
 
+    SwarmCode.Domain.LLM.HTTP.watch_connections()
     {:ok, %{keys: %{}, refs: %{}}}
   end
 
