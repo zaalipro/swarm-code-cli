@@ -63,11 +63,13 @@ defmodule SwarmCodeCLI.Test.Cli020Runtime do
     end
   end
 
-  def ready(runtime, attempts \\ 200)
-  def ready(_, 0), do: flunk("runtime did not bind")
-
-  def ready(runtime, n) do
-    if SessionRuntime.status(runtime).phase == :running, do: :ok, else: ready(runtime, n - 1)
+  # Without a pause: the runtime of a screen that never draws is soon gone again.
+  def ready(runtime, until \\ System.monotonic_time(:millisecond) + 5_000) do
+    cond do
+      SessionRuntime.status(runtime).phase == :running -> :ok
+      System.monotonic_time(:millisecond) < until -> ready(runtime, until)
+      true -> flunk("runtime did not bind")
+    end
   end
 
   @doc "Delivers `effect` as the runtime's own (the effect runner's local path)."

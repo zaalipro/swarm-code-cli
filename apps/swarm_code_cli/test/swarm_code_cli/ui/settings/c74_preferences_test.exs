@@ -326,7 +326,9 @@ defmodule SwarmCodeCLI.UI.Settings.C74PreferencesTest do
   defp running(_runtime, 0), do: flunk("runtime did not bind")
 
   defp running(runtime, n) do
-    if SessionRuntime.status(runtime).phase == :running, do: :ok, else: running(runtime, n - 1)
+    if SessionRuntime.status(runtime).phase == :running,
+      do: :ok,
+      else: receive(after: (10 -> running(runtime, n - 1)))
   end
 
   defp settle(runtime) do

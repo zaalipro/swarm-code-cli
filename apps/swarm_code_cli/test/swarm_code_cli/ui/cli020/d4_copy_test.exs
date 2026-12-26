@@ -16,7 +16,7 @@ defmodule SwarmCodeCLI.UI.Cli020.D4CopyTest do
   defp until_notice(runtime, n) do
     case notice(runtime) do
       {:command_feedback, _} = notice -> notice
-      _ -> until_notice(runtime, n - 1)
+      _ -> receive(after: (10 -> until_notice(runtime, n - 1)))
     end
   end
 
@@ -135,7 +135,7 @@ defmodule SwarmCodeCLI.UI.Cli020.D4CopyTest do
   defp until_map(runtime, n) do
     case SessionRuntime.snapshot(runtime).home do
       %{overview: %{state: :ready, projects: [_ | _]}} -> :ok
-      _ -> until_map(runtime, n - 1)
+      _ -> receive(after: (10 -> until_map(runtime, n - 1)))
     end
   end
 
@@ -143,7 +143,9 @@ defmodule SwarmCodeCLI.UI.Cli020.D4CopyTest do
   defp until_settled(_runtime, 0), do: flunk("the copy job never settled")
 
   defp until_settled(runtime, n) do
-    if :sys.get_state(runtime).jobs == %{}, do: :ok, else: until_settled(runtime, n - 1)
+    if :sys.get_state(runtime).jobs == %{},
+      do: :ok,
+      else: receive(after: (10 -> until_settled(runtime, n - 1)))
   end
 
   test "a terminal that never answers says it cannot take a copy from ncode" do

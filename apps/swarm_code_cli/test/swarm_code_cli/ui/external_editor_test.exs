@@ -47,7 +47,9 @@ defmodule SwarmCodeCLI.UI.ExternalEditorTest do
   defp ready(_, 0), do: flunk("runtime did not bind")
 
   defp ready(runtime, n) do
-    if SessionRuntime.status(runtime).phase == :running, do: :ok, else: ready(runtime, n - 1)
+    if SessionRuntime.status(runtime).phase == :running,
+      do: :ok,
+      else: receive(after: (10 -> ready(runtime, n - 1)))
   end
 
   defp key, do: {Script.id(:a), :main}

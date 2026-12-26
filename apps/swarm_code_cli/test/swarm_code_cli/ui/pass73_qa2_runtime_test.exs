@@ -50,7 +50,7 @@ defmodule SwarmCodeCLI.UI.Pass73Qa2RuntimeTest do
     if SessionRuntime.status(runtime).phase == :running and
          state.watches.workspace.status == :ready,
        do: state,
-       else: workspace_ready(runtime, n - 1)
+       else: receive(after: (10 -> workspace_ready(runtime, n - 1)))
   end
 
   test "a resync the client asks for is logged with its slot and reason" do

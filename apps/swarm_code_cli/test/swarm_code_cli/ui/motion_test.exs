@@ -47,7 +47,9 @@ defmodule SwarmCodeCLI.UI.MotionTest do
 
   defp wait(check, attempts \\ 2_000)
   defp wait(_check, 0), do: flunk("condition never held")
-  defp wait(check, attempts), do: if(check.(), do: :ok, else: wait(check, attempts - 1))
+
+  defp wait(check, attempts),
+    do: if(check.(), do: :ok, else: receive(after: (10 -> wait(check, attempts - 1))))
 
   describe "light?/1" do
     test "with two entries of which one works, while the terminal has the focus" do

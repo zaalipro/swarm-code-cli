@@ -300,7 +300,7 @@ defmodule SwarmCodeCLI.Wave2CliPerfTest do
   defp wait_running(runtime, n) do
     if SessionRuntime.status(runtime).phase == :running,
       do: :ok,
-      else: wait_running(runtime, n - 1)
+      else: receive(after: (10 -> wait_running(runtime, n - 1)))
   end
 
   defp wait_ready(runtime, attempts \\ 500)

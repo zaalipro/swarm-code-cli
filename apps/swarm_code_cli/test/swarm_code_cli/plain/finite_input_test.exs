@@ -57,6 +57,8 @@ defmodule SwarmCodeCLI.Plain.FiniteInputTest do
   defp wait_retired(_, 0), do: flunk("the dead reader was kept")
 
   defp wait_retired(input, n) do
-    if :sys.get_state(input).waiter, do: wait_retired(input, n - 1), else: :ok
+    if :sys.get_state(input).waiter,
+      do: receive(after: (10 -> wait_retired(input, n - 1))),
+      else: :ok
   end
 end

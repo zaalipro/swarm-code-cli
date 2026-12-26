@@ -316,6 +316,6 @@ defmodule SwarmCodeCLI.UI.Cli020.D12LastGoodFrameTest do
 
   defp wait(runtime, fun, n) do
     state = :sys.get_state(runtime)
-    if fun.(state), do: state, else: wait(runtime, fun, n - 1)
+    if fun.(state), do: state, else: receive(after: (10 -> wait(runtime, fun, n - 1)))
   end
 end

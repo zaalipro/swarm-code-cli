@@ -128,7 +128,7 @@ defmodule SwarmCodeCLI.UI.Cli020.D9ImagePasteTest do
   defp eventually(fun, n) do
     case fun.() do
       {:command_feedback, _} = notice -> notice
-      _ -> eventually(fun, n - 1)
+      _ -> receive(after: (10 -> eventually(fun, n - 1)))
     end
   end
 end
