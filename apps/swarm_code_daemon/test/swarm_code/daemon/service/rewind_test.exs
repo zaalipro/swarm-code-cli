@@ -7,6 +7,7 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
   import SwarmCode.Test.C020Backend
   alias SwarmCode.Daemon.Service.Rewind
   alias SwarmCode.Domain.{Checkpoints, Conversations, Engine}
+  alias SwarmCode.Domain.Engine.RunServer
 
   setup_all do
     setup_world("rewind")
@@ -309,14 +310,14 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
   end
 
   # An edit is finished by a process of its own, which can outlive the run's server.
-  test "the files come back after a stopped run's last edit is over", c do
-    turn = live_turn(c)
+  # This one writes its file when the test says so.
+  defp edit!(c, turn) do
     file = Path.join(c.root, "edited-#{System.unique_integer([:positive])}.txt")
     File.write!(file, "before")
     test = self()
     ctx = %{run_id: turn.run.id, conversation_id: turn.conv.id, node_id: nil}
 
-    edit =
+    task =
       Task.async(fn ->
         Checkpoints.with_edit_snapshots(ctx, [file], fn ->
           send(test, :editing)
@@ -326,14 +327,62 @@ defmodule SwarmCode.Daemon.Service.RewindTest do
       end)
 
     assert_receive :editing, 5_000
+    %{task: task, file: file}
+  end
+
+  defp finish_edit(edit) do
+    send(edit.task.pid, :write)
+    assert Task.await(edit.task) == :ok
+  end
+
+  # The user stopped the run, and its server is gone.
+  defp stop_run!(turn) do
+    RunServer.stop_async(turn.run.id)
+    assert_asked(turn.run)
+    end_run(turn.run)
+    assert eventually(fn -> Engine.running_runs(turn.conv.id) == [] end)
+  end
+
+  test "the files come back after a stopped run's last edit is over", c do
+    turn = live_turn(c)
+    edit = edit!(c, turn)
     rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :both) end)
     assert_asked(turn.run)
     end_run(turn.run)
     assert Task.yield(rewind, 300) == nil
 
-    send(edit.pid, :write)
-    assert Task.await(edit) == :ok
+    finish_edit(edit)
     assert {:ok, %{restored: 1}} = Task.await(rewind)
-    assert File.read!(file) == "before"
+    assert File.read!(edit.file) == "before"
+  end
+
+  test "a run stopped before the rewind is waited for too while it can still write", c do
+    turn = live_turn(c)
+    edit = edit!(c, turn)
+    stop_run!(turn)
+    rewind = Task.async(fn -> Rewind.run(turn.conv, turn.message.id, :both) end)
+    early = Task.yield(rewind, 300)
+
+    finish_edit(edit)
+    assert early == nil
+    assert {:ok, %{restored: 1}} = Task.await(rewind)
+    assert File.read!(edit.file) == "before"
+  end
+
+  test "a rewind asked again is refused again while the same edit goes on", c do
+    turn = live_turn(c)
+    edit = edit!(c, turn)
+    rewind = fn -> Rewind.run(turn.conv, turn.message.id, :both, stop_wait_ms: 200) end
+    first = rewind.()
+    assert_asked(turn.run)
+    end_run(turn.run)
+    assert eventually(fn -> Engine.running_runs(turn.conv.id) == [] end)
+    second = rewind.()
+    kept = live_prompts(turn.conv)
+
+    finish_edit(edit)
+    assert {first, second, kept} == {{:error, :busy}, {:error, :busy}, ["ship"]}
+    assert {:ok, %{restored: 1}} = rewind.()
+    assert File.read!(edit.file) == "before"
   end
 end

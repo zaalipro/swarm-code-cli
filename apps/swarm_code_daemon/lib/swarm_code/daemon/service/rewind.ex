@@ -13,8 +13,9 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   `run/4` rewinds to before a message, in this order: (1) stop the live runs
   of the conversation launched at or after it, all at once, and wait for them
   together, 10 s at most, until each has written its last rows and changes no
-  file any more; a run launched meanwhile is stopped within the same time, and
-  one that does not end in time refuses the rewind; (2) for
+  file any more, and so for a run that was stopped before and can still change
+  one; a run launched meanwhile is stopped within the same time, and one that
+  does not end in time refuses the rewind; (2) for
   `:both`/`:conversation`, supersede the message and everything after it
   (`Conversations.supersede_from/2`); (3) for `:both`/`:files`,
   `Checkpoints.restore_run_report/2` for the message's run (or the first later
@@ -170,17 +171,27 @@ defmodule SwarmCode.Daemon.Service.Rewind do
     end
   end
 
-  # (1) Every live run launched at or after the message stops first. A run can
-  # launch another one before its stop reaches it, so they are looked for again
-  # until none is left. A compaction is never cut short.
+  # (1) Every live run launched at or after the message stops first, and one that
+  # is over but still writes is waited for. A run can launch another one before its
+  # stop reaches it, so they are looked for again until none is left. A compaction
+  # is never cut short.
   defp stop_later_runs(conversation_id, message, deadline) do
     live = live_runs(conversation_id)
+    live_ids = Enum.map(live, & &1.id)
+
+    runs =
+      Repo.all(
+        from(r in Run,
+          where: r.conversation_id == ^conversation_id,
+          select: {r.id, r.inserted_at}
+        )
+      )
 
     later =
-      for run <- live,
-          run.id == message.run_id or
-            DateTime.compare(run.inserted_at, message.inserted_at) != :lt,
-          do: run.id
+      for {id, at} <- runs,
+          id == message.run_id or DateTime.compare(at, message.inserted_at) != :lt,
+          id in live_ids or RunProcesses.writing?(id),
+          do: id
 
     cond do
       Enum.any?(live, &(&1.kind == "compact")) ->
@@ -196,7 +207,8 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   end
 
   # All of them are asked before any is waited for: one that is slow to end does
-  # not let the others go on writing meanwhile.
+  # not let the others go on writing meanwhile. One whose server is
+  # gone takes no notice.
   defp stop(conversation_id, ids, deadline) do
     Enum.each(ids, &RunServer.stop_async/1)
     wait_stopped(conversation_id, ids, deadline)
