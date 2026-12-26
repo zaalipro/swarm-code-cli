@@ -26,11 +26,18 @@ defmodule SwarmCode.Test.LoopbackHTTP do
   defp accept(listener, handler, owner, index) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
-        request = read_request(socket, "")
-        send(owner, {:http_request, index, request})
-        handler.(socket, request, index)
-        :gen_tcp.close(socket)
-        accept(listener, handler, owner, index + 1)
+        case read_request(socket, "") do
+          # A client that was stopped after it connected: no request was made.
+          :gone ->
+            :gen_tcp.close(socket)
+            accept(listener, handler, owner, index)
+
+          request ->
+            send(owner, {:http_request, index, request})
+            handler.(socket, request, index)
+            :gen_tcp.close(socket)
+            accept(listener, handler, owner, index + 1)
+        end
 
       {:error, :closed} ->
         :ok
@@ -54,8 +61,10 @@ defmodule SwarmCode.Test.LoopbackHTTP do
         %{method: method, path: path, headers: headers, body: body}
 
       [_] ->
-        {:ok, data} = :gen_tcp.recv(socket, 0, 5_000)
-        read_request(socket, buffer <> data)
+        case :gen_tcp.recv(socket, 0, 5_000) do
+          {:ok, data} -> read_request(socket, buffer <> data)
+          {:error, :closed} when buffer == "" -> :gone
+        end
     end
   end
 
