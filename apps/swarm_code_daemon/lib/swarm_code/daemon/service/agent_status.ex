@@ -1,12 +1,13 @@
 defmodule SwarmCode.Daemon.Service.AgentStatus do
   @moduledoc "pass75: the per-agent AI status lines (the Summarizer): decisions, prompt, honesty check and the state PersistedBackend owns."
 
+  import Ecto.Query, only: [from: 2]
   require Logger
 
   alias SwarmCode.Daemon.Service.PanelFacts
-  alias SwarmCode.Domain.{LLM, Pricing, Settings}
-  alias SwarmCode.Domain.Conversations.Writes
-  alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.{Conversations, LLM, Pricing, Repo, Settings}
+  alias SwarmCode.Domain.Conversations.{Run, Writes}
+  alias SwarmCode.Domain.Engine.{Events, RunServer}
   alias SwarmCode.Domain.LLM.{Request, Result}
 
   # calls/call_runs: calls started per run in this session, newest run first
@@ -251,7 +252,7 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
     cost = Pricing.cost(Settings.get_cached().pricing, model, input, output, cache)
 
     with :not_running <- RunServer.add_usage(run_id, usage, cost),
-         {:error, reason} <- Writes.add_run_usage(run_id, input, output, cost) do
+         {:error, reason} <- add_to_row(run_id, input, output, cost) do
       Logger.warning(
         "agent status: #{input} + #{output} tokens (#{cost || "no price"}) " <>
           "are missing from run #{run_id}: #{reason}"
@@ -262,6 +263,26 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   end
 
   def bill(_run_id, _model, _usage), do: :ok
+
+  # No price is not a price of zero, which `Writes.add_run_usage/4` would write:
+  # the row's cost stays as it is, unknown too.
+  defp add_to_row(run_id, input, output, nil) do
+    row = from(r in Run, where: r.id == ^run_id)
+    add = fn -> Repo.update_all(row, inc: [tokens_in: input, tokens_out: output]) end
+
+    with {1, _} <- Repo.retry(:agent_status_usage, add),
+         %Run{} = run <- Conversations.get_run(run_id) do
+      totals = Map.take(run, [:tokens_in, :tokens_out, :cost_usd])
+      Events.broadcast(run.conversation_id, {:run_totals, run_id, totals})
+      :ok
+    else
+      {:error, :database_busy} = busy -> busy
+      _gone -> :ok
+    end
+  end
+
+  defp add_to_row(run_id, input, output, cost),
+    do: Writes.add_run_usage(run_id, input, output, cost)
 
   @doc """
   The honesty check: the answer's first line, unquoted, without its final

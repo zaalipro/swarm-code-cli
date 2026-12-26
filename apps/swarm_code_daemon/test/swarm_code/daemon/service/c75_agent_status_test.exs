@@ -750,6 +750,26 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       assert_receive {:http_request, 1, _}
       refute_receive {:http_request, 2, _}, 200
     end
+
+    test "tokens without a price leave the cost of an ended run as it was", c do
+      {:ok, _} = Settings.update(%{pricing: %{"priced" => %{"input" => 1.0, "output" => 4.0}}})
+      Engine.Events.subscribe(c.conv.id)
+      run = fn -> Conversations.get_run(c.run.id) end
+
+      assert :ok = AgentStatus.bill(c.run.id, "unpriced", %{input: 30, output: 7})
+      assert %{tokens_in: 30, tokens_out: 7, cost_usd: nil} = run.()
+      # The panel's figures follow.
+      assert_receive {:run_totals, id, %{tokens_in: 30, tokens_out: 7, cost_usd: nil}}
+      assert id == c.run.id
+
+      assert :ok = AgentStatus.bill(c.run.id, "priced", %{input: 2_000, output: 500})
+      assert :ok = AgentStatus.bill(c.run.id, "unpriced", %{input: 1, output: 1})
+      assert %{tokens_in: 2_031, tokens_out: 508, cost_usd: cost} = run.()
+      assert_in_delta cost, 0.004, 1.0e-9
+
+      # A run that is gone, as a deleted conversation's is.
+      assert :ok = AgentStatus.bill(Ecto.UUID.generate(), "unpriced", %{input: 1, output: 1})
+    end
   end
 
   # ---------------------------------------------------------------- helpers
