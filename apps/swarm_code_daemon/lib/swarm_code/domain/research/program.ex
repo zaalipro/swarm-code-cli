@@ -714,7 +714,7 @@ defmodule SwarmCode.Domain.Research.Program do
         write_output(ctx, path, fast_markdown(ctx, answer, sources))
 
       # A reporter that answered but never called write_file still leaves a file.
-      not File.exists?(path) ->
+      is_nil(written(ctx)) ->
         write_output(ctx, path, fallback_markdown(ctx, answer, sources))
 
       true ->
@@ -745,8 +745,8 @@ defmodule SwarmCode.Domain.Research.Program do
 
     with {answer, nil} <- reporter_answer(ctx, notes, sources),
          text when text != "" <- document(ctx, answer, sources),
-         :ok <- write_output(ctx, output(ctx, "result.md"), under_title(text, basis)) do
-      write_sources(ctx, sources)
+         :ok <- write_output(ctx, output(ctx, "result.md"), under_title(text, basis)),
+         :ok <- write_sources(ctx, sources) do
       {:ok, ctx |> outcome(answer, sources, nil) |> Map.put(:step, noted)}
     else
       {_message, error} -> {:error, error}
@@ -776,15 +776,8 @@ defmodule SwarmCode.Domain.Research.Program do
   # What the reporter wrote, else its answer as the document. "" is no report, and must not
   # replace one.
   defp document(ctx, answer, sources) do
-    written =
-      with false <- fast?(ctx), {:ok, text} <- File.read(output(ctx, "result.md")) do
-        String.trim(text)
-      else
-        _nothing -> ""
-      end
-
     cond do
-      written != "" -> written <> "\n"
+      text = written(ctx) -> text <> "\n"
       answer |> to_string() |> String.trim() == "" -> ""
       true -> fast_markdown(ctx, answer, sources)
     end
@@ -851,8 +844,8 @@ defmodule SwarmCode.Domain.Research.Program do
 
       {:error, kind, message} ->
         cond do
-          written?(ctx) ->
-            {written_answer(ctx) || message, nil}
+          text = written(ctx) ->
+            {answer_in(text), nil}
 
           kind == :context_overflow ->
             cap = div(Prompts.reporter_notes_cap(ctx), 2)
@@ -874,7 +867,7 @@ defmodule SwarmCode.Domain.Research.Program do
   defp settle_retry(_ctx, {:ok, text}), do: {text, nil}
 
   defp settle_retry(ctx, {:error, _kind, message}) do
-    if written?(ctx), do: {written_answer(ctx) || message, nil}, else: {message, message}
+    if text = written(ctx), do: {answer_in(text), nil}, else: {message, message}
   end
 
   defp run_reporter(ctx, notes, sources, notes_cap, name) do
@@ -913,18 +906,24 @@ defmodule SwarmCode.Domain.Research.Program do
   end
 
   # A deep reporter that called write_file before it failed left the document:
-  # that is the report, whatever happened to its closing answer.
-  defp written?(ctx), do: not fast?(ctx) and File.exists?(output(ctx, "result.md"))
-
-  defp written_answer(ctx) do
-    with {:ok, text} <- File.read(output(ctx, "result.md")),
-         [_all, answer] <- Regex.run(~r/^##\s+Answer\s*\n(.*?)(?=^##\s|\z)/ms, text) do
-      case String.trim(answer) do
-        "" -> nil
-        answer -> answer
-      end
+  # that is the report, whatever happened to its closing answer. An empty file is none.
+  defp written(ctx) do
+    with false <- fast?(ctx),
+         {:ok, text} <- File.read(output(ctx, "result.md")),
+         text when text != "" <- String.trim(text) do
+      text
     else
-      _other -> nil
+      _no_document -> nil
+    end
+  end
+
+  # What a document answers: its own section for that, else all of it but the title.
+  defp answer_in(text) do
+    with [_all, answer] <- Regex.run(~r/^##\s+Answer\s*\n(.*?)(?=^##\s|\z)/ms, text),
+         answer when answer != "" <- String.trim(answer) do
+      answer
+    else
+      _no_answer -> text |> String.replace(~r/\A#\s[^\n]*/, "") |> String.trim()
     end
   end
 

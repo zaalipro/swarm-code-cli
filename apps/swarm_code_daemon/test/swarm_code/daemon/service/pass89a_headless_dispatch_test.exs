@@ -55,12 +55,16 @@ defmodule SwarmCode.Daemon.Service.Pass89aHeadlessDispatchTest do
           |> List.last()
           |> Jason.encode!()
 
+        # After a compaction the summary and the earlier requests stand in front
+        # of the message, in the same one.
+        own = last |> String.split(~S(\n\n)) |> List.last()
+
         cond do
           String.contains?(last, "Compact this conversation") ->
             held(test, :compaction in hold, :compaction)
             sse(socket, "## Goal\nsummary")
 
-          String.contains?(last, "HOLD") ->
+          String.contains?(own, "HOLD") ->
             held(test, :turn in hold, :turn)
             sse(socket, "held-ok")
 

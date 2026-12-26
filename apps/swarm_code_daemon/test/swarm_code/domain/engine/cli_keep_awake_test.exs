@@ -26,7 +26,7 @@ defmodule SwarmCode.Domain.Engine.CliKeepAwakeTest do
       path: c.command,
       settle_ms: 10,
       name: nil,
-      progress: fn -> {false, []} end
+      progress: fn _runs -> {false, []} end
     ]
 
     KeepAwake.start_link(Keyword.merge(defaults, opts))
@@ -43,7 +43,7 @@ defmodule SwarmCode.Domain.Engine.CliKeepAwakeTest do
 
   test "it holds the command from the first progress to the end of the last", c do
     progress = start_supervised!({Agent, fn -> false end})
-    {:ok, pid} = start(c, progress: fn -> {Agent.get(progress, & &1), []} end)
+    {:ok, pid} = start(c, progress: fn _runs -> {Agent.get(progress, & &1), []} end)
     assert eventually(fn -> match?(%{timer: nil, check: nil}, :sys.get_state(pid)) end)
     assert :sys.get_state(pid).held == nil
 

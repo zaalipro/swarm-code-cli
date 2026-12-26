@@ -7,14 +7,15 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
   use ExUnit.Case, async: false
   @moduletag :capture_log
 
-  alias SwarmCode.Daemon.Service.Rewind
+  alias SwarmCode.Daemon.Service.{AgentStatus, Rewind}
   alias SwarmCode.Daemon.WorkflowWatchdog
-  alias SwarmCode.Domain.{Conversations, Engine, Repo, Workflows}
+  alias SwarmCode.Domain.{Conversations, Engine, Providers, Repo, Settings, Workflows}
   alias SwarmCode.Domain.Engine.{Events, RunServer, RunSupervisor}
   alias SwarmCode.Domain.Workflows.Run, as: WorkflowRun
   alias SwarmCode.Domain.Workflows.Runner.Watchdog
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
   alias SwarmCode.Test.C020Backend, as: Fixture
+  alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
   @source ~S"""
   meta = %{name: "ship", description: "Fixture"}
@@ -216,6 +217,94 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     assert {"paused", "no_progress"} = pause(run_id)
     refute_receive {:service_delta, _, "shell", %{"kind" => "toast"}}, 200
     refute_received {:started, _}
+  end
+
+  # The totals of a resumed run are counted again from its agents, and a status
+  # line is no agent's.
+  test "what a run was charged beside its agents is still there when it comes back", c do
+    sleep = Application.get_env(:swarm_code_daemon, :llm_retry_sleep)
+    Application.put_env(:swarm_code_daemon, :llm_retry_sleep, fn _ms -> :ok end)
+
+    on_exit(fn ->
+      if sleep,
+        do: Application.put_env(:swarm_code_daemon, :llm_retry_sleep, sleep),
+        else: Application.delete_env(:swarm_code_daemon, :llm_retry_sleep)
+    end)
+
+    # The first agent gets its answer, then the provider is away until `back`.
+    back = :atomics.new(1, [])
+
+    server =
+      HTTP.start(fn socket, _request, index ->
+        if index == 1 or :atomics.get(back, 1) == 1,
+          do: HTTP.stream(socket, [answer(), usage(100, 10)]),
+          else: HTTP.respond(socket, 503, "")
+      end)
+
+    on_exit(fn -> HTTP.stop(server) end)
+    prices = %{"fixture" => %{"input" => 1000.0, "output" => 1000.0}}
+    {:ok, _} = Settings.update(%{pricing: prices})
+
+    {:ok, provider} =
+      Providers.create(%{
+        name: "charged",
+        kind: "openai_compatible",
+        base_url: server.url <> "/v1",
+        models: ["fixture"],
+        default_model: "fixture"
+      })
+
+    {:ok, conversation} =
+      Conversations.update(c.other, %{chat_provider_id: provider.id, chat_model: "fixture"})
+
+    on_exit(fn -> Engine.stop_all(conversation.id) end)
+
+    source = """
+    meta = %{name: "ship", description: "Fixture"}
+    agent("Do the work", capability: :read)
+    agent("Check the work", capability: :read)
+    complete("shipped")
+    """
+
+    {:ok, wf} =
+      Workflows.launch(%{
+        conversation: conversation,
+        project: c.world.project,
+        source: source,
+        args: %{}
+      })
+
+    totals = fn ->
+      run = Conversations.get_run(wf.run_id)
+      {run.status, run.tokens_in, run.tokens_out, Float.round(run.cost_usd, 6)}
+    end
+
+    assert Fixture.eventually(fn -> pause(wf.run_id) == {"paused", "infrastructure"} end)
+    assert Fixture.eventually(fn -> Engine.running_run_ids() == [] end)
+    assert totals.() == {"paused", 100, 10, 0.11}
+
+    :ok = AgentStatus.bill(wf.run_id, "fixture", %{input: 1_500, output: 40})
+    assert totals.() == {"paused", 1_600, 50, 1.65}
+
+    :atomics.put(back, 1, 1)
+    round!(start!())
+    assert Fixture.eventually(fn -> Conversations.run_status(wf.run_id) == "done" end)
+    assert Fixture.eventually(fn -> Engine.running_run_ids() == [] end)
+
+    assert %{tokens_in: 200, tokens_out: 20} = Conversations.run_totals(wf.run_id)
+    assert totals.() == {"done", 1_700, 60, 1.76}
+  end
+
+  defp answer do
+    delta = %{"content" => "done"}
+    HTTP.sse(%{"choices" => [%{"index" => 0, "delta" => delta, "finish_reason" => "stop"}]})
+  end
+
+  defp usage(input, output) do
+    HTTP.sse(%{
+      "choices" => [],
+      "usage" => %{"prompt_tokens" => input, "completion_tokens" => output}
+    })
   end
 
   test "a run the user stopped or deleted stays gone, and a paused one is not archived", c do

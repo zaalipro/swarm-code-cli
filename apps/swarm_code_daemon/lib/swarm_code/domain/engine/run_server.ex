@@ -2462,14 +2462,20 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
         GenServer.reply(from, reply)
 
+        # A stop can settle the call before that says itself that it was refused.
+        refused = if reply == :denied, do: %{error: "denied by user"}, else: %{}
+
         state =
           %{state | approvals: approvals}
-          |> put_node(node_id, %{
-            status: "running",
-            detail: nil,
-            approval_prefix: nil,
-            approval_mode: nil
-          })
+          |> put_node(
+            node_id,
+            Map.merge(refused, %{
+              status: "running",
+              detail: nil,
+              approval_prefix: nil,
+              approval_mode: nil
+            })
+          )
 
         SwarmCode.Domain.Engine.Questions.delete(state.run.id, node_id)
 
@@ -5311,9 +5317,16 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
   end
 
-  # The text of its approval is no result of a call that never ran.
+  # A call that waited to be allowed never ran: the text of its approval is no result of it, and
+  # its row says so. Of any other call that is not certain, whatever its row has or lacks.
+  # `TurnDigest` reads these words.
   defp unanswered("awaiting_approval"),
-    do: %{detail: nil, approval_prefix: nil, approval_mode: nil}
+    do: %{
+      detail: nil,
+      error: "stopped before it was allowed",
+      approval_prefix: nil,
+      approval_mode: nil
+    }
 
   defp unanswered(_status), do: %{}
 
@@ -5571,6 +5584,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     # this process ends.
     state = Enum.reduce(Map.keys(state.agents), state, &kill_agent(&2, &1))
     state = stop_runner(state)
+    # The request for the run's label (`Engine.label_run/2`) is no agent of it.
+    if labeller = Map.get(state, :labeller), do: Process.exit(labeller, :shutdown)
 
     # spec 73 T41: the two settle loops were a byte-for-byte copy of
     # `settle_pending_interactions/2`; every pending approval and question of
@@ -6276,6 +6291,32 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         totals_written: {state.run.tokens_in || 0, state.run.tokens_out || 0, state.run.cost_usd},
         stripped: MapSet.union(state.stripped, MapSet.new(for n <- nodes, light?(n), do: n.id))
     }
+    |> restore_one_shot()
+  end
+
+  # What was charged to the run outside its agents (`add_usage/3`, or `Writes.add_run_usage/4`
+  # while it was parked) is in no node: it is what the row has over the sum of its agents. Without
+  # it the next totals write would take it off the row again. A row that is behind its agents
+  # gives nothing, so a figure is never lower than either of the two and nothing counts twice.
+  defp restore_one_shot(%{totals_written: {row_in, row_out, row_cost}} = state) do
+    entry = %{
+      tokens_in: max(row_in - state.tokens_in, 0),
+      tokens_out: max(row_out - state.tokens_out, 0),
+      cost_usd: cost_over(row_cost, state.totals_cost)
+    }
+
+    if entry == %{tokens_in: 0, tokens_out: 0, cost_usd: nil},
+      do: state,
+      else: bump_totals(state, :one_shot, entry)
+  end
+
+  defp cost_over(row, nil), do: row
+  defp cost_over(nil, _agents), do: nil
+
+  # Rounded as `Pricing.add/2` does: a difference that is only the float's is no charge.
+  defp cost_over(row, agents) do
+    rest = Float.round(row - agents, 6)
+    if rest > 0, do: rest
   end
 
   # spec 60 T4: a resumed run holds finished ops in the shape a fresh run keeps after its flush

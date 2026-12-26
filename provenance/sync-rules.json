@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "e2de650a9a29706f91235dbb8e61da354bfcf43b",
+  "upstream_commit": "ff46e606deb0b8e0d23f76fb51785a9ee678214b",
   "rewrite_rules": [
     {
       "id": "desktop-notify",

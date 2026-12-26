@@ -52,10 +52,13 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
   @doc """
   The messages with a note after each marked answer whose turn has ended and used
   tools. The marks are dropped, and so is a marked answer without text. `root` is
-  the project's folder: paths inside it are written relative to it. With `room`,
-  in tokens, only the newest notes that fit in it are there.
+  the project's folder: paths inside it are written relative to it.
+
+  With `{room, block}`, in tokens, only the newest notes are there, `room` of them
+  at most. The older ones go `block` tokens at a time, so that what is left is the
+  same in the next turns too; a `block` of 1 keeps all that fit.
   """
-  @spec expand([map()], String.t() | nil, integer() | :infinity) :: [map()]
+  @spec expand([map()], String.t() | nil, {integer(), pos_integer()} | :infinity) :: [map()]
   def expand(messages, root, room \\ :infinity) do
     case for(%{turn_digest: id} <- messages, uniq: true, do: id) do
       [] ->
@@ -74,15 +77,25 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
 
   defp within(notes, _ids, :infinity), do: notes
 
-  defp within(notes, ids, room) do
-    {kept, _left} =
-      for(id <- Enum.reverse(ids), note = notes[id], do: {id, note})
-      |> Enum.reduce_while({%{}, room}, fn {id, note}, {kept, left} ->
-        left = left - Context.estimate_tokens([%{role: "user", content: note}])
-        if left < 0, do: {:halt, {kept, left}}, else: {:cont, {Map.put(kept, id, note), left}}
+  defp within(notes, ids, {room, block}) do
+    sizes =
+      for id <- ids,
+          note = notes[id],
+          do: {id, Context.estimate_tokens([%{role: "user", content: note}])}
+
+    over = Enum.sum(for {_id, size} <- sizes, do: size) - room
+    goes = if over > 0, do: ceil(over / block) * block, else: 0
+
+    {dropped, _goes} =
+      Enum.flat_map_reduce(sizes, goes, fn {id, size}, left ->
+        {if(left > 0, do: [id], else: []), left - size}
       end)
 
-    kept
+    # What the last turn did is the one that is worth the most.
+    case List.last(sizes) do
+      {newest, size} when size <= room -> Map.drop(notes, dropped -- [newest])
+      _too_large_or_none -> Map.drop(notes, dropped)
+    end
   end
 
   # From the back, so that a note stands behind the last message of its run.
@@ -150,7 +163,8 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
           # Each command has its own place in the note, and each batch its own names.
           fragment("CASE WHEN ? IN ('run_command', 'edit_files') THEN ? END", n.op_type, n.id)
         ],
-        order_by: [asc: min(n.position), asc: min(n.id)],
+        # By the last time: what became of a file is what was done to it last.
+        order_by: [asc: max(n.position), asc: max(n.id)],
         select: %{
           run_id: n.run_id,
           op_type: n.op_type,
@@ -185,16 +199,31 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
             ),
           error:
             selected_as(
-              fragment("CASE ? WHEN 'run_command' THEN substr(?, 1, 24) END", n.op_type, n.error),
+              fragment("CASE ? WHEN 'run_command' THEN substr(?, 1, 32) END", n.op_type, n.error),
               :refusal
             ),
+          # Of a move that was done the two names it was asked for: its title does not say where
+          # the first one ends when a name has an arrow in it.
           result:
             selected_as(
               fragment(
-                "CASE ? WHEN 'run_command' THEN substr(?, 1, 24) WHEN 'edit_files' THEN substr(?, 1, 4000) END",
+                """
+                CASE
+                  WHEN ? = 'run_command' THEN substr(?, 1, 24)
+                  WHEN ? = 'edit_files' THEN substr(?, 1, 4000)
+                  WHEN ? = 'move_file' AND ? = 'done' AND json_valid(?)
+                    THEN json_array(json_extract(?, '$.from'), json_extract(?, '$.to'))
+                END
+                """,
                 n.op_type,
                 n.result,
-                n.result
+                n.op_type,
+                n.result,
+                n.op_type,
+                n.status,
+                n.input,
+                n.input,
+                n.input
               ),
               :outcome
             )
@@ -218,14 +247,16 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
 
   defp note(run, ops, root) do
     {done, rest} = Enum.split_with(ops, &(&1.status == "done"))
-    changed = changed(done, root)
-    read = for(%{op_type: "read_file"} = op <- done, do: path(op, root)) |> names()
+    {files, unnamed} = edited(done, root)
+    read = for %{op_type: "read_file"} = op <- done, do: path(op, root)
+    read = read |> names() |> Enum.reject(&is_map_key(files, &1))
 
     other =
       for %{op_type: type} = op <- done, type not in ["read_file", "run_command" | @edits], do: op
 
     not_done = Enum.filter(rest, &(&1.own? and &1.op_type != "run_command"))
 
+    changed = changed(files, unnamed)
     top = [@head, "Ended: " <> ended(run), list("Files changed with the edit tools: ", changed)]
 
     bottom = [
@@ -235,9 +266,12 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
       @foot
     ]
 
-    # What was read comes last to the room there is, and gets all that is left.
+    # What was read comes last to the room there is, and gets all that is left. A changed file
+    # whose name is not kept, or not clear, can be among it.
+    only? = unnamed == 0 and not is_map_key(files, :unclear)
+    label = if only?, do: "Files only read: ", else: "Files read: "
     left = @max_bytes - byte_size(join(top ++ bottom)) - 1
-    join(top ++ [list("Files only read: ", read -- changed, left)] ++ bottom)
+    join(top ++ [list(label, read, left)] ++ bottom)
   end
 
   defp join(lines), do: lines |> Enum.reject(&is_nil/1) |> Enum.join("\n")
@@ -253,27 +287,48 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
   defp ended(%{error_kind: "turn_budget"}), do: "out of turns before it was finished"
   defp ended(_run), do: "finished"
 
-  defp changed(ops, root) do
-    batches = for %{op_type: "edit_files"} = op <- ops, do: batch(op, root)
+  # What each file is told as: the last thing done to it, nil when a move says it. Every move is
+  # told, so it has a key of its own beside those of its two files (`:unclear` where it is not
+  # known which those are). And how many files a batch edit changed whose names are not known.
+  defp edited(ops, root) do
+    Enum.reduce(ops, {%{}, 0}, fn
+      %{op_type: type} = op, {files, unnamed} when type in ~w(write_file edit_file) ->
+        path = path(op, root)
+        {Map.put(files, path, path), unnamed}
 
-    single =
-      Enum.flat_map(ops, fn
-        %{op_type: type} = op when type in ~w(write_file edit_file) ->
-          [path(op, root)]
+      %{op_type: "delete_file"} = op, {files, unnamed} ->
+        path = path(op, root)
+        {Map.put(files, path, path <> " (deleted)"), unnamed}
 
-        %{op_type: "delete_file"} = op ->
-          [path(op, root) <> " (deleted)"]
+      %{op_type: "move_file"} = op, {files, unnamed} ->
+        paths = op |> moved() |> Enum.map(&relative(&1, root))
+        text = Enum.join(paths, " → ")
+        # More than two are parts of two names, and nobody knows of which.
+        ends = if match?([_, _], paths), do: Map.new(paths, &{&1, nil}), else: %{unclear: nil}
+        {files |> Map.merge(ends) |> Map.put({:move, text}, text), unnamed}
 
-        %{op_type: "move_file"} = op ->
-          [op |> argument() |> String.split(" → ") |> Enum.map_join(" → ", &relative(&1, root))]
+      %{op_type: "edit_files"} = op, {files, unnamed} ->
+        {paths, more} = batch(op, root)
+        {Map.merge(files, Map.new(paths, &{&1, &1})), unnamed + more}
 
-        _other ->
-          []
-      end)
+      _other, edited ->
+        edited
+    end)
+  end
 
-    named = names(single ++ Enum.flat_map(batches, &elem(&1, 0)))
+  # The names of a move, from what it was asked for. A cleanup takes that away, and then they are
+  # the parts of its title.
+  defp moved(op) do
+    case Jason.decode(op.result || "") do
+      {:ok, [from, to]} when is_binary(from) and is_binary(to) -> [from, to]
+      _not_kept -> op |> argument() |> String.split(" → ")
+    end
+  end
 
-    case {Enum.sum(Enum.map(batches, &elem(&1, 1))), named} do
+  defp changed(files, unnamed) do
+    named = files |> Map.delete("") |> Map.values() |> Enum.reject(&is_nil/1) |> names()
+
+    case {unnamed, named} do
       {0, named} -> named
       {1, []} -> ["1 file (name not kept)"]
       {n, []} -> ["#{n} files (names not kept)"]
@@ -320,7 +375,7 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
   defp command(%{title: "poll " <> _, result: "exit code pending" <> _}), do: []
 
   defp command(op) do
-    text = op.title |> String.replace_prefix("run: ", "") |> mark_cut() |> line()
+    text = op.title |> String.replace_prefix("run: ", "") |> mark_cut() |> lines()
 
     case outcome(op) do
       nil -> [front(text, @item_bytes)]
@@ -331,7 +386,13 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
   # A title holds the first 60 characters of a command.
   defp mark_cut(text), do: String.replace(text, ~r/\A(.{60})(?=\z| \(in .{1,40}\)\z)/su, "\\1…")
 
-  defp outcome(%{status: "failed", error: "denied by user"}), do: "refused by the user, not run"
+  defp outcome(%{error: "denied by user"}), do: "refused by the user, not run"
+  defp outcome(%{status: "failed", error: "blocked by rule " <> _}), do: "blocked, not run"
+  defp outcome(%{status: "failed", error: "hook blocked: " <> _}), do: "blocked, not run"
+  # Only where `RunServer` has said so: a command can run before its row has anything of it.
+  defp outcome(%{status: "stopped", error: "stopped before it was allowed"}),
+    do: "stopped before it ran"
+
   defp outcome(%{status: status}) when status != "done", do: status
   defp outcome(%{result: "exit code pending" <> _}), do: "left running"
   defp outcome(%{result: "exit code unknown" <> _}), do: "exit code unknown"
@@ -372,9 +433,14 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
 
   defp relative(path, root) do
     if is_binary(root) and path != "" and not String.starts_with?(path, "~"),
-      do: root |> Tools.Path.relative(Path.expand(path, root)) |> line(),
-      else: line(path)
+      do: root |> Tools.Path.relative(Path.expand(path, root)) |> name(),
+      else: name(path)
   end
+
+  # A file's name with every space in it: with one less it is another file's. What would end the
+  # line or cannot be seen is a question mark, as `ls` writes it.
+  defp name(path),
+    do: path |> String.replace_invalid("?") |> String.replace(~r/[\p{Cc}\p{Zl}\p{Zp}]/u, "?")
 
   defp names(paths), do: paths |> Enum.reject(&(&1 == "")) |> Enum.uniq() |> Enum.sort()
 
@@ -409,6 +475,16 @@ defmodule SwarmCode.Domain.Engine.TurnDigest do
     |> String.replace_invalid("")
     |> String.replace(~r/[\s\p{Cc}\p{Zl}\p{Zp}]+/u, " ")
     |> String.trim()
+  end
+
+  # A command on one line, with a mark between the lines it has: together they would be another
+  # command. The spaces in it stay.
+  defp lines(command) do
+    command
+    |> String.replace_invalid("")
+    |> String.trim()
+    |> String.replace(~r/\s*\R\s*/u, " ⏎ ")
+    |> String.replace(~r/\p{Cc}+/u, " ")
   end
 
   # Cut to `bytes`, never inside a character: the start of a text, the end of a path.

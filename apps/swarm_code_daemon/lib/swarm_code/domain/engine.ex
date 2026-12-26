@@ -188,7 +188,7 @@ defmodule SwarmCode.Domain.Engine do
              chat_run_attrs(conversation, text, chat, judged?, cc, opts)
            ) do
       link_goal(opts[:goal_id], run)
-      if opts[:goal_id], do: label_run(run, chat)
+      labeller = if opts[:goal_id], do: label_run(run, chat)
 
       # `opts[:prompt]` is what the model reads instead of the stored message —
       # a goal run shows `/goal ship it` and asks for `ship it` + the framing.
@@ -232,6 +232,7 @@ defmodule SwarmCode.Domain.Engine do
       # spec 74 UI-SPEED-13: and so does `ProjectContext.build/2` itself.
       start_run(%{
         run: run,
+        labeller: labeller,
         conversation: conversation,
         project: project,
         settings: settings,
@@ -1089,10 +1090,11 @@ defmodule SwarmCode.Domain.Engine do
       link_goal(opts[:goal_id], run)
 
       # A caller that already knows the label (start_swarm) does not pay for one.
-      if is_nil(opts[:label]), do: label_run(run, chat)
+      labeller = if is_nil(opts[:label]), do: label_run(run, chat)
 
       start_run(%{
         run: run,
+        labeller: labeller,
         conversation: conversation,
         project: project,
         settings: Settings.get_cached(),
@@ -1160,27 +1162,32 @@ defmodule SwarmCode.Domain.Engine do
 
   @doc """
   Asks the conversation's chat model for a short label for a swarm or goal run
-  (spec 10 §13) in a detached Task and stores it on the run.
+  (spec 10 §13) in a Task and stores it on the run. Answers the Task's process, nil when no
+  label is asked for. It goes to the run's server (`labeller:`): a stop of the run ends the
+  request.
   """
-  @spec label_run(SwarmCode.Domain.Conversations.Run.t(), map()) :: :ok
+  @spec label_run(SwarmCode.Domain.Conversations.Run.t(), map()) :: pid() | nil
   def label_run(run, chat_model) do
     if Application.get_env(:swarm_code_daemon, :label_runs, true),
       do: do_label_run(run, chat_model)
-
-    :ok
   end
 
   defp do_label_run(run, chat_model) do
-    Task.Supervisor.start_child(SwarmCode.Domain.TaskSupervisor, fn ->
-      {label, usage} = ask_for_label(run, chat_model)
+    {:ok, pid} =
+      Task.Supervisor.start_child(SwarmCode.Domain.TaskSupervisor, fn ->
+        {label, usage} = ask_for_label(run, chat_model)
 
-      # spec 74 BUGS-33: the label first — it must reach a run that is about
-      # to finish — then its bill.
-      write_label(run, label)
-      report_label_usage(run, chat_model, usage)
-    end)
+        # A stop ends the request, not what is written after it: a process that is killed in a
+        # query takes its connection along.
+        Process.flag(:trap_exit, true)
 
-    :ok
+        # spec 74 BUGS-33: the label first — it must reach a run that is about
+        # to finish — then its bill.
+        write_label(run, label)
+        report_label_usage(run, chat_model, usage)
+      end)
+
+    pid
   end
 
   defp write_label(run, label) do
@@ -1285,7 +1292,10 @@ defmodule SwarmCode.Domain.Engine do
       # rung and it replaces the API's `high` default, which is what a request
       # with no `output_config` gets. Sending `reasoning_effort` to an
       # OpenAI-compatible server for a label would be a change of behaviour.
-      effort: label_effort(provider)
+      effort: label_effort(provider),
+      # The usual limit, but its own: such a call does not wait for the network, or it could be
+      # sent long after its run has ended.
+      deadline_ms: SwarmCode.Domain.LLM.HTTP.default_deadline_ms()
     }
 
     # spec 74 EFFICIENCY-42: a label prompt is never sent again, so it writes

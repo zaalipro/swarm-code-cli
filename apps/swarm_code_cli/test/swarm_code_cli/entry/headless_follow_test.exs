@@ -44,12 +44,15 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
       HTTP.start(fn socket, request, _turn ->
         last = request.body |> Jason.decode!() |> Map.fetch!("messages") |> List.last()
         text = Jason.encode!(last)
+        # After a compaction the earlier requests stand in front of the message,
+        # in the same one.
+        own = text |> String.split(~S(\n\n)) |> List.last()
 
         cond do
           last["role"] == "tool" ->
             sse(socket, %{"content" => "Launched."}, "stop")
 
-          String.contains?(text, "CHAT-ASK") ->
+          String.contains?(own, "CHAT-ASK") ->
             tool_call(socket, tool)
 
           is_function(launched, 2) ->

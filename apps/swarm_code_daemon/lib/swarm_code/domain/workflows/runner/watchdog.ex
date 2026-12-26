@@ -246,7 +246,7 @@ defmodule SwarmCode.Domain.Workflows.Runner.Watchdog do
       probe: opts[:probe_fun] || (&probe/1),
       resume: opts[:resume_fun] || (&resume/1),
       running: opts[:running_fun] || (&Workflows.running_ids/1),
-      give_up: opts[:give_up_fun] || (&Workflows.give_up_parked(&1.run_id, &2)),
+      give_up: opts[:give_up_fun] || (&Workflows.give_up_parked/2),
       now: opts[:now_fun] || (&DateTime.utc_now/0),
       sleep: opts[:sleep_fun] || (&Process.sleep/1)
     }

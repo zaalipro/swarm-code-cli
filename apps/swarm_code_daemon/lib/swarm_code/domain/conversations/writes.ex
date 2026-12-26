@@ -23,12 +23,12 @@ defmodule SwarmCode.Domain.Conversations.Writes do
   that has already finished — its RunServer, which owns the totals while it
   runs (`RunServer.add_usage/3`), is gone. An increment, so it composes with
   whatever the finish wrote; `{:run_totals}` (spec 74 EFFICIENCY-4) follows the commit.
+  A `cost` of nil (a model without a price) leaves the row's cost as it is: 0.0 would
+  say that the run cost nothing.
   """
   @spec add_run_usage(String.t(), non_neg_integer(), non_neg_integer(), float() | nil) ::
           :ok | {:error, :database_busy}
   def add_run_usage(run_id, tokens_in, tokens_out, cost) do
-    cost = cost || 0.0
-
     result =
       Repo.retry(:add_run_usage, fn ->
         Repo.update_all(
@@ -38,7 +38,8 @@ defmodule SwarmCode.Domain.Conversations.Writes do
               set: [
                 tokens_in: fragment("COALESCE(tokens_in, 0) + ?", ^tokens_in),
                 tokens_out: fragment("COALESCE(tokens_out, 0) + ?", ^tokens_out),
-                cost_usd: fragment("COALESCE(cost_usd, 0) + ?", ^cost)
+                # Anything plus NULL is NULL, and then the row keeps what it has.
+                cost_usd: fragment("COALESCE(COALESCE(cost_usd, 0) + ?, cost_usd)", ^cost)
               ]
             ]
           ),

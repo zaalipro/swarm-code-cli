@@ -207,13 +207,27 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
     )
   end
 
-  # What a compaction does not read is gone for every later turn. Its prompt says which messages
-  # were left out, and that was counted before the notes were there: they never take the place
-  # of a message.
-  defp room_for_notes(%{run_kind: "compact"} = state, messages),
-    do: think_budget(state) - state.prompt_overhead - Context.estimate_tokens(messages)
+  # The part of the budget at which the conversation of a root chat agent is compacted
+  # (`auto_compact?/2`, `inline_compact?/2`).
+  @auto_compact_at 0.9
 
-  defp room_for_notes(_state, _messages), do: :infinity
+  # The notes never take the place of a message. What a compaction does not read is gone for
+  # every later turn, so it gets as many of them as fit beside the messages.
+  defp room_for_notes(%{run_kind: "compact"} = state, messages),
+    do: {think_budget(state) - taken(state, messages), 1}
+
+  # In a turn they get an eighth of the budget at most, and nothing beyond the point where the
+  # conversation is compacted: they are never the reason for that. Close to that point they get
+  # half as much, then a quarter, and not a little less with every turn: each time that the
+  # oldest ones go, the provider's prompt cache is lost.
+  defp room_for_notes(state, messages) do
+    budget = think_budget(state)
+    free = budget * @auto_compact_at - taken(state, messages)
+    room = Enum.find([div(budget, 8), div(budget, 16), div(budget, 32)], 0, &(&1 <= free))
+    {room, max(div(room, 2), 1)}
+  end
+
+  defp taken(state, messages), do: state.prompt_overhead + Context.estimate_tokens(messages)
 
   # spec 74 EFFICIENCY-43: a root chat agent's opening history is the prefix
   # the next user turn shares (cross-turn history is text only), so its last
@@ -851,8 +865,7 @@ defmodule SwarmCode.Domain.Engine.AgentServer do
   # tool schemas tripped at ~0.6 of the real window — and on a normal 60-tool-call
   # turn it never tripped at all. The threshold is judged against the larger of
   # the estimate and the size the provider itself reported, so it can be the 0.9
-  # it always meant to be.
-  @auto_compact_at 0.9
+  # it always meant to be (`@auto_compact_at`, 0.9).
   @auto_compact_gap 10
 
   # spec 70 A2: doom loop detection — N consecutive identical single-call

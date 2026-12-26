@@ -45,7 +45,8 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   # What became of the connection of the attempt that runs: `:unreached` when it could not be
   # made, `:sent` once a request went out on one.
   @connection_key {__MODULE__, :connection}
-  # The state line says that this call waits for the network.
+  # What the state line says while this call waits for the network: from a connection that could
+  # not be made until a request is sent.
   @network_line_key {__MODULE__, :network_line}
 
   # Spec 51 §6.2 (b): a name that does not resolve and a port that refuses are
@@ -594,9 +595,9 @@ defmodule SwarmCode.Domain.LLM.HTTP do
 
       cond do
         left >= 0 ->
-          Process.put(@network_line_key, true)
-          notice_wait(@network_wait <> " · " <> left_text(left))
-          sleep_without_slot(clock, planned, tried + planned)
+          Process.put(@network_line_key, @network_wait <> " · " <> left_text(left))
+          notice_wait(nil)
+          sleep_without_slot(clock, planned, tried + planned, name)
 
         waits > 0 ->
           {:error, :network, no_network_text(name, exception, clock)}
@@ -621,8 +622,12 @@ defmodule SwarmCode.Domain.LLM.HTTP do
 
   defp waits_for_network?(_exception, _url, _key, _clock), do: false
 
-  defp sleep_without_slot(clock, planned, spent) do
-    slept = LLM.without_slot(fn -> sleep_fun().(planned) end)
+  defp sleep_without_slot(clock, planned, spent, name) do
+    slept =
+      LLM.without_slot(fn -> sleep_fun().(planned) end,
+        on_wait: fn -> notice_wait("in line for a free #{name} slot") end,
+        on_acquired: fn -> notice_wait(nil) end
+      )
 
     with {:ok, queued} <- slept do
       {:ok,
@@ -649,11 +654,12 @@ defmodule SwarmCode.Domain.LLM.HTTP do
   end
 
   # A server on this machine: the loopback names and addresses, and the address a server
-  # prints when it listens on all of them.
+  # prints when it listens on all of them. Read as the connection reads it, which takes an
+  # address in its short forms too (`127.1`).
   defp this_machine?(url) do
     host = url |> URI.parse() |> Map.get(:host) |> to_string() |> String.downcase()
 
-    case :inet.parse_strict_address(String.to_charlist(host)) do
+    case :inet.parse_address(String.to_charlist(host)) do
       {:ok, {127, _, _, _}} -> true
       {:ok, {0, 0, 0, 0}} -> true
       {:ok, {0, 0, 0, 0, 0, 0, 0, last}} -> last in [0, 1]
@@ -796,7 +802,16 @@ defmodule SwarmCode.Domain.LLM.HTTP do
 
   # `LLM.stream/2` stores a 1-arity fun here for the call: a detail string
   # while waiting, nil when the wait is over.
-  defp notice_wait(detail) do
+  #
+  # A call that has not got through to the network can have to wait for something else before it
+  # tries again. The line names both then, and goes on after that wait (`network_wait?/1`).
+  defp notice_wait(words) do
+    detail =
+      case Process.get(@network_line_key) do
+        nil -> words
+        line -> if words, do: @network_wait <> " · " <> words, else: line
+      end
+
     case Process.get(@wait_notice_key) do
       fun when is_function(fun, 1) -> fun.(detail)
       _ -> :ok

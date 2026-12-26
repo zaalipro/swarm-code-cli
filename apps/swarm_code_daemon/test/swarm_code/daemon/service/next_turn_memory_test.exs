@@ -1,8 +1,8 @@
 defmodule SwarmCode.Daemon.Service.NextTurnMemoryTest do
   @moduledoc """
   The second turn of a saved conversation tells the model what the first one did: its commands
-  with their exit codes, behind the answer and in front of the new question. What the command
-  printed is not repeated.
+  with their exit codes, behind the answer and in front of the new question, in one message with
+  it. What the command printed is not repeated.
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
@@ -46,13 +46,11 @@ defmodule SwarmCode.Daemon.Service.NextTurnMemoryTest do
             Jason.decode!(request.body)["messages"],
           do: {role, text}
 
-    assert [{"user", "Run the marker"}, {"assistant", answer}, {"user", note}, {"user", last}] =
-             said
-
+    assert [{"user", "Run the marker"}, {"assistant", answer}, {"user", last}] = said
     assert answer == "It ended with an error."
-    assert note =~ "what was done in the turn before this note"
-    assert note =~ "Commands: printf quiet-output; exit 3 (exit 3)"
-    assert last =~ "And now?"
+    assert last =~ "what was done in the turn before this note"
+    assert last =~ "Commands: printf quiet-output; exit 3 (exit 3)"
+    assert String.ends_with?(last, "\n\nAnd now?")
     assert request.body |> String.split("quiet-output") |> length() == 2
   end
 end

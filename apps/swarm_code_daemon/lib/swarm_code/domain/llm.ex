@@ -38,7 +38,7 @@ defmodule SwarmCode.Domain.LLM do
     end
   end
 
-  # The gate's key, the slot this process holds and what to say while it has to queue.
+  # The gate's key and the slot this process holds.
   @slot_key {__MODULE__, :slot}
 
   # pass76 llm-gate: one slot per provider call, taken before the provider
@@ -54,7 +54,7 @@ defmodule SwarmCode.Domain.LLM do
 
     case Gate.acquire(key, opts) do
       {:ok, ref} ->
-        Process.put(@slot_key, {key, ref, opts})
+        Process.put(@slot_key, {key, ref})
 
         # pass76 llm-cooldown-patience: a wait for the provider's rate-limit
         # cooldown shows on the node through the same two events as a gate wait.
@@ -68,7 +68,7 @@ defmodule SwarmCode.Domain.LLM do
         after
           Process.delete(SwarmCode.Domain.LLM.HTTP.wait_notice_key())
           # Not always the slot from above: `without_slot/1` takes a new one.
-          {_key, held, _opts} = Process.delete(@slot_key)
+          {_key, held} = Process.delete(@slot_key)
           Gate.release(held)
         end
 
@@ -82,23 +82,24 @@ defmodule SwarmCode.Domain.LLM do
   @doc """
   Runs `wait` without the provider slot this process holds and takes a slot again after it, so
   calls that only wait do not keep others out for that long. Answers how many ms it queued for
-  the new slot.
+  the new slot. `notices` are the `:on_wait` and `:on_acquired` of `Gate.acquire/2` for that.
   """
-  @spec without_slot((-> any())) :: {:ok, non_neg_integer()} | {:error, atom(), String.t()}
-  def without_slot(wait) do
+  @spec without_slot((-> any()), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, atom(), String.t()}
+  def without_slot(wait, notices) do
     case Process.get(@slot_key) do
       nil ->
         wait.()
         {:ok, 0}
 
-      {key, ref, opts} ->
+      {key, ref} ->
         Gate.release(ref)
         wait.()
         asked = System.monotonic_time(:millisecond)
 
-        case Gate.acquire(key, opts) do
+        case Gate.acquire(key, notices) do
           {:ok, ref} ->
-            Process.put(@slot_key, {key, ref, opts})
+            Process.put(@slot_key, {key, ref})
             {:ok, System.monotonic_time(:millisecond) - asked}
 
           {:error, :stopped} ->

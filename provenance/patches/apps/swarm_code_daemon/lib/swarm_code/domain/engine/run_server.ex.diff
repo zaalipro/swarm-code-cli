@@ -1,4 +1,4 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at e2de650, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at ff46e60, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
@@ -137,7 +137,7 @@
    # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
    # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync
    # flush joined that batch with no timeout and took its result out of the mailbox, so the stop
-@@ -5318,7 +5409,13 @@
+@@ -5331,7 +5422,13 @@
  
      state =
        state
@@ -152,7 +152,7 @@
        |> put_node(node_id, %{status: "awaiting_answer", detail: first})
  
      SwarmCode.Domain.Engine.Questions.put(state.conversation.id, state.run.id, node_id)
-@@ -6262,7 +6359,10 @@
+@@ -6303,7 +6400,10 @@
    defp approval_text_of(state, node_id) do
      case Jason.decode(node_input(state, node_id)) do
        {:ok, %{} = args} ->

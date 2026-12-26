@@ -662,13 +662,13 @@ defmodule SwarmCode.Daemon.Service.ApprovalCallTest do
 
     refute inspect(B.workspace(c.backend, c.scope), limit: :infinity) =~ ~r/hunter2|abc123xyz/
 
-    # Stopped, it never ran: that text is no output of it.
+    # Stopped, it never ran, and says so: that text is no output of it.
     Engine.stop_all(c.scope.id)
     for id <- asking, do: assert(B.eventually(fn -> record(c, id)["state"] == "stopped" end))
 
     for id <- asking do
       item = record(c, id)
-      assert {item["text"], item["tool"]["detail"]} == {"", ""}
+      assert {item["text"], item["tool"]["detail"]} == {"stopped before it was allowed", ""}
     end
 
     assert %{"state" => "stopped", "text" => "calling logs"} = record(c, busy.id)

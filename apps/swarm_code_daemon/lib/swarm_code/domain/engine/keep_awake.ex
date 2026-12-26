@@ -6,8 +6,9 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
   application>`. A run that only waits for the user, one that was paused and one that is parked
   do not count: the Mac may sleep then. Closing the lid puts it to sleep in any case.
 
-  Nothing is polled. An event about a run or a wait arms one timer, and `progress/0` is asked in
-  a task once it has run down: by then the rows, the processes and the waits agree. While one agent
+  Nothing is polled. An event about a run or a wait arms one timer, and `progress/1` is asked in
+  a task once it has run down: by then the rows, the processes and the waits agree. The end of a
+  run's process counts as such an event: one that is killed says nothing itself. While one agent
   of a run waits for the user, no such event says whether the others still work, so the steps of
   the run's conversation are listened to as long as that lasts.
 
@@ -67,12 +68,14 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
   end
 
   @doc """
-  Whether a run makes progress now, and the conversations whose steps decide that: those of the
-  runs in which something waits for the user, unless another run makes progress in any case.
+  Whether one of these runs makes progress now, and the conversations whose steps decide that:
+  those of the runs in which something waits for the user, unless another run makes progress in
+  any case.
   """
-  @spec progress() :: {boolean(), [String.t()]}
-  def progress do
-    live = Map.new(Engine.live_runs(), &{&1.run_id, &1.conversation_id})
+  @spec progress([%{run_id: String.t(), conversation_id: String.t()}]) ::
+          {boolean(), [String.t()]}
+  def progress(runs \\ Engine.live_runs()) do
+    live = Map.new(runs, &{&1.run_id, &1.conversation_id})
     waits = Enum.group_by(Questions.list(), & &1.run_id, & &1.node_id)
 
     # A run that was paused by hand keeps its process; its row says so.
@@ -111,12 +114,14 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
 
     state = %{
       path: path,
-      progress: Keyword.get(opts, :progress, &progress/0),
+      progress: Keyword.get(opts, :progress, &progress/1),
       settle_ms: Keyword.get(opts, :settle_ms, @settle_ms),
       retry_ms: Keyword.get(opts, :retry_ms, @retry_ms),
       timer: nil,
       check: nil,
       again?: false,
+      # The runs' processes, each with its monitor.
+      runs: %{},
       # The conversations listened to, the command that runs, and whether it rests after it ended
       # by itself.
       heard: MapSet.new(),
@@ -139,15 +144,28 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
     {:noreply, if(news?, do: ask(state), else: state)}
   end
 
-  def handle_info(:check, state) do
-    task = Task.Supervisor.async_nolink(SwarmCode.Domain.TaskSupervisor, state.progress)
+  def handle_info(:check, %{progress: progress} = state) do
+    # With the processes it was asked about, so what is held is held for runs that are watched.
+    task =
+      Task.Supervisor.async_nolink(SwarmCode.Domain.TaskSupervisor, fn ->
+        runs = Engine.live_runs()
+        {progress.(runs), Enum.map(runs, & &1.pid)}
+      end)
+
     {:noreply, %{state | timer: nil, check: task.ref}}
   end
 
-  def handle_info({ref, {progress?, conversations}}, %{check: ref} = state)
+  def handle_info({ref, {{progress?, conversations}, pids}}, %{check: ref} = state)
       when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    state = %{state | check: nil} |> hear(MapSet.new(conversations)) |> hold(progress?)
+
+    # The end of one that is gone by now is told at once, and the question is asked again.
+    state =
+      %{state | check: nil}
+      |> watch(pids)
+      |> hear(MapSet.new(conversations))
+      |> hold(progress?)
+
     {:noreply, if(state.again?, do: arm(state, state.settle_ms), else: state)}
   end
 
@@ -155,6 +173,10 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{check: ref} = state)
       when is_reference(ref),
       do: {:noreply, arm(%{state | check: nil}, state.retry_ms)}
+
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, %{runs: runs} = state)
+      when is_map_key(runs, pid),
+      do: {:noreply, ask(%{state | runs: Map.delete(runs, pid)})}
 
   # Something else ended it. Nothing starts it again before it has rested, or a command that ends
   # at once would be started for every event.
@@ -179,6 +201,12 @@ defmodule SwarmCode.Domain.Engine.KeepAwake do
 
   defp arm(state, ms),
     do: %{state | timer: Process.send_after(self(), :check, ms), again?: false}
+
+  defp watch(state, pids) do
+    {runs, gone} = Map.split(state.runs, pids)
+    for {_pid, monitor} <- gone, do: Process.demonitor(monitor, [:flush])
+    %{state | runs: Map.new(pids, &{&1, runs[&1] || Process.monitor(&1)})}
+  end
 
   defp rest(state) do
     Process.send_after(self(), :rested, state.retry_ms)

@@ -439,16 +439,17 @@ mapped upstream changes since `176afd23` are `lib/swarm_code/atomic_file.ex`, `c
 tests `engine/approval_text_test.exs` and `engine/crash_report_test.exs` (newly mapped). The 62
 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in place.
 
-## Addendum: desktop commit e2de650a (what an agent remembers, waits for the network and parked workflows, 2026-12-26)
+## Addendum: desktop commit ff46e606 (what an agent remembers, waits for the network and parked workflows, 2026-12-26)
 
-The CLI pins `e2de650a9a29706f91235dbb8e61da354bfcf43b`, from the same project and owner. The
-mapped upstream changes since `3ec50609` are `lib/swarm_code/conversations.ex`, `engine.ex`,
-`engine/agent_server.ex`, `engine/context.ex`, `engine/project_context.ex`, `engine/prompts.ex`,
-`engine/run_server.ex`, `llm.ex`, `llm/gate.ex`, `llm/http.ex`, `research.ex`,
-`research/html_render.ex`, `research/program.ex`, `research/research.ex`, `research/server.ex`,
-`research/supervisor.ex`, `skills.ex`, `tools/load_skill.ex`, `workflows.ex`,
-`workflows/runner.ex` and `workflows/runner/watchdog.ex`, the new `engine/keep_awake.ex` and
-`engine/turn_digest.ex`, the tests `engine/context_test.exs`, `engine/project_context_test.exs`,
-`engine/prompts_test.exs`, `skills_test.exs` and `workflows/pass76_watchdog_test.exs`, and the
-newly mapped `wave2_engine_perf_test.exs` and `test/support/local_name.ex`. The 62 migrations are
-unchanged. The recorded copyright, MIT license and NOTICE terms remain in place.
+The CLI pins `ff46e606deb0b8e0d23f76fb51785a9ee678214b`, from the same project and owner. The
+mapped upstream changes since `3ec50609` are `lib/swarm_code/conversations.ex`,
+`conversations/writes.ex`, `engine.ex`, `engine/agent_server.ex`, `engine/context.ex`,
+`engine/project_context.ex`, `engine/prompts.ex`, `engine/run_server.ex`, `llm.ex`, `llm/gate.ex`,
+`llm/http.ex`, `llm/openai.ex`, `research.ex`, `research/html_render.ex`, `research/program.ex`,
+`research/research.ex`, `research/server.ex`, `research/supervisor.ex`, `skills.ex`,
+`tools/load_skill.ex`, `workflows.ex`, `workflows/runner.ex` and `workflows/runner/watchdog.ex`, the
+new `engine/keep_awake.ex` and `engine/turn_digest.ex`, the tests `engine/context_test.exs`,
+`engine/project_context_test.exs`, `engine/prompts_test.exs`, `skills_test.exs` and
+`workflows/pass76_watchdog_test.exs`, and the newly mapped `wave2_engine_perf_test.exs` and
+`test/support/local_name.ex`. The 62 migrations are unchanged. The recorded copyright, MIT license
+and NOTICE terms remain in place.

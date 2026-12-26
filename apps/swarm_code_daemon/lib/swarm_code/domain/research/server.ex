@@ -77,6 +77,8 @@ defmodule SwarmCode.Domain.Research.Server do
        task: nil,
        # `:write`: what the research was, had cost and had worked for before its report.
        before: nil,
+       # `:write`: how it ended, while the database does not take the row that says so.
+       unsaved: nil,
        closed?: false
      }, {:continue, :boot}}
   end
@@ -366,7 +368,7 @@ defmodule SwarmCode.Domain.Research.Server do
   def handle_cast({:run_finished, runs, status}, state) do
     if state.run_id in runs do
       status = if status in ["done", "failed"], do: status, else: "stopped"
-      {:stop, :normal, close(state, status, %{})}
+      state |> close(status, %{}) |> closing()
     else
       {:noreply, state}
     end
@@ -395,7 +397,7 @@ defmodule SwarmCode.Domain.Research.Server do
 
   @impl true
   def handle_call(:stop, _from, state) do
-    {:stop, :normal, :ok, close(state, "stopped", %{})}
+    {:stop, :normal, :ok, state |> close("stopped", %{}) |> leave()}
   end
 
   @impl true
@@ -406,13 +408,13 @@ defmodule SwarmCode.Domain.Research.Server do
       # pass74 (spec 74) BUGS-61: the reporter failed — the notes are kept in
       # result.md, and the research says it failed, with why.
       {:ok, %{error: error} = outcome} when is_binary(error) ->
-        {:stop, :normal, close(state, "failed", outcome)}
+        state |> close("failed", outcome) |> closing()
 
       {:ok, outcome} ->
-        {:stop, :normal, close(state, "done", outcome)}
+        state |> close("done", outcome) |> closing()
 
       {:error, reason} ->
-        {:stop, :normal, close(state, "failed", %{error: to_string(reason)})}
+        state |> close("failed", %{error: to_string(reason)}) |> closing()
     end
   end
 
@@ -420,13 +422,15 @@ defmodule SwarmCode.Domain.Research.Server do
     if run_gone?(reason) do
       # The RunServer went away under an await: the run was stopped, the
       # program did not crash (spec 39 §1.2).
-      {:stop, :normal, close(state, "stopped", %{})}
+      state |> close("stopped", %{}) |> closing()
     else
       message = "the research program crashed: " <> said(reason)
       Logger.error("swarm_code research #{state.id}: #{message}")
-      {:stop, :normal, close(state, "failed", %{error: message})}
+      state |> close("failed", %{error: message}) |> closing()
     end
   end
+
+  def handle_info(:save_end, %{unsaved: %{}} = state), do: state |> save_end() |> closing()
 
   # Spec 51 §4.5: the linked Program's exit; the `{:DOWN, …}` clause above does
   # the closing. Any other exit signal ends the server through `terminate/2`.
@@ -450,7 +454,8 @@ defmodule SwarmCode.Domain.Research.Server do
     status =
       if reason == :shutdown or match?({:shutdown, _}, reason), do: "stopped", else: "failed"
 
-    close(state, status, %{error: if(status == "failed", do: "the research server stopped")})
+    error = if status == "failed", do: "the research server stopped"
+    state |> close(status, %{error: error}) |> leave()
     :ok
   rescue
     _ -> :ok
@@ -466,8 +471,14 @@ defmodule SwarmCode.Domain.Research.Server do
 
   # ------------------------------------------------------------------ closing
 
+  defp closing(%{closed?: true} = state), do: {:stop, :normal, state}
+  defp closing(state), do: {:noreply, state}
+
   # Idempotent: whichever of stop / finish / crash / terminate arrives first wins.
   defp close(%{closed?: true} = state, _status, _outcome), do: state
+
+  # It has ended already, and only its row is missing.
+  defp close(%{unsaved: %{}} = state, _status, _outcome), do: save_end(state)
 
   # Spec 39 §1.5 (F7): the page always hears how a rebuild ended — a failed
   # pass used to write nothing and leave the button on "Building…" for ever.
@@ -537,19 +548,20 @@ defmodule SwarmCode.Domain.Research.Server do
     {status, ended} = ending(state, research, status, outcome)
     Research.remove_draft(state.id)
 
-    if ended do
-      settling(state, "write", fn ->
-        SwarmCode.Domain.Repo.retry(:research_close, fn ->
-          Research.update(research, Map.merge(spent(state), ended))
-        end)
-      end)
-    end
+    unsaved = %{
+      status: status,
+      row: ended && Map.merge(spent(state), ended),
+      rounds?: status == "done",
+      design?: status == "done" and outcome.design?
+    }
 
-    if status == "done" and outcome.design? and background_design?(),
-      do: Research.design_later(state.id)
+    state = save_end(%{state | unsaved: unsaved})
 
-    if state.run_id, do: RunServer.research_finished(state.run_id, status, %{})
-    %{state | closed?: true}
+    if not state.closed?,
+      do:
+        Logger.warning("swarm_code research #{state.id}: its end is not saved yet, trying again")
+
+    state
   end
 
   defp close(state, status, outcome) do
@@ -596,6 +608,55 @@ defmodule SwarmCode.Domain.Research.Server do
     %{state | closed?: true}
   end
 
+  # The row says how a `:write` ended before anything else does. While the database does not take
+  # it the server stays and tries again: the research reads as being written until then, and
+  # neither the reporter nor the files are touched a second time.
+  @save_again_ms 1_000
+
+  defp save_end(%{unsaved: %{row: row}} = state) do
+    saved =
+      if row do
+        settling(state, "write", fn ->
+          SwarmCode.Domain.Repo.retry(:research_close, fn ->
+            if state.unsaved.rounds?, do: Research.close_rounds(state.id, state.before.ended_at)
+            Research.update_id(state.id, row)
+          end)
+        end)
+      end
+
+    case saved do
+      {:ok, _row} ->
+        if state.unsaved.design? and background_design?(), do: Research.design_later(state.id)
+        ended(state)
+
+      # No try will make this one good.
+      {:error, %Ecto.Changeset{}} ->
+        leave(state)
+
+      # The research was deleted.
+      gone when is_nil(row) or gone == :error ->
+        ended(state)
+
+      _not_now ->
+        Process.send_after(self(), :save_end, @save_again_ms)
+        state
+    end
+  end
+
+  # The server goes with the row still unsaved. What the row says then is what a restart leaves
+  # behind: `Research.stop/1` and the next start put the research back.
+  defp leave(%{closed?: true} = state), do: state
+
+  defp leave(state) do
+    Logger.error("swarm_code research #{state.id}: its end could not be saved")
+    ended(state)
+  end
+
+  defp ended(state) do
+    if state.run_id, do: RunServer.research_finished(state.run_id, state.unsaved.status, %{})
+    %{state | unsaved: nil, closed?: true}
+  end
+
   # How a `:write` ends, and what the row says then; nil when the research was deleted.
   defp ending(_state, nil, _status, _outcome), do: {"stopped", nil}
 
@@ -604,7 +665,6 @@ defmodule SwarmCode.Domain.Research.Server do
   defp ending(state, research, "done", %{sources: sources} = outcome) do
     case Research.adopt_draft(state.id) do
       :ok ->
-        Research.close_rounds(state.id, state.before.ended_at)
         took = System.monotonic_time(:millisecond) - state.before.since
 
         # `run_id` and `started_at` stay those of the first run. Its time is the time it worked,
@@ -711,7 +771,7 @@ defmodule SwarmCode.Domain.Research.Server do
   # A report that cannot start leaves the research what it was, with the reason.
   defp fail(%{mode: :write} = state, _research, message) do
     Logger.error("swarm_code research #{state.id}: its report was not started: #{message}")
-    {:stop, :normal, close(state, "failed", %{error: message})}
+    state |> close("failed", %{error: message}) |> closing()
   end
 
   defp fail(state, research, message) do

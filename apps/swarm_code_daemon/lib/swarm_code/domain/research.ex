@@ -73,26 +73,59 @@ defmodule SwarmCode.Domain.Research do
     :ok
   end
 
-  # The document first: without it nothing of the older report has moved. A page or a list of
-  # sources the new report has none of would belong to the older one, so it goes.
+  # All of the new report or nothing of it: the older files are copied aside first, and a file
+  # that cannot be moved brings back those that were replaced before it. A report does not need a
+  # page (`report.html`), but the older one's would show the older report, so that goes when the
+  # new one has none.
   @doc false
   @spec adopt_draft(integer()) :: :ok | {:error, String.t()}
   def adopt_draft(id) do
     draft = draft_dir(id)
+    older = Path.join(draft, "older")
+    page = report_path(id)
+    page? = File.exists?(Path.join(draft, Path.basename(page)))
 
-    case File.rename(Path.join(draft, "result.md"), result_path(id)) do
-      :ok ->
-        for path <- [sources_path(id), report_path(id)] do
-          with {:error, _reason} <- File.rename(Path.join(draft, Path.basename(path)), path),
-               do: File.rm(path)
-        end
+    files =
+      for path <- [sources_path(id)] ++ if(page?, do: [page], else: []) ++ [result_path(id)],
+          name = Path.basename(path),
+          do: {Path.join(draft, name), path, Path.join(older, name)}
 
-        :ok
+    # The draft is the reporter's own folder: what it has under that name is no older report.
+    File.rm_rf(older)
 
+    with :ok <- File.mkdir(older),
+         :ok <- Enum.find_value(files, :ok, &not_kept/1),
+         :ok <- move_all(files) do
+      if not page?, do: File.rm(page)
+      :ok
+    else
       {:error, reason} ->
         {:error, "The new report could not be saved: #{:file.format_error(reason)}."}
     end
   end
+
+  defp not_kept({_new, path, kept}) do
+    case File.cp(path, kept) do
+      :ok -> nil
+      # There was none.
+      {:error, :enoent} -> nil
+      error -> error
+    end
+  end
+
+  defp move_all([]), do: :ok
+
+  defp move_all([{new, path, kept} | rest]) do
+    with :ok <- move(new, path),
+         {:error, _reason} = error <- move_all(rest) do
+      if File.exists?(kept), do: File.rename(kept, path), else: File.rm(path)
+      error
+    end
+  end
+
+  # A folder can be moved too, to where nothing was before.
+  defp move(new, path),
+    do: if(File.dir?(new), do: {:error, :eisdir}, else: File.rename(new, path))
 
   @doc "Creates `<root>/<id>` and returns it."
   @spec ensure_dir!(integer() | Row.t()) :: String.t()

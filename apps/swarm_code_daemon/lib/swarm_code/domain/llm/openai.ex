@@ -479,7 +479,10 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
     end
   end
 
-  @doc "Prefixes the optional system message and maps every message to the wire format."
+  @doc """
+  Prefixes the optional system message and maps every message to the wire format;
+  neighbouring user messages are joined into one, in order.
+  """
   @spec format_messages(String.t() | nil, [map()], boolean()) :: [map()]
   def format_messages(system, messages, continuation? \\ true) do
     head = if blank?(system), do: [], else: [%{"role" => "system", "content" => system}]
@@ -492,9 +495,42 @@ defmodule SwarmCode.Domain.LLM.OpenAI do
       messages
       |> Enum.with_index()
       |> Enum.map(fn {m, i} -> format_message(m, loop_start != :none and i >= loop_start) end)
+      |> Enum.reduce([], &add_message/2)
+      |> Enum.reverse()
 
     head ++ body
   end
+
+  # A note, a report or a steer stands beside the user's message as one more user message. The
+  # chat templates of several model servers refuse a request whose roles do not alternate, so
+  # they go out as one, as the Anthropic adapter sends them.
+  defp add_message(%{"role" => "user"} = m, [%{"role" => "user"} = last | rest]),
+    do: [%{last | "content" => join_content(last["content"], m["content"])} | rest]
+
+  defp add_message(m, acc), do: [m | acc]
+
+  defp join_content(content, more) when content in [nil, ""], do: more
+  defp join_content(content, more) when more in [nil, ""], do: content
+
+  defp join_content(content, more) when is_binary(content) and is_binary(more),
+    do: content <> "\n\n" <> more
+
+  # Two texts that meet are one part: a template may write the parts with nothing between them.
+  defp join_content(content, more) do
+    {before, [last]} = content |> content_parts() |> Enum.split(-1)
+    [first | later] = content_parts(more)
+
+    case {last, first} do
+      {%{"text" => text}, %{"text" => next}} ->
+        before ++ [%{last | "text" => text <> "\n\n" <> next} | later]
+
+      _an_image ->
+        before ++ [last, first | later]
+    end
+  end
+
+  defp content_parts(text) when is_binary(text), do: [%{"type" => "text", "text" => text}]
+  defp content_parts(parts), do: parts
 
   defp last_user_index(messages) do
     messages

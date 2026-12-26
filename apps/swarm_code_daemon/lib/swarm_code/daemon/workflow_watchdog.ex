@@ -115,7 +115,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   end
 
   defp give_up(wf, resumes) do
-    with :ok <- Workflows.give_up_parked(wf.run_id, resumes) do
+    with :ok <- Workflows.give_up_parked(wf, resumes) do
       tell(
         wf,
         "warning",

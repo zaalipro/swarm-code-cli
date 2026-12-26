@@ -1354,11 +1354,12 @@ defmodule SwarmCode.Domain.Workflows do
 
   @doc """
   Ends the automatic resumes of a run that got no further in `resumes` of them: it stays
-  paused, as `pause_kind: "no_progress"` with why it parked, until the user resumes it. One
-  conditional UPDATE, so a run that was resumed, stopped or deleted meanwhile is left alone.
+  paused, as `pause_kind: "no_progress"` with why it parked, until the user resumes it. `seen`
+  is its row as that was decided. One conditional UPDATE, so a run that was resumed, stopped or
+  deleted meanwhile is left alone, also when it has parked again since: that is another park.
   """
-  @spec give_up_parked(String.t(), pos_integer()) :: :ok | {:error, term()}
-  def give_up_parked(run_id, resumes) do
+  @spec give_up_parked(map(), pos_integer()) :: :ok | {:error, term()}
+  def give_up_parked(%{run_id: run_id, updated_at: seen_at}, resumes) do
     paused =
       from(r in Conversations.Run, where: r.id == ^run_id and r.status == "paused", select: r.id)
 
@@ -1370,7 +1371,7 @@ defmodule SwarmCode.Domain.Workflows do
           from(w in Run,
             where:
               w.run_id == ^run_id and w.pause_kind == "infrastructure" and
-                w.run_id in subquery(paused),
+                w.updated_at == ^seen_at and w.run_id in subquery(paused),
             update: [
               set: [
                 pause_kind: "no_progress",
