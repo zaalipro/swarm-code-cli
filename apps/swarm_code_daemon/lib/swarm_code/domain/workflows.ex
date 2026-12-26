@@ -1217,7 +1217,7 @@ defmodule SwarmCode.Domain.Workflows do
   end
 
   def control(run_id, :stop, _opts) do
-    SwarmCode.Domain.Engine.RunServer.stop(run_id)
+    told = SwarmCode.Domain.Engine.RunServer.stop(run_id)
 
     # spec 67 T12 (B17): `get_run!/1` for a `runs` row the retention sweep may
     # already have deleted raised `Ecto.NoResultsError` out of a control call
@@ -1232,6 +1232,11 @@ defmodule SwarmCode.Domain.Workflows do
            Conversations.get_run(run_id) do
       set_status(wf, run, "stopped", %{})
     end
+
+    # A resume may have registered the run's process since. One that read its row before the
+    # line above wrote it works on (`RunServer` reads it as it starts), so it is told now.
+    if told == {:error, :not_running} and run_server_live?(run_id),
+      do: SwarmCode.Domain.Engine.RunServer.stop(run_id)
 
     :ok
   end
@@ -1326,7 +1331,7 @@ defmodule SwarmCode.Domain.Workflows do
         from(r in Conversations.Run,
           where: r.id == ^run_id and r.status == "paused" and r.id in subquery(parked)
         ),
-        set: [status: "running"]
+        set: [status: "running", finished_at: nil, interrupted: false]
       )
 
     if claimed == 1 do
@@ -1337,7 +1342,11 @@ defmodule SwarmCode.Domain.Workflows do
         try do
           with %Run{} = wf <- get_run(run_id),
                %{} = run <- Conversations.get_run(run_id) do
-            do_resume(wf, %{run | status: "paused"}, [])
+            Conversations.broadcast(run.conversation_id, {:run_updated, run})
+            Conversations.broadcast_run_status(run)
+            # Only the claim says running: written a second time it would undo the stop of a user
+            # who found no process yet.
+            do_resume(wf, %{run | status: "paused"}, claimed?: true)
           else
             _ -> {:error, :not_found}
           end

@@ -29,9 +29,10 @@ defmodule SwarmCode.Domain.Research.Server do
 
   @spec whereis(integer()) :: pid() | nil
   def whereis(id) do
-    case Registry.lookup(SwarmCode.Domain.Registry, {:research, id}) do
-      [{pid, _value}] -> pid
-      _other -> nil
+    # Unlike `Registry.lookup/2` it answers no process that has just died.
+    case Registry.whereis_name({SwarmCode.Domain.Registry, {:research, id}}) do
+      pid when is_pid(pid) -> pid
+      :undefined -> nil
     end
   end
 

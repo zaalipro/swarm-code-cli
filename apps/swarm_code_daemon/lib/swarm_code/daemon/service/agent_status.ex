@@ -4,7 +4,7 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   require Logger
 
   alias SwarmCode.Daemon.Service.PanelFacts
-  alias SwarmCode.Domain.{Conversations, LLM, Pricing, Repo, Settings}
+  alias SwarmCode.Domain.{LLM, Pricing, Settings}
   alias SwarmCode.Domain.Conversations.Writes
   alias SwarmCode.Domain.Engine.RunServer
   alias SwarmCode.Domain.LLM.{Request, Result}
@@ -33,8 +33,6 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   @max_calls_per_run 120
   @max_runs 64
   @deadline_ms 10_000
-  @start_wait_ms 30_000
-  @start_check_ms 100
   @max_words 7
   @max_bytes 80
   @task_chars 300
@@ -250,17 +248,15 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   Adds a call's usage to the run it was made for, whatever became of its text.
   As the engine does with the call that names a run: the run's server owns the
   totals while it lives, and once it is gone the row takes an increment. It waits
-  for a server that is busy or about to start, so it runs in a task of its own,
-  never in the service.
+  for a busy server, so it runs in a task of its own, never in the service.
   """
   @spec bill(String.t(), String.t(), Result.usage()) :: :ok
   def bill(run_id, model, %{input: input, output: output} = usage) when input + output > 0 do
     cache = %{read: Map.get(usage, :cache_read, 0), write: Map.get(usage, :cache_write, 0)}
     cost = Pricing.cost(Settings.get_cached().pricing, model, input, output, cache)
 
-    wait_ms = Application.get_env(:swarm_code_daemon, :run_start_wait_ms, @start_wait_ms)
-
-    with {:error, reason} <- charge(run_id, usage, cost, div(wait_ms, @start_check_ms)) do
+    with :not_running <- RunServer.add_usage(run_id, usage, cost),
+         {:error, reason} <- Writes.add_run_usage(run_id, input, output, cost) do
       Logger.warning(
         "agent status: #{input} + #{output} tokens (#{cost || "no price"}) " <>
           "are missing from run #{run_id}: #{reason}"
@@ -271,31 +267,6 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   end
 
   def bill(_run_id, _model, _usage), do: :ok
-
-  # A resume takes the run's row, reads the totals its server will go on from and
-  # starts the server last. An increment in between would be written over, so the
-  # charge waits for that server. A row that still says running without one after
-  # the wait is that of a run that crashed.
-  defp charge(run_id, usage, cost, checks) do
-    with :not_running <- RunServer.add_usage(run_id, usage, cost),
-         :starting <- add_to_row(run_id, usage, cost, checks > 0) do
-      Process.sleep(@start_check_ms)
-      charge(run_id, usage, cost, checks - 1)
-    end
-  end
-
-  # In one transaction, so that no resume takes the row between the two.
-  defp add_to_row(run_id, usage, cost, wait?) do
-    add = fn ->
-      if wait? and Conversations.run_status(run_id) == "running",
-        do: :starting,
-        else: Writes.add_run_usage(run_id, usage.input, usage.output, cost)
-    end
-
-    with {:ok, answer} <-
-           Repo.retry(:add_status_usage, fn -> Repo.transaction(add, mode: :immediate) end),
-         do: answer
-  end
 
   @doc """
   The honesty check: the answer's first line, unquoted, without its final

@@ -72,12 +72,8 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     prior_on = Application.get_env(:swarm_code_daemon, :summarize_agents)
     Application.put_env(:swarm_code_daemon, :domain_config_dir, c.tmp_dir)
     Application.put_env(:swarm_code_daemon, :summarize_agents, true)
-    # A row that says running and has no server is here a run whose server is gone.
-    Application.put_env(:swarm_code_daemon, :run_start_wait_ms, 0)
 
     on_exit(fn ->
-      Application.delete_env(:swarm_code_daemon, :run_start_wait_ms)
-
       if prior_dir,
         do: Application.put_env(:swarm_code_daemon, :domain_config_dir, prior_dir),
         else: Application.delete_env(:swarm_code_daemon, :domain_config_dir)

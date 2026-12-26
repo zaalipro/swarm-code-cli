@@ -23,7 +23,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   require Logger
 
   alias SwarmCode.Domain.{Conversations, Workflows}
-  alias SwarmCode.Domain.Engine.{CrashReport, Events, RunServer}
+  alias SwarmCode.Domain.Engine.{CrashReport, Events}
   alias SwarmCode.Domain.Workflows.Runner.Watchdog
 
   @runtime SwarmCode.Domain.Runtime
@@ -129,30 +129,12 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   end
 
   # Who stopped the run or rewound its turn while it was taken and had no process
-  # yet found nothing to end. The process is looked up before the row is read, and
-  # no other one is ended: a run that the user has taken up again since has a later
-  # one, and its row says so.
+  # yet: the process reads the row as it starts and ends (`RunServer`), and nobody
+  # is told that the run is back.
   defp called_off?(run_id) do
-    server = GenServer.whereis(RunServer.via(run_id))
-
     case Conversations.get_run(run_id) do
-      %{superseded_at: nil, status: status} when status != "stopped" ->
-        false
-
-      _called_off ->
-        if server, do: stop_server(server)
-        true
-    end
-  end
-
-  defp stop_server(server) do
-    ref = Process.monitor(server)
-    GenServer.cast(server, {:stop, []})
-
-    receive do
-      {:DOWN, ^ref, :process, ^server, _reason} -> :ok
-    after
-      @finish_ms -> Process.demonitor(ref, [:flush])
+      %{superseded_at: nil, status: status} when status != "stopped" -> false
+      _called_off -> true
     end
   end
 

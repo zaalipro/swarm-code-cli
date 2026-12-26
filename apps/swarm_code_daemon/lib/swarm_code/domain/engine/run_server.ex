@@ -1105,63 +1105,14 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   def handle_continue({:start_agent_process, node_id}, state),
     do: {:noreply, start_agent_process(state, node_id)}
 
+  # Between the claim of a resume and this process, a stop or a rewind finds nobody to tell and a
+  # charge goes to the row. Now that the process can be found, its row is read once: a run that is
+  # not to go on ends here, before anything has begun, and the totals are the row's.
   def handle_continue(:boot, %{run: %{kind: "workflow"}} = state) do
-    state = load_nodes(state)
-    wf = state.workflow.wf
-
-    {node_id, state} =
-      case state.run.root_node_id && state.nodes[state.run.root_node_id] do
-        nil ->
-          {node, state} =
-            do_register_node(state, %{
-              kind: "workflow",
-              parent_id: nil,
-              name: wf.display_name,
-              role: "workflow",
-              title: wf.display_name,
-              depth: 0,
-              status: "running"
-            })
-
-          {node.id, update_run(state, %{root_node_id: node.id})}
-
-        node ->
-          {node.id, put_node(state, node.id, %{status: "running", finished_at: nil})}
-      end
-
-    runner_args = %{
-      run_id: state.run.id,
-      conversation_id: state.conversation.id,
-      project: state.project,
-      settings: state.settings,
-      root_node_id: node_id,
-      wf: wf,
-      ast: state.workflow.ast,
-      meta: state.workflow.meta,
-      args: state.workflow.args,
-      answer: state.workflow[:answer],
-      phase: wf.phase
-    }
-
-    child = %{
-      id: :workflow_runner,
-      start: {SwarmCode.Domain.Workflows.Runner, :start_link, [runner_args]},
-      restart: :temporary
-    }
-
-    case DynamicSupervisor.start_child(AgentsSup.via(state.run.id), child) do
-      {:ok, pid} ->
-        {:noreply,
-         %{state | root_node_id: node_id, runner: pid, runner_ref: Process.monitor(pid)}}
-
-      other ->
-        workflow_finished(state.run.id, "failed", %{
-          pause_message:
-            "could not start the workflow runner: " <>
-              SwarmCode.Domain.LLM.HTTP.redact(inspect(other))
-        })
-
-        {:noreply, %{state | root_node_id: node_id}}
+    case Conversations.get_run(state.run.id) do
+      %{status: "running", superseded_at: nil} = run -> boot_workflow(%{state | run: run})
+      %{status: "running"} -> {:noreply, stop_producers(state), {:continue, :finish_stop}}
+      _stopped_paused_or_deleted -> {:stop, :normal, state}
     end
   end
 
@@ -1231,6 +1182,66 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     if state.run.kind == "compact",
       do: {:noreply, start_agent_process(state, node.id)},
       else: {:noreply, start_prepare(state)}
+  end
+
+  defp boot_workflow(state) do
+    state = load_nodes(state)
+    wf = state.workflow.wf
+
+    {node_id, state} =
+      case state.run.root_node_id && state.nodes[state.run.root_node_id] do
+        nil ->
+          {node, state} =
+            do_register_node(state, %{
+              kind: "workflow",
+              parent_id: nil,
+              name: wf.display_name,
+              role: "workflow",
+              title: wf.display_name,
+              depth: 0,
+              status: "running"
+            })
+
+          {node.id, update_run(state, %{root_node_id: node.id})}
+
+        node ->
+          {node.id, put_node(state, node.id, %{status: "running", finished_at: nil})}
+      end
+
+    runner_args = %{
+      run_id: state.run.id,
+      conversation_id: state.conversation.id,
+      project: state.project,
+      settings: state.settings,
+      root_node_id: node_id,
+      wf: wf,
+      ast: state.workflow.ast,
+      meta: state.workflow.meta,
+      args: state.workflow.args,
+      answer: state.workflow[:answer],
+      phase: wf.phase
+    }
+
+    child = %{
+      id: :workflow_runner,
+      start: {SwarmCode.Domain.Workflows.Runner, :start_link, [runner_args]},
+      restart: :temporary
+    }
+
+    case DynamicSupervisor.start_child(AgentsSup.via(state.run.id), child) do
+      {:ok, pid} ->
+        {:noreply,
+         %{state | root_node_id: node_id, runner: pid, runner_ref: Process.monitor(pid)}}
+
+      other ->
+        workflow_finished(state.run.id, "failed", %{
+          pause_message:
+            "could not start the workflow runner: " <>
+              SwarmCode.Domain.LLM.HTTP.redact(inspect(other))
+        })
+
+        {:noreply, %{state | root_node_id: node_id}}
+    end
   end
 
   # spec 73 T8: the hook runs off the state owner; `ProjectConfig.load/1` reads

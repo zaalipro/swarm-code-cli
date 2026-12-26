@@ -576,8 +576,8 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     assert Conversations.run_status(run_id) == "stopped"
   end
 
-  # The process of a run goes on from the totals that its resume read before, so
-  # what is charged in between has to wait for it.
+  # There is no process to charge yet: the row takes it, and the process goes on
+  # from the row.
   test "a status line paid for while its run comes back is in the run's totals", c do
     start_held(self())
     prices = %{"fixture" => %{"input" => 1000.0, "output" => 1000.0}}
@@ -620,8 +620,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
 
     line = fn -> AgentStatus.summary(:sys.get_state(backend).agent_status, worker.id) end
     assert Fixture.eventually(fn -> match?({"reading the repo", _}, line.()) end)
-    # Time enough for a charge that does not wait for the process.
-    Fixture.eventually(fn -> Conversations.get_run(run_id).tokens_in > 0 end, 25)
+    assert Fixture.eventually(fn -> Conversations.get_run(run_id).tokens_in == 1_500 end)
 
     send(resume, :go_on)
     assert Fixture.eventually(fn -> is_pid(run_server(run_id)) end)
@@ -634,6 +633,40 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
 
     Fixture.eventually(fn -> totals.() == {1_511, 41, 1.552} end, 100)
     assert totals.() == {1_511, 41, 1.552}
+  end
+
+  # Stopped between the update that takes the run and the start of its process.
+  @tag pool_size: 2
+  test "a stop that lands as soon as a resume has taken the run wins", c do
+    test = self()
+    {conversation, _message, run_id} = launched!(c)
+    on_exit(fn -> :telemetry.detach("taken") end)
+
+    :telemetry.attach(
+      "taken",
+      [:swarm_code, :domain, :repo, :query],
+      fn _event, _measures, meta, _config ->
+        if self() != test and meta.query =~ ~s(UPDATE "runs") and
+             Conversations.run_status(run_id) == "running" do
+          :telemetry.detach("taken")
+          send(test, {:taken, self()})
+          receive(do: (:go_on -> :ok))
+        end
+      end,
+      nil
+    )
+
+    watchdog = start!()
+    send(watchdog, :tick)
+    assert_receive {:taken, resume}, 5_000
+    assert :ok = Workflows.control(run_id, :stop)
+    assert Conversations.run_status(run_id) == "stopped"
+    send(resume, :go_on)
+    assert Fixture.eventually(fn -> :sys.get_state(watchdog).jobs == %{} end)
+
+    refute_receive {:http_request, _, _}, 300
+    assert Engine.running_runs(conversation.id) == []
+    assert Conversations.run_status(run_id) == "stopped"
   end
 
   test "a resume that takes too long is cut off by the stop and starts nothing later", c do
