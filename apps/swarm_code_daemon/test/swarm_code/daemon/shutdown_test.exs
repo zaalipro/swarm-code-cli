@@ -79,7 +79,12 @@ defmodule SwarmCode.Daemon.ShutdownTest do
     assert %{stopped: 1} = Shutdown.run(teardown: false, flush_ms: 0, cleanup_ms: 0)
     assert_receive {:stopped, ^server}
     assert_received {:while_stopping, nil}
-    refute List.keymember?(Supervisor.which_children(SwarmCode.Domain.Runtime), Watchdog, 0)
+
+    refute List.keymember?(
+             Supervisor.which_children(SwarmCode.Domain.Runtime),
+             WorkflowWatchdog,
+             0
+           )
   end
 
   test "without its storage a quit says so once and still stops the runs" do

@@ -176,6 +176,10 @@ defmodule SwarmCode.Daemon.Service.Rewind do
             DateTime.compare(run.inserted_at, message.inserted_at) != :lt,
           do: run.id
 
+    stop(conversation_id, ids)
+  end
+
+  defp stop(conversation_id, ids) do
     Enum.each(ids, &Engine.stop_run/1)
     wait_stopped(conversation_id, ids, System.monotonic_time(:millisecond) + @stop_wait_ms)
   end
@@ -201,11 +205,17 @@ defmodule SwarmCode.Daemon.Service.Rewind do
   end
 
   # (2) F2's `Conversations.supersede_from/2` (synced at desktop 7b8f379f):
-  # this message, every later one and the runs they launched.
+  # this message, every later one and the runs they launched. A paused workflow
+  # among them can have come back by itself since (1) read the live runs; one
+  # that comes back from now on sees the mark (`Daemon.WorkflowWatchdog`).
   defp supersede(conversation, message) do
-    case Conversations.supersede_from(conversation, message) do
-      {:ok, _runs} -> :ok
-      {:error, reason} -> {:error, reason}
+    with {:ok, runs} <- Conversations.supersede_from(conversation, message) do
+      live = Engine.running_runs(conversation.id)
+
+      case stop(conversation.id, for(run <- runs, run.id in live, do: run.id)) do
+        {:error, :busy} -> {:error, "A workflow of that turn is still stopping."}
+        :ok -> :ok
+      end
     end
   end
 
