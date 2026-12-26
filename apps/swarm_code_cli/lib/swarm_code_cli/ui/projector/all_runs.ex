@@ -30,13 +30,21 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
   @doc "The rows of All runs on a `width` by `height` screen, at the state's offset."
   @spec content(State.t(), pos_integer(), non_neg_integer()) :: [Block.VirtualList.t()]
   def content(state, width, height) do
-    rows =
-      state
-      |> blocks(width)
-      |> FrameList.window(state.runs_offset, height, width - 1, state)
-
+    blocks = blocks(state, width)
+    offset = offset(state, FrameList.layout(blocks), height)
+    rows = FrameList.window(blocks, offset, height, width - 1, state)
     [%Block.VirtualList{total_count: length(rows), first_index: 0, items: rows}]
   end
+
+  @doc """
+  The first row on screen: the state's, or the one that shows the selected entry
+  while what moved the cursor there laid out no row (`:cursor`).
+  """
+  @spec offset(State.t(), FrameList.layout(), non_neg_integer()) :: non_neg_integer()
+  def offset(%{runs_offset: :cursor} = state, layout, height),
+    do: FrameList.keep_visible(0, layout, MainView.selected(state).key, height)
+
+  def offset(state, _layout, _height), do: state.runs_offset
 
   @doc "All runs on a screen of `width` cells: a block per entry and what stands between them."
   @spec blocks(State.t(), pos_integer()) :: [FrameList.block()]

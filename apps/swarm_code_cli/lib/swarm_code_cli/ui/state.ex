@@ -248,7 +248,8 @@ defmodule SwarmCodeCLI.UI.State do
     # The selected entry: its key, :all (the side list's first row), or nil
     # for the first one.
     runs_cursor: nil,
-    # The first drawn row of All runs or of an opened swarm.
+    # The first drawn row of All runs or of an opened swarm; `:cursor` for the
+    # rows around the selected run (`Projector.AllRuns.offset/3`).
     runs_offset: 0,
     # The run a message has just gone to: opened, a swarm keeps its last message
     # on screen until the user moves (`Projector.AgentFrames.offset/3`).

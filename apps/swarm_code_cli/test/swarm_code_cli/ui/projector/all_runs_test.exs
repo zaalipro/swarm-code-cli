@@ -847,6 +847,26 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
     assert Enum.at(list(state), height - 1) |> String.trim_trailing() == Enum.at(main(paged), 1)
   end
 
+  # What closes a page that could not be drawn lays out no row (`step_out/1`).
+  test "a run left without a layout is on screen, and moving goes on from there" do
+    state = 20 |> crowd(columns: 80, rows: 24) |> rich()
+    %{key: key, request: request} = state |> MainView.entries() |> List.last()
+    refute Enum.any?(main(state), &(&1 =~ request))
+
+    {left, _effects} = state |> opened(key) |> Reducer.MainView.step_out()
+    assert MainView.of(left) == :runs and MainView.current(left).key == key
+    drawn = main(left)
+    assert Enum.any?(drawn, &(&1 =~ request)), Enum.join(drawn, "\n")
+
+    # Where the keys that choose would have put it.
+    %{runs_offset: offset} = Reducer.MainView.handle(opened(state, key), :back)
+    assert offset > 0 and main(%{left | runs_offset: offset}) == drawn
+    {scrolled, []} = Reducer.update(left, {:scroll, "main", {:line, -3}})
+    assert scrolled.runs_offset == offset - 3
+    {moved, _effects} = Reducer.update(left, {:main_view, {:move, :down}})
+    assert moved.runs_offset == offset
+  end
+
   test "an approval card over All runs covers no frame title" do
     ask = %DTO.PendingInteraction{
       id: "ask",

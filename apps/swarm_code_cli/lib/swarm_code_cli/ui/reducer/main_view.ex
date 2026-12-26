@@ -154,11 +154,12 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
   @doc """
   The view behind one that cannot be drawn: All runs behind an opened entry, the
   chat behind All runs, which stay when there is no chat. No row is laid out
-  here: that could fail on the same data as the drawing did.
+  here: that could fail on the same data as the drawing did. All runs find the
+  run that was open when they are drawn.
   """
   def step_out(state) do
     case MainView.of(state) do
-      {:entry, key} -> %{runs(state, key) | runs_message: nil}
+      {:entry, key} -> %{runs(state, key) | runs_offset: :cursor, runs_message: nil}
       :runs -> typing(%{opened(state, :assistant) | main_view: :stream}, ["main"])
       :stream -> state
     end
@@ -237,7 +238,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
     height = ScrollMetrics.content_height(state, :main)
     list = if MainView.of(state) == :runs, do: AllRuns, else: AgentFrames
     layout = state |> list.blocks(width) |> FrameList.layout()
-    {layout, height, AgentFrames.offset(state, layout, height)}
+    {layout, height, list.offset(state, layout, height)}
   end
 
   defp entry_keys(state), do: Enum.map(MainView.entries(state), & &1.key)
