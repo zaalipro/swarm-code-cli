@@ -30,6 +30,45 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
 
   defp shells(c), do: workspace(c.backend, scope(c.conversation))["shells"]
 
+  defp stopped!(c) do
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
+    assert eventually(fn -> shell_messages(c) != [] end)
+    assert [%{content: content}] = shell_messages(c)
+    assert eventually(fn -> match?([%{"state" => "stopped"}], shells(c)) end)
+    content
+  end
+
+  # A file a command writes its pids to, one a line; what still runs of them is
+  # ended with the test.
+  defp pid_file(c) do
+    path = Path.join(c.path, "shell-#{System.unique_integer([:positive])}.pid")
+
+    on_exit(fn ->
+      with {:ok, text} <- File.read(path) do
+        for pid <- text |> String.split() |> Enum.map(&String.to_integer/1),
+            do: OSProcess.kill_tree(pid)
+      end
+    end)
+
+    path
+  end
+
+  defp pids!(path, count) do
+    read = fn ->
+      case File.read(path) do
+        {:ok, text} -> text |> String.split() |> Enum.map(&String.to_integer/1)
+        _ -> []
+      end
+    end
+
+    assert eventually(fn -> length(read.()) == count end)
+    read.()
+  end
+
+  # Prints a line, writes its pid to `file` and does not end when it is asked to.
+  defp stubborn(file),
+    do: ~s[sh -c 'trap "" TERM; echo up; echo $$ > "$0"; exec sleep 30' #{file}]
+
   test "echo hi becomes a shell message and a shell item", c do
     assert {:ok, %{"value" => %{"status" => "accepted"}}} = run(c, "echo hi")
     assert eventually(fn -> shell_messages(c) != [] end)
@@ -58,11 +97,156 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
 
     assert r["text"] == "A shell command is still running · Esc stops it."
 
+    assert "$ echo $$ > " <> rest = stopped!(c)
+    assert String.ends_with?(rest, "exec sleep 30\n[exit stopped by the user]")
+    refute OSProcess.alive?(pid)
+  end
+
+  test "a stopped command keeps what it printed, and nothing of it runs on", c do
+    file = pid_file(c)
+    command = "echo one; echo two; sleep 30 & echo $$ $! > #{file}; wait"
+    assert {:ok, _} = run(c, command)
+    pids = pids!(file, 2)
+    assert OSProcess.alive(pids) == pids
+
+    # Some shells add a line of their own about what was ended.
+    content = stopped!(c)
+    assert String.starts_with?(content, "$ #{command}\none\ntwo\n")
+    assert String.ends_with?(content, "\n[exit stopped by the user]")
+    assert OSProcess.alive(pids) == []
+    assert [%{"output" => "one\ntwo" <> _, "exit_code" => nil}] = shells(c)
+  end
+
+  test "what a command prints while it ends is kept, and it is still a stopped one", c do
+    file = pid_file(c)
+    loop = "while :; do sleep 0.05; done"
+    assert {:ok, _} = run(c, "trap 'echo bye; exit 0' TERM; echo $$ > #{file}; #{loop}")
+    pids!(file, 1)
+    assert String.ends_with?(stopped!(c), "\nbye\n[exit stopped by the user]")
+  end
+
+  # The shell ends at once; the program it waited for is killed half a second later.
+  test "a command that ignores the request to end is killed", c do
+    file = pid_file(c)
+    command = stubborn(file) <> "; echo never"
+    assert {:ok, _} = run(c, command)
+    [pid] = pids!(file, 1)
+    assert stopped!(c) == "$ #{command}\nup\n[exit stopped by the user]"
+    refute OSProcess.alive?(pid)
+  end
+
+  test "the session goes on while a command is being stopped; stopping twice stops once", c do
+    file = pid_file(c)
+    command = "echo up; echo $$ > #{file}; exec sleep 30"
+    assert {:ok, _} = run(c, command)
+    [pid] = pids!(file, 1)
+    %{task: %Task{pid: task}} = :sys.get_state(c.backend).shell
+
+    # However long it takes to end.
+    :erlang.suspend_process(task)
+    for _ <- 1..2, do: assert({:ok, %{"value" => %{"status" => "accepted"}}} = stop(c))
+    assert [%{"state" => "running"}] = shells(c)
+    assert {:ok, %{"value" => %{"status" => "rejected", "reason" => reason}}} = run(c, "echo no")
+    assert reason["text"] == "The last shell command is still ending · try again in a moment."
+    assert OSProcess.alive?(pid)
+    :erlang.resume_process(task)
+
+    assert eventually(fn -> shell_messages(c) != [] end)
+    assert [%{content: content}] = shell_messages(c)
+    assert content == "$ #{command}\nup\n[exit stopped by the user]"
+    assert {:ok, %{"value" => %{"status" => "rejected"}}} = stop(c)
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = run(c, "echo next")
+    assert eventually(fn -> length(shell_messages(c)) == 2 end)
+  end
+
+  # The shell has ended, but its output is not read to the end yet.
+  test "a command that had ended by itself keeps its own exit code", c do
+    file = pid_file(c)
+    assert {:ok, _} = run(c, "echo $$ > #{file}; sleep 30 & echo $! >> #{file}; echo hi; exit 3")
+    [shell, background] = pids!(file, 2)
+    assert eventually(fn -> not OSProcess.alive?(shell) end)
+    stop(c)
+
+    assert eventually(fn -> shell_messages(c) != [] end)
+    assert [%{content: content}] = shell_messages(c)
+    assert content =~ ~r/exit 3\nhi\n/
+    assert content =~ "left a background process running (pid #{background})"
+    assert String.ends_with?(content, "\n[exit 3]")
+    assert OSProcess.alive?(background)
+  end
+
+  test "a process the command had let go of is left alone, and the message says so", c do
+    file = pid_file(c)
+    command = "(sleep 30 & echo $! > #{file}); echo hi; sleep 30"
+    assert {:ok, _} = run(c, command)
+    [pid] = pids!(file, 1)
+
+    assert "$ " <> _ = content = stopped!(c)
+    assert content =~ "\nhi\n"
+    assert content =~ "left a background process running"
+    assert OSProcess.alive?(pid)
+  end
+
+  test "a long output that is not text is kept within its bound", c do
+    file = pid_file(c)
+    long = ~S(head -c 400000 /dev/zero | tr '\0' 'a'; printf '\377\nlast\n')
+    assert {:ok, _} = run(c, long <> "; echo $$ > #{file}; sleep 30")
+    pids!(file, 1)
+
+    content = stopped!(c)
+    assert String.valid?(content)
+    assert byte_size(content) < 165_000
+    assert content =~ "bytes omitted from the middle"
+    assert String.ends_with?(content, "\nlast\n[exit stopped by the user]")
+  end
+
+  test "a command that never stops printing is stopped with both ends of its output", c do
+    file = pid_file(c)
+    assert {:ok, _} = run(c, "echo first; echo $$ > #{file}; exec yes")
+    [pid] = pids!(file, 1)
+    content = stopped!(c)
+    assert content =~ "exec yes\nfirst\ny\n"
+    assert String.ends_with?(content, "y\n[exit stopped by the user]")
+    assert byte_size(content) < 165_000
+    refute OSProcess.alive?(pid)
+  end
+
+  test "a command stopped before its shell runs has printed nothing", c do
+    file = pid_file(c)
+    command = "echo $$ > #{file}; exec sleep 30"
+    assert {:ok, _} = run(c, command)
+    assert stopped!(c) == "$ #{command}\n[exit stopped by the user]"
+    with {:ok, text} when text != "" <- File.read(file), do: refute(alive_line?(text))
+  end
+
+  defp alive_line?(text), do: text |> String.trim() |> String.to_integer() |> OSProcess.alive?()
+
+  test "what a stopped command printed stays with its conversation after a switch", c do
+    {:ok, other} = Conversations.create(c.project.id)
+    file = pid_file(c)
+    assert {:ok, _} = run(c, stubborn(file))
+    pids!(file, 1)
     assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
-    assert [%{content: "$ echo $$ > " <> rest}] = shell_messages(c)
-    assert String.ends_with?(rest, "[exit stopped]")
-    assert eventually(fn -> not OSProcess.alive?(pid) end)
-    assert eventually(fn -> match?([%{"state" => "stopped"}], shells(c)) end)
+
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+             send_text(c.backend, scope(c.conversation), "/resume #{other.id}")
+
+    assert eventually(fn -> shell_messages(c) != [] end)
+    assert [%{content: content}] = shell_messages(c)
+    assert String.ends_with?(content, "\nup\n[exit stopped by the user]")
+    assert shell_messages(%{conversation: other}) == []
+  end
+
+  test "a session that closes right after the stop keeps the output too", c do
+    file = pid_file(c)
+    assert {:ok, _} = run(c, stubborn(file))
+    [pid] = pids!(file, 1)
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = stop(c)
+    GenServer.stop(c.backend)
+
+    assert [%{content: content}] = shell_messages(c)
+    assert String.ends_with?(content, "\nup\n[exit stopped by the user]")
+    refute OSProcess.alive?(pid)
   end
 
   test "stopping the backend kills a running command", c do
@@ -83,7 +267,18 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
     assert %{command: "ls -la", output: "a\nb", exit_code: 2, state: :done} =
              ShellEscape.parse(content)
 
-    assert %{state: :stopped} = ShellEscape.parse(ShellEscape.content("sleep 9", "", :stopped))
+    stopped = ShellEscape.content("sleep 9", "half", :stopped)
+    assert stopped == "$ sleep 9\nhalf\n[exit stopped by the user]"
+    assert %{state: :stopped, output: "half", exit_code: nil} = ShellEscape.parse(stopped)
+
+    # Longer ones are read from their two ends.
+    assert %{state: :stopped} = ShellEscape.parse(stopped, String.slice(stopped, -64, 64), 9_000)
+    assert ShellEscape.parse("$ sleep 9\nup", "up\n[exit 0]", 9_000).exit_code == 0
+
+    # Written before the message said who stopped it.
+    assert %{state: :stopped, output: "half"} =
+             ShellEscape.parse("$ sleep 9\nhalf\n[exit stopped]")
+
     assert ShellEscape.parse("Rewound 2 files") == nil
   end
 end

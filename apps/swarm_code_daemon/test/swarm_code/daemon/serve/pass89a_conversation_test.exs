@@ -591,7 +591,7 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
       shells = C020Backend.workspace(backend, scope(b))["shells"]
       assert [%{"conversation_id" => ^b}] = Enum.filter(shells, &(&1["state"] == "running"))
       assert call(backend, :shell_stop, %{}, scope(b))["status"] == "accepted"
-      assert shell_idle?(backend)
+      assert eventually(fn -> shell_idle?(backend) end, 400)
     after
       File.write(release, "")
       File.write(held, "")
@@ -600,7 +600,7 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     refute_received {:DOWN, ^monitor, :process, _, _}
     assert messages(a, "shell") == []
     assert [stopped] = messages(b, "shell")
-    assert stopped =~ "[exit stopped]"
+    assert stopped =~ "[exit stopped by the user]"
 
     assert shell!(backend, b, "echo #{marker}-b")["status"] == "accepted"
     assert eventually(fn -> shell_idle?(backend) end, 400)

@@ -2066,6 +2066,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     with %{timer: timer} when is_reference(timer) <- state.slash_extras,
          do: Process.cancel_timer(timer)
 
+    keep_stopped_shell(state.shell)
+
     # cli020 C15: quitting kills a running `!` command (its task traps exits).
     with %{task: task} <- state.shell,
          do: ShellEscape.stop(state.task_supervisor, task)
@@ -2800,8 +2802,12 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp execute(%{operation: :shell_run, params: %{"command" => text}}, _scope, id, state) do
     cond do
       shell_in?(state, state.opts[:conversation_id]) ->
-        {refuse(id, {:busy, "A shell command is still running · Esc stops it."}, "", "shell.run"),
-         state}
+        words =
+          if state.shell.stopping?,
+            do: "The last shell command is still ending · try again in a moment.",
+            else: "A shell command is still running · Esc stops it."
+
+        {refuse(id, {:busy, words}, "", "shell.run"), state}
 
       state.shell != nil ->
         {refuse(id, {:busy, @shell_elsewhere}, "", "shell.run"), state}
@@ -2825,17 +2831,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
           id: shell_id,
           command: text,
           at: System.os_time(:millisecond),
-          conversation_id: conversation_id
+          conversation_id: conversation_id,
+          stopping?: false
         }
 
         {accepted(id, [shell_id]), refresh(%{state | shell: shell})}
     end
   end
 
+  # Its task ends the command and answers with what it had printed: the message is
+  # stored then, as when a command ends by itself.
   defp execute(%{operation: :shell_stop}, _scope, id, state) do
     if shell_in?(state, state.opts[:conversation_id]) do
-      ShellEscape.stop(state.task_supervisor, state.shell.task)
-      {accepted(id, [state.opts[:conversation_id]]), finish_shell(state, "", :stopped)}
+      ShellEscape.interrupt(state.shell.task)
+      state = %{state | shell: %{state.shell | stopping?: true}}
+      {accepted(id, [state.opts[:conversation_id]]), state}
     else
       {refuse(id, :nothing_to_stop, "", "shell.stop"), state}
     end
@@ -5440,12 +5450,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # synced at desktop 7b8f379f).
   defp shell_message_role, do: "shell"
 
-  defp finish_shell(%{shell: nil} = state, _output, _exit), do: state
-
   # pass 89a (B9): the message goes to the conversation the command was typed
   # in, whichever is shown now; one deleted meanwhile gets none. Its claim,
   # kept while the command ran, is settled once it has ended.
   defp finish_shell(%{shell: shell} = state, output, exit) do
+    save_shell(shell, output, exit)
+
+    %{state | shell: nil}
+    |> settle_claim(shell.conversation_id)
+    |> refresh()
+  end
+
+  defp save_shell(shell, output, exit) do
     origin = shell.conversation_id
     content = ShellEscape.content(shell.command, output, exit)
 
@@ -5465,10 +5481,29 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       end
     end
 
-    %{state | shell: nil}
-    |> settle_claim(origin)
-    |> refresh()
+    :ok
   end
+
+  @stopped_shell_join_ms 2_000
+
+  # A command the user stopped right before the session ends: its message is stored
+  # as it would have been a moment later. At `terminate/2` the database may already
+  # be gone; nothing else there may be skipped for it.
+  defp keep_stopped_shell(%{stopping?: true, task: task} = shell) do
+    {output, exit} =
+      case Task.yield(task, @stopped_shell_join_ms) do
+        {:ok, answer} -> answer
+        _none -> {"", :stopped}
+      end
+
+    save_shell(shell, output, exit)
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp keep_stopped_shell(_none_or_running), do: :ok
 
   defp error_tag(%Ecto.Changeset{}), do: :invalid
   defp error_tag(reason) when is_atom(reason), do: reason
