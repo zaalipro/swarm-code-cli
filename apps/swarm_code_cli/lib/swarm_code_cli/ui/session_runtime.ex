@@ -24,6 +24,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   alias SwarmCodeCLI.UI.{
     Action,
     Init,
+    MainView,
     Reducer,
     Projector,
     Keymap,
@@ -32,11 +33,12 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     TimerSupervisor,
     EffectRunner,
     Scene,
-    SafeText
+    SafeText,
+    State
   }
 
   alias SwarmCodeCLI.UI.OsCommand
-  alias SwarmCodeCLI.UI.Reducer.ImagePaste
+  alias SwarmCodeCLI.UI.Reducer.{ImagePaste, PathCompletion}
   alias SwarmCodeCLI.UI.MarkdownCache
   alias SwarmCodeCLI.Companion
   alias SwarmCodeCLI.UI.Init.{Preferences, PrefsQueue}
@@ -205,6 +207,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
        # Markdown rows it computed, for the cache.
        projector: Keyword.get(opts, :projector, &Projector.project_reporting_with_streaming/1),
        scene_failures: 0,
+       # The pages closed since the last screen that could be drawn.
+       given_up: [],
        # cli020 D9: the slot token of the image paste in flight; a job
        # result for another token is stale and deletes its file.
        image_token: nil,
@@ -1420,8 +1424,8 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
 
   # cli020 D12 (tui-code-8): a scene that fails validation, or a projector
   # that raises, keeps the last good scene on screen (the slot still holds
-  # it), says so, and asks for one more projection; only the fifth failure
-  # in a row closes the session.
+  # it), says so, and asks for one more projection; the fifth failure in a
+  # row closes the page in front, or the session.
   defp project(state) do
     state = %{state | dirty?: false}
 
@@ -1432,10 +1436,11 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
 
         case SceneSlot.put(state.slot, scene) do
           :ok ->
-            %{state | table: table, scene_failures: 0} |> cache_markdown(rows, streaming)
+            %{state | table: table, scene_failures: 0, given_up: []}
+            |> cache_markdown(rows, streaming)
 
           _ ->
-            if state.scene_failures + 1 >= @max_scene_failures and not over_chat?(state.ui),
+            if state.scene_failures + 1 >= @max_scene_failures and without_front(state) == nil,
               do: explain_invalid_scene(scene, state.instruction_sink),
               else: Logger.warning("ncode: " <> invalid_scene_words(scene) <> in_front(state.ui))
 
@@ -1498,14 +1503,25 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     "(#{inspect(error.__struct__)})\n" <> Exception.format_stacktrace(calls)
   end
 
-  # What is open over the conversation goes before the session does: a dialog
-  # or a settings page that cannot be drawn closes, one at a time, so only a
-  # conversation that cannot be drawn either ends the session.
+  # What is open over the conversation goes before the session does: a page that
+  # cannot be drawn closes, one at a time, so only a conversation that cannot be
+  # drawn either ends the session.
   defp scene_failed(%{scene_failures: failures} = state)
        when failures + 1 >= @max_scene_failures do
-    if over_chat?(state.ui),
-      do: step_out(state),
-      else: begin_shutdown(%{state | scene_failures: failures + 1}, :invalid_scene)
+    case without_front(state) do
+      {page, ui, emitted} ->
+        Logger.error("ncode: closed what could not be drawn" <> in_front(state.ui))
+        next = %{state | ui: ui, scene_failures: 0, given_up: [page | state.given_up]}
+        effects(next, emitted)
+
+        draw_again(
+          next,
+          "This page could not be drawn, so it was closed. The cause is in cli.log."
+        )
+
+      nil ->
+        begin_shutdown(%{state | scene_failures: failures + 1}, :invalid_scene)
+    end
   end
 
   defp scene_failed(state) do
@@ -1515,24 +1531,45 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     )
   end
 
-  defp over_chat?(ui),
-    do: ui.layers != [] or ui.settings != nil or ui.sessions != nil or ui.home != nil
-
-  defp step_out(state) do
-    Logger.error("ncode: closed what could not be drawn" <> in_front(state.ui))
-
-    {ui, emitted} =
-      case state.ui do
-        %{layers: [_ | _]} = ui -> Reducer.update(ui, :close_top_layer)
-        %{settings: %{}} = ui -> Reducer.Settings.close(ui)
-        %{sessions: %{}} = ui -> Reducer.Sessions.close(ui)
-        ui -> Reducer.Home.close(ui, :continue)
-      end
-
-    next = %{state | ui: ui, scene_failures: 0}
-    effects(next, emitted)
-    draw_again(next, "This page could not be drawn, so it was closed. The cause is in cli.log.")
+  # The page in front, the state without it and the effects of closing it. Nil
+  # when only the conversation is left, and when what comes to the front was
+  # closed since the last good screen (the page itself, when it did not close):
+  # two pages that cannot be drawn never take turns.
+  defp without_front(%{ui: ui, given_up: given_up}) do
+    with page when page != nil <- front(ui),
+         {next, emitted} = close_page(page, ui),
+         false <- front(next) in [page | given_up] do
+      {page, next, emitted}
+    else
+      _ -> nil
+    end
   end
+
+  # What stands over the conversation or in its place, nil for the conversation.
+  # The view of a conversation with several runs comes last: under an opened run
+  # are All runs, under those the chat.
+  defp front(ui) do
+    with :shell <- State.surface(ui) do
+      cond do
+        PathCompletion.open?(ui) -> :files
+        ui.destination == :activity or match?({:run, _}, ui.destination) -> ui.destination
+        true -> with :stream <- MainView.of(ui), do: nil
+      end
+    end
+  end
+
+  defp close_page(:hint, ui), do: {%{ui | hint: nil}, []}
+  defp close_page({:layer, _}, ui), do: Reducer.update(ui, :close_top_layer)
+  defp close_page(:settings, ui), do: Reducer.Settings.close(ui)
+  defp close_page(:sessions, ui), do: Reducer.Sessions.close(ui)
+  defp close_page(:home, ui), do: Reducer.Home.close(ui, :continue)
+  # Not through the reducer: it lays out the opened run under the agent's page,
+  # which may be what cannot be drawn.
+  defp close_page(:overlay, ui), do: {Reducer.Overlay.close(ui), []}
+  defp close_page(:files, ui), do: PathCompletion.dismiss(ui)
+  defp close_page(:activity, ui), do: Reducer.update(ui, :back)
+  defp close_page({:run, _}, ui), do: Reducer.update(ui, :back)
+  defp close_page(_view, ui), do: {Reducer.MainView.step_out(ui), []}
 
   defp draw_again(state, words) do
     ui = %{
@@ -1546,18 +1583,32 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
     %{state | ui: ui}
   end
 
-  # What was in front, for the log: a layer's kind or the settings page.
-  defp in_front(%{layers: [layer | _]}) do
-    kind = if is_tuple(layer), do: elem(layer, 0), else: layer
-    " (in front: #{inspect(kind)})"
+  # What was in front, for the log: its kind, never a title or a name in it.
+  defp in_front(ui) do
+    case front(ui) do
+      nil -> ""
+      page -> " (in front: #{page_words(page, ui)})"
+    end
   end
 
-  defp in_front(%{settings: %{} = layer}),
-    do: " (in front: settings #{inspect(SwarmCodeCLI.UI.Settings.Layer.section(layer))})"
+  defp page_words(:hint, _ui), do: "the badges"
+  defp page_words({:layer, layer}, _ui) when is_tuple(layer), do: inspect(elem(layer, 0))
+  defp page_words({:layer, layer}, _ui), do: inspect(layer)
 
-  defp in_front(%{sessions: %{} = page}), do: " (in front: sessions #{inspect(page.tab)})"
-  defp in_front(%{home: %{}}), do: " (in front: Home)"
-  defp in_front(_ui), do: ""
+  defp page_words(:settings, ui),
+    do: "settings #{inspect(SwarmCodeCLI.UI.Settings.Layer.section(ui.settings))}"
+
+  defp page_words(:sessions, ui), do: "sessions #{inspect(ui.sessions.tab)}"
+  defp page_words(:home, _ui), do: "Home"
+  defp page_words(:overlay, _ui), do: "an agent"
+  defp page_words(:files, _ui), do: "the list of files"
+  defp page_words(:activity, _ui), do: "Activity"
+  defp page_words({:run, _}, _ui), do: "a run"
+  defp page_words(:runs, _ui), do: "All runs"
+  defp page_words({:entry, :assistant}, _ui), do: "the assistant"
+
+  defp page_words({:entry, {:run, id}}, ui),
+    do: "an opened run, #{inspect(ui.read_model.runs[id].kind)}"
 
   # A close the user did not ask for is said in plain words; a session that
   # vanishes with exit 0 cannot be reported, let alone fixed. A launcher with

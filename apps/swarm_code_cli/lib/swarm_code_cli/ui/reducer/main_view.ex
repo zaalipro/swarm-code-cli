@@ -135,7 +135,9 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
     {%{state | agent_cursor: agent.id}, {:overlay_open, agent.run_id, agent.id}}
   end
 
-  defp to_runs(state, key) do
+  defp to_runs(state, key), do: state |> runs(key) |> keep_visible(key)
+
+  defp runs(state, key) do
     typing(
       %{
         state
@@ -147,7 +149,19 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       },
       ["main", "inspector"]
     )
-    |> keep_visible(key)
+  end
+
+  @doc """
+  The view behind one that cannot be drawn: All runs behind an opened entry, the
+  chat behind All runs, which stay when there is no chat. No row is laid out
+  here: that could fail on the same data as the drawing did.
+  """
+  def step_out(state) do
+    case MainView.of(state) do
+      {:entry, key} -> %{runs(state, key) | runs_message: nil}
+      :runs -> typing(%{opened(state, :assistant) | main_view: :stream}, ["main"])
+      :stream -> state
+    end
   end
 
   # The frame under the cursor is on screen after every move; a message is no
