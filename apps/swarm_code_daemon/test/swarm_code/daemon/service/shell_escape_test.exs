@@ -308,6 +308,20 @@ defmodule SwarmCode.Daemon.Service.ShellEscapeTest do
     assert shells(c) == []
   end
 
+  test "a command that printed a NUL byte keeps its row", c do
+    file = pid_file(c)
+    assert {:ok, _} = run(c, "printf 'a\\0b\\n'; echo $$ > #{file}; exec sleep 30")
+    pids!(file, 1)
+    assert stopped!(c) =~ "\na\uFFFDb\n[exit stopped by the user]"
+    assert [%{"output" => "a\uFFFDb"}] = shells(c)
+
+    # Also a long one, which is read from its two ends, that ended by itself.
+    long = "head -c 9000 /dev/zero; echo end; exit 3"
+    assert {:ok, %{"value" => %{"status" => "accepted"}}} = run(c, long)
+    assert eventually(fn -> length(shell_messages(c)) == 2 end)
+    assert eventually(fn -> Enum.any?(shells(c), &(&1["exit_code"] == 3)) end)
+  end
+
   test "a session that closes right after the stop keeps the output too", c do
     file = pid_file(c)
     assert {:ok, _} = run(c, stubborn(file))

@@ -191,12 +191,14 @@ defmodule SwarmCode.Daemon.Service.ShellEscape do
 
   @doc """
   The persisted message: `$ <command>`, the output, `[exit <code>]`. The next
-  turn's model reads it, so it says who stopped a stopped one.
+  turn's model reads it, so it says who stopped a stopped one. A NUL byte of the
+  output is replaced: SQLite's `substr`, which reads the message back for the
+  transcript, ends at the first one, so the exit was never found.
   """
   @spec content(String.t(), String.t(), exit()) :: String.t()
   def content(command, output, exit) do
     code = if exit == :stopped, do: "stopped by the user", else: to_string(exit)
-    output = if output == "", do: "", else: output <> "\n"
+    output = if output == "", do: "", else: String.replace(output, <<0>>, "\uFFFD") <> "\n"
     "$ " <> command <> "\n" <> output <> "[exit " <> code <> "]"
   end
 
