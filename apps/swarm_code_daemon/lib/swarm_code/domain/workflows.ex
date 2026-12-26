@@ -689,7 +689,8 @@ defmodule SwarmCode.Domain.Workflows do
         on: r.id == w.run_id,
         left_join: c in Conversations.Conversation,
         on: c.id == w.conversation_id,
-        where: r.status == "paused" and w.pause_kind == "infrastructure",
+        where:
+          r.status == "paused" and w.pause_kind == "infrastructure" and is_nil(r.superseded_at),
         order_by: [desc: r.started_at],
         select: %{wf: w, run: r, conversation: c}
       )
@@ -1107,6 +1108,14 @@ defmodule SwarmCode.Domain.Workflows do
 
   # Resume already flipped the engine row to "running"; put back what it was.
   defp settle_resume_failure(run, wf, prior, reason) do
+    # A resume that failed gives back only what it took: a run that was stopped meanwhile stays
+    # stopped, and one that has a process was taken up by somebody else.
+    if not run_server_live?(run.id) and Conversations.run_status(run.id) == "running",
+      do: do_settle_resume_failure(run, wf, prior, reason),
+      else: :ok
+  end
+
+  defp do_settle_resume_failure(run, wf, prior, reason) do
     raw_reason = reason
     reason = safe_reason(raw_reason)
 
@@ -1208,6 +1217,13 @@ defmodule SwarmCode.Domain.Workflows do
             pause_message: "Paused by the user"
           })
 
+          # As in a stop below: a process that has registered since may have read the row before
+          # that write. It answers once it has booted, and its Runner can be paused then.
+          if run_server_live?(run_id) do
+            _ = SwarmCode.Domain.Engine.RunServer.pending_questions(run_id)
+            _ = SwarmCode.Domain.Workflows.Runner.pause(run_id)
+          end
+
           :ok
         else
           nil -> {:error, :not_found}
@@ -1291,7 +1307,7 @@ defmodule SwarmCode.Domain.Workflows do
         do_resume(wf, %{run | status: prior}, Keyword.put(opts, :claimed?, true))
       catch
         kind, reason ->
-          restore_claimed_run(run.id, prior)
+          restore_claimed_run(run)
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
@@ -1300,26 +1316,42 @@ defmodule SwarmCode.Domain.Workflows do
         :ok
 
       {:error, _} = error ->
-        restore_claimed_run(run.id, prior)
+        restore_claimed_run(run)
         error
     end
   end
 
-  defp restore_claimed_run(run_id, prior) do
-    Repo.update_all(
-      from(r in Conversations.Run, where: r.id == ^run_id and r.status == "running"),
-      set: [status: prior]
-    )
+  # `was` is the row from before the claim. One with a process was taken up by somebody else.
+  defp restore_claimed_run(was) do
+    if not run_server_live?(was.id) do
+      Repo.update_all(
+        from(r in Conversations.Run, where: r.id == ^was.id and r.status == "running"),
+        set: [status: was.status, finished_at: was.finished_at, interrupted: was.interrupted]
+      )
+
+      announce(was.id)
+    end
+  end
+
+  # An `update_all` tells nobody.
+  defp announce(run_id) do
+    if run = Conversations.get_run(run_id) do
+      Conversations.broadcast(run.conversation_id, {:run_updated, run})
+      Conversations.broadcast_run_status(run)
+      run
+    end
   end
 
   @doc """
   Automatic resume of a run parked on an unreachable provider. Unlike
   `control(run_id, :resume, _)` it only takes a run that is still paused with
   `pause_kind: "infrastructure"`; the claim is one conditional UPDATE, so a
-  stop that landed first (status `stopped`) always wins.
+  stop that landed first (status `stopped`) always wins, and so does a rewind.
   """
   @spec resume_parked_infrastructure(String.t()) :: :ok | {:error, term()}
   def resume_parked_infrastructure(run_id) do
+    was = Conversations.get_run(run_id)
+
     parked =
       from(w in Run,
         where: w.run_id == ^run_id and w.pause_kind == "infrastructure",
@@ -1329,7 +1361,9 @@ defmodule SwarmCode.Domain.Workflows do
     {claimed, _} =
       Repo.update_all(
         from(r in Conversations.Run,
-          where: r.id == ^run_id and r.status == "paused" and r.id in subquery(parked)
+          where:
+            r.id == ^run_id and r.status == "paused" and is_nil(r.superseded_at) and
+              r.id in subquery(parked)
         ),
         set: [status: "running", finished_at: nil, interrupted: false]
       )
@@ -1341,12 +1375,10 @@ defmodule SwarmCode.Domain.Workflows do
       result =
         try do
           with %Run{} = wf <- get_run(run_id),
-               %{} = run <- Conversations.get_run(run_id) do
-            Conversations.broadcast(run.conversation_id, {:run_updated, run})
-            Conversations.broadcast_run_status(run)
+               %{} = run <- announce(run_id) do
             # Only the claim says running: written a second time it would undo the stop of a user
             # who found no process yet.
-            do_resume(wf, %{run | status: "paused"}, claimed?: true)
+            do_resume(wf, %{run | status: "paused", finished_at: was.finished_at}, claimed?: true)
           else
             _ -> {:error, :not_found}
           end
@@ -1354,7 +1386,7 @@ defmodule SwarmCode.Domain.Workflows do
           kind, reason -> {:error, {kind, reason}}
         end
 
-      with {:error, _} <- result, do: release_resume_claim(run_id)
+      with {:error, _} <- result, do: release_resume_claim(run_id, was.finished_at)
       result
     else
       {:error, :not_paused}
@@ -1410,7 +1442,11 @@ defmodule SwarmCode.Domain.Workflows do
   # never overwritten (and a settled start failure, already "paused", is left
   # alone). If even "paused" cannot be written, "interrupted" is the fallback
   # that manual Resume and startup recovery both accept.
-  defp release_resume_claim(run_id) do
+  defp release_resume_claim(run_id, paused_at) do
+    if run_server_live?(run_id), do: :ok, else: do_release_resume_claim(run_id, paused_at)
+  end
+
+  defp do_release_resume_claim(run_id, paused_at) do
     still_claimed = from(r in Conversations.Run, where: r.id == ^run_id and r.status == "running")
 
     try do
@@ -1426,7 +1462,8 @@ defmodule SwarmCode.Domain.Workflows do
         ]
       )
 
-      Repo.update_all(still_claimed, set: [status: "paused"])
+      Repo.update_all(still_claimed, set: [status: "paused", finished_at: paused_at])
+      announce(run_id)
     catch
       _, _ ->
         try do

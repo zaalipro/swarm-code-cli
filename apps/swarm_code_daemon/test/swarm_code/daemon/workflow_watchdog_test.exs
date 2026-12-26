@@ -341,7 +341,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     assert Conversations.run_status(stopped) == "stopped"
   end
 
-  test "a run of a turn that was taken back ends instead of coming back", c do
+  test "a run of a turn that was taken back stays parked", c do
     run_id = parked!(c.other)
 
     Repo.get!(Conversations.Run, run_id)
@@ -352,7 +352,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     Events.ui_subscribe()
     round!(start!())
 
-    assert Conversations.run_status(run_id) == "stopped"
+    assert Conversations.run_status(run_id) == "paused"
     refute_received {:started, _}
     refute_received {:workflow_notice, _}
   end
@@ -412,29 +412,20 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     assert {"running", nil} = pause(run_id)
   end
 
-  @tag pool_size: 2
-  test "a run the user stopped and resumed by hand is left alone after its resume", c do
+  test "a run the user stopped and resumed by hand is left alone by the resume before it", c do
     start_held(self())
     {_conversation, _message, run_id} = launched!(c)
     watchdog = start!()
     send(watchdog, :tick)
     assert_receive {:starting, ^run_id, resume}, 5_000
-    assert :ok = Workflows.control(run_id, :stop)
-
-    # It has started the run and has read that it was called off.
-    on_exit(fn -> :telemetry.detach("held-reader") end)
-    hold_reader(self(), &(&1 == resume and is_pid(run_server(run_id))))
-    send(resume, :go_on)
-    assert_receive {:has_read, ^resume}, 5_000
-    resumed = run_server(run_id)
 
     Application.delete_env(:swarm_code_daemon, :workflow_run_starter)
     assert :ok = Workflows.control(run_id, :stop)
-    assert Fixture.eventually(fn -> run_server(run_id) == nil end)
     Repo.update_all(WorkflowRun, set: [agents_admitted: 0])
     assert :ok = Workflows.control(run_id, :resume)
     by_hand = run_server(run_id)
-    assert is_pid(by_hand) and by_hand != resumed
+    assert is_pid(by_hand)
+
     send(resume, :go_on)
     assert Fixture.eventually(fn -> :sys.get_state(watchdog).jobs == %{} end)
 

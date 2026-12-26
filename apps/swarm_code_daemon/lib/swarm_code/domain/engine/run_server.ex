@@ -1105,14 +1105,26 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   def handle_continue({:start_agent_process, node_id}, state),
     do: {:noreply, start_agent_process(state, node_id)}
 
-  # Between the claim of a resume and this process, a stop or a rewind finds nobody to tell and a
-  # charge goes to the row. Now that the process can be found, its row is read once: a run that is
-  # not to go on ends here, before anything has begun, and the totals are the row's.
+  # Between the claim of a resume and this process, a stop, a pause or a rewind finds nobody to
+  # tell and a charge goes to the row. Now that the process can be found, its row is read once: a
+  # run that is not to go on ends here, before anything has begun, and the totals are the row's.
   def handle_continue(:boot, %{run: %{kind: "workflow"}} = state) do
-    case Conversations.get_run(state.run.id) do
-      %{status: "running", superseded_at: nil} = run -> boot_workflow(%{state | run: run})
-      %{status: "running"} -> {:noreply, stop_producers(state), {:continue, :finish_stop}}
-      _stopped_paused_or_deleted -> {:stop, :normal, state}
+    row = Conversations.get_run(state.run.id)
+    run = row || state.run
+    folded? = run.superseded_at != state.run.superseded_at
+    state = %{state | run: run, totals_written: {run.tokens_in, run.tokens_out, run.cost_usd}}
+
+    cond do
+      is_nil(row) or run.status != "running" ->
+        {:stop, :normal, state}
+
+      # Without a message about the end: its turn is folded, so it would stand alone.
+      folded? ->
+        state = update_run(state, %{status: "stopped", finished_at: now()})
+        {:stop, :normal, announce_run(state)}
+
+      true ->
+        boot_workflow(state)
     end
   end
 

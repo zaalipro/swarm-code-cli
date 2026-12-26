@@ -1257,15 +1257,33 @@ defmodule SwarmCode.Domain.Engine do
           add_label_usage(run, usage, cost, attempts - 1)
 
         %{} ->
-          SwarmCode.Domain.Conversations.Writes.add_run_usage(
-            run.id,
-            usage.input,
-            usage.output,
-            cost
-          )
+          charge_run(run.id, usage, cost)
 
         nil ->
           :ok
+      end
+    end
+  end
+
+  @doc """
+  Adds the usage of a request that belongs to no agent to its run: through the run's server,
+  which owns the totals, or to the row of a run without one. Whether it has one is asked again
+  once the write has the database: the server of a run that is being resumed reads the row as it
+  starts, and what is added behind its back is lost with its next totals.
+  """
+  @spec charge_run(String.t(), map(), float() | nil) :: :ok | {:error, :database_busy}
+  def charge_run(run_id, %{input: input, output: output} = usage, cost) do
+    with :not_running <- RunServer.add_usage(run_id, usage, cost) do
+      add = fn ->
+        if is_pid(GenServer.whereis(RunServer.via(run_id))),
+          do: :started,
+          else: SwarmCode.Domain.Conversations.Writes.add_run_usage(run_id, input, output, cost)
+      end
+
+      case Repo.retry(:charge_run, fn -> Repo.transaction(add, mode: :immediate) end) do
+        {:ok, :started} -> charge_run(run_id, usage, cost)
+        {:ok, answer} -> answer
+        {:error, _busy} = error -> error
       end
     end
   end

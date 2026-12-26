@@ -4,9 +4,7 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   require Logger
 
   alias SwarmCode.Daemon.Service.PanelFacts
-  alias SwarmCode.Domain.{LLM, Pricing, Settings}
-  alias SwarmCode.Domain.Conversations.Writes
-  alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.{Engine, LLM, Pricing, Settings}
   alias SwarmCode.Domain.LLM.{Request, Result}
 
   # calls/call_runs: calls started per run in this session, newest run first
@@ -245,9 +243,8 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   end
 
   @doc """
-  Adds a call's usage to the run it was made for, whatever became of its text.
-  As the engine does with the call that names a run: the run's server owns the
-  totals while it lives, and once it is gone the row takes an increment. It waits
+  Adds a call's usage to the run it was made for, whatever became of its text,
+  as the engine does with the call that names a run (`Engine.charge_run/3`). It waits
   for a busy server, so it runs in a task of its own, never in the service.
   """
   @spec bill(String.t(), String.t(), Result.usage()) :: :ok
@@ -255,8 +252,7 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
     cache = %{read: Map.get(usage, :cache_read, 0), write: Map.get(usage, :cache_write, 0)}
     cost = Pricing.cost(Settings.get_cached().pricing, model, input, output, cache)
 
-    with :not_running <- RunServer.add_usage(run_id, usage, cost),
-         {:error, reason} <- Writes.add_run_usage(run_id, input, output, cost) do
+    with {:error, reason} <- Engine.charge_run(run_id, usage, cost) do
       Logger.warning(
         "agent status: #{input} + #{output} tokens (#{cost || "no price"}) " <>
           "are missing from run #{run_id}: #{reason}"

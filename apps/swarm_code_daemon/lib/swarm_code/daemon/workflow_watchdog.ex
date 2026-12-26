@@ -106,7 +106,6 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   defp resume_parked(wf, closing) do
     with {:ok, _owner} <- Registry.register(@registry, {:workflow_resume, wf.run_id}, nil),
          false <- closing?(closing),
-         false <- taken_back?(wf.run_id),
          :ok <- Workflows.resume_parked_infrastructure(wf.run_id),
          false <- called_off?(wf.run_id) do
       tell(wf, "info", "Workflow #{wf.display_name} resumed")
@@ -119,14 +118,6 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
 
   defp closing?(nil), do: false
   defp closing?(flag), do: :atomics.get(flag, 1) == 1
-
-  # A rewind, or an edited message, took the turn back: nobody sees its run any
-  # more. It is ended, or it would be asked about for ever.
-  defp taken_back?(run_id) do
-    taken_back? = match?(%{superseded_at: %DateTime{}}, Conversations.get_run(run_id))
-    if taken_back?, do: Workflows.control(run_id, :stop)
-    taken_back?
-  end
 
   # Who stopped the run or rewound its turn while it was taken and had no process
   # yet: the process reads the row as it starts and ends (`RunServer`), and nobody
