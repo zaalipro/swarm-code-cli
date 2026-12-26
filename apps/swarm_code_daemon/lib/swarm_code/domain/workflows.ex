@@ -1586,7 +1586,8 @@ defmodule SwarmCode.Domain.Workflows do
       is_nil(wf) or is_nil(run) ->
         {:error, :not_found}
 
-      run.status == "running" ->
+      # A run that is done has its process until the turn that follows it has started.
+      run.status == "running" or run_server_live?(run_id) ->
         {:error, :running}
 
       true ->
