@@ -1569,7 +1569,7 @@ defmodule SwarmCodeCLI.UI.SessionRuntime do
   defp close_page(:files, ui), do: PathCompletion.dismiss(ui)
   defp close_page(:activity, ui), do: Reducer.update(ui, :back)
   defp close_page({:run, _}, ui), do: Reducer.update(ui, :back)
-  defp close_page(_view, ui), do: {Reducer.MainView.step_out(ui), []}
+  defp close_page(_view, ui), do: Reducer.MainView.step_out(ui)
 
   defp draw_again(state, words) do
     ui = %{

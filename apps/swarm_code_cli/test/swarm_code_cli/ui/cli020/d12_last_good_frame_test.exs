@@ -183,6 +183,27 @@ defmodule SwarmCodeCLI.UI.Cli020.D12LastGoodFrameTest do
     assert log =~ "(in front: All runs)"
   end
 
+  test "an opened run that closes gives back its watch and the rows only it had" do
+    runtime = undrawable(fn _ui -> false end)
+    :ok = SessionRuntime.action(runtime, {:main_view, {:open, {:run, @swarm}}})
+    opened = wait(runtime, &(&1.ui.watches.inspector.status == :ready)).ui
+    assert opened.watches.inspector.scope.id == @swarm
+    assert is_map_key(opened.read_model.coverage, :inspector)
+
+    :sys.replace_state(runtime, fn state ->
+      %{state | projector: failing_on(&(MainView.of(&1) == {:entry, {:run, @swarm}}))}
+    end)
+
+    closed(runtime, fn -> poke(runtime) end)
+    ui = SessionRuntime.snapshot(runtime)
+    assert MainView.of(ui) == :runs
+    assert ui.watches.inspector.scope == nil
+    refute is_map_key(ui.read_model.coverage, :inspector)
+    # The service hears it too: a watch opens and closes as often as the run does.
+    assert is_binary(opened.watches.inspector.watch_ref)
+    assert ui.watches.inspector.watch_ref == nil
+  end
+
   test "the badges, the list of files and Activity close too" do
     runtime = undrawable(&(&1.hint != nil))
     type(runtime, "see @li")

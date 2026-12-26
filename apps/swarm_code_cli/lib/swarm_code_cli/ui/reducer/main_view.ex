@@ -162,6 +162,7 @@ defmodule SwarmCodeCLI.UI.Reducer.MainView do
       :runs -> typing(%{opened(state, :assistant) | main_view: :stream}, ["main"])
       :stream -> state
     end
+    |> watch_opened()
   end
 
   # The frame under the cursor is on screen after every move; a message is no
