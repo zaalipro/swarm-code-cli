@@ -174,6 +174,13 @@ defmodule SwarmCode.Daemon.Service.ConversationActs do
   end
 
   defp unfinished(id) do
+    # A paused run of a folded turn waits for nobody: no screen shows it any more.
+    unfinished =
+      from(r in Run,
+        where: r.conversation_id == ^id and r.status in @unfinished,
+        where: r.status == "running" or is_nil(r.superseded_at)
+      )
+
     cond do
       # A workflow's row ends before its process, which may still start the next turn.
       Enum.any?(LiveRuns.all(), &(&1.conversation_id == id and Process.alive?(&1.pid))) ->
@@ -182,7 +189,7 @@ defmodule SwarmCode.Daemon.Service.ConversationActs do
       LiveRuns.chains(id) != [] ->
         :running
 
-      Repo.exists?(from(r in Run, where: r.conversation_id == ^id and r.status in @unfinished)) ->
+      Repo.exists?(unfinished) ->
         :running
 
       Claim.queued?(id) ->

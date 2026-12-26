@@ -980,8 +980,12 @@ defmodule SwarmCode.Domain.Conversations do
 
   # One transaction, so the read that names the refusal sees what the UPDATE saw.
   defp write_archived(id, true) do
+    # A paused run of a folded turn waits for nobody: no window shows it any more.
     unfinished =
-      from(r in Run, where: r.conversation_id == ^id and r.status in @unfinished_statuses)
+      from(r in Run,
+        where: r.conversation_id == ^id and r.status in @unfinished_statuses,
+        where: r.status == "running" or is_nil(r.superseded_at)
+      )
 
     free =
       from(c in Conversation,

@@ -109,6 +109,22 @@ defmodule SwarmCode.Daemon.Service.ConversationActsTest do
     assert stored(session.id).pinned_at == nil
   end
 
+  test "a paused run of a folded turn does not keep its session; one that runs does", c do
+    [folded, live] = for title <- ~w(folded live), do: conversation!(c.project, title)
+    run!(folded, "paused")
+    run!(live, "running")
+    Repo.update_all(Run, set: [superseded_at: DateTime.utc_now()])
+    backend = start_backend(c.world, c.open)
+
+    value = acted(backend, "archive", [folded.id, live.id])
+    assert refused(value) == %{live.id => "running"}
+    assert stored(folded.id).archived_at
+
+    value = acted(backend, "delete", [folded.id, live.id])
+    assert refused(value) == %{live.id => "running"}
+    refute stored(folded.id)
+  end
+
   test "archive and bring back, the open session too; unfinished work keeps a session", c do
     [free, live, paused, asks, queued] =
       for title <- ~w(free live paused asks queued), do: conversation!(c.project, title)

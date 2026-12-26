@@ -439,9 +439,9 @@ mapped upstream changes since `176afd23` are `lib/swarm_code/atomic_file.ex`, `c
 tests `engine/approval_text_test.exs` and `engine/crash_report_test.exs` (newly mapped). The 62
 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in place.
 
-## Addendum: desktop commit 98c63ad4 (what an agent remembers, waits for the network and parked workflows, 2026-12-26)
+## Addendum: desktop commit ab63253c (what an agent remembers, waits for the network and parked workflows, 2026-12-26)
 
-The CLI pins `98c63ad4a8d143c8d3b4789915631e6b633b6375`, from the same project and owner. The
+The CLI pins `ab63253c8dff56e78a8774a1603cb66b5ba1846f`, from the same project and owner. The
 mapped upstream changes since `3ec50609` are `lib/swarm_code/conversations.ex`,
 `conversations/writes.ex`, `engine.ex`, `engine/agent_server.ex`, `engine/context.ex`,
 `engine/project_context.ex`, `engine/prompts.ex`, `engine/run_server.ex`, `llm.ex`, `llm/gate.ex`,

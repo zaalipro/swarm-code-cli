@@ -167,6 +167,17 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     :exit, _ -> :not_running
   end
 
+  @doc """
+  Whether the run has a process that works on it. One that has written the end of its run and is
+  about to go does not. Waits for a process that is busy or starting.
+  """
+  @spec goes_on?(String.t()) :: boolean()
+  def goes_on?(run_id) do
+    GenServer.call(via(run_id), :goes_on?, :infinity)
+  catch
+    :exit, _ -> false
+  end
+
   @doc "Appends a user message to the root agent's next LLM call (see item 5, steering)."
   @spec steer(String.t(), String.t(), [map()]) :: :ok | {:error, :not_running | :finished}
   def steer(run_id, text, images \\ [], opts \\ [])
@@ -2164,6 +2175,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       error -> {:reply, error, state}
     end
   end
+
+  def handle_call(:goes_on?, _from, state),
+    do: {:reply, state.run.status == "running" and state[:stopping] != true, state}
 
   # pass 78 fix R1: a stop told the research server to close, and its close asks for the totals
   # while the stop may be waiting for its flush batch (`finish_pending.flush_ref`). The sync

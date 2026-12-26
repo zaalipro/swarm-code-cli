@@ -9,7 +9,7 @@ defmodule SwarmCode.Domain.Workflows do
 
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Message
-  alias SwarmCode.Domain.Engine.{CrashReport, Events, ProjectContext, RunSupervisor}
+  alias SwarmCode.Domain.Engine.{CrashReport, Events, ProjectContext, RunServer, RunSupervisor}
   alias SwarmCode.Domain.Projects.Workspace
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.{Providers, Settings}
@@ -1109,8 +1109,8 @@ defmodule SwarmCode.Domain.Workflows do
   # Resume already flipped the engine row to "running"; put back what it was.
   defp settle_resume_failure(run, wf, prior, reason) do
     # A resume that failed gives back only what it took: a run that was stopped meanwhile stays
-    # stopped, and one that has a process was taken up by somebody else.
-    if not run_server_live?(run.id) and Conversations.run_status(run.id) == "running",
+    # stopped, and one that somebody works on was taken up again since.
+    if not RunServer.goes_on?(run.id) and Conversations.run_status(run.id) == "running",
       do: do_settle_resume_failure(run, wf, prior, reason),
       else: :ok
   end
@@ -1134,17 +1134,7 @@ defmodule SwarmCode.Domain.Workflows do
           "resume failure of #{wf.display_name}"
         )
 
-      # Re-read: the row was flipped to "running" by the resume, so a changeset
-      # built from the stale struct would look like a no-op and never persist.
-      best_effort(
-        Conversations.update_run(Conversations.get_run!(run.id), %{
-          status: status,
-          finished_at: run.finished_at
-        }),
-        run,
-        "#{status} status of #{wf.display_name}"
-      )
-
+      restore_claimed_run(%{run | status: status})
       broadcast(run.conversation_id, wf)
       :ok
     else
@@ -1219,10 +1209,7 @@ defmodule SwarmCode.Domain.Workflows do
 
           # As in a stop below: a process that has registered since may have read the row before
           # that write. It answers once it has booted, and its Runner can be paused then.
-          if run_server_live?(run_id) do
-            _ = SwarmCode.Domain.Engine.RunServer.pending_questions(run_id)
-            _ = SwarmCode.Domain.Workflows.Runner.pause(run_id)
-          end
+          if RunServer.goes_on?(run_id), do: SwarmCode.Domain.Workflows.Runner.pause(run_id)
 
           :ok
         else
@@ -1233,7 +1220,7 @@ defmodule SwarmCode.Domain.Workflows do
   end
 
   def control(run_id, :stop, _opts) do
-    told = SwarmCode.Domain.Engine.RunServer.stop(run_id)
+    told = RunServer.stop(run_id)
 
     # spec 67 T12 (B17): `get_run!/1` for a `runs` row the retention sweep may
     # already have deleted raised `Ecto.NoResultsError` out of a control call
@@ -1252,7 +1239,7 @@ defmodule SwarmCode.Domain.Workflows do
     # A resume may have registered the run's process since. One that read its row before the
     # line above wrote it works on (`RunServer` reads it as it starts), so it is told now.
     if told == {:error, :not_running} and run_server_live?(run_id),
-      do: SwarmCode.Domain.Engine.RunServer.stop(run_id)
+      do: RunServer.stop(run_id)
 
     :ok
   end
@@ -1321,15 +1308,16 @@ defmodule SwarmCode.Domain.Workflows do
     end
   end
 
-  # `was` is the row from before the claim. One with a process was taken up by somebody else.
+  # `was` is the row from before the claim. A run that somebody works on was taken up again since.
   defp restore_claimed_run(was) do
-    if not run_server_live?(was.id) do
-      Repo.update_all(
-        from(r in Conversations.Run, where: r.id == ^was.id and r.status == "running"),
-        set: [status: was.status, finished_at: was.finished_at, interrupted: was.interrupted]
-      )
+    if not RunServer.goes_on?(was.id) do
+      claimed = from(r in Conversations.Run, where: r.id == ^was.id and r.status == "running")
+      row = [status: was.status, finished_at: was.finished_at, interrupted: was.interrupted]
+      restored = Repo.retry(:restore_claimed_run, fn -> Repo.update_all(claimed, set: row) end)
 
-      announce(was.id)
+      if restored == {:error, :database_busy},
+        do: Logger.warning("swarm_code workflows: run #{was.id} could not be given back"),
+        else: announce(was.id)
     end
   end
 
@@ -1378,7 +1366,9 @@ defmodule SwarmCode.Domain.Workflows do
                %{} = run <- announce(run_id) do
             # Only the claim says running: written a second time it would undo the stop of a user
             # who found no process yet.
-            do_resume(wf, %{run | status: "paused", finished_at: was.finished_at}, claimed?: true)
+            # `superseded_at` is what the claim asked for: a rewind since is seen at the start.
+            run = %{run | status: "paused", finished_at: was.finished_at, superseded_at: nil}
+            do_resume(wf, run, claimed?: true)
           else
             _ -> {:error, :not_found}
           end
@@ -1443,7 +1433,7 @@ defmodule SwarmCode.Domain.Workflows do
   # alone). If even "paused" cannot be written, "interrupted" is the fallback
   # that manual Resume and startup recovery both accept.
   defp release_resume_claim(run_id, paused_at) do
-    if run_server_live?(run_id), do: :ok, else: do_release_resume_claim(run_id, paused_at)
+    if RunServer.goes_on?(run_id), do: :ok, else: do_release_resume_claim(run_id, paused_at)
   end
 
   defp do_release_resume_claim(run_id, paused_at) do
@@ -1756,7 +1746,7 @@ defmodule SwarmCode.Domain.Workflows do
   def atomize_args(_meta, _args), do: %{}
 
   defp run_server_live?(run_id),
-    do: is_pid(GenServer.whereis(SwarmCode.Domain.Engine.RunServer.via(run_id)))
+    do: is_pid(GenServer.whereis(RunServer.via(run_id)))
 
   # spec 73 T43: both callers fetch the engine run with `get_run/1` in their
   # guards (the spec 67 T12 contract); re-fetching it here with `get_run!/1`
