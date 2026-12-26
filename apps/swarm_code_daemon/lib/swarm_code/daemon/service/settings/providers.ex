@@ -13,6 +13,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Providers do
 
   import Ecto.Query, warn: false, except: [update: 2]
 
+  alias SwarmCode.Daemon.Service.SessionConfiguration
   alias SwarmCode.Daemon.Service.Settings.{Kit, Secrets}
   alias SwarmCode.Domain.{Cache, LLM, Providers, Repo, Settings}
   alias SwarmCode.Domain.Conversations.Conversation
@@ -224,7 +225,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Providers do
   otherwise).
   """
   @spec usable?(Provider.t()) :: boolean()
-  def usable?(provider), do: SwarmCode.Daemon.Service.SessionConfiguration.usable?(provider)
+  def usable?(provider), do: SessionConfiguration.usable?(provider)
 
   @doc "The settings row, read fresh; never inserts (D24)."
   @spec settings_row() :: Setting.t()
@@ -598,6 +599,10 @@ defmodule SwarmCode.Daemon.Service.Settings.Providers do
 
     case outcome do
       {:ok, deleted} ->
+        # A model picked in its place is a chosen default, as in `values.patch`.
+        if attrs[:default_chat_model], do: SessionConfiguration.release_default(:chat)
+        if attrs[:default_swarm_model], do: SessionConfiguration.release_default(:swarm)
+
         Cache.delete(:settings)
         Providers.broadcast()
 

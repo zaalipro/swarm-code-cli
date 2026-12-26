@@ -439,6 +439,72 @@ defmodule SwarmCode.Daemon.Service.Settings.C74BackendSettingsTest do
            end)
   end
 
+  # The first run's model hides the default until one is chosen: the status line
+  # and the model picker read the workspace, so it has to be told of both writes.
+  test "the workspace shows a default chosen over the first run's model at once", c do
+    {:ok, _} =
+      Conversations.update(c.conversation, %{chat_provider_id: nil, chat_model: nil})
+
+    Application.put_env(:swarm_code_daemon, :session_model_override, %{
+      provider_id: c.ollama.id,
+      model: "qwen3-coder",
+      source: :first_run_env
+    })
+
+    on_exit(fn -> Application.delete_env(:swarm_code_daemon, :session_model_override) end)
+
+    watch = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 1_000,
+      params: %{
+        "watch_ref" => "ws",
+        "slot" => "workspace",
+        "page_size" => 20,
+        "byte_limit" => 262_144
+      }
+    }
+
+    scope = %Scope{kind: :conversation, id: c.conversation.id, generation: 3}
+
+    assert {:watch, 0, _, _, %{"chat_model" => "qwen3-coder", "swarm_model" => "qwen3-coder"}} =
+             GenServer.call(c.backend, {:service_watch, self(), "w-ws", scope, watch})
+
+    send(c.backend, {:service_ready, self(), "ws"})
+    choice = &%{"provider_id" => c.deepseek.id, "model" => &1}
+
+    choose = fn key, value ->
+      params =
+        command_params("values.patch", %{
+          "attributes" => %{
+            "changes" => [%{"key" => key, "value" => value, "target" => nil}]
+          },
+          "expected" => %{key => %{"$any" => true}}
+        })
+
+      assert {:ok, %{"value" => %{"status" => status}}} = command(c.backend, uuid(), params)
+      status
+    end
+
+    shown = fn ->
+      "ws"
+      |> settings_deltas("workspace_metadata", 500)
+      |> List.last()
+      |> then(&(&1 && Map.take(&1["body"], ["chat_model", "swarm_model"])))
+    end
+
+    assert choose.("models.chat", choice.("deepseek-v4-flash")) == "accepted"
+    assert shown.() == %{"chat_model" => "deepseek-v4-flash", "swarm_model" => "qwen3-coder"}
+
+    # The stored worker default already is this one: nothing is written, and
+    # the workspace is told all the same.
+    assert choose.("models.sub_agent", choice.("deepseek-v4-flash")) == "unchanged"
+
+    assert shown.() == %{
+             "chat_model" => "deepseek-v4-flash",
+             "swarm_model" => "deepseek-v4-flash"
+           }
+  end
+
   test "the backend's conversation survives a retention sweep that removes an older one", c do
     other = C74S1.conversation!(c.ailogic, %{title: "old one"})
     old = DateTime.add(DateTime.utc_now(), -10 * 86_400, :second)

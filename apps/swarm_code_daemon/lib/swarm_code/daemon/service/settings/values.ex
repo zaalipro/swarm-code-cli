@@ -1127,7 +1127,10 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
   defp after_commit(_written, _changes, true, _ctx), do: :ok
 
   defp after_commit(written, changes, false, ctx) do
-    if :settings in written do
+    # Before the broadcast, which has every workspace read its model again.
+    released? = release_defaults(changes)
+
+    if :settings in written or released? do
       Cache.delete(:settings)
       Providers.broadcast()
     end
@@ -1145,6 +1148,17 @@ defmodule SwarmCode.Daemon.Service.Settings.Values do
     end
 
     :ok
+  end
+
+  # A default that was chosen, the stored one again included, takes over from the
+  # first run's model; a cleared default chooses nothing.
+  defp release_defaults(changes) do
+    ended =
+      for %{key: key, value: %{}} <- changes,
+          slot = %{"models.chat" => :chat, "models.sub_agent" => :swarm}[key],
+          do: SessionConfiguration.release_default(slot)
+
+    Enum.any?(ended)
   end
 
   defp conversation_id(%{conversation: %{id: id}}) when is_binary(id), do: id

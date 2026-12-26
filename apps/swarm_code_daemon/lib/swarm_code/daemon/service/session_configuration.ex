@@ -14,7 +14,8 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   - First run: when the database has no usable provider at all and `SWARM_*`
     names an endpoint and a model, one provider row is created from them (or a
     matching row without a key gets the key), the session uses it, and the
-    session carries a `:notice` saying so.
+    session carries a `:notice` saying so. A default model chosen in Settings
+    takes over from it (`release_default/1`).
 
   cli022 F4: `NCODE_EFFORT` (`SWARM_EFFORT`) is this session's chat effort
   while the conversation stores none, in memory only, like the `--model`
@@ -332,6 +333,32 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   end
 
   @doc """
+  A default chat or worker model was chosen in Settings: the matching half of
+  an override the first run made from the environment ends, so the choice is in
+  force at once. The default is everyone's, so under a serve the half ends for
+  every session. An override of `ncode --model` stays: it was asked for in this
+  session. True when something ended (the workspace has to be told).
+  """
+  @spec release_default(:chat | :swarm) :: boolean()
+  def release_default(slot) when slot in [:chat, :swarm] do
+    ends? = first_run_half?(override(), slot)
+    if ends?, do: update_override(&end_first_run_half(&1, slot))
+    ends?
+  end
+
+  defp first_run_half?(override, slot),
+    do: override_source(override) == :first_run_env and slot in roles(override)
+
+  # Asked again here: another session may have ended it, or replaced the override.
+  defp end_first_run_half(override, slot) do
+    case first_run_half?(override, slot) && roles(override) -- [slot] do
+      false -> override
+      [] -> nil
+      left -> Map.put(override, :roles, left)
+    end
+  end
+
+  @doc """
   pass 89a: runs `fun` with `conversation_id` named as the conversation a
   `release/1` inside it is for (the dispatcher's `/model` and `/profile` end
   the override with `release/1`, and know no session).
@@ -361,14 +388,17 @@ defmodule SwarmCode.Daemon.Service.SessionConfiguration do
   defp release_for(override, _conversation_id, _slots), do: override
 
   # The override is one application env value every session of a serve reads;
-  # its read-modify-writes are serialized so two releases never lose one.
+  # its read-modify-writes are serialized so two releases never lose one. `fun`
+  # answers the new override, nil to end it.
   defp update_override(fun) do
     :global.trans(
       {{__MODULE__, :override}, self()},
       fn ->
-        case override() do
-          %{} = override -> Application.put_env(:swarm_code_daemon, @override_key, fun.(override))
-          nil -> :ok
+        with %{} = override <- override() do
+          case fun.(override) do
+            %{} = changed -> Application.put_env(:swarm_code_daemon, @override_key, changed)
+            nil -> clear_override()
+          end
         end
       end,
       [node()]

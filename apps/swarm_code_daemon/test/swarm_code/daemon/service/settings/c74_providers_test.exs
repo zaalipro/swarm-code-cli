@@ -432,6 +432,32 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ProvidersTest do
       assert Conversations.get(c.conversation.id).chat_provider_id == nil
     end
 
+    test "a chat model picked in place of the deleted provider's wins over the first run's", c do
+      alias SwarmCode.Daemon.Service.SessionConfiguration
+
+      Application.put_env(:swarm_code_daemon, :session_model_override, %{
+        provider_id: c.ollama.id,
+        model: "qwen3-coder",
+        source: :first_run_env
+      })
+
+      on_exit(fn -> SessionConfiguration.clear_override() end)
+
+      {:ok, %{status: :accepted}} =
+        run("provider.delete", c,
+          target: %{"id" => c.deepseek.id},
+          attributes: %{
+            "replacements" => %{
+              "models.chat" => %{"provider_id" => c.anthropic.id, "model" => "claude-opus-5"},
+              "models.sub_agent" => nil
+            }
+          },
+          expected: %{"updated_at" => DateTime.to_iso8601(c.deepseek.updated_at)}
+        )
+
+      assert SessionConfiguration.roles(SessionConfiguration.override()) == [:swarm]
+    end
+
     test "a moved updated_at is a conflict and deletes nothing", c do
       {:ok, _} = Providers.update(c.deepseek, %{default_model: "deepseek-v4-flash"})
 
