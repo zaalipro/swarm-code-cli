@@ -675,6 +675,14 @@ defmodule SwarmCodeCLI.UI.Projector.AgentFramesTest do
 
   # ------------------------------------------------------------ how it ended
 
+  test "a paused workflow says why and what goes on with it under its agents" do
+    fields = [state: :paused, error: "Out of agents.", pause_kind: "budget"]
+    rows = open_workflow() |> rich() |> update_run("f", fields) |> list()
+    why = at(rows, ~r/Paused · Out of agents\./)
+    assert why > at(rows, "Baseline build")
+    assert Enum.at(rows, why + 1) =~ "/workflow resume f budget=N goes on with it"
+  end
+
   describe "a failed run" do
     test "says why and what to do under its agents" do
       state = open_swarm() |> rich() |> update_run("s", state: :failed, error: "HTTP 500")

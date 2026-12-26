@@ -47,7 +47,8 @@ defmodule SwarmCodeCLI.Plain.OneShot do
   A run that parks as `paused` (a workflow whose provider stayed down, or one
   paused by hand) does not end by itself here, because nothing resumes it. The
   session ends once nothing else is live, says why it paused and how to
-  continue (`ncode --resume <id>`, then `/resume-run`), and exits `1`.
+  continue (`ncode --resume <id>`, then `/workflow resume <run id>`; for a turn
+  `/resume-run`), and exits `1`.
   """
   use GenServer
 
@@ -1950,16 +1951,24 @@ defmodule SwarmCodeCLI.Plain.OneShot do
 
   # Nothing here resumes a parked run: the sentence says why it paused and
   # how to carry on in ncode.
-  defp run_verb(state, %DTO.RunSummary{state: :paused, error: error}) do
+  defp run_verb(state, %DTO.RunSummary{state: :paused, error: error} = run) do
     why = if is_binary(error) and error != "", do: ": " <> first_line(error), else: ""
 
     "paused" <>
       String.trim_trailing(why, ".") <>
       ". ncode -p does not resume it; run `ncode --resume #{state.conversation}` " <>
-      "and then /resume-run to continue."
+      "and then " <> resume_command(run)
   end
 
   defp run_verb(_state, %DTO.RunSummary{state: state}), do: "ended #{state}."
+
+  # `/resume-run` takes up a chat or swarm turn, never a workflow. One that ran
+  # out of agents is refused without more of them.
+  defp resume_command(%{kind: :workflow, pause_kind: "budget", id: id}),
+    do: "`/workflow resume #{id} budget=N` to continue, N being a higher number of agents."
+
+  defp resume_command(%{kind: :workflow, id: id}), do: "`/workflow resume #{id}` to continue."
+  defp resume_command(_turn), do: "/resume-run to continue."
 
   # `reason` is a `Release.Reasons` word for a non-zero `code`; without one the
   # summary names the stop this process made, else the run that did not finish.

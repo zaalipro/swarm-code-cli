@@ -1,0 +1,255 @@
+defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
+  @moduledoc """
+  Workflows that paused because their provider did not answer come back by
+  themselves while the storage's owner has the watchdog: with their own
+  approval mode, told to the sessions, and never once a close has begun.
+  """
+  use ExUnit.Case, async: false
+  @moduletag :capture_log
+
+  alias SwarmCode.Daemon.WorkflowWatchdog
+  alias SwarmCode.Domain.{Conversations, Engine, Repo, Workflows}
+  alias SwarmCode.Domain.Engine.{Events, RunServer}
+  alias SwarmCode.Domain.Workflows.Run, as: WorkflowRun
+  alias SwarmCode.Domain.Workflows.Runner.Watchdog
+  alias SwarmCode.Protocol.{Scope, ServiceRequest}
+  alias SwarmCode.Test.C020Backend, as: Fixture
+
+  @source ~S"""
+  meta = %{name: "ship", description: "Fixture"}
+  agent("Do the work", capability: :read)
+  complete("shipped")
+  """
+
+  setup do
+    world = Fixture.setup_world("workflow-watchdog")
+    {:ok, shown} = Conversations.create(world.project.id)
+    {:ok, other} = Conversations.create(world.project.id)
+
+    on_exit(fn ->
+      Application.delete_env(:swarm_code_daemon, :workflow_run_starter)
+      WorkflowWatchdog.stop()
+    end)
+
+    %{world: world, shown: shown, other: other}
+  end
+
+  defp parked!(conversation, fields \\ %{}) do
+    {:ok, run} =
+      Conversations.create_run(%{
+        conversation_id: conversation.id,
+        kind: "workflow",
+        prompt: "ship",
+        status: "paused",
+        started_at: DateTime.utc_now()
+      })
+
+    %WorkflowRun{}
+    |> WorkflowRun.changeset(
+      Map.merge(
+        %{
+          run_id: run.id,
+          conversation_id: conversation.id,
+          display_name: "Ship",
+          source: @source,
+          scope: "adhoc",
+          budget: 8,
+          max_live: 2,
+          pause_kind: "infrastructure",
+          pause_message: "The model provider could not be reached."
+        },
+        fields
+      )
+    )
+    |> WorkflowRun.put_approval_override("read_only")
+    |> Repo.insert!()
+
+    run.id
+  end
+
+  # Every resume of the test asks this instead of starting a run.
+  defp starter(fun), do: Application.put_env(:swarm_code_daemon, :workflow_run_starter, fun)
+
+  defp start_counting(test) do
+    starter(fn payload ->
+      send(test, {:started, payload.run.id})
+      {:ok, test}
+    end)
+  end
+
+  defp start!(opts \\ []) do
+    :ok = WorkflowWatchdog.start([interval: 3_600_000, stagger: 0, probe_fun: &answers/1] ++ opts)
+    Process.whereis(Watchdog)
+  end
+
+  defp answers(_model), do: :ok
+
+  # One whole round: the list, the probes and the resumes that follow from it.
+  defp round!(watchdog) do
+    send(watchdog, :tick)
+    assert Fixture.eventually(fn -> :sys.get_state(watchdog).jobs == %{} end)
+  end
+
+  defp pause(run_id) do
+    wf = Workflows.get_run(run_id)
+    {Conversations.run_status(run_id), wf.pause_kind}
+  end
+
+  defp watch_shell!(backend) do
+    request = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 1000,
+      params: %{
+        "watch_ref" => "shell",
+        "slot" => "shell",
+        "page_size" => 20,
+        "byte_limit" => 262_144
+      }
+    }
+
+    scope = %Scope{kind: :global, id: nil, generation: 0}
+
+    assert {:watch, 0, _, "shell_snapshot", _body} =
+             GenServer.call(backend, {:service_watch, self(), "watch-shell", scope, request})
+
+    send(backend, {:service_ready, self(), "shell"})
+  end
+
+  defp delta!(kind) do
+    assert_receive {:service_delta, backend, "shell", delta}, 5_000
+    send(backend, {:service_credit, self(), "shell", delta["sequence"]})
+    if delta["kind"] == kind, do: delta["body"], else: delta!(kind)
+  end
+
+  test "it is a part of the domain's tree from its start to its stop, both may be asked twice" do
+    assert Process.whereis(Watchdog) == nil
+    assert :ok = WorkflowWatchdog.start()
+    pid = Process.whereis(Watchdog)
+    assert is_pid(pid)
+    assert :ok = WorkflowWatchdog.start()
+    assert Process.whereis(Watchdog) == pid
+
+    children = Supervisor.which_children(SwarmCode.Domain.Runtime)
+    assert [{Watchdog, ^pid, :worker, _}] = Enum.filter(children, &(elem(&1, 0) == Watchdog))
+
+    assert :ok = WorkflowWatchdog.stop()
+    assert Process.whereis(Watchdog) == nil
+    refute List.keymember?(Supervisor.which_children(SwarmCode.Domain.Runtime), Watchdog, 0)
+    assert :ok = WorkflowWatchdog.stop()
+  end
+
+  test "a parked run of another conversation comes back in its own mode, is counted and is told",
+       c do
+    # The probe is answered; the run's agent then waits for the model.
+    {other, _provider, _server} =
+      Fixture.provider!(c.world, c.other, fn
+        1 -> {:text, "pong"}
+        _ -> :hang
+      end)
+
+    run_id = parked!(other)
+    on_exit(fn -> Engine.stop_all(other.id) end)
+    backend = Fixture.start_backend(c.world, c.shown)
+    watch_shell!(backend)
+
+    :ok = WorkflowWatchdog.start(interval: 20)
+
+    toast = delta!("toast")
+    assert toast["text"] == "Workflow Ship resumed"
+    assert {toast["run_id"], toast["conversation_id"]} == {run_id, other.id}
+
+    assert %{"total" => 1, "live" => 1} = delta!("elsewhere")
+    assert %{approval_override: "read_only"} = RunServer.get_state(run_id)
+    assert {"running", nil} = pause(run_id)
+    refute_receive {:service_delta, _, "shell", %{"kind" => "toast"}}, 200
+  end
+
+  test "a run that got no further in five resumes is left to the user, and that is told", c do
+    run_id = parked!(c.other)
+    start_counting(self())
+    watch_shell!(Fixture.start_backend(c.world, c.shown))
+    watchdog = start!()
+
+    for _ <- 1..5, do: send(watchdog, {:tried, run_id, 0, DateTime.utc_now()})
+    round!(watchdog)
+
+    toast = delta!("toast")
+    assert toast["level"] == "warning"
+    assert toast["text"] == "Workflow Ship stays paused: 5 resumes got it no further"
+    assert {toast["run_id"], toast["conversation_id"]} == {run_id, c.other.id}
+    assert {"paused", "no_progress"} = pause(run_id)
+    refute_receive {:service_delta, _, "shell", %{"kind" => "toast"}}, 200
+    refute_received {:started, _}
+  end
+
+  test "a run the user stopped or deleted stays gone, and a paused one is not archived", c do
+    [stopped, deleted, kept] = for _ <- 1..3, do: parked!(c.other)
+    assert :ok = Workflows.control(stopped, :stop)
+    assert {:ok, _} = Conversations.delete_turn(c.other.id, deleted)
+    assert {:error, _busy} = Conversations.set_archived(c.other.id, true)
+
+    start_counting(self())
+    round!(start!())
+    assert_received {:started, ^kept}
+    refute_received {:started, _}
+    assert Conversations.run_status(stopped) == "stopped"
+  end
+
+  test "a run of a turn that was taken back ends instead of coming back", c do
+    run_id = parked!(c.other)
+
+    Repo.get!(Conversations.Run, run_id)
+    |> Ecto.Changeset.change(superseded_at: DateTime.utc_now())
+    |> Repo.update!()
+
+    start_counting(self())
+    Events.ui_subscribe()
+    round!(start!())
+
+    assert Conversations.run_status(run_id) == "stopped"
+    refute_received {:started, _}
+    refute_received {:workflow_notice, _}
+  end
+
+  test "while the owner is closing a parked run stays parked for the next start", c do
+    run_id = parked!(c.other)
+    start_counting(self())
+    closing = :atomics.new(1, [])
+    :atomics.put(closing, 1, 1)
+    watchdog = start!(closing: closing)
+
+    round!(watchdog)
+    assert {"paused", "infrastructure"} = pause(run_id)
+    refute_received {:started, _}
+
+    # An update that found work gives the flag back, and the serve goes on.
+    :atomics.put(closing, 1, 0)
+    round!(watchdog)
+    assert_received {:started, ^run_id}
+  end
+
+  test "its stop waits for a resume that has begun, and none begins after it", c do
+    test = self()
+    ids = [parked!(c.other), parked!(c.other)]
+
+    starter(fn payload ->
+      send(test, {:starting, payload.run.id, self()})
+      receive(do: (:go_on -> :ok))
+      {:ok, test}
+    end)
+
+    send(start!(), :tick)
+    assert_receive {:starting, first, job}, 5_000
+    stop = Task.async(fn -> WorkflowWatchdog.stop() end)
+    assert Task.yield(stop, 200) == nil
+    # Taken by the resume, and nothing else would ever start it again.
+    assert Conversations.run_status(first) == "running"
+
+    send(job, :go_on)
+    assert Task.await(stop) == :ok
+    assert [second] = ids -- [first]
+    assert {"running", nil} = pause(first)
+    assert {"paused", "infrastructure"} = pause(second)
+    refute_receive {:starting, _, _}, 100
+  end
+end

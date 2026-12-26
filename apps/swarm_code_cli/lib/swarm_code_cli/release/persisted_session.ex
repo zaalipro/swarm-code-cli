@@ -22,13 +22,14 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
               SwarmCode.Daemon.Boot,
               SwarmCode.Daemon.Shutdown,
               SwarmCode.Domain.Engine,
+              SwarmCode.Daemon.WorkflowWatchdog,
               SwarmCode.Domain.Engine.CrashReport,
               SwarmCode.Domain.Repo,
               SwarmCode.Domain.Tools.Path,
               Ecto.UUID
             ]}
   require Logger
-  alias SwarmCode.Daemon.RepoLauncher
+  alias SwarmCode.Daemon.{RepoLauncher, WorkflowWatchdog}
   alias SwarmCode.Daemon.FoundationGate.BootConfig
   alias SwarmCode.Daemon.Service.{PersistedBackend, SessionConfiguration, SessionSelection}
   alias SwarmCode.Domain.Engine.CrashReport
@@ -1124,10 +1125,18 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
 
       {owner, runtime} = screen.(supervisor, setup, source)
 
+      # The storage is open and recovered, and somebody is there to see it.
+      if transport == :own and not settings_only?(), do: WorkflowWatchdog.start()
+
       owner_monitor = Process.monitor(owner)
       supervisor_monitor = Process.monitor(supervisor)
 
       outcome = await_ui(owner, owner_monitor, supervisor, supervisor_monitor)
+
+      # First of all: the screen's parts take their time to end, and a process
+      # without its terminal stays for the runs that go on (`detach/1`). One
+      # that came back now would keep it, with nobody to know.
+      if transport == :own, do: WorkflowWatchdog.stop()
 
       # pass71 F21: the summary describes the conversation on screen at the
       # end (after /new or /resume), not the one the session opened with.
@@ -1202,7 +1211,11 @@ defmodule SwarmCodeCLI.Release.PersistedSession do
       struct(init,
         settings_open: settings_open() || session[:open_settings],
         prefs: launch.prefs,
-        launch_facts: launch_facts(launch, session.project.root_path, cli_path),
+        launch_facts:
+          launch
+          |> launch_facts(session.project.root_path, cli_path)
+          # The serve has its own watchdog; `run_ui/5` starts this session's.
+          |> Map.put(:workflows_resume?, setup.attached? or not settings_only?()),
         resume_picker?: opening == :picker,
         home?: opening == :home,
         attached?: setup.attached?

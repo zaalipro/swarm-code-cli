@@ -95,6 +95,61 @@ defmodule SwarmCodeCLI.Cli020.E12TurnHeaderTest do
     assert text =~ "Failed · " <> @failure
   end
 
+  describe "a paused workflow" do
+    defp paused(fields),
+      do: chat(:paused, [], Map.merge(%{kind: :workflow}, Map.new(fields)))
+
+    # The conversation's own column, without the panel beside it.
+    defp words(state) do
+      %{x: x, width: width} = SwarmCodeCLI.UI.Layout.for_state(state).rects.main
+
+      state
+      |> screen()
+      |> Enum.map_join(" ", &String.slice(&1, x, width))
+      |> String.replace(~r/\s+/u, " ")
+    end
+
+    test "says why, on one line and clean, and which command goes on with it" do
+      for kind <- ~w(manual no_progress missing_input blocked) do
+        why = "Why \e[31mit\e[0m\nis #{kind}"
+        text = words(paused(pause_kind: kind, error: why))
+        assert text =~ "Paused · Why", text
+        assert text =~ "is #{kind} /workflow resume s goes on with it.", text
+        refute text =~ "\e"
+      end
+    end
+
+    test "the provider's return brings it back, and a budget has to be higher" do
+      text = words(paused(pause_kind: "infrastructure", error: "The provider is away."))
+      assert text =~ "Paused · The provider is away. It goes on by itself once the provider"
+      assert text =~ "/workflow resume s does it now."
+
+      # A session opened for its settings brings nothing back.
+      state = paused(pause_kind: "infrastructure", error: "The provider is away.")
+      text = words(%{state | launch_facts: %{workflows_resume?: false}})
+      assert text =~ "The provider is away. /workflow resume s goes on with it."
+
+      text = words(paused(pause_kind: "budget", error: "Resume with a higher budget."))
+
+      assert text =~
+               "/workflow resume s budget=N goes on with it, N being a higher number of agents"
+    end
+
+    # A refused connection is not the whole of what a paused run says.
+    test "the reason keeps every word of it" do
+      why = "Tried to resume it 5 times without getting any further. No answer (econnrefused)."
+      assert words(paused(pause_kind: "no_progress", error: why)) =~ "Paused · " <> why
+    end
+
+    test "without a reason it still names the command, and it reads paused once" do
+      text = words(paused([]))
+      assert text =~ "/workflow resume s goes on with it."
+      refute text =~ "Paused ·"
+      # A chat run has no command of this kind.
+      refute words(chat(:paused, [])) =~ "/workflow"
+    end
+  end
+
   test "econnrefused reads as a refused connection" do
     error = "%Req.TransportError{reason: :econnrefused}"
 

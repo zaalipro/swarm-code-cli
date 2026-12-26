@@ -1784,6 +1784,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     end
   end
 
+  # A paused workflow of any conversation came back by itself, or was given up
+  # (`Daemon.WorkflowWatchdog`): in a serve backend told for its own project only.
+  def handle_info({:workflow_notice, %{level: level, text: text} = notice}, state) do
+    case Elsewhere.of_project([notice], elsewhere_project(state)) do
+      [%{run_id: run_id, conversation_id: conversation_id}] ->
+        {:noreply, toast(state, level, "ncode", text, run_id, conversation_id)}
+
+      [] ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:toast, text}, state) when is_binary(text),
     do: {:noreply, toast(state, "info", "ncode", text, nil)}
 
@@ -7779,12 +7791,21 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   # A paused workflow run says why it was parked in the run's `error`, the
-  # one sentence a headless `-p` run reports when it cannot resume the run.
-  defp put_pause_reason(facts, %{status: "paused"}, %{pause_message: message})
-       when is_binary(message) and message != "",
-       do: Map.put(facts, "error", clip(message, 200))
+  # one sentence a headless `-p` run reports when it cannot resume the run. A
+  # script's own reason can be of any length. `pause_kind` (sent only then) says
+  # what a resume needs: one that ran out of agents needs a higher budget.
+  defp put_pause_reason(facts, %{status: "paused"}, %{pause_kind: kind, pause_message: message}) do
+    facts = if present?(kind), do: Map.put(facts, "pause_kind", clip(kind, 32)), else: facts
+    why = if is_binary(message), do: pause_reason(message), else: ""
+    if why == "", do: facts, else: Map.put(facts, "error", why)
+  end
 
   defp put_pause_reason(facts, _row, _workflow), do: facts
+
+  defp pause_reason(message) do
+    why = message |> clip(2_048) |> String.replace(~r/\s+/u, " ") |> String.trim()
+    if byte_size(why) > 200, do: clip(why, 197) <> "…", else: why
+  end
 
   # An ended run none of whose agents worked. Its `state` and `error` stay as
   # recorded: they drive retry and the exit codes.

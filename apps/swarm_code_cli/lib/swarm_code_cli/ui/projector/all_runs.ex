@@ -338,6 +338,12 @@ defmodule SwarmCodeCLI.UI.Projector.AllRuns do
     if why && not said?, do: [{Draw.g(:failed, state) <> " " <> why, :error}], else: []
   end
 
+  # `paused` stands in the frame's title, and here why.
+  def now(%{state: :paused, run: %{} = run}, _people, _phases?, _state) do
+    why = Model.present(run.error) || Turns.stop_label(run)
+    if why, do: [{Model.flat(why), :warning}], else: []
+  end
+
   def now(%{research: %{state: :done}}, _people, _phases?, _state),
     do: [{"report ready", :text_muted}]
 

@@ -603,6 +603,64 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
     assert :atomics.get(closing, 1) == 1
   end
 
+  # Workflows that paused because their provider did not answer come back by
+  # themselves in a serve: once its storage is open and its stack is up, and no
+  # more from the moment its close begins, or an update asks for one.
+  test "paused workflows come back while the serve is up and no more once it closes" do
+    alias SwarmCode.Domain.Workflows.Runner.Watchdog
+    test = self()
+    fake_stack = start_supervised!({Agent, fn -> :stack end})
+    fake_sessions = start_supervised!({Agent, fn -> :sessions end}, id: :fake_sessions)
+    closing = :atomics.new(1, [])
+    note = fn name -> send(test, {name, Process.whereis(Watchdog)}) end
+
+    serve =
+      start_supervised!({Task,
+       fn ->
+         # The "listening" line goes to stderr; kept out of the run's output.
+         {code, _stderr} =
+           ExUnit.CaptureIO.with_io(:stderr, fn ->
+             Serve.foreground(
+               signals: false,
+               storage: fn _boot, _log, fun ->
+                 note.(:storage_open)
+                 {:ok, fun.(:launcher)}
+               end,
+               socket_path: "/unused/daemon.sock",
+               storage_pids: [],
+               stop_runs: fn -> note.(:stop_runs) end,
+               stack_api: [
+                 start: fn _opts ->
+                   note.(:stack_start)
+                   {:ok, fake_stack, %{sessions: fake_sessions, closing: closing}}
+                 end,
+                 stop_accepting: fn _ -> note.(:stop_accepting) && :ok end,
+                 quiesce: fn _ -> :ok end,
+                 stop: fn _ -> :ok end
+               ]
+             )
+           end)
+
+         send(test, {:code, code})
+       end})
+
+    assert_receive {:storage_open, nil}, 5_000
+    assert_receive {:stack_start, nil}, 5_000
+    assert Fixture.eventually(fn -> is_pid(Process.whereis(Watchdog)) end)
+
+    # The flag an update that found the serve idle sets before the serve hears.
+    resume = :sys.get_state(Watchdog).funs.resume
+    :atomics.put(closing, 1, 1)
+    assert resume.(%{run_id: Ecto.UUID.generate()}) == {:error, :not_paused}
+    :atomics.put(closing, 1, 0)
+
+    send(serve, {:shutdown_signal, :sigterm})
+    assert_receive {:stop_accepting, nil}, 5_000
+    assert_receive {:stop_runs, nil}, 5_000
+    assert_receive {:code, 143}, 5_000
+    assert Process.whereis(Watchdog) == nil
+  end
+
   # T8-F3: the shutdown's worker never outlives the call.
   test "stop_live_runs/2 past its bound answers [] and its worker is dead" do
     test = self()
@@ -1196,6 +1254,159 @@ defmodule SwarmCodeCLI.Release.Pass89aServeCloseTest do
       refute output =~ "FAILED"
       assert output =~ "tui outcome :ok stopped true\n"
       assert output =~ "tui hooks 1\n"
+    end
+
+    # Workflows that paused because their provider did not answer come back by
+    # themselves in the full screen of a session that owns its storage, while
+    # the screen is there: not while the storage opens, and not from the moment
+    # the terminal has gone (the process may then stay for its runs). Never in
+    # `ncode settings`, `-p`, `--plain` and acp (`with_saved_session/2`) or
+    # `ncode config` (`with_foundation/2`).
+    test "paused workflows come back by themselves only while an own full screen is there", c do
+      s = scratch(c)
+      project_root = Path.dirname(s.marker)
+
+      port =
+        start_child(s, """
+        for name <- ~w(SWARM_MODEL_OVERRIDE NCODE_EFFORT SWARM_EFFORT SWARM_CONVERSATION SWARM_SETTINGS_ONLY SWARM_RESUME_PICKER),
+            do: System.delete_env(name)
+
+        {:ok, _} = Application.ensure_all_started(:mix)
+        Mix.env(:test)
+        File.mkdir_p!(#{inspect(project_root)})
+        project_root = #{inspect(project_root)}
+
+        note = fn name ->
+          there? = Process.whereis(SwarmCode.Domain.Workflows.Runner.Watchdog) != nil
+          IO.puts(name <> " " <> if(there?, do: "comes back", else: "stays paused"))
+        end
+
+        step.("config",
+          PersistedSession.with_foundation([boot_config: boot.(none)], fn ->
+            {:ok, _} =
+              SwarmCode.Domain.Providers.create(%{
+                name: "loopback",
+                kind: "openai_compatible",
+                base_url: "http://127.0.0.1:9/v1",
+                models: ["fixture"],
+                default_model: "fixture"
+              })
+
+            note.("config")
+            :ready
+          end) == {:ok, :ready})
+
+        options = [boot_config: boot.(none), project_root: project_root, conversation: :new]
+
+        step.("headless",
+          PersistedSession.with_saved_session(options, fn _session ->
+            note.("headless")
+            :done
+          end) == {:ok, :done})
+
+        # A part of the session that ends with it: what is there once the
+        # screen has gone.
+        start_source = fn name ->
+          fn sup, _options ->
+            {:ok, pid} =
+              Supervisor.start_child(
+                sup,
+                Supervisor.child_spec(
+                  {Task,
+                   fn ->
+                     Process.flag(:trap_exit, true)
+                     receive(do: ({:EXIT, _, _} -> note.(name <> " after the screen")))
+                   end},
+                  id: :watchdog_source,
+                  restart: :temporary
+                )
+              )
+
+            pid
+          end
+        end
+
+        # The terminal's owner ends once the session watches it, by itself or
+        # with the hang-up that a closed window sends.
+        screen = fn name, signal ->
+          fn sup, _setup, _source ->
+            launcher = self()
+
+            watched = fn again ->
+              {:monitored_by, by} = Process.info(self(), :monitored_by)
+              if launcher in by, do: :ok, else: receive(after: (5 -> again.(again)))
+            end
+
+            {:ok, owner} =
+              Supervisor.start_child(
+                sup,
+                Supervisor.child_spec(
+                  {Task,
+                   fn ->
+                     watched.(watched)
+                     note.(name <> " on screen")
+
+                     if signal do
+                       send(launcher, {:shutdown_signal, signal})
+                       receive(do: (:ncode_test_never -> :ok))
+                     end
+                   end},
+                  id: :watchdog_owner,
+                  restart: :temporary
+                )
+              )
+
+            {:ok, runtime} =
+              Supervisor.start_child(
+                sup,
+                Supervisor.child_spec({Task, fn -> :ok end}, id: :watchdog_runtime, restart: :temporary)
+              )
+
+            ref = Process.monitor(runtime)
+            receive(do: ({:DOWN, ^ref, :process, ^runtime, _} -> :ok))
+            {owner, runtime}
+          end
+        end
+
+        for {name, signal, settings} <- [
+              {"own", nil, nil},
+              {"hung up", :sighup, nil},
+              {"settings", nil, "1"}
+            ] do
+          if settings, do: System.put_env("SWARM_SETTINGS_ONLY", settings)
+
+          answer =
+            PersistedSession.tui_session_for_test(boot.(none), project_root,
+              on_session: fn _session -> note.(name <> " opening") end,
+              start_source: start_source.(name),
+              screen: screen.(name, signal),
+              sweep: fn -> [] end
+            )
+
+          expected = if signal, do: {:signal, signal}, else: :ok
+          step.(name, match?({:ok, {:ok, ^expected, _summary}}, answer))
+          note.(name <> " closed")
+        end
+
+        System.halt(0)
+        """)
+
+      assert {0, output} = child_exit(port)
+      refute output =~ "FAILED"
+      for name <- ~w(config headless own settings), do: assert(output =~ "step #{name} ok")
+      assert output =~ "step hung up ok"
+
+      told = for line <- String.split(output, "\n"), line =~ "comes back", do: line
+      assert told == ["own on screen comes back", "hung up on screen comes back"], output
+
+      for name <-
+            ["config", "headless", "settings on screen"] ++
+              for(
+                session <- ["own", "hung up", "settings"],
+                part <- ["opening", "after the screen", "closed"],
+                do: session <> " " <> part
+              ),
+          do: assert(output =~ name <> " stays paused", output)
     end
 
     # pass 89a gate C (Q-13.3): a SIGKILL while the storage opens and makes

@@ -15,8 +15,9 @@ defmodule SwarmCode.Daemon.Boot do
   CLI has no window to wait for, so they stay inline with the other steps.
 
   Every step is bounded (retried after 100, 250 and 500 ms) and logged; none can
-  stop the session. The Scheduler and the workflow Watchdog are not started:
-  the desktop owns scheduled work.
+  stop the session. The Scheduler is not started: the desktop owns scheduled
+  work. The workflow watchdog is not a part of the recovery either: who owns the
+  storage for a person starts it afterwards (`Daemon.WorkflowWatchdog`).
   """
   require Logger
 

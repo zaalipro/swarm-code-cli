@@ -1,9 +1,11 @@
 defmodule SwarmCode.Domain.Runtime do
   @moduledoc """
   The synced domain's process tree (desktop `application.ex` at 4c7c577a, minus
-  the web, window, Repo, Bootstrap, Scheduler and Watchdog: the desktop owns
-  schedules). Storage is not here: the guarded Repo belongs to
-  `Daemon.RepoLauncher`. The children keep the desktop's order.
+  the web, window, Repo, Bootstrap and Scheduler: the desktop owns schedules).
+  Storage is not here: the guarded Repo belongs to `Daemon.RepoLauncher`. The
+  workflow watchdog reads it, so it is not here either: `Daemon.WorkflowWatchdog`
+  adds it as the last child once the storage's owner has recovered it. The
+  children keep the desktop's order.
   """
   use Supervisor
   def start_link(opts \\ []), do: Supervisor.start_link(__MODULE__, opts, name: __MODULE__)

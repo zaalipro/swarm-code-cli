@@ -435,7 +435,8 @@ defmodule SwarmCodeCLI.Release.HeadlessFollowTest do
     assert stderr =~ "Paused by the user"
     assert stderr =~ "paused"
     assert stderr =~ "ncode --resume #{c.conversation.id}"
-    assert stderr =~ "/resume-run"
+    # The command that the resume below sends.
+    assert stderr =~ "`/workflow resume #{flow["id"]}`"
     Engine.stop_all(c.conversation.id)
   end
 

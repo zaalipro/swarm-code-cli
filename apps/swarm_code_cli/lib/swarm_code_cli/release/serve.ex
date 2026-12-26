@@ -40,10 +40,11 @@ defmodule SwarmCodeCLI.Release.Serve do
             [
               SwarmCode.Daemon.Serve.Stack,
               SwarmCode.Daemon.RepoLauncher,
+              SwarmCode.Daemon.WorkflowWatchdog,
               SwarmCode.Daemon.Platform.Paths
             ]}
   require Logger
-  alias SwarmCode.Daemon.RepoLauncher
+  alias SwarmCode.Daemon.{RepoLauncher, WorkflowWatchdog}
   alias SwarmCode.Daemon.Serve.Stack
   alias SwarmCodeCLI.Release.{PersistedSession, ServeControl, Signals, Words}
 
@@ -609,6 +610,10 @@ defmodule SwarmCodeCLI.Release.Serve do
     try do
       Keyword.get(opts, :on_stack, fn _stack -> :ok end).(stack)
 
+      # It reads the sessions' closing flag: an update that found the serve idle
+      # sets it before this process hears of it.
+      WorkflowWatchdog.start(closing: closer.closing)
+
       _ = PersistedSession.say(:stderr, listening_words(socket, String.to_integer(System.pid())))
 
       Logger.info("ncode serve started (pid #{System.pid()})")
@@ -679,9 +684,12 @@ defmodule SwarmCodeCLI.Release.Serve do
   # in time (both bounds spent) still leaves every session closing, and
   # refusing launches, before the runs stop. Gate C-4: the sessions are
   # closing from the close's start (`fence/1`, before `stop_accepting/1`),
-  # on every way into it.
+  # on every way into it. No paused workflow is resumed from then on either:
+  # each resume asks that flag first, and one that has begun ends before
+  # `WorkflowWatchdog.stop/0` returns, so the runs' stop finds its run.
   defp close({stack, closer}, code, opts) do
     :ok = fence(closer)
+    :ok = WorkflowWatchdog.stop()
     api = stack_api(opts)
     accepting = api.stop_accepting.(stack)
     quiesced = api.quiesce.(closer)

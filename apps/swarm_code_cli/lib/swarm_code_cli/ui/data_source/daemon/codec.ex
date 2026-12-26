@@ -242,7 +242,8 @@ defmodule SwarmCodeCLI.UI.DataSource.Daemon.Codec do
       :calls,
       :calls_at,
       :request,
-      :all_failed
+      :all_failed,
+      :pause_kind
     ],
     DTO.ToolCall => [
       :title,

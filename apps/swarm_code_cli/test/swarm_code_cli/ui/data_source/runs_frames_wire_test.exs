@@ -48,6 +48,14 @@ defmodule SwarmCodeCLI.UI.DataSource.RunsFramesWireTest do
                |> DTO.TranscriptItem.decode()
     end
 
+    test "a paused run may say its kind of pause" do
+      assert {:ok, %DTO.RunSummary{pause_kind: nil}} =
+               DTO.RunSummary.decode(HiveWire.run_summary())
+
+      wire = Map.merge(HiveWire.run_summary(), %{"state" => "paused", "pause_kind" => "budget"})
+      assert {:ok, %DTO.RunSummary{pause_kind: "budget"}} = DTO.RunSummary.decode(wire)
+    end
+
     # Stage 6: how many images wait for the next message to the assistant.
     test "the workspace carries the staged images, none by default" do
       wire = %{

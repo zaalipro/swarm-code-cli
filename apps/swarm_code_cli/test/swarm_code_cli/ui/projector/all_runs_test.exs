@@ -282,6 +282,19 @@ defmodule SwarmCodeCLI.UI.Projector.AllRunsTest do
       assert [_bar] = frame(state, {:run, "stop"})
     end
 
+    test "a paused run's own reason is one clean row, however long" do
+      long = String.duplicate("比較 the provider is away ", 8)
+      state = update_run(all_kinds([]), "paused", error: "Out of\nagents. " <> long)
+      assert [_bar, why] = frame(state, {:run, "paused"})
+      assert why =~ "Out of agents. 比較 the provider"
+      state = update_run(state, "paused", error: "Tried 5 times. No answer (econnrefused).")
+      assert [_bar, "Tried 5 times. No answer (econnrefused)."] = frame(state, {:run, "paused"})
+      state = update_run(state, "paused", error: "\e[31mred\e[0m reason")
+      assert [_bar, why] = frame(state, {:run, "paused"})
+      assert why =~ "red"
+      refute why =~ "\e"
+    end
+
     test "a run that waits for the user says for what, and which key answers" do
       ask = %DTO.NeedsYou{
         kind: :approval,

@@ -4,6 +4,10 @@ defmodule SwarmCode.Daemon.Shutdown do
   `Quit.stop_everything/0` at 4c7c577a, and (cli020 A'4) first the
   `session_end` hooks of `Quit.now/0` at 7b8f379f.
 
+  First of all nothing brings a paused workflow back any more
+  (`Daemon.WorkflowWatchdog.stop/0`). Without a storage (it never opened, or it
+  is gone) there are no hooks and no workflows to read, and one line says so.
+
   Pauses the running workflows (they resume from their journal), stops every
   run, kills every command a run left running (`run_command` with `yield_ms`,
   `cmd &`), waits for the runs' journals to flush, waits (bounded) for the
@@ -17,6 +21,7 @@ defmodule SwarmCode.Daemon.Shutdown do
   """
   require Logger
 
+  alias SwarmCode.Daemon.WorkflowWatchdog
   alias SwarmCode.Domain.{Conversations, Engine, Workflows}
   alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.Tools.BackgroundProcs
@@ -44,8 +49,9 @@ defmodule SwarmCode.Daemon.Shutdown do
   # running are stopped, and the hook guardians are joined under one deadline.
   @session_end_reap_ms 5_000
   @session_end_final_ms 4_000
-  # pass76: pausing workflows, stopping the runs and killing the survivors have
-  # no deadline of their own; a caller allows this much beyond the phases.
+  # pass76: ending the watchdog, pausing workflows, stopping the runs and
+  # killing the survivors have no deadline of their own; a caller allows this
+  # much beyond the phases.
   @unbounded_steps_ms 9_000
 
   @typedoc """
@@ -79,9 +85,17 @@ defmodule SwarmCode.Daemon.Shutdown do
   """
   @spec run(keyword()) :: result()
   def run(opts \\ []) do
-    step(:session_end_hooks, fn -> session_end_hooks(opts) end, :ok)
+    step(:end_watchdog, &WorkflowWatchdog.stop/0, :ok)
 
-    paused = step(:pause_workflows, &pause_workflows/0, 0)
+    paused =
+      if Process.whereis(SwarmCode.Domain.Repo) do
+        step(:session_end_hooks, fn -> session_end_hooks(opts) end, :ok)
+        step(:pause_workflows, &pause_workflows/0, 0)
+      else
+        Logger.info("shutdown: the storage is not open, so it has no workflow to pause")
+        0
+      end
+
     stopped_runs = step(:stop_runs, &stop_runs/0, [])
     reaped = step(:reap_background_commands, &reap_survivors/0, 0)
     step(:wait_for_flush, fn -> wait_for_flush(Keyword.get(opts, :flush_ms, @flush_ms)) end, :ok)

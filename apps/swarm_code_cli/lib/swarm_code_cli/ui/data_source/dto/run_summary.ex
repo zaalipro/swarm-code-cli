@@ -40,7 +40,8 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       calls: "",
       calls_at: nil,
       request: nil,
-      all_failed: false
+      all_failed: false,
+      pause_kind: nil
     ],
     fields: [
       tokens_in: :count,
@@ -99,6 +100,9 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       calls_at: {:optional, :count},
       request: {:optional, {:text, 512}},
       all_failed: :boolean,
+      # Why a paused workflow is paused, as the engine's word (`error` has the
+      # sentence): what a resume needs depends on it.
+      pause_kind: {:optional, {:text, 32}},
       created_sequence: :revision,
       parent_run_id: {:optional, :id},
       seen_revision: :revision,
@@ -163,6 +167,7 @@ defmodule SwarmCodeCLI.UI.DataSource.DTO.RunSummary do
       calls_at: nil,
       request: nil,
       all_failed: false,
+      pause_kind: nil,
       created_sequence: 0,
       parent_run_id: nil,
       seen_revision: 0,

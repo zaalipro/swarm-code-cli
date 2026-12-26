@@ -743,8 +743,8 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   end
 
   @doc """
-  pass72 S: `%{run_id => %{phases, phase, pause_message}}` for the workflow
-  runs among `ids` (`pause_message` is why a paused run was parked).
+  pass72 S: `%{run_id => %{phases, phase, pause_kind, pause_message}}` for the
+  workflow runs among `ids` (`pause_message` is why a paused run was parked).
   """
   def workflow_phases([]), do: %{}
 
@@ -752,7 +752,14 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
     Repo.all(
       from(w in SwarmCode.Domain.Workflows.Run,
         where: w.run_id in ^ids,
-        select: {w.run_id, %{phases: w.phases, phase: w.phase, pause_message: w.pause_message}}
+        select:
+          {w.run_id,
+           %{
+             phases: w.phases,
+             phase: w.phase,
+             pause_kind: w.pause_kind,
+             pause_message: w.pause_message
+           }}
       )
     )
     |> Map.new()

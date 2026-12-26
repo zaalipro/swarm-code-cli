@@ -18,7 +18,7 @@ defmodule SwarmCode.Daemon.Service.HeadlessPauseReasonTest do
     %{conversation: conversation, backend: backend}
   end
 
-  defp workflow!(conversation, status, message) do
+  defp workflow!(conversation, status, message, kind \\ "infrastructure") do
     {:ok, run} =
       Conversations.create_run(%{
         conversation_id: conversation.id,
@@ -36,7 +36,7 @@ defmodule SwarmCode.Daemon.Service.HeadlessPauseReasonTest do
       source: "meta = %{}",
       budget: 8,
       max_live: 2,
-      pause_kind: if(message, do: "infrastructure"),
+      pause_kind: if(message, do: kind),
       pause_message: message
     })
     |> Repo.insert!()
@@ -56,6 +56,26 @@ defmodule SwarmCode.Daemon.Service.HeadlessPauseReasonTest do
 
     assert %{"state" => "paused", "error" => "The model provider has been unreachable."} =
              summary(c, run)
+  end
+
+  test "every kind of pause is named beside its reason", c do
+    for kind <- ~w(manual infrastructure no_progress budget missing_input blocked) do
+      run = workflow!(c.conversation, "paused", "Why: #{kind}.", kind)
+      why = "Why: #{kind}."
+      assert %{"error" => ^why, "pause_kind" => ^kind} = summary(c, run)
+    end
+
+    # The kind of an earlier pause is not told of a run that goes on.
+    running = workflow!(c.conversation, "running", "Why.", "manual")
+    refute Map.has_key?(summary(c, running), "pause_kind")
+  end
+
+  test "a long reason of several lines is one line that says it was cut", c do
+    run = workflow!(c.conversation, "paused", "First line.\n\n  " <> String.duplicate("é ", 400))
+    assert %{"error" => "First line. é é" <> _ = why} = summary(c, run)
+    assert byte_size(why) <= 200
+    assert String.ends_with?(why, "…")
+    refute why =~ "\n"
   end
 
   test "a paused workflow with no recorded reason, and a running one, have no error", c do

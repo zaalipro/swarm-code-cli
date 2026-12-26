@@ -62,6 +62,45 @@ defmodule SwarmCode.Daemon.ShutdownTest do
     refute File.exists?(marker)
   end
 
+  test "a quit first ends what brings paused workflows back" do
+    alias SwarmCode.Daemon.WorkflowWatchdog
+    alias SwarmCode.Domain.Workflows.Runner.Watchdog
+
+    test = self()
+    on_exit(&WorkflowWatchdog.stop/0)
+    :ok = WorkflowWatchdog.start(probe_fun: fn _ -> :ok end)
+    assert is_pid(Process.whereis(Watchdog))
+
+    server =
+      fake_run_server(Ecto.UUID.generate(), {Ecto.UUID.generate(), "chat"}, fn ->
+        send(test, {:while_stopping, Process.whereis(Watchdog)})
+      end)
+
+    assert %{stopped: 1} = Shutdown.run(teardown: false, flush_ms: 0, cleanup_ms: 0)
+    assert_receive {:stopped, ^server}
+    assert_received {:while_stopping, nil}
+    refute List.keymember?(Supervisor.which_children(SwarmCode.Domain.Runtime), Watchdog, 0)
+  end
+
+  test "without its storage a quit says so once and still stops the runs" do
+    :ok = stop_supervised(Repo)
+    server = fake_run_server(Ecto.UUID.generate(), {Ecto.UUID.generate(), "chat"})
+    level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: level) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{paused: 0, stopped: 1} =
+                 Shutdown.run(teardown: false, flush_ms: 0, cleanup_ms: 0)
+      end)
+
+    assert_receive {:stopped, ^server}
+    assert [_, _] = String.split(log, "the storage is not open")
+    refute log =~ "session_end"
+    refute log =~ "failed"
+  end
+
   test "quit reaps a yielded sleep 600" do
     {out, 0} = System.cmd("/bin/sh", ["-c", "/bin/sleep 600 >/dev/null 2>&1 & echo $!"])
     os_pid = out |> String.trim() |> String.to_integer()
@@ -266,7 +305,7 @@ defmodule SwarmCode.Daemon.ShutdownTest do
   end
 
   # Stands in for a RunServer: registered like one, it answers `:stop`.
-  defp fake_run_server(run_id, value) do
+  defp fake_run_server(run_id, value, on_stop \\ fn -> :ok end) do
     test = self()
     parent = self()
 
@@ -280,6 +319,7 @@ defmodule SwarmCode.Daemon.ShutdownTest do
         # calls `{:stop, opts}`. Both end the server.
         receive do
           {:"$gen_cast", {:stop, _opts}} ->
+            on_stop.()
             send(test, {:stopped, self()})
 
           {:"$gen_call", from, {:stop, _opts}} ->

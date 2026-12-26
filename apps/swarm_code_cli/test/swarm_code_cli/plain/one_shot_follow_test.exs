@@ -155,9 +155,40 @@ defmodule SwarmCodeCLI.Plain.OneShotFollowTest do
     assert Enum.map(runs, & &1["state"]) == ["done", "paused"]
 
     err = text(context.error)
-    assert err =~ "ncode --resume #{H.conversation()}"
-    assert err =~ "/resume-run"
+    assert err =~ "run `ncode --resume #{H.conversation()}`"
+    assert err =~ "and then `/workflow resume #{@workflow}` to continue."
+    refute err =~ "/resume-run"
     assert err =~ "unreachable for over three minutes"
+  end
+
+  test "a workflow out of agents is told what its resume needs", context do
+    why =
+      "Panel of 4 agents needs more than the remaining 2 of 8 slots. Resume with a higher budget."
+
+    paused = child(@workflow, :workflow, :paused, H.run_id(), error: why, pause_kind: "budget")
+
+    session =
+      start(context, format: :json) |> accept() |> run_update(:done) |> child_update(paused)
+
+    complete(session, [run(:done), paused], [])
+    assert code(session) == 1
+
+    err = text(context.error)
+    assert err =~ "paused: Panel of 4 agents needs more"
+    assert err =~ "`/workflow resume #{@workflow} budget=N` to continue, N being a higher number"
+  end
+
+  test "a paused swarm is told the command that takes up a turn", context do
+    paused = child(@swarm, :swarm, :paused, H.run_id())
+
+    session =
+      start(context, format: :json) |> accept() |> run_update(:done) |> child_update(paused)
+
+    complete(session, [run(:done), paused], [])
+    assert code(session) == 1
+    err = text(context.error)
+    assert err =~ "`ncode --resume #{H.conversation()}` and then /resume-run to continue."
+    refute err =~ "/workflow"
   end
 
   test "a paused workflow waits until the swarm beside it has ended", context do

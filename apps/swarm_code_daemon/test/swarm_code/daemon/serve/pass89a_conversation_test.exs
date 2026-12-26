@@ -817,6 +817,36 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert toast_until!(standalone, "Finished")["text"] == text
   end
 
+  test "a workflow that came back by itself is told in its own project's sessions only", c do
+    {root2, _project2, two} = project_two!(c)
+    one = attach!(c, c.a.id)
+    backend_two = attach!(c, two.id, root2)
+    standalone = standalone!(c)
+    for backend <- [one, backend_two, standalone], do: watch_shell!(backend)
+
+    run_id = Ecto.UUID.generate()
+
+    SwarmCode.Domain.Engine.Events.ui_broadcast(
+      {:workflow_notice,
+       %{
+         run_id: run_id,
+         conversation_id: two.id,
+         level: "info",
+         text: "Workflow Ship resumed"
+       }}
+    )
+
+    for backend <- [backend_two, standalone] do
+      toast = toast_until!(backend, "ncode")
+
+      assert {toast["text"], toast["run_id"], toast["conversation_id"]} ==
+               {"Workflow Ship resumed", run_id, two.id}
+    end
+
+    :sys.get_state(one)
+    refute_received {:service_delta, ^one, "shell", %{"kind" => "toast"}}
+  end
+
   # The status lines of a run's agents cost a model call each, and only the full
   # screen draws them. One backend can serve an `ncode -p` and then a screen.
   test "only a session the full screen opened writes its agents' status lines", c do

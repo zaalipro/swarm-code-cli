@@ -2467,49 +2467,29 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
       else: String.trim(text)
   end
 
-  @doc "How the run of `ctx` ended: a failed one says what failed and what to do; a stopped one says so once."
+  @doc """
+  How the run of `ctx` ended: a failed one says what failed and what to do; a
+  stopped one says so once. A paused workflow says why, and what goes on with it.
+  """
   def footer_rows(%{run: %{state: :failed} = run}, state, width) do
-    inner = max(1, width - @body - 3)
-
     reason = present(run.error) || present(Map.get(run, :stop_label))
     reason = reason && humane_error(reason)
+    words = if reason, do: "Failed · " <> reason, else: "Failed"
+    card = {@body, :error_card}
 
-    lines =
-      case reason do
-        nil -> "Failed"
-        reason -> "Failed · " <> reason
+    [blank()] ++
+      card_rows(words, glyph(:fail, state) <> " ", {:role, :error, []}, card, state, width) ++
+      card_rows(next_step(run, state), "  ", :faint, card, state, width)
+  end
+
+  def footer_rows(%{run: %{state: :paused, kind: :workflow} = run}, state, width) do
+    why =
+      if reason = present(run.error) do
+        words = "Paused · " <> (reason |> admitted(state) |> Model.flat())
+        card_rows(words, "  ", {:role, :warning, []}, nil, state, width)
       end
-      |> admitted(state)
-      |> SwarmCodeCLI.UI.Prose.wrap(inner, state.capabilities.ambiguous_width)
 
-    mark = SafeText.value(Support.glyph(:fail, state))
-
-    head =
-      lines
-      |> Enum.with_index()
-      |> Enum.map(fn {line, index} ->
-        lead = if index == 0, do: mark <> " ", else: "  "
-
-        spec(
-          [{String.duplicate(" ", @body), :plain}, {lead <> line, {:role, :error, []}}],
-          {@body, :error_card}
-        )
-      end)
-
-    # cli020 qa: beside the docked panel the hint was cut ("/model to sw");
-    # it wraps inside the card like the reason above it.
-    hint =
-      run
-      |> next_step(state)
-      |> SwarmCodeCLI.UI.Prose.wrap(inner, state.capabilities.ambiguous_width)
-      |> Enum.map(fn line ->
-        spec(
-          [{String.duplicate(" ", @body), :plain}, {"  " <> line, :faint}],
-          {@body, :error_card}
-        )
-      end)
-
-    [blank()] ++ head ++ hint
+    [blank()] ++ (why || []) ++ card_rows(goes_on(run, state), "  ", :faint, nil, state, width)
   end
 
   def footer_rows(%{run: %{state: :stopped}} = ctx, _state, _width) do
@@ -2535,6 +2515,37 @@ defmodule SwarmCodeCLI.UI.Projector.Workspace.Turns do
   end
 
   def footer_rows(_ctx, _state, _width), do: []
+
+  # cli020 qa: beside the docked panel a hint was cut ("/model to sw"); every
+  # line of the card wraps.
+  defp card_rows(words, lead, style, fill, state, width) do
+    inner = max(1, width - @body - 3)
+
+    words
+    |> admitted(state)
+    |> SwarmCodeCLI.UI.Prose.wrap(inner, state.capabilities.ambiguous_width)
+    |> Enum.with_index(fn line, index ->
+      lead = if index == 0, do: lead, else: "  "
+      spec([{String.duplicate(" ", @body), :plain}, {lead <> line, style}], fill)
+    end)
+  end
+
+  # What goes on with a paused workflow. One whose provider did not answer comes
+  # back by itself, except in a session opened for its settings.
+  defp goes_on(%{id: id, pause_kind: kind}, state) do
+    command = "/workflow resume " <> id
+
+    cond do
+      kind == "budget" ->
+        "#{command} budget=N goes on with it, N being a higher number of agents."
+
+      kind == "infrastructure" and Map.get(state.launch_facts, :workflows_resume?, true) ->
+        "It goes on by itself once the provider answers; #{command} does it now."
+
+      true ->
+        command <> " goes on with it."
+    end
+  end
 
   # The swarm's own message has the `swarm` role, which arrives as a
   # `:system` item.

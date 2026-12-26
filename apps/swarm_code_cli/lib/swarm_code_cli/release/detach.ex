@@ -13,6 +13,9 @@ defmodule SwarmCodeCLI.Release.Detach do
   between the compaction's end and the chat turn's registration no run is
   registered, and the chain is what starts that turn (review 1019 RC-5).
 
+  Nothing new starts while it waits: paused workflows come back by themselves
+  only while the screen is there (`Daemon.WorkflowWatchdog`).
+
   `await/1` is event driven: it wakes on a run's status change or a change of
   the waits, and rechecks every `recheck_ms` because the run registry can lag a
   status event. It holds no state and does no I/O besides reading the
