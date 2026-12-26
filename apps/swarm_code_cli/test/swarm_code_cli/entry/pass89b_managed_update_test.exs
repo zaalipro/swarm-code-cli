@@ -401,6 +401,7 @@ defmodule SwarmCodeCLI.Release.Pass89bManagedUpdateTest do
           {{:run, run}, {cid, "chat"}},
           {{:chain, cid, run}, nil},
           {{:workflow, run}, nil},
+          {{:workflow_resume, run}, nil},
           {{:research, run}, nil},
           {{:swarm_launch, cid}, nil},
           {{:run, run}, :unknown}

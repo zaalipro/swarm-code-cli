@@ -7,7 +7,7 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
   use ExUnit.Case, async: false
   @moduletag :capture_log
 
-  alias SwarmCode.Daemon.Service.{AgentStatus, Rewind}
+  alias SwarmCode.Daemon.Service.{AgentStatus, LiveRuns, Rewind}
   alias SwarmCode.Daemon.WorkflowWatchdog
   alias SwarmCode.Domain.{Conversations, Engine, Providers, Repo, Settings, Workflows}
   alias SwarmCode.Domain.Engine.{Events, RunServer, RunSupervisor}
@@ -107,7 +107,8 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
   end
 
   defp start!(opts \\ []) do
-    :ok = WorkflowWatchdog.start([interval: 3_600_000, stagger: 0, probe_fun: &answers/1] ++ opts)
+    defaults = [interval: 3_600_000, stagger: 0, probe_fun: &answers/1]
+    :ok = WorkflowWatchdog.start(Keyword.merge(defaults, opts))
     Process.whereis(Watchdog)
   end
 
@@ -125,24 +126,44 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
   end
 
   defp watch_shell!(backend) do
+    scope = %Scope{kind: :global, id: nil, generation: 0}
+    assert {:watch, 0, _, "shell_snapshot", _body} = watch!(backend, scope, "shell")
+    send(backend, {:service_ready, self(), "shell"})
+  end
+
+  defp watch!(backend, scope, slot) do
     request = %ServiceRequest{
       operation: :watch,
       timeout_ms: 1000,
       params: %{
-        "watch_ref" => "shell",
-        "slot" => "shell",
+        "watch_ref" => slot,
+        "slot" => slot,
         "page_size" => 20,
         "byte_limit" => 262_144
       }
     }
 
-    scope = %Scope{kind: :global, id: nil, generation: 0}
-
-    assert {:watch, 0, _, "shell_snapshot", _body} =
-             GenServer.call(backend, {:service_watch, self(), "watch-shell", scope, request})
-
-    send(backend, {:service_ready, self(), "shell"})
+    GenServer.call(backend, {:service_watch, self(), "watch-" <> slot, scope, request})
   end
+
+  # From now on the first process that reads a run, and that `reader?` takes, has
+  # its answer and stops there until it is told to go on.
+  defp hold_reader(test, reader?) do
+    :telemetry.attach(
+      "held-reader",
+      [:swarm_code, :domain, :repo, :query],
+      fn _event, _measures, meta, _config ->
+        if meta.query =~ ~s(FROM "runs") and reader?.(self()) do
+          :telemetry.detach("held-reader")
+          send(test, {:has_read, self()})
+          receive(do: (:go_on -> :ok))
+        end
+      end,
+      nil
+    )
+  end
+
+  defp run_server(run_id), do: GenServer.whereis(RunServer.via(run_id))
 
   defp delta!(kind) do
     assert_receive {:service_delta, backend, "shell", delta}, 5_000
@@ -363,6 +384,64 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     end
   end
 
+  # The user called the run off and took it up again by hand while the watchdog
+  # still looked at it: what it read before says nothing about the new process.
+  @tag pool_size: 2
+  test "a run the user stopped and resumed by hand is left alone before its resume", c do
+    test = self()
+    {_conversation, _message, run_id} = launched!(c)
+
+    on_exit(fn -> :telemetry.detach("held-reader") end)
+
+    stopped_meanwhile = fn _model ->
+      :ok = Workflows.control(run_id, :stop)
+      hold_reader(test, fn _reader -> true end)
+    end
+
+    watchdog = start!(probe_fun: stopped_meanwhile)
+    send(watchdog, :tick)
+    assert_receive {:has_read, resume}, 5_000
+
+    assert :ok = Workflows.control(run_id, :resume)
+    by_hand = run_server(run_id)
+    assert is_pid(by_hand)
+    send(resume, :go_on)
+    assert Fixture.eventually(fn -> :sys.get_state(watchdog).jobs == %{} end)
+
+    assert run_server(run_id) == by_hand
+    assert {"running", nil} = pause(run_id)
+  end
+
+  @tag pool_size: 2
+  test "a run the user stopped and resumed by hand is left alone after its resume", c do
+    start_held(self())
+    {_conversation, _message, run_id} = launched!(c)
+    watchdog = start!()
+    send(watchdog, :tick)
+    assert_receive {:starting, ^run_id, resume}, 5_000
+    assert :ok = Workflows.control(run_id, :stop)
+
+    # It has started the run and has read that it was called off.
+    on_exit(fn -> :telemetry.detach("held-reader") end)
+    hold_reader(self(), &(&1 == resume and is_pid(run_server(run_id))))
+    send(resume, :go_on)
+    assert_receive {:has_read, ^resume}, 5_000
+    resumed = run_server(run_id)
+
+    Application.delete_env(:swarm_code_daemon, :workflow_run_starter)
+    assert :ok = Workflows.control(run_id, :stop)
+    assert Fixture.eventually(fn -> run_server(run_id) == nil end)
+    Repo.update_all(WorkflowRun, set: [agents_admitted: 0])
+    assert :ok = Workflows.control(run_id, :resume)
+    by_hand = run_server(run_id)
+    assert is_pid(by_hand) and by_hand != resumed
+    send(resume, :go_on)
+    assert Fixture.eventually(fn -> :sys.get_state(watchdog).jobs == %{} end)
+
+    assert run_server(run_id) == by_hand
+    assert {"running", nil} = pause(run_id)
+  end
+
   @tag pool_size: 2
   test "a run that comes back while its turn is rewound is stopped with it", c do
     start_held(self())
@@ -456,6 +535,45 @@ defmodule SwarmCode.Daemon.WorkflowWatchdogTest do
     for {:starting, _run_id, resume} <- held, do: send(resume, :go_on)
     assert Task.await(stop) == :ok
     assert Enum.sort(Engine.running_run_ids()) == Enum.sort(ids)
+  end
+
+  test "a resume that takes long is a try, keeps an update away and ends by itself", c do
+    start_held(self())
+    Events.ui_subscribe()
+    {_conversation, _message, run_id} = launched!(c)
+    assert LiveRuns.registry_idle?()
+    watchdog = start!(wait_ms: 50)
+    round!(watchdog)
+    assert_receive {:starting, ^run_id, resume}, 5_000
+    assert %{^run_id => %{count: 1}} = :sys.get_state(watchdog).resumed
+
+    # The run has no process yet, and none is started a second time.
+    assert Engine.running_run_ids() == []
+    refute LiveRuns.registry_idle?()
+    round!(watchdog)
+    refute_received {:starting, _, _}
+
+    send(resume, :go_on)
+    assert_receive {:workflow_notice, %{run_id: ^run_id, level: "info"}}, 5_000
+    assert Engine.running_run_ids() == [run_id]
+    assert {"running", nil} = pause(run_id)
+  end
+
+  test "a resume whose round ran out of time keeps an update away until it has ended", c do
+    start_held(self())
+    {_conversation, _message, run_id} = launched!(c)
+    watchdog = start!()
+    send(watchdog, :tick)
+    assert_receive {:starting, ^run_id, resume}, 5_000
+    [ref] = Map.keys(:sys.get_state(watchdog).jobs)
+    send(watchdog, {:job_timeout, ref})
+    assert :sys.get_state(watchdog).jobs == %{}
+    refute LiveRuns.registry_idle?()
+
+    :ok = Workflows.control(run_id, :stop)
+    send(resume, :go_on)
+    assert Fixture.eventually(&LiveRuns.registry_idle?/0)
+    assert Conversations.run_status(run_id) == "stopped"
   end
 
   test "a resume that takes too long is cut off by the stop and starts nothing later", c do

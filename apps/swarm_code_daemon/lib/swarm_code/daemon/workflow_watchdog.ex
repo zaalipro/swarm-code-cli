@@ -14,24 +14,30 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   their runs registered like any other: what a quit then finds is all there is.
   They have five seconds together. One that takes longer is cut off, and the next
   start finds its run interrupted, like every workflow a quit ends.
+
+  While a resume is under way it holds `{:workflow_resume, run_id}` in the domain's
+  registry, so a run is never resumed twice at once, and a serve with a resume
+  that has no process for its run yet is not idle (`LiveRuns.registry_idle?/0`).
   """
   use Supervisor
   require Logger
 
   alias SwarmCode.Domain.{Conversations, Workflows}
-  alias SwarmCode.Domain.Engine.{CrashReport, Events}
+  alias SwarmCode.Domain.Engine.{CrashReport, Events, RunServer}
   alias SwarmCode.Domain.Workflows.Runner.Watchdog
 
   @runtime SwarmCode.Domain.Runtime
+  @registry SwarmCode.Domain.Registry
   @resumes __MODULE__.Resumes
   @finish_ms 5_000
+  @wait_ms 30_000
 
   @doc """
   Starts it; nothing happens when it is running already. `:closing` is the
   shared flag of a serve that closes, or asks whether it may
   (`Serve.Sessions`): while it is set no run is resumed. `:finish_ms` is what
-  `stop/0` leaves the resumes that have begun. The other options are the
-  watchdog's own.
+  `stop/0` leaves the resumes that have begun, `:wait_ms` how long the watchdog
+  waits for the answer of one. The other options are the watchdog's own.
   """
   @spec start(keyword()) :: :ok
   def start(opts \\ []) do
@@ -69,7 +75,8 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
   def init(opts) do
     {closing, opts} = Keyword.pop(opts, :closing)
     {finish_ms, opts} = Keyword.pop(opts, :finish_ms, @finish_ms)
-    resume = &resume(&1, closing, finish_ms)
+    {wait_ms, opts} = Keyword.pop(opts, :wait_ms, @wait_ms)
+    resume = &resume(&1, closing, finish_ms, wait_ms)
     opts = Keyword.merge([resume_fun: resume, give_up_fun: &give_up/2], opts)
 
     Supervisor.init([{Task.Supervisor, name: @resumes}, {Watchdog, opts}], strategy: :one_for_one)
@@ -77,40 +84,75 @@ defmodule SwarmCode.Daemon.WorkflowWatchdog do
 
   # In a task of its own, which goes on when the watchdog ends its jobs. A resume
   # takes the run first and starts it then: cut in between, the run would say
-  # running with nothing behind it.
-  defp resume(wf, closing, finish_ms) do
+  # running with nothing behind it. One that takes longer than the watchdog waits
+  # for it goes on too, and is one of the tries that have a limit.
+  defp resume(wf, closing, finish_ms, wait_ms) do
     whole = fn ->
       Process.flag(:trap_exit, true)
       resume_parked(wf, closing)
     end
 
-    @resumes |> Task.Supervisor.async_nolink(whole, shutdown: finish_ms) |> Task.await(:infinity)
-  end
+    task = Task.Supervisor.async_nolink(@resumes, whole, shutdown: finish_ms)
 
-  # Whether the run is wanted is asked again once it has a process. Who stopped it
-  # or rewound its turn while it was taken and not yet started found nothing to end.
-  defp resume_parked(wf, closing) do
-    with false <- closing != nil and :atomics.get(closing, 1) == 1,
-         true <- wanted?(wf.run_id),
-         :ok <- Workflows.resume_parked_infrastructure(wf.run_id),
-         true <- wanted?(wf.run_id) do
-      tell(wf, "info", "Workflow #{wf.display_name} resumed")
-    else
-      {:error, _reason} = error -> error
-      _closing_or_unwanted -> {:error, :not_paused}
+    case Task.yield(task, wait_ms) do
+      {:ok, result} -> result
+      {:exit, reason} -> exit(reason)
+      nil -> :told
     end
   end
 
-  # A run the user stopped, or one of a turn that a rewind took back, which nobody
-  # sees any more. It is ended, or it would be asked about for ever.
-  defp wanted?(run_id) do
+  # The resume itself takes only a run that is still parked, so one the user has
+  # stopped, resumed or deleted since the list was made is left as it is.
+  defp resume_parked(wf, closing) do
+    with {:ok, _owner} <- Registry.register(@registry, {:workflow_resume, wf.run_id}, nil),
+         false <- closing?(closing),
+         false <- taken_back?(wf.run_id),
+         :ok <- Workflows.resume_parked_infrastructure(wf.run_id),
+         false <- called_off?(wf.run_id) do
+      tell(wf, "info", "Workflow #{wf.display_name} resumed")
+    else
+      {:error, {:already_registered, _other}} -> {:error, :not_paused}
+      {:error, _reason} = error -> error
+      true -> {:error, :not_paused}
+    end
+  end
+
+  defp closing?(nil), do: false
+  defp closing?(flag), do: :atomics.get(flag, 1) == 1
+
+  # A rewind, or an edited message, took the turn back: nobody sees its run any
+  # more. It is ended, or it would be asked about for ever.
+  defp taken_back?(run_id) do
+    taken_back? = match?(%{superseded_at: %DateTime{}}, Conversations.get_run(run_id))
+    if taken_back?, do: Workflows.control(run_id, :stop)
+    taken_back?
+  end
+
+  # Who stopped the run or rewound its turn while it was taken and had no process
+  # yet found nothing to end. The process is looked up before the row is read, and
+  # no other one is ended: a run that the user has taken up again since has a later
+  # one, and its row says so.
+  defp called_off?(run_id) do
+    server = GenServer.whereis(RunServer.via(run_id))
+
     case Conversations.get_run(run_id) do
       %{superseded_at: nil, status: status} when status != "stopped" ->
-        true
-
-      _unwanted ->
-        Workflows.control(run_id, :stop)
         false
+
+      _called_off ->
+        if server, do: stop_server(server)
+        true
+    end
+  end
+
+  defp stop_server(server) do
+    ref = Process.monitor(server)
+    GenServer.cast(server, {:stop, []})
+
+    receive do
+      {:DOWN, ^ref, :process, ^server, _reason} -> :ok
+    after
+      @finish_ms -> Process.demonitor(ref, [:flush])
     end
   end
 
