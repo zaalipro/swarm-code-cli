@@ -417,16 +417,10 @@ defmodule SwarmCodeCLI.Release.Headless do
       socket = Path.join(dir, "s")
 
       with {:ok, backend} <-
-             child(supervisor, PersistedBackend,
-               mode: :persisted,
-               repo: SwarmCode.Domain.Repo,
-               project_root: session.project.root_path,
-               project_id: session.project.id,
-               conversation_id: session.conversation.id,
-               source_epoch: source_epoch,
-               approval_mode: approval,
-               # pass 77 C-FEAT-12: `--add-dir` folders, read-only for this run.
-               extra_read_roots: Keyword.get(options, :extra_read_roots, [])
+             child(
+               supervisor,
+               PersistedBackend,
+               backend_options(session, source_epoch, options)
              ),
            {:ok, _service} <-
              child(supervisor, SwarmCode.Daemon.Service,
@@ -461,6 +455,26 @@ defmodule SwarmCodeCLI.Release.Headless do
       if Process.alive?(supervisor), do: Supervisor.stop(supervisor, :normal, 15_000)
       remove_private_directory(dir, stat)
     end
+  end
+
+  @doc false
+  # The backend of a session without the full screen, as
+  # `PersistedSession.backend_options/4` builds the screen's.
+  @spec backend_options(map(), String.t(), keyword()) :: keyword()
+  def backend_options(session, source_epoch, options) do
+    [
+      mode: :persisted,
+      repo: SwarmCode.Domain.Repo,
+      project_root: session.project.root_path,
+      project_id: session.project.id,
+      conversation_id: session.conversation.id,
+      source_epoch: source_epoch,
+      approval_mode: Keyword.get(options, :approval_mode),
+      # pass 77 C-FEAT-12: `--add-dir` folders, read-only for this run.
+      extra_read_roots: Keyword.get(options, :extra_read_roots, []),
+      # No panel draws the lines a model writes about a run's agents.
+      agent_lines: false
+    ]
   end
 
   @doc false

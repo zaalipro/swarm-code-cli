@@ -890,6 +890,29 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
       assert PersistedSession.backend_options(session, "cid", "epoch", %{})[:extra_read_roots] ==
                []
     end
+
+    # `-p`, `--plain` and `ncode acp` have no panel: nobody would see the lines
+    # a model writes about a run's agents.
+    test "a session without the full screen asks for no agent status lines" do
+      session = %{project: %{root_path: "/p", id: "pid"}, conversation: %{id: "cid"}}
+      options = [approval_mode: "auto", extra_read_roots: ["/a"]]
+      opts = SwarmCodeCLI.Release.Headless.backend_options(session, "epoch", options)
+
+      assert opts[:agent_lines] == false
+      assert opts[:approval_mode] == "auto"
+      assert opts[:extra_read_roots] == ["/a"]
+      assert {opts[:project_root], opts[:project_id]} == {"/p", "pid"}
+      assert {opts[:conversation_id], opts[:source_epoch]} == {"cid", "epoch"}
+
+      assert SwarmCodeCLI.Release.Headless.backend_options(session, "epoch", [])[
+               :extra_read_roots
+             ] == []
+
+      refute Keyword.has_key?(
+               PersistedSession.backend_options(session, "cid", "epoch", %{}),
+               :agent_lines
+             )
+    end
   end
 
   # C-FEAT-9: `ncode update` runs the hosted installer; the tests point

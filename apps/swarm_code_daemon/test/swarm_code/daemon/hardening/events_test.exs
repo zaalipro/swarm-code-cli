@@ -7,6 +7,7 @@ defmodule SwarmCode.Daemon.Hardening.EventsTest do
   """
   use ExUnit.Case, async: false
   import SwarmCode.Test.C020Backend
+  alias SwarmCode.Daemon.Service.AgentStatus
   alias SwarmCode.Domain.{Conversations, Engine, LLM, Providers}
   alias SwarmCode.Domain.Conversations.Writes
   alias SwarmCode.Domain.Engine.RunServer
@@ -312,6 +313,43 @@ defmodule SwarmCode.Daemon.Hardening.EventsTest do
       assert :sys.get_state(backend).runs[run_id].cost_usd == row.cost_usd
       now = projections(backend)
       assert now.partial + now.full > before.partial + before.full
+    end
+
+    # The run's server owns the totals while the run lives, so a status line's
+    # tokens go through it: its next write, and its last, keep them.
+    test "a status line's usage goes through the live run and is there after its end", c do
+      {conv, _provider, _server} = provider!(c, conv_for(c), fn _ -> :hang end)
+      backend = start_backend(c, conv)
+
+      assert {:ok, %{"value" => %{"status" => "accepted"}}} =
+               send_text(backend, scope(conv), "hello")
+
+      assert eventually(fn -> Engine.running_runs(conv.id) != [] end)
+      [run_id | _] = Engine.running_runs(conv.id)
+      on_exit(fn -> Engine.stop_run(run_id) end)
+
+      {:ok, _} =
+        SwarmCode.Domain.Settings.update(%{
+          pricing: %{"fixture" => %{"input" => 1.0, "output" => 4.0}}
+        })
+
+      assert :ok = AgentStatus.bill(run_id, "fixture", %{input: 2_000, output: 500})
+      # A model without a price has its tokens counted, and no cost.
+      assert :ok = AgentStatus.bill(run_id, "unpriced", %{input: 7, output: 1})
+      assert :ok = AgentStatus.bill(run_id, "fixture", %{input: 0, output: 0})
+
+      # Its end writes the row once more, from what the server holds.
+      Engine.stop_run(run_id)
+      assert eventually(fn -> Conversations.get_run(run_id).status == "stopped" end)
+      assert eventually(fn -> Engine.running_runs(conv.id) == [] end)
+      totals = fn -> Conversations.get_run(run_id) |> then(&{&1.tokens_in, &1.tokens_out}) end
+      assert totals.() == {2_007, 501}
+      assert_in_delta Conversations.get_run(run_id).cost_usd, 0.004, 1.0e-9
+
+      # Once it is gone, the row itself takes the rest.
+      assert :ok = AgentStatus.bill(run_id, "fixture", %{input: 3, output: 2})
+      assert totals.() == {2_010, 503}
+      assert :ok = AgentStatus.bill(Ecto.UUID.generate(), "fixture", %{input: 3, output: 2})
     end
   end
 

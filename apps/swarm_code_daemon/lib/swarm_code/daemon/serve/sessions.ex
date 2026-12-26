@@ -1587,10 +1587,16 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
     value =
       Map.merge(info, %{"status" => "opened", "nonce" => job.nonce, "source_epoch" => job.epoch})
 
+    # Before its client can connect.
+    :ok = PersistedBackend.agent_lines(holder, agent_lines?(job.params))
     answer(job, result("session", value))
     # Nobody is connected yet: the grace starts again.
     arm(state, holder, state.grace_ms)
   end
+
+  # The full screen opens its sessions `interactive`; nothing else draws the
+  # status lines of a run's agents.
+  defp agent_lines?(params), do: params["interactive"] == true
 
   # Whether a session admits its nonce (not retiring, not being handed over).
   defp admitting?(state, %{key: {key, _epoch}}), do: is_map_key(state.digests, key)
@@ -2216,6 +2222,7 @@ defmodule SwarmCode.Daemon.Serve.Sessions do
       managed: params[:managed],
       first_run_notice: notice,
       extra_read_roots: params["extra_read_roots"],
+      agent_lines: agent_lines?(params),
       claim_conversation: true
     ]
 

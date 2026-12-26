@@ -75,7 +75,8 @@ defmodule SwarmCode.Development.PlainSession do
           project_root: session.project.root_path,
           project_id: session.project.id,
           conversation_id: session.conversation.id,
-          source_epoch: source_epoch
+          source_epoch: source_epoch,
+          agent_lines: false
         )
 
       child!(supervisor, SwarmCode.Daemon.Service,

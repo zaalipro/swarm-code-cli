@@ -65,13 +65,13 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
 
   defp scope(conversation_id), do: %Scope{kind: :conversation, id: conversation_id, generation: 1}
 
-  defp open(c, conversation_id, root \\ nil) do
+  defp open(c, conversation_id, root \\ nil, interactive? \\ true) do
     params = %{
       "project_root" => root || c.world.root,
       "conversation" => conversation_id,
       "approval_mode" => nil,
       "extra_read_roots" => [],
-      "interactive" => true,
+      "interactive" => interactive?,
       "effort" => nil
     }
 
@@ -815,5 +815,39 @@ defmodule SwarmCode.Daemon.Serve.Pass89aConversationTest do
     assert {toast["text"], toast["run_id"], toast["conversation_id"]} == {text, run_id, two.id}
     # Outside serve: as before, from the VM-wide notice.
     assert toast_until!(standalone, "Finished")["text"] == text
+  end
+
+  # The status lines of a run's agents cost a model call each, and only the full
+  # screen draws them. One backend can serve an `ncode -p` and then a screen.
+  test "only a session the full screen opened writes its agents' status lines", c do
+    # An `ncode -p` is refused without a model.
+    C020Backend.provider!(c.world, c.a, fn _turn -> {:text, "ok"} end)
+
+    # A client that comes, is asked about and leaves: its backend, and whether
+    # that backend writes the lines meanwhile.
+    visit = fn conversation_id, interactive? ->
+      value = open(c, conversation_id, nil, interactive?)
+      assert value["status"] == "opened", "expected session.open to succeed"
+
+      visited =
+        Task.await(
+          Task.async(fn ->
+            {:ok, %{backend: backend}} = Sessions.admit(c.sessions, value["nonce"])
+            {backend, :sys.get_state(backend).agent_lines}
+          end)
+        )
+
+      assert eventually(fn ->
+               :sys.get_state(c.sessions).sessions[elem(visited, 0)].clients == 0
+             end)
+
+      visited
+    end
+
+    assert {backend, false} = visit.(c.a.id, false)
+    assert {^backend, true} = visit.(c.a.id, true)
+    assert {^backend, false} = visit.(c.a.id, false)
+    assert {other, true} = visit.(conversation!(c).id, true)
+    assert other != backend
   end
 end

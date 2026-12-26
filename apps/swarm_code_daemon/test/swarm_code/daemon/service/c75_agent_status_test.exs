@@ -5,7 +5,9 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
   final call of a stopped agent), which result wins and whether an answer is
   honest; `PersistedBackend` starts one owned task per call, holds the line
   on the agent's wire body and reads the user's cli.json switch inside the
-  task. No model is called: the backend's `work.summarize` is a fake.
+  task. A line is written only for a terminal that is there and draws it, on
+  the session's model, and its tokens join the run's totals. No model is
+  called: the backend's `work.summarize` is a fake, or the model a loopback one.
   """
   use ExUnit.Case, async: false
 
@@ -14,12 +16,15 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
 
   alias SwarmCode.Daemon.Service.AgentStatus
   alias SwarmCode.Daemon.Service.PersistedBackend, as: Backend
-  alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Providers, Repo}
+  alias SwarmCode.Daemon.Service.SessionConfiguration
+  alias SwarmCode.Domain.{Cache, Conversations, Engine, Projects, Providers, Repo, Settings}
   alias SwarmCode.Protocol.{Scope, ServiceRequest}
+  alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
   @agent %{id: "a", role: "worker", key: 1, stopped?: false}
   @run %{id: "r", status: "running", kind: "swarm"}
   @t0 ~U[2026-09-24 10:00:00.000000Z]
+  @line {:ok, "reading the repo", %{input: 0, output: 0}}
 
   setup_all do
     path = Path.join(System.tmp_dir!(), "c75-status-#{System.unique_integer([:positive])}")
@@ -413,7 +418,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     end
 
     test "a call's line reaches the agent's body once; a token tick starts no call", c do
-      backend = backend!(c, {:ok, "reading the repo"})
+      backend = backend!(c, @line)
       full!(backend)
       assert_receive {:notes, %{title: "Build check", events: ["read the repo"]}}, 5_000
 
@@ -444,7 +449,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
 
     test "cli.json's agent_summaries false keeps the model silent", c do
       File.write!(Path.join(c.tmp_dir, "cli.json"), ~s({"agent_summaries": false}))
-      backend = backend!(c, {:ok, "reading the repo"})
+      backend = backend!(c, @line)
       full!(backend)
       until!(backend, &(&1.agent_status.pending == %{}))
       refute_receive {:notes, _}, 200
@@ -467,7 +472,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
           started_at: DateTime.add(DateTime.utc_now(), -2, :second)
         })
 
-      backend = backend!(c, {:ok, "reading the repo"})
+      backend = backend!(c, @line)
       full!(backend)
       assert_receive {:notes, notes}, 5_000
       until!(backend, &(&1.agent_status.pending == %{}))
@@ -497,7 +502,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
       backend =
         backend_with!(c, fn _notes, _model ->
           receive do
-            :go -> {:ok, "reading the repo"}
+            :go -> {:ok, "reading the repo", %{input: 0, output: 0}}
           end
         end)
 
@@ -532,7 +537,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     # cli75 W review (W-2): only the agent's current timer runs the decision;
     # a replaced or cancelled one that still delivers is ignored.
     test "a stale status timer leaves the armed one in place", c do
-      backend = backend!(c, {:ok, "reading the repo"})
+      backend = backend!(c, @line)
       full!(backend)
       assert_receive {:notes, _}, 5_000
 
@@ -560,7 +565,7 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
         finished_at: DateTime.add(DateTime.utc_now(), -5, :second)
       })
 
-      backend = backend!(c, {:ok, "reading the repo"})
+      backend = backend!(c, @line)
       full!(backend)
       assert_receive {:notes, _}, 5_000
       state = until!(backend, &(&1.agent_status.pending == %{}))
@@ -568,6 +573,152 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
 
       assert Map.has_key?(state.agent_status.timers, c.sub.id)
       refute Map.has_key?(state.agent_status.timers, c.lead.id)
+    end
+
+    test "nobody there: no call; a terminal that comes starts the lines, also again", c do
+      test = self()
+
+      backend =
+        unwatched!(c,
+          work: %{
+            summarize: fn notes, _model ->
+              send(test, {:notes, notes})
+              @line
+            end
+          }
+        )
+
+      state = full!(backend)
+      assert state.agent_status.calls == %{}
+      assert state.agent_status.timers == %{}
+      refute_receive {:notes, _}, 200
+
+      client = client!(backend, c.scope)
+      assert_receive {:notes, _}, 5_000
+
+      until!(backend, &(AgentStatus.summary(&1.agent_status, c.sub.id) != {nil, nil}))
+      leave!(backend, client)
+      news!(c, backend)
+      full!(backend)
+
+      # A timer armed while the terminal was there starts nothing either.
+      armed = :sys.get_state(backend).agent_status.timers[c.sub.id]
+      send(backend, {:timeout, armed, {:agent_status_due, c.sub.id}})
+      assert :sys.get_state(backend).agent_status.calls == %{c.run.id => 1}
+      refute_receive {:notes, _}, 200
+
+      # The line it had is still there, and the next one comes by itself.
+      assert agents(backend, c.scope)[c.sub.id]["summary"] == "reading the repo"
+      client!(backend, c.scope)
+      assert_receive {:notes, %{events: ["read the repo", "read the tests"]}}, 5_000
+    end
+
+    test "a client that draws no lines pays for none; the next that does gets them", c do
+      test = self()
+
+      backend =
+        unwatched!(c,
+          agent_lines: false,
+          work: %{
+            summarize: fn notes, _model ->
+              send(test, {:notes, notes})
+              @line
+            end
+          }
+        )
+
+      client = client!(backend, c.scope)
+      full!(backend)
+      refute_receive {:notes, _}, 200
+
+      # `ncode serve` gives the same service to a full screen.
+      leave!(backend, client)
+      Backend.agent_lines(backend, true)
+      client!(backend, c.scope)
+      assert_receive {:notes, _}, 5_000
+    end
+
+    test "a line is asked of the session's model, and its tokens join the run's", c do
+      prior = Application.get_env(:swarm_code_daemon, :llm_providers)
+
+      Application.put_env(:swarm_code_daemon, :llm_providers, %{
+        "openai_compatible" => SwarmCode.Domain.LLM.OpenAI
+      })
+
+      server =
+        HTTP.start(fn socket, _request, _index ->
+          HTTP.stream(socket, [
+            HTTP.sse(%{
+              "choices" => [
+                %{
+                  "index" => 0,
+                  "delta" => %{"content" => "reading the repo"},
+                  "finish_reason" => "stop"
+                }
+              ]
+            }),
+            HTTP.sse(%{
+              "choices" => [],
+              "usage" => %{"prompt_tokens" => 2_000, "completion_tokens" => 500}
+            })
+          ])
+        end)
+
+      on_exit(fn ->
+        HTTP.stop(server)
+        SessionConfiguration.clear_override()
+        Application.delete_env(:swarm_code_daemon, :session_model_override)
+
+        if prior,
+          do: Application.put_env(:swarm_code_daemon, :llm_providers, prior),
+          else: Application.delete_env(:swarm_code_daemon, :llm_providers)
+      end)
+
+      {:ok, asked} =
+        Providers.create(%{
+          name: "c75-session-#{c.conv.id}",
+          kind: "openai_compatible",
+          base_url: server.url <> "/v1",
+          models: ["session-model"],
+          default_model: "session-model"
+        })
+
+      # `ncode --model`: the conversation itself still names another one.
+      Application.put_env(:swarm_code_daemon, :session_model_override, %{
+        provider_id: asked.id,
+        model: "session-model",
+        source: :flag
+      })
+
+      {:ok, _} =
+        Settings.update(%{pricing: %{"session-model" => %{"input" => 1.0, "output" => 4.0}}})
+
+      {:ok, _} = Conversations.update_run(c.run, %{tokens_in: 100, tokens_out: 10, cost_usd: 0.5})
+
+      backend = unwatched!(c, [])
+      client!(backend, c.scope)
+      assert_receive {:http_request, 1, %{body: body}}, 5_000
+      assert Jason.decode!(body)["model"] == "session-model"
+
+      until!(backend, &(AgentStatus.summary(&1.agent_status, c.sub.id) != {nil, nil}))
+
+      # The panel's figures follow, and the totals alone ask for no new line.
+      until!(backend, &(&1.runs[c.run.id].tokens_in == 2_100))
+      run = Conversations.get_run(c.run.id)
+      assert {run.tokens_in, run.tokens_out} == {2_100, 510}
+      assert_in_delta run.cost_usd, 0.504, 1.0e-9
+      refute_receive {:http_request, _, _}, 200
+    end
+
+    test "a line that is thrown away was paid for all the same", c do
+      backend =
+        backend!(c, {:ok, "reading the files of 14 folders", %{input: 30, output: 7}})
+
+      assert_receive {:notes, _}, 5_000
+      until!(backend, &(&1.runs[c.run.id].tokens_in == 30 and &1.agent_status.pending == %{}))
+      assert agents(backend, c.scope)[c.sub.id]["summary"] == nil
+      run = Conversations.get_run(c.run.id)
+      assert {run.tokens_in, run.tokens_out} == {30, 7}
     end
   end
 
@@ -605,7 +756,14 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
     end)
   end
 
+  # With a terminal that watches it.
   defp backend_with!(c, summarize) do
+    backend = unwatched!(c, work: %{summarize: summarize})
+    client!(backend, c.scope)
+    backend
+  end
+
+  defp unwatched!(c, extra) do
     start_supervised!(
       {Backend,
        [
@@ -614,10 +772,67 @@ defmodule SwarmCode.Daemon.Service.C75AgentStatusTest do
          project_root: c.root,
          project_id: c.project.id,
          conversation_id: c.conv.id,
-         source_epoch: Ecto.UUID.generate(),
-         work: %{summarize: summarize}
-       ]}
+         source_epoch: Ecto.UUID.generate()
+       ] ++ extra}
     )
+  end
+
+  # A terminal's connection: it watches the conversation until it leaves.
+  defp client!(backend, scope) do
+    test = self()
+    ref = make_ref()
+
+    watch = %ServiceRequest{
+      operation: :watch,
+      timeout_ms: 5_000,
+      params: %{
+        "watch_ref" => "ws",
+        "slot" => "workspace",
+        "page_size" => 50,
+        "byte_limit" => 262_144
+      }
+    }
+
+    client =
+      start_supervised!(
+        {Task,
+         fn ->
+           answer =
+             GenServer.call(backend, {:service_watch, self(), "w-ws", scope, watch}, 30_000)
+
+           send(test, {ref, elem(answer, 0)})
+           receive(do: (:leave -> :ok))
+         end},
+        id: {:client, ref}
+      )
+
+    assert_receive {^ref, :watch}, 30_000
+    client
+  end
+
+  defp leave!(backend, client) do
+    monitor = Process.monitor(client)
+    send(client, :leave)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
+    until!(backend, &(&1.clients == %{}))
+  end
+
+  # The agent finished another call, long enough after its last line.
+  defp news!(c, backend) do
+    node!(%{
+      run_id: c.run.id,
+      parent_id: c.sub.id,
+      kind: "op",
+      op_type: "read_file",
+      title: "read the tests",
+      status: "done",
+      started_at: DateTime.add(DateTime.utc_now(), -2, :second),
+      finished_at: DateTime.add(DateTime.utc_now(), -1, :second)
+    })
+
+    :sys.replace_state(backend, fn state ->
+      %{state | agent_status: %{state.agent_status | last_call_ms: %{}}}
+    end)
   end
 
   # The armed refresh ran, then a full reload.

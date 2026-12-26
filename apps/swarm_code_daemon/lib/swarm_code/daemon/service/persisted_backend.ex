@@ -115,6 +115,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     :mcp_failed,
     :agent_models,
     :agent_status,
+    :agent_lines,
     :live_text,
     :background,
     :background_tick,
@@ -433,6 +434,16 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   end
 
   def reusable?(_backend, _conversation_id, _params, _timeout), do: false
+
+  @doc false
+  # Whether the next client of this session draws the agents' status lines, each
+  # a model call: `ncode serve` gives a session an `ncode -p` opened to a full
+  # screen, and back.
+  @spec agent_lines(pid(), boolean()) :: :ok
+  def agent_lines(backend, drawn?) when is_pid(backend) and is_boolean(drawn?) do
+    send(backend, {:agent_lines, drawn?})
+    :ok
+  end
 
   defp asked_roots(paths, root) when is_list(paths) and is_binary(root) do
     case SwarmCode.Domain.Tools.Path.real_path(root) do
@@ -1042,6 +1053,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         agent_models: %{},
         # pass75: the Summarizer's per-agent status lines (AgentStatus).
         agent_status: %AgentStatus{},
+        # Whether this session's client draws them (`agent_lines/2`): the full
+        # screen does; `-p`, `--plain` and `ncode acp` have no panel.
+        agent_lines: opts[:agent_lines] != false,
         # Runs in frames: `%{op_id => text}`, the whole sentences an open model
         # call wrote last (`hold_live_text/2`); its row has them once it ended.
         live_text: %{},
@@ -1373,6 +1387,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     {_agent_id, status} = AgentStatus.down(state.agent_status, ref)
     {:noreply, %{state | agent_status: status}}
   end
+
+  # The next client of this session (`agent_lines/2`).
+  def handle_info({:agent_lines, drawn?}, state) when is_boolean(drawn?),
+    do: {:noreply, summarize_agents(%{state | agent_lines: drawn?})}
 
   # The timer message names its own ref: a replaced or cancelled timer that
   # still delivers is not the agent's timer and is ignored.
@@ -3103,8 +3121,10 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
        when is_map_key(clients, connection),
        do: state
 
-  defp track_client(state, connection),
-    do: %{state | clients: Map.put(state.clients, connection, Process.monitor(connection))}
+  defp track_client(state, connection) do
+    clients = Map.put(state.clients, connection, Process.monitor(connection))
+    summarize_agents(%{state | clients: clients})
+  end
 
   # The last connection that watched here ended. An `ncode -p` sends nothing
   # after it leaves (its source never connects again), so the images its
@@ -4867,7 +4887,7 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp summarize_due(%{inputs: nil} = state, _agent_id), do: state
 
   defp summarize_due(state, agent_id) do
-    node = Enum.find(state.inputs.agents, &(&1.id == agent_id))
+    node = lines_seen?(state) && Enum.find(state.inputs.agents, &(&1.id == agent_id))
     row = node && Enum.find(state.inputs.rows, &(&1.id == node.run_id))
 
     if node && row,
@@ -4878,6 +4898,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   # pass75 (the Summarizer): after every reload, each projected agent of a
   # live run may get one AI status line (AgentStatus decides); the agents of
   # a run that ended lose their call in flight and timer. Never on a page.
+  # Each line is a model call, so none is asked for while nobody sees it: the
+  # first client that watches (`track_client/2`) starts them.
   defp summarize_agents(%{inputs: nil} = state), do: state
 
   defp summarize_agents(state) do
@@ -4896,7 +4918,9 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
         | agent_status: AgentStatus.cancel(state.agent_status, ended, state.task_supervisor)
       }
 
-      Enum.reduce(state.inputs.agents, state, fn node, acc ->
+      seen = if lines_seen?(state), do: state.inputs.agents, else: []
+
+      Enum.reduce(seen, state, fn node, acc ->
         case rows[node.run_id] do
           nil -> acc
           row -> summarize_one(acc, node, row, now)
@@ -4906,6 +4930,8 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
       state
     end
   end
+
+  defp lines_seen?(state), do: state.agent_lines and state.clients != %{}
 
   defp summarize_one(state, node, row, now) do
     ops = Map.get(Map.get(state.inputs, :panel_ops) || %{}, node.id, [])
@@ -4948,11 +4974,18 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
   defp start_summary(state, node, notes, seq) do
     work = state.work
     conversation_id = state.opts[:conversation_id]
-    agent_id = node.id
+    supervisor = state.task_supervisor
+    %{id: agent_id, run_id: run_id} = node
+
+    # What the call used is counted by a task of its own: the end of the run
+    # ends this one, and a busy run would hold the line back.
+    bill = fn model, usage ->
+      Task.Supervisor.start_child(supervisor, fn -> AgentStatus.bill(run_id, model, usage) end)
+    end
 
     task =
-      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        {:agent_summary, agent_id, seq, run_summarize(work, notes, conversation_id)}
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        {:agent_summary, agent_id, seq, run_summarize(work, notes, conversation_id, bill)}
       end)
 
     %{
@@ -4961,12 +4994,15 @@ defmodule SwarmCode.Daemon.Service.PersistedBackend do
     }
   end
 
-  defp run_summarize(work, notes, conversation_id) do
+  defp run_summarize(work, notes, conversation_id, bill) do
     with true <- cli_summaries_on?(),
          %SwarmCode.Domain.Conversations.Conversation{} = conversation <-
            Conversations.get(conversation_id),
+         # The model this session runs, `--model` included.
+         conversation = SessionConfiguration.overlay(conversation),
          {:ok, model} <- SwarmCode.Domain.Providers.effective_model(conversation, :chat),
-         {:ok, text} <- work.summarize.(notes, model) do
+         {:ok, text, usage} <- work.summarize.(notes, model) do
+      bill.(model.model, usage)
       AgentStatus.accept(text, notes)
     else
       false -> {:error, :off}

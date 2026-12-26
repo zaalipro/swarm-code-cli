@@ -4,8 +4,10 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
   require Logger
 
   alias SwarmCode.Daemon.Service.PanelFacts
-  alias SwarmCode.Domain.LLM
-  alias SwarmCode.Domain.LLM.Request
+  alias SwarmCode.Domain.{LLM, Pricing, Settings}
+  alias SwarmCode.Domain.Conversations.Writes
+  alias SwarmCode.Domain.Engine.RunServer
+  alias SwarmCode.Domain.LLM.{Request, Result}
 
   # calls/call_runs: calls started per run in this session, newest run first
   # (at most @max_runs). The rest is per agent: the last call's time, fact key
@@ -213,18 +215,42 @@ defmodule SwarmCode.Daemon.Service.AgentStatus do
       notes.task <> "\nrecent:\n" <> Enum.map_join(notes.events, "\n", &("- " <> &1))
   end
 
-  @doc "The default `work.summarize`: one model call, the text it answered."
+  @doc "The default `work.summarize`: one model call, the text it answered and its usage."
   @spec summarize(map(), %{provider: struct(), model: String.t()}) ::
-          {:ok, String.t()} | {:error, term()}
+          {:ok, String.t(), Result.usage()} | {:error, term()}
   def summarize(notes, model) do
     case LLM.stream(request(notes, model), fn _ -> :ok end) do
-      {:ok, %{text: text}} when is_binary(text) -> {:ok, text}
+      {:ok, %Result{text: text, usage: usage}} when is_binary(text) -> {:ok, text, usage}
       {:error, reason} -> {:error, reason}
       # A classified provider error; its message stays out of the log line.
       {:error, kind, _message} -> {:error, kind}
       other -> {:error, {:unexpected, other}}
     end
   end
+
+  @doc """
+  Adds a call's usage to the run it was made for, whatever became of its text.
+  As the engine does with the call that names a run: the run's server owns the
+  totals while it lives, and once it is gone the row takes an increment. It waits
+  for a busy server, so it runs in a task of its own, never in the service.
+  """
+  @spec bill(String.t(), String.t(), Result.usage()) :: :ok
+  def bill(run_id, model, %{input: input, output: output} = usage) when input + output > 0 do
+    cache = %{read: Map.get(usage, :cache_read, 0), write: Map.get(usage, :cache_write, 0)}
+    cost = Pricing.cost(Settings.get_cached().pricing, model, input, output, cache)
+
+    with :not_running <- RunServer.add_usage(run_id, usage, cost),
+         {:error, reason} <- Writes.add_run_usage(run_id, input, output, cost) do
+      Logger.warning(
+        "agent status: #{input} + #{output} tokens (#{cost || "no price"}) " <>
+          "are missing from run #{run_id}: #{reason}"
+      )
+    end
+
+    :ok
+  end
+
+  def bill(_run_id, _model, _usage), do: :ok
 
   @doc """
   The honesty check: the answer's first line, unquoted, without its final
