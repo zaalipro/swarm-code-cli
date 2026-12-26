@@ -431,7 +431,8 @@ defmodule SwarmCode.Domain.Engine.ApprovalTextTest do
     }
 
     {time, text} = :timer.tc(fn -> ApprovalText.build(ref, args) end)
-    assert time < 3_000_000, "#{div(time, 1_000)} ms"
+    # About a second alone and three beside the whole suite; it was half a minute once.
+    assert time < 10_000_000, "#{div(time, 1_000)} ms"
     assert String.ends_with?(text.full, ~s(\nyes: "true"))
     assert text.full =~ ~s(list: " [1]"\n)
     assert text.full =~ ~s(one: "-1"\n)
