@@ -118,7 +118,7 @@ Three umbrella apps with deliberate ownership boundaries (`apps/*/mix.exs`):
   handshake/request), `SwarmCode.Commands` the slash-command registry, and
   `SwarmCode.Governance.Provenance` the extraction audit.
 - **`swarm_code_daemon`**: the domain extracted from the desktop app plus the daemon shell.
-  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `3ec50609` (pass 93, approval texts and crash reports; before it `176afd23`, pass 92, reliability fixes, `8f97fff2`, pass 91, archived sessions, desktop 1.2.0, `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
+  `SwarmCode.Domain.*` is the desktop lineage, re-derived from desktop `98c63ad4` (pass 94, long work survives; before it `3ec50609`, pass 93, approval texts and crash reports, `176afd23`, pass 92, reliability fixes, `8f97fff2`, pass 91, archived sessions, desktop 1.2.0, `d243360c`, `dd14ba55`, `488189e4` and `c365d484`, the hardening waves, `befc3d93`, desktop `main` after pass 90, `3759a698`, desktop 1.1.0 with the SSH update safeguards, `32305e19`, the Linux catalog, and `32451687`, the Linux isolation, then `c057a514`, desktop 1.0.0 on `main`, then `b2982d0f`, desktop `main` after pass 87, then `f294ff0a`, desktop `main` after pass 86, then `1be615c9`, desktop passes 79 and 80, then `591f7072`, desktop pass 78, then `344acc2d`, desktop 0.3.0, then `3c53871d`, pass
   77 final, branch `r1019/Dint`, CLI review 1019, then `86f0d083`, the integration commit, `68bc97cd`, pass 76, `2552de92`, `04baeb1c` and `a93d6d8e`, pass 74, CLI 0.2.1 and 0.2.2, and
   `7b8f379f`, pass 72, CLI 0.2.0) by `mix swarm_code.provenance.sync`; CLI-local files (`domain/runtime.ex`, `paths.ex`,
   `notifications.ex`, `pub_sub.ex`, `feature_catalog.ex`, `html.ex`,
@@ -192,7 +192,7 @@ Invariants that the code base defends and tests pin:
   with `StartupError{code: :schema_incompatible}`. The domain is synced to desktop `4c7c577a`
   (desktop 0.2.0), re-synced to `7b8f379f` (desktop pass 72, no migration), then to `a93d6d8e`
   (desktop pass 74, CLI 0.2.1 and 0.2.2, no migration), then to `68bc97cd` (desktop pass 76, no
-  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration), `176afd23` (pass 92, no migration) and `3ec50609` (pass 93, no migration); its schema contract is
+  migration), then to `86f0d083` and `3c53871d` (desktop pass 77, no migration) and `344acc2d` (desktop 0.3.0, no migration) and `591f7072` (desktop pass 78, no migration), then to `1be615c9` (desktop passes 79 and 80, two migrations), then to `f294ff0a` (desktop `main` after pass 86, pass 83 B6, no migration), then to `b2982d0f` (desktop `main` after pass 87, no migration) and `c057a514` (desktop 1.0.0, no migration), then to `32451687`, `32305e19` and `3759a698` (desktop 1.1.0, no migration) and `befc3d93` (desktop `main` after pass 90, no migration), then to `d243360c` (hardening waves 1 to 3, one migration) and `8f97fff2` (pass 91, one migration), `176afd23` (pass 92, no migration), `3ec50609` (pass 93, no migration) and `98c63ad4` (pass 94, no migration); its schema contract is
   `desktop-8f97fff` (62 migrations, `apps/swarm_code_daemon/priv/schema/desktop-8f97fff.json`),
   and `forward_compatible` lets the CLI run `20261015000004`, `20261016000001`,
   `20261016000002`, `20261017000004`, `20261018000001`, `20261124143329`, `20261125051910`,
@@ -1175,7 +1175,7 @@ older `ncode serve` closes the connection on the new operations, so update the t
 
 ## Pass 93 (see what you approve, keep what you wrote) facts
 
-- Pin: `provenance/sync-rules.json` pins desktop `3ec50609` (no migration, schema contract still
+- Pin: pass 93 pinned desktop `3ec50609` (no migration, schema contract still
   `desktop-8f97fff`). New synced files: `engine/approval_text.ex` and `engine/crash_report.ex`.
 - **What an approval shows is true**: the whole call, or how much of it is left out.
   `Daemon.Service.ApprovalCall` (CLI-local) decides: the arguments whole as JSON (at most 4,096
@@ -1226,3 +1226,43 @@ older `ncode serve` closes the connection on the new operations, so update the t
   `new_mode: :user` and `AtomicFile.mkdir_p/1` (`SWARM_USER_UMASK`). Without it a new file is 0600,
   which is what ncode's own files need. A file that is there keeps its mode. What `git` creates when
   an agent's branch is brought in is still 0600 under the release's umask.
+
+## Pass 94 (long work survives) facts
+
+- Pin: `provenance/sync-rules.json` pins desktop `98c63ad4` (no migration, schema contract still
+  `desktop-8f97fff`). New synced files: `engine/keep_awake.ex` and `engine/turn_digest.ex`.
+- `Domain.Engine.KeepAwake` is a child of `Domain.Runtime` after `Questions`; `config
+  :swarm_code_daemon, :keep_awake, false` (the test config) switches it off.
+- **`Daemon.WorkflowWatchdog`** (CLI-local) runs the engine's `Workflows.Runner.Watchdog` and a task
+  supervisor for the resumes. Only who owns the storage for a person starts it, after the boot
+  recovery: ncode's own full screen and `ncode serve`. `-p`, `--plain`, `acp`, `config`, `settings`
+  and an attached screen never do; a new entry point that owns the storage has to decide it.
+- Nothing is resumed once a close has begun: a serve's resume reads the sessions' closing flag
+  first, and `WorkflowWatchdog.stop/0` comes before anything counts or stops the live runs, ends the
+  watchdog and then waits up to 5 s for the resumes under way. A resume holds
+  `{:workflow_resume, run_id}` in the domain registry, which keeps a serve from being idle
+  (`LiveRuns.registry_idle?/0`). What a user does while a resume is under way is settled by the
+  engine: the run's process reads its row as it starts.
+- Its resume and give-up functions answer `:told`, not `:ok`, so that the engine does not send its
+  own toast, which names no run. The CLI's notice is `{:workflow_notice, %{run_id, conversation_id,
+  level, text}}` on `"ui"`; a serve backend toasts its own project's only.
+- `RunSummary.pause_kind` (`infrastructure`, `no_progress`, `manual`, `budget`, `missing_input`,
+  `blocked`) is an optional wire key, sent for a paused workflow only, and `error` is then the reason
+  on one line of at most 200 bytes. A client older than this refuses it: update the terminal with
+  the serve. `/resume-run` takes up chat and swarm turns; a workflow needs `/workflow resume RUN_ID`,
+  with `budget=N` when it ran out of agents.
+- **Agent status lines** are asked for only while a watch gets the `agent_update` of that very run
+  (`AgentStatus`, the rule `broadcast/2` delivers by) and the session draws them (`agent_lines`, a
+  `PersistedBackend` option; `interactive` in `session.open`). A line is one request, never retried,
+  on the session's own model; one that was not sent gives its place among the 120 back.
+  `AgentStatus.bill/3` adds its usage to the run (`Engine.charge_run/3`).
+- **A page that cannot be drawn closes itself.** `SessionRuntime.front/1` says what is in front, and
+  a new page over the conversation needs a clause in `close_page/2` that really closes it and one in
+  `page_words/2` that names it without a title or a text. `given_up` holds the pages closed since the
+  last good screen; one that comes to the front again ends the session. A test of a failing
+  projector waits for `given_up == []`, not for `scene_failures == 0`.
+- `SessionConfiguration.release_default/1` ends one half (`:chat`, `:swarm`) of the first run's
+  environment model once a default model is chosen in Settings, for every session; an explicit
+  `--model` stays.
+- User messages in a row go to an OpenAI-compatible model as one, joined by a blank line. A model
+  fixture that decides by the last message reads its last part.

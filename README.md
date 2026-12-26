@@ -266,7 +266,8 @@ ncode acp
   applies; anything that would still need a person is denied, and a line on
   stderr says what (and, in full access, that nothing asks). A question stops the run. A swarm or workflow the
   run launches (a workflow's own continuation too) is followed to its end and named on stderr; a paused
-  workflow ends the wait with a line that says `ncode --resume ID`, then `/resume-run`. `--json` prints one object at the
+  workflow ends the wait with a line that says why and names `ncode --resume ID`, then `/workflow resume RUN_ID`
+  (with `budget=N` when it ran out of agents). `--json` prints one object at the
   end instead: `conversation_id`, `run_id`, `state`, `reason`, `text`, `error`,
   `question`, `denied`, `runs` (every run followed: `id`, `kind`, `state`, `title`, `parent_run_id`,
   `launched`, `error`), `exit_code`; `state` is that of the first run that did not finish.
@@ -288,6 +289,12 @@ ncode acp
 - `/btw <question>` asks a follow-up about the last finished run: it is threaded
   under that run in the transcript, with the run's result (a workflow's summary)
   in context, and it refuses while a turn is running or when nothing has finished.
+- Long runs: a model call waits up to 30 minutes for the network to come back when no connection
+  can be made (`waiting for the network`, with the time left; Esc stops it). A workflow that paused
+  because its provider did not answer goes on by itself in the full-screen view and in `ncode serve`,
+  at most five times without getting further; a paused workflow says why and names the command that
+  resumes it (`/workflow resume RUN_ID`). On macOS the computer does not go to sleep by itself while a
+  run makes progress; it may while every run waits for you, and closing the lid still puts it to sleep.
 - `ncode update [--yes]` downloads the hosted installer
   (`https://code.llmotions.com/install.sh`, which checks the SHA-256 of what it
   downloads) and runs it. On a terminal it asks first; without one it needs
@@ -381,7 +388,7 @@ Exit `1`, the session or the run failed:
 | `run_stopped` | A run was stopped by someone else. |
 | `run_interrupted` | A run was interrupted. |
 | `run_paused` | A run is paused; `-p` does not resume it. |
-| `paused_workflow` | A workflow is paused (provider down or paused by hand); `ncode --resume ID`, then `/resume-run`. |
+| `paused_workflow` | A workflow is paused (provider down, paused by hand, or out of agents); `ncode --resume ID`, then `/workflow resume RUN_ID` (`budget=N` when it ran out of agents). |
 | `max_turns` | `--max-turns` stopped the run. |
 | `max_budget` | `--max-budget-usd` stopped the run. |
 | `denied` | `--fail-on-denied` and a tool call was denied, or eight approvals were denied. |
