@@ -50,7 +50,13 @@ defmodule SwarmCodeCLI.UI.Composer do
           | :shell
           | :none
   @type esc_action ::
-          {:stop, map()} | :close_layer | :close_overlay | :dismiss_completion | :back | :none
+          {:stop, map()}
+          | :stop_command
+          | :close_layer
+          | :close_overlay
+          | :dismiss_completion
+          | :back
+          | :none
 
   # The chat turn takes a steer while it is live. pass73 finisher (S's
   # request K2): a paused or not yet started turn is steered too, as the
@@ -96,8 +102,8 @@ defmodule SwarmCodeCLI.UI.Composer do
   so a surface can name it), `:close_layer`/`:close_overlay` closes what is
   on top, `:dismiss_completion` closes the `@path` list, `:back` leaves an
   opened run or the side list (with many entries, `UI.MainView`, Esc stops
-  no run), `:none` nothing. A `!` command that runs is stopped before Esc goes
-  back, so it is not `:back` meanwhile.
+  no run), `:none` nothing. `:stop_command` is a `!` command that runs: it is
+  stopped before any turn, and before Esc goes back.
   """
   @spec esc_action(map()) :: esc_action()
   def esc_action(state) do
@@ -118,8 +124,11 @@ defmodule SwarmCodeCLI.UI.Composer do
       Map.get(state, :focus) in ["main", "inspector"] ->
         :none
 
+      shell_running?(state) ->
+        :stop_command
+
       MainView.many?(state) ->
-        if MainView.of(state) == :runs or shell_running?(state), do: :none, else: :back
+        if MainView.of(state) == :runs, do: :none, else: :back
 
       true ->
         case Keymap.live_turn(state) do

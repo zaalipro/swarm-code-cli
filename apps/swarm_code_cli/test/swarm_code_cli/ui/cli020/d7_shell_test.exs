@@ -9,7 +9,8 @@ defmodule SwarmCodeCLI.UI.Cli020.D7ShellTest do
 
   alias SwarmCodeCLI.Test.Cli020State
   alias SwarmCodeCLI.UI.{Composer, Input}
-  alias SwarmCodeCLI.UI.DataSource.DTO.ShellItem
+  alias SwarmCodeCLI.UI.DataSource.DTO.{RunSummary, ShellItem}
+  alias SwarmCodeCLI.UI.Projector.Status
 
   @c Cli020State.conversation()
 
@@ -68,6 +69,27 @@ defmodule SwarmCodeCLI.UI.Cli020.D7ShellTest do
       {_state, effects} = press(state, Input.key(:escape))
       assert {shell.state, commands(effects)} == {shell.state, sent}
     end
+  end
+
+  test "the hint names what Esc stops: the command first, then the turn" do
+    turn = %RunSummary{
+      id: "t",
+      conversation_id: @c,
+      kind: :chat,
+      state: :streaming,
+      allowed_actions: [:stop]
+    }
+
+    state = ready(runs: [turn])
+    shell = shell(state: :running)
+    both = put_in(state.read_model.shells, %{shell.id => shell})
+
+    assert Composer.esc_action(both) == :stop_command
+    assert {"Esc", "stop command"} in Status.composer_hints(both)
+    assert both |> press(Input.key(:escape)) |> elem(1) |> commands() == [{:shell_stop, @c}]
+
+    assert {:stop, %{id: "t"}} = Composer.esc_action(state)
+    refute {"Esc", "stop command"} in Status.composer_hints(state)
   end
 
   defp shell(fields),

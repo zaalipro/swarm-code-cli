@@ -1091,7 +1091,9 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
     key = fn ids -> home_key_words(ids, context, overrides, apart?) end
     stops = MainView.stoppable(state)
     stop = if stops, do: "stop"
-    back? = SwarmCodeCLI.UI.Composer.esc_action(state) == :back
+    esc = SwarmCodeCLI.UI.Composer.esc_action(state)
+    # A `!` command that runs is stopped before Esc goes back.
+    esc_hint = fn words -> if esc == :back, do: words, else: esc_words(state) end
     assistant? = not match?(%{to: {:lead, _, _}}, MainView.target(state))
 
     # The binding ids of each hint and its words, none where the key does
@@ -1102,6 +1104,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           [
             {choose, "choose run"},
             {[:send], "open"},
+            {back, esc_hint.(nil)},
             {[:interrupt], stops && "stop " <> stops.name},
             {[:cycle_run_mode], assistant? && "mode"},
             {[:key_window], "keys"}
@@ -1111,14 +1114,14 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
           [
             {choose, "choose run"},
             {[:send], "open"},
-            {back, back? && "close list"}
+            {back, esc_hint.("close list")}
           ]
 
         MainView.agents_body?(state) ->
           [
             {choose, "choose agent"},
             {[:send], "open"},
-            {back, back? && "back"},
+            {back, esc_hint.("back")},
             {[:runs_dashboard], "runs"},
             {[:interrupt], stop},
             {[:key_window], "keys"}
@@ -1126,7 +1129,7 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
 
         true ->
           [
-            {back, back? && "back"},
+            {back, esc_hint.("back")},
             {[:runs_dashboard], "runs"},
             {[:interrupt], stop},
             {[:cycle_run_mode], assistant? && "mode"},
@@ -1224,13 +1227,15 @@ defmodule SwarmCodeCLI.UI.Projector.Status do
 
   @doc """
   pass73 T6: what Esc does in the composer now, in words, or nil when it does
-  nothing (K's `Composer.esc_action/1`): an open `@path` list closes; else the
-  live turn of this conversation stops when the daemon allows it, named by
-  its agent ("stop Workflow author").
+  nothing (K's `Composer.esc_action/1`): an open `@path` list closes; else a
+  `!` command that runs stops ("stop command"); else the live turn of this
+  conversation stops when the daemon allows it, named by its agent ("stop
+  Workflow author").
   """
   def esc_words(state) do
     case SwarmCodeCLI.UI.Composer.esc_action(state) do
       {:stop, turn} -> "stop " <> turn_agent_name(state, turn)
+      :stop_command -> "stop command"
       :dismiss_completion -> "close"
       :close_layer -> "close"
       :close_overlay -> "back"
