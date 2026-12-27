@@ -204,7 +204,9 @@ naming the conversation.
 Without ncode serve, quitting stops the runs of every conversation of the session (the confirmation counts them
 all and says how many are in other conversations) and prints a short summary that lists the
 runs it stopped, naming the conversation of those from other conversations, and a
-`ncode --resume <id>` hint for the conversation. Logs go to `~/Library/Logs/SwarmCode/cli.log`, never
+`ncode --resume <id>` hint for the conversation. Quitting, and the end of `ncode -p`, also ends the
+servers and other background commands that its runs started and left running, those with their output
+in a file included. Logs go to `~/Library/Logs/SwarmCode/cli.log`, never
 to the terminal; a session that closes on "the daemon connection closed" says why there. Without ncode serve, a second `ncode` on the same database exits with status 3
 and one sentence naming the first one's process; a Ctrl-C outside the full-screen
 view (while it starts, during `-p`, after the summary) simply ends the program. Attached to ncode serve, quitting stops no run: it prints "Left ncode serve; its runs keep going there." and a `Resume:` command for the conversation on screen; when the connection to the serve is lost it prints "The connection to ncode serve closed." and a reconnect command instead.
