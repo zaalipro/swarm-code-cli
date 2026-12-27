@@ -530,6 +530,46 @@ defmodule SwarmCode.Daemon.Service.Settings.C74TransferTest do
     refute inspect(stored("mcp_servers")) =~ "<secret"
   end
 
+  test "importing a file again does not turn on what it left turned off", fixture do
+    mark = "<secret: set>"
+    # A server that is turned on by mistake ends at once.
+    on =
+      &Map.merge(
+        record(&1, []),
+        Map.merge(%{"command" => "/usr/bin/false", "enabled" => true}, &2)
+      )
+
+    servers = [
+      on.("env", %{"env" => %{"API_KEY" => mark}}),
+      on.("web", %{
+        "transport" => "http",
+        "command" => nil,
+        "url" => "http://127.0.0.1:1/mcp",
+        "headers" => %{"X-Api-Key" => mark}
+      }),
+      on.("tools", %{"scope" => "project"}),
+      on.("both", %{"scope" => "project", "env" => %{"API_KEY" => mark}})
+    ]
+
+    path = write!(fixture, "again.json", %{"mcp_servers" => servers})
+
+    for time <- 1..2 do
+      results = import!(ctx(fixture), path)
+      for name <- ~w(env web tools both), do: assert(server(name).enabled == false, name)
+
+      assert results["mcp:env"]["message"] == "paste API_KEY after import, then turn it on"
+      assert results["mcp:web"]["message"] == "paste X-Api-Key after import, then turn it on"
+
+      assert results["mcp:tools"]["message"] ==
+               if(time == 1,
+                 do: "a project's server: added to this project, turned off",
+                 else: "a project's server: it stays turned off"
+               )
+
+      assert results["mcp:both"]["message"] =~ "paste API_KEY after import, then turn it on"
+    end
+  end
+
   test "a provider's hidden address keeps the saved one or is left open", fixture do
     {:ok, _} = Providers.update(fixture.deepseek, %{base_url: "https://me:plugh@gw.example/v1"})
 

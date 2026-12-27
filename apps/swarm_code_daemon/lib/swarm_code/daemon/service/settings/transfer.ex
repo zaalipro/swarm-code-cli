@@ -25,7 +25,8 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
   provider turned off) and its row says what to paste. A row that would lose a
   saved secret for an empty place is refused. A project's server is added to
   the current project, turned off, and a name that a server of another scope
-  has is refused: names are unique across all projects.
+  has is refused: names are unique across all projects. An import never turns
+  on a project's server, nor one that still lacks a value.
 
   A model value travels as `{"provider": name, "model"}` in the file (provider
   ids differ between databases) and is resolved by name when applied.
@@ -836,10 +837,12 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     places = args.missing ++ url_places(address)
     names = no_env ++ no_headers ++ places
 
-    # A server that lacks a part of its command, and a new one that lacks any value,
-    # could only fail to start. A project's server is new here: its owner turns it on.
-    of_project? = current == nil and s["scope"] == "project"
-    off? = of_project? or places != [] or (current == nil and names != [])
+    # A server that lacks a part of its command is turned off. One that is new, or off now,
+    # is not turned on while it lacks any value, nor when it is a project's: a person does that.
+    of_project? = s["scope"] == "project" or (current != nil and current.project_id != nil)
+    off_now? = current == nil or not current.enabled
+    off? = places != [] or (off_now? and (of_project? or names != []))
+    turn_on? = off? and s["enabled"] != false
 
     fields =
       s
@@ -849,14 +852,26 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
       |> Map.merge(%{"env" => env, "headers" => headers})
 
     fields = if off?, do: Map.put(fields, "enabled", false), else: fields
-    fields = if of_project?, do: Map.put(fields, "project_id", project_id(ctx)), else: fields
+
+    fields =
+      if of_project? and current == nil,
+        do: Map.put(fields, "project_id", project_id(ctx)),
+        else: fields
 
     if lost?([args, address]) do
       refused(row, places)
     else
       result = if current, do: MCP.update(current, fields), else: MCP.create(fields)
-      added = if of_project?, do: "a project's server: added to this project, turned off"
-      words = [added, paste(names, off? and s["enabled"] != false)]
+
+      project =
+        cond do
+          not of_project? -> nil
+          current == nil -> "a project's server: added to this project, turned off"
+          turn_on? and names == [] -> "a project's server: it stays turned off"
+          true -> nil
+        end
+
+      words = [project, paste(names, turn_on?)]
       row |> record_result(result) |> said(words |> Enum.reject(&is_nil/1) |> Enum.join("; "))
     end
   end
