@@ -124,6 +124,56 @@ defmodule SwarmCode.Daemon.ShutdownTest do
     assert BackgroundProcs.list(run_id) == []
   end
 
+  test "quit reaps the servers of wrappers that have just ended" do
+    dir = Path.join(System.tmp_dir!(), "shutdown-server-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    run_id = "shutdown-test-#{System.unique_integer([:positive])}"
+    read = &(dir |> Path.join(&1) |> File.read!() |> String.trim() |> String.to_integer())
+
+    on_exit(fn ->
+      BackgroundProcs.kill_all(run_id)
+
+      for name <- ~w(a.pid b.pid),
+          {:ok, pid} <- [File.read(Path.join(dir, name))],
+          do: System.cmd("/bin/kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
+
+      File.rm_rf!(dir)
+    end)
+
+    # Two wrappers of one command, each of which starts a server of its own.
+    command =
+      for name <- ~w(a b), into: "" do
+        "(/bin/sleep 600 & echo $! > #{name}.pid; while [ ! -e go ]; do sleep 0.05; done) " <>
+          "> #{name}.log 2>&1 &\n"
+      end
+
+    ctx = %{
+      project_root: dir,
+      run_id: run_id,
+      conversation_id: run_id,
+      settings: %{command_timeout_ms: 30_000}
+    }
+
+    assert {:ok, _out} =
+             SwarmCode.Domain.Tools.RunCommand.run(
+               %{"command" => command <> "sleep 0.3"},
+               ctx,
+               fn _, _ -> :ok end
+             )
+
+    wrappers = Enum.map(BackgroundProcs.list(run_id), & &1.os_pid)
+    servers = Enum.map(~w(a.pid b.pid), read)
+    assert length(wrappers) == 2 and Enum.all?(servers, &alive?/1)
+    assert servers -- wrappers == servers
+
+    File.write!(Path.join(dir, "go"), "")
+    assert Enum.all?(wrappers, &await_dead(&1, 100))
+
+    Shutdown.run(teardown: false, flush_ms: 0)
+    assert Enum.all?(servers, &await_dead(&1, 100))
+    assert BackgroundProcs.list(run_id) == []
+  end
+
   # pass71 S4: the exit summary lists what the quit stopped, so the result
   # names each live run (label, else prompt) and not only their count.
   test "quit reports every run it stopped, with its title and kind" do

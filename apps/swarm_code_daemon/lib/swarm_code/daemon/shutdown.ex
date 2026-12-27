@@ -306,8 +306,9 @@ defmodule SwarmCode.Daemon.Shutdown do
   defp reap_survivors do
     survivors = BackgroundProcs.list_all()
 
-    for %{run_id: run_id, os_pid: os_pid} <- survivors,
-        do: BackgroundProcs.kill(run_id, os_pid)
+    # By run, not one by one: a server whose wrapper has ended since the last look at the
+    # processes is listed only once its run is asked for all it left.
+    survivors |> Enum.uniq_by(& &1.run_id) |> Enum.each(&BackgroundProcs.kill_all(&1.run_id))
 
     length(survivors)
   end
