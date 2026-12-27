@@ -213,6 +213,55 @@ defmodule SwarmCode.Daemon.Service.Pass70ChangesTest do
     assert detail =~ "+new"
   end
 
+  test "a file that an agent changed in its copy and that was merged is one file of the run", c do
+    {run, lead, merge_op} = run!(c, "done")
+    copy = Path.join(c.root, ".swarm_code/worktrees/writer")
+
+    {:ok, writer} =
+      Conversations.insert_node(%{
+        run_id: run.id,
+        parent_id: lead.id,
+        kind: "agent",
+        role: "worker",
+        name: "writer",
+        status: "done",
+        workspace_path: copy
+      })
+
+    {:ok, write_op} =
+      Conversations.insert_node(%{
+        run_id: run.id,
+        parent_id: writer.id,
+        kind: "op",
+        op_type: "write_file",
+        name: "write_file",
+        status: "done"
+      })
+
+    for name <- ["tool.sh", "a b.txt"] do
+      checkpoint!(c, run, write_op, Path.join(copy, name), "old\n")
+      checkpoint!(c, run, merge_op, Path.join(c.root, name), "old\n")
+    end
+
+    # What a merge writes down of permissions that a rewind cannot give back.
+    %Checkpoint{conversation_id: c.conv.id, run_id: run.id, previous_content: "[mode]"}
+    |> Checkpoint.changeset(%{
+      path: Path.join(c.root, "tool.sh"),
+      restorable: false,
+      inserted_at: DateTime.utc_now()
+    })
+    |> Checkpoint.validate()
+    |> Repo.insert!()
+
+    refresh!(c.backend)
+    {:ok, %{"value" => workspace}} = query(c, "workspace")
+
+    assert [%{"changes" => 2}] = Enum.filter(workspace["runs"], &(&1["id"] == run.id))
+
+    assert Enum.frequencies_by(workspace["changes"], &{&1["path"], &1["restorable"]}) ==
+             %{{"tool.sh", true} => 2, {"a b.txt", true} => 2}
+  end
+
   test "@path completion ranks the project's files and says what matched", c do
     for file <- ["lib/swarm.ex", "lib/other.ex", "README.md", "lib/deep/sw/x.ex"] do
       File.mkdir_p!(Path.dirname(Path.join(c.root, file)))

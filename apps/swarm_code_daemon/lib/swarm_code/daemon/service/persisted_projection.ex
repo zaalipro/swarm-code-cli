@@ -4,6 +4,7 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Checkpoints.Checkpoint
   alias SwarmCode.Domain.Conversations.{Conversation, Run, Message, Node}
+  alias SwarmCode.Domain.Projects.Project
 
   # An op that is still open: the agent is on it, so its title is the agent's step.
   @open_ops ~w(running retrying awaiting_approval awaiting_answer paused)
@@ -912,44 +913,82 @@ defmodule SwarmCode.Daemon.Service.PersistedProjection do
   @doc """
   The newest 200 checkpoints of `ids`, with the agent that wrote each one (the
   checkpoint's node is the write op; its parent is the agent) and that agent's
-  worktree, so the path can be shown relative to it.
+  worktree, so the path can be shown relative to it. A merge may add a checkpoint that only names
+  what a rewind cannot give back of a file, its permissions say: such a file is shown once.
   """
   def checkpoints(_conversation, []), do: []
 
   def checkpoints(conversation, ids) do
+    rows =
+      Repo.all(
+        from(c in Checkpoint,
+          left_join: n in Node,
+          on: n.id == c.node_id,
+          left_join: a in Node,
+          on:
+            a.id == fragment("case when ? = 'agent' then ? else ? end", n.kind, n.id, n.parent_id),
+          where: c.conversation_id == ^conversation and c.run_id in ^ids,
+          order_by: [desc: c.inserted_at, desc: c.id],
+          limit: 200,
+          select: %{
+            id: c.id,
+            run_id: c.run_id,
+            node_id: c.node_id,
+            agent_id: a.id,
+            workspace_path: a.workspace_path,
+            path: c.path,
+            restorable: c.restorable,
+            inserted_at: c.inserted_at
+          }
+        )
+      )
+
+    held = for %{restorable: true} = row <- rows, into: MapSet.new(), do: {row.run_id, row.path}
+    Enum.reject(rows, &(&1.restorable != true and {&1.run_id, &1.path} in held))
+  end
+
+  @doc """
+  How many files each run of `ids` changed: `%{run_id => count}`. A file that an agent wrote in its
+  own copy of the project and that was then merged into the project has two checkpoints, or three
+  when a rewind cannot give back its permissions, and is one file.
+  """
+  def checkpoint_counts(_conversation, []), do: %{}
+
+  def checkpoint_counts(conversation, ids) do
     Repo.all(
       from(c in Checkpoint,
+        join: v in Conversation,
+        on: v.id == c.conversation_id,
+        left_join: p in Project,
+        on: p.id == v.project_id,
         left_join: n in Node,
         on: n.id == c.node_id,
         left_join: a in Node,
         on:
           a.id == fragment("case when ? = 'agent' then ? else ? end", n.kind, n.id, n.parent_id),
         where: c.conversation_id == ^conversation and c.run_id in ^ids,
-        order_by: [desc: c.inserted_at, desc: c.id],
-        limit: 200,
-        select: %{
-          id: c.id,
-          run_id: c.run_id,
-          node_id: c.node_id,
-          agent_id: a.id,
-          workspace_path: a.workspace_path,
-          path: c.path,
-          restorable: c.restorable,
-          inserted_at: c.inserted_at
-        }
-      )
-    )
-  end
-
-  @doc "How many checkpoints each run of `ids` has: `%{run_id => count}`."
-  def checkpoint_counts(_conversation, []), do: %{}
-
-  def checkpoint_counts(conversation, ids) do
-    Repo.all(
-      from(c in Checkpoint,
-        where: c.conversation_id == ^conversation and c.run_id in ^ids,
         group_by: c.run_id,
-        select: {c.run_id, count(c.id)}
+        select:
+          {c.run_id,
+           fragment(
+             """
+             count(distinct case
+               when substr(?, 1, length(?) + 1) = ? || '/' then substr(?, length(?) + 2)
+               when substr(?, 1, length(?) + 1) = ? || '/' then substr(?, length(?) + 2)
+               else ? end)
+             """,
+             c.path,
+             a.workspace_path,
+             a.workspace_path,
+             c.path,
+             a.workspace_path,
+             c.path,
+             p.root_path,
+             p.root_path,
+             c.path,
+             p.root_path,
+             c.path
+           )}
       )
     )
     |> Map.new()
