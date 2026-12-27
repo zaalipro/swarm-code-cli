@@ -134,7 +134,7 @@ defmodule SwarmCodeCLI.UI.InspectorCardsTest do
                "   ◒ Builder 4  edit lib/swarm_code/repo.ex"
              ]
 
-      assert " found           0 of 4 in · no files changed" in rows
+      assert " found           0 of 4 in · 3 files changed" in rows
       refute Enum.any?(rows, &(&1 =~ ~r/[⊢⎣├╰]/u))
       refute Enum.any?(rows, &(&1 =~ ~r/Operations|Current task|active/))
     end

@@ -781,7 +781,7 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     else
       {r, t} = Shapes.reported(run, views)
       ratio = "#{r} of #{t} in"
-      files = " · " <> files_words(Map.get(run, :files_changed))
+      files = " · " <> files_words(run.changes)
 
       # `R of T in` at column 17; the gap gives way first where a wide `·`
       # would push the files words past the row.
@@ -821,8 +821,8 @@ defmodule SwarmCodeCLI.UI.Projector.Panel do
     end
   end
 
-  defp files_words(n) when is_integer(n) and n > 0, do: count(n, "file changed", "files changed")
-  defp files_words(_), do: "no files changed"
+  defp files_words(n) when n > 0, do: count(n, "file changed", "files changed")
+  defp files_words(0), do: "no files changed"
 
   # Compact 1-line finished sub-agent rows (used when full multi-line findings
   # overflow panel height) so every finished sub-agent remains visible and

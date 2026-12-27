@@ -381,6 +381,20 @@ defmodule SwarmCodeCLI.UI.Projector.C75PanelTest do
     end
   end
 
+  # The words read a key that no run has, so they said "no files changed" of every swarm.
+  test "the found row says how many files the run changed" do
+    st = state(:panel_owner19, 176, 45, [])
+
+    said = fn count ->
+      runs = Map.new(st.read_model.runs, fn {id, run} -> {id, %{run | changes: count}} end)
+      st.read_model.runs |> put_in(runs) |> rows() |> Enum.find(&(&1 =~ ~r/^ found /))
+    end
+
+    assert said.(0) == " found           1 of 4 in · no files changed"
+    assert said.(1) == " found           1 of 4 in · 1 file changed"
+    assert said.(7) == " found           1 of 4 in · 7 files changed"
+  end
+
   test "compact mode: mark · glyph · name · figure per agent, one earlier row" do
     st = state(:panel_owner19, 176, 45, panel: :compact)
     rows = rows(st)
