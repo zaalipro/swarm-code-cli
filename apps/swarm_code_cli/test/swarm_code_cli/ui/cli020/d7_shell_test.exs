@@ -9,6 +9,7 @@ defmodule SwarmCodeCLI.UI.Cli020.D7ShellTest do
 
   alias SwarmCodeCLI.Test.Cli020State
   alias SwarmCodeCLI.UI.{Composer, Input}
+  alias SwarmCodeCLI.UI.DataSource.DTO.ShellItem
 
   @c Cli020State.conversation()
 
@@ -49,4 +50,26 @@ defmodule SwarmCodeCLI.UI.Cli020.D7ShellTest do
 
     assert commands(effects) == [{:shell_stop, @c}]
   end
+
+  # The service answers `shell.run` at once, while the command still runs, and tells the rest
+  # through the conversation's list of shell commands.
+  test "Esc stops a command whose start was answered, for as long as it runs" do
+    for {shell, sent} <- [
+          {shell(state: :running), [{:shell_stop, @c}]},
+          {shell(state: :running, conversation_id: "another"), []},
+          {shell(state: :done, exit_code: 0), []},
+          {shell(state: :stopped), []},
+          {shell(state: :failed), []}
+        ] do
+      state = ready()
+      state = put_in(state.read_model.shells, %{shell.id => shell})
+
+      assert Composer.shell_running?(state) == (sent != [])
+      {_state, effects} = press(state, Input.key(:escape))
+      assert {shell.state, commands(effects)} == {shell.state, sent}
+    end
+  end
+
+  defp shell(fields),
+    do: struct!(%ShellItem{id: "s1", conversation_id: @c, command: "sleep 5"}, fields)
 end

@@ -232,8 +232,8 @@ defmodule SwarmCodeCLI.UI.Composer do
 
   @doc """
   cli020 D7: whether a shell command of the conversation in view is running:
-  its `shell.run` is unanswered, or its transcript row (kind `:shell`, C15)
-  has no exit yet.
+  its `shell.run` is unanswered, or the conversation's list of shell commands
+  (`DTO.ShellItem`, C15) says that it runs.
   """
   @spec shell_running?(map()) :: boolean()
   def shell_running?(state) do
@@ -242,9 +242,8 @@ defmodule SwarmCodeCLI.UI.Composer do
     Enum.any?(state.requests, fn {_, request} ->
       match?({:shell_run, ^conversation, _}, request.kind)
     end) or
-      Enum.any?(state.read_model.transcript, fn {_, item} ->
-        Map.get(item, :kind) == :shell and Map.get(item, :exit, :none) == nil and
-          Map.get(item, :conversation_id, conversation) == conversation
+      Enum.any?(state.read_model.shells, fn {_, shell} ->
+        shell.state == :running and shell.conversation_id == conversation
       end)
   end
 
