@@ -15,16 +15,18 @@ defmodule SwarmCode.Settings.SecretPattern do
   pasted again on another machine. They hide
 
     * the value of a name that ends like a credential (`--api-key X`,
-      `GITHUB_TOKEN=X`, `Authorization: X`, `"apiKey":"X"`, `-k X`), and of one
-      that has such a word in it, unless the value is plainly something else
-      (a number, a file, a short word);
+      `GITHUB_TOKEN=X`, `Authorization: X`, `-k X`), and of one that has such a
+      word in it, unless the value is plainly something else (a number, a file,
+      a short word);
     * a value that can only be a key by its shape;
-    * the password or token before the `@` of an address, also of one without
-      a scheme (`user:password@tcp(host:port)`), and what looks like a key in
-      its path and query.
+    * the password or token before the `@` of an address, and what looks like a
+      key in its path and query.
 
-  A longer text (a command for a shell, JSON, a connection string) is read for
-  the same names, and its value goes as far as its quotes or its separator.
+  A longer text (a command for a shell, JSON, a connection string) is not taken
+  apart: when it holds one of these it is hidden whole, or whole behind the
+  `NAME=` it begins with. Where a secret ends in such a text depends on quotes,
+  escapes and separators of several languages, and a wrong guess leaves half of
+  it in the file.
 
   They leave a name that says it is about something else (`--token-file`,
   `--api-key-env`, `--max-tokens 4096`), a reference to a variable
@@ -50,6 +52,9 @@ defmodule SwarmCode.Settings.SecretPattern do
   # The mark while a text is read: one byte that no argument can hold.
   @hole <<0>>
 
+  # A longer argument is a whole program. It is hidden unread.
+  @longest 16_384
+
   # A name that ends with one of these says what its value is, and it is no secret.
   @about ~w(file files path dir directory folder env var variable name names id ids limit limits
             count counts budget size length len type kind format url uri endpoint host issuer
@@ -60,8 +65,17 @@ defmodule SwarmCode.Settings.SecretPattern do
   # Every name of a secret has one of these in it, or is `-k`.
   @named "(?i:token|secret|pass|authorization|basic.?auth|bearer|jwt|sig|key|pat|pwd|credential|cookie)"
 
-  # What can stand between the name of a header and its key.
-  @scheme "(?:(?i:bearer|basic|digest|token|api-?key)[ \\t]+(?!--|-[A-Za-z]\\s))?"
+  # The names in a longer text, each with what stands between it and its value. A flag has a
+  # blank or a comma there, any name a `:` or a `=`, and a JSON list of pairs a "value".
+  @name_and_sign ~r/(?<![\w.-])((?:(?i:api|access|secret|private) )?-{0,2}[A-Za-z_][\w.-]*+)(?:\\*["'])?\s*(?:[:=]|,\s*\\*["']value\\*["']\s*:)\s*/
+  @flag_and_blank ~r/(?<![\w.-])(--?[A-Za-z][\w.-]*+)(?:\\*["'][\s,]|\\?\s)(?:\s|\\(?=\s))*/
+
+  # What a shell takes when the variable is not set: `${API_KEY:-text}`.
+  @fallback ~r/\$\{([A-Za-z_]\w*):?[-+=](?=[^}])/
+
+  # A value that ends where it seems to, in every language a text can be in. What does not look
+  # like this is taken for a secret.
+  @clear_value ~r/\A(?<quote>\\*["'])?+(?<value>(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:\{\{[^{}"'\\]*\}\}|\{[^{}"'\\]*\}|\w+)|\[\s*\]|\x00|[\w.\/~@:+%-]*)(?(quote)\k<quote>(?!\k<quote>)|(?:(?<=[^=:\s])|(?=\s*\z)))(?:\\*["'])?(?:[)}\]]+(?:\\*["'])?)?(?:[\s;]|\z|&&|\|\||(?<=[^=:\s])[&#][\w.%-]+=|(?<=[^=:\s]),(?:\s|\\*["'{\[]|[A-Za-z_][\w.-]*[=:]))/s
 
   @doc "The desktop's name rule (caseless)."
   @spec kv_key_regex() :: Regex.t()
@@ -135,12 +149,14 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   @doc "An address with `mark/0` for its password, its token and its secret parts."
   @spec mask_url(term()) :: term()
-  def mask_url(url) when is_binary(url), do: marked(url, &address/1)
+  def mask_url(url) when is_binary(url), do: marked(url, &link/1)
   def mask_url(other), do: other
 
   @doc "Whether the argument after `flag` is its value and a secret."
   @spec secret_flag?(term()) :: boolean()
   def secret_flag?(flag), do: flag?(flag) and level(flag) != nil
+
+  defp marked(text, _mask) when byte_size(text) > @longest, do: @mark
 
   defp marked(text, mask),
     do: text |> String.replace(@mark, @hole) |> mask.() |> String.replace(@hole, @mark)
@@ -155,122 +171,124 @@ defmodule SwarmCode.Settings.SecretPattern do
   # A key can begin with a dash, so `-9fQab` after a flag is its value.
   defp next_flag?(arg), do: arg =~ ~r/\A(?:--[A-Za-z]|-[A-Za-z](?:[a-z-]*(?:=|\z)))/
 
-  defp value(name, text) do
+  defp value(name, text), do: name |> read(text, 0) |> IO.iodata_to_binary()
+
+  # A whole value: a secret, an address, `NAME=value`, `--flag=value` or `Header: value`, also
+  # with several names in a row, or a longer text.
+  defp read(name, text, depth) do
     level = level(name)
 
     cond do
       level != nil and not shown?(level, text) -> @hole
-      not about?(name) and text =~ ~r/\A[A-Za-z0-9_-]{32,}\z/ and mixed?(text) -> @hole
-      true -> text(text)
+      text =~ ~r/\A[A-Za-z0-9_-]{32,}\z/ and mixed?(text) and not about?(name) -> @hole
+      text =~ ~r/\A[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*\z/ -> link(text)
+      start = depth < 8 && named_start(text) -> named(start, text, depth)
+      holds_secret?(text) -> @hole
+      true -> text
     end
   end
 
-  # `NAME=value`, `--flag=value` or `Header: value` as a whole, else what is in the text.
-  defp text(text) do
-    text = text |> pairs() |> login()
-
-    case Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)(=|:(?!\/\/)[ \t]*)(.+)\z/s, text,
-           capture: :all_but_first
-         ) do
-      [name, sign, rest] -> name <> sign <> value(name, rest)
-      nil -> parts(text)
-    end
+  # The name a text begins with. `user:password@host` begins with none.
+  defp named_start(text) do
+    Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(?=.)/s, text) ||
+      (not login?(text) &&
+         Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*):(?!\/\/)[ \t]*(?=.)/s, text))
   end
 
-  # The secrets of a connection string, which is nothing but pairs: `Server=db;Password=x`,
-  # also behind an address (`jdbc:sqlserver://db;`), or `host=db password=x`. Only the `;`,
-  # or the blank, ends a value there: a password holds what would end a word of a command.
-  defp pairs(text) do
-    text
-    |> pairs(
-      ";",
-      ~r/\G((?:[a-z][a-z0-9+.-]*:[^\s;=]*;)?[A-Za-z_][\w.-]*(?: [A-Za-z][\w.-]*){0,3})(\s*=\s*)((?:"[^"]*"|'[^']*'|\{[^}]*\})(?=;|\z)|[^;]*)(;[;\s]*|\z)/
-    )
-    |> pairs(" ", ~r/\G([A-Za-z_][\w.-]*)(=)('(?:[^'\\]++|\\.)*+'(?=\s|\z)|\S*)(\s+|\z)/)
+  defp named([start, name], text, depth) do
+    size = byte_size(start)
+    [start | read(name, binary_part(text, size, byte_size(text) - size), depth + 1)]
   end
 
-  defp pairs(text, stop, pair) do
-    found = if String.contains?(text, stop), do: Regex.scan(pair, text), else: []
-
-    if Enum.map_join(found, &hd/1) == text do
-      Enum.map_join(found, fn [_all, name, sign, value, stop] ->
-        name <> sign <> quoted(name, value) <> stop
-      end)
-    else
-      text
-    end
+  # An address keeps what is no secret, unless there is one where no address has it.
+  defp link(text) do
+    masked = address(text)
+    if holds_secret?(masked), do: @hole, else: masked
   end
 
-  # An address without a scheme: `user:password@tcp(host:port)/x`, `user:password@host:port`.
-  defp login(text) do
-    if String.contains?(text, "@") do
-      Regex.replace(
-        ~r/(?<![\w.:@\/%+-])([\w.%+-]+:)(?!\/\/)((?:(?!:\/\/|["'](?:[\s,;:)}\]]|\z))\S){1,256})(?=@(?:[a-z0-9]*\(|\/|(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):\d{1,5}(?!\w)))/,
-        text,
-        fn _all, user, password ->
-          user <> if(shown?(:sure, password), do: password, else: @hole)
-        end
-      )
-    else
-      text
-    end
+  ## ----------------------------------------------------------- longer texts
+
+  defp holds_secret?(text) do
+    named_secret?(text) or login?(text) or address_secret?(text) or
+      text =~ ~r/\bbearer[ \t]+(?!-|\$(?:[A-Z_]|\{[\w.]+\}|\{\w+:\w|\{\{))\S{4}/i or
+      ~r/(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]{5,}/
+      |> Regex.scan(text)
+      |> Enum.any?(fn [word] -> token?(word) end)
   end
 
-  # Each pattern starts at the beginning of a word, so that a long text is read once.
-  defp parts(text) do
-    # A named value in quotes ends with them: it is read like an argument of its own.
-    text =
-      Regex.replace(
-        ~r/(?<!\\)(\\*+["'])(?=[A-Za-z_-][\w .-]*+[:=])(.*?)(?<!\\)\1/s,
-        text,
-        fn all, quote, inner ->
-          if inner =~ ~r/#{@named}/, do: quote <> text(inner) <> quote, else: all
-        end
-      )
+  defp named_secret?(text) do
+    after_name(@name_and_sign, text, fn level, rest -> not clear?(level, rest) end) or
+      after_name(@flag_and_blank, text, fn level, rest ->
+        not no_value?(rest) and not clear?(level, rest)
+      end) or after_name(@fallback, text, fn _level, _rest -> true end)
+  end
 
-    text =
-      Regex.replace(
-        ~r/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/,
-        text,
-        &address/1
-      )
-
-    # Without quotes a value is one word, and the key behind it when that word is `Bearer`.
-    # A comma, a bracket or a backslash ends it only before a blank, a quote or a name, and
-    # behind a backslash stands a sign that the shell does not read. After the `:` of a JSON
-    # text a bracket opens a list, which is no value.
-    text =
-      Regex.replace(
-        ~r/(?<![A-Za-z0-9_.-])(?=-k[^A-Za-z0-9_.-]|[A-Za-z0-9_.-]*?#{@named})([A-Za-z0-9_.-]++)((?:\\*["'])?[ \t]*[:=][ \t]*)(\\+["'].*?\\+["']|"(?:[^"\\]++|\\.)*+"|'[^']*'|(?:(?<==)|(?![,{}\[\]]))#{@scheme}(?:\$\{[^}\s"']*\}|\\[&;|<>()]|[,{}\[\]\\](?![\s"']|\z|[\w.-]+[=:])|[^\s"'\\&;,|<>(){}\[\]])+)/s,
-        text,
-        fn _all, name, sign, value -> name <> sign <> quoted(name, value) end
-      )
-
-    text =
-      Regex.replace(
-        ~r/(?<![A-Za-z0-9_-])(?=-k\s|[A-Za-z0-9_-]*?#{@named})(--?[A-Za-z][A-Za-z0-9_-]*)([ \t]+)(?!--[A-Za-z]|-[A-Za-z][a-z-]*(?:[=\s"'&;|<>()]|\z))(\\+["'].*?\\+["']|"[^"]*"|'[^']*'|#{@scheme}[^\s"'&;|<>()]+)/s,
-        text,
-        fn _all, flag, blank, value -> flag <> blank <> quoted(flag, value) end
-      )
-
-    text =
-      Regex.replace(~r/\b(bearer[ \t]+)([^\s"'\\&;,|<>()]{4,})/i, text, fn _all, word, value ->
-        word <> if(shown?(:sure, value), do: value, else: @hole)
-      end)
-
-    Regex.replace(~r/(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]{5,}/, text, fn word ->
-      if token?(word), do: @hole, else: word
+  defp after_name(pattern, text, secret?) do
+    pattern
+    |> Regex.scan(text, return: :index)
+    |> Enum.any?(fn [{start, size}, {name_at, name_size}] ->
+      level = level(binary_part(text, name_at, name_size))
+      at = start + size
+      level != nil and secret?.(level, binary_part(text, at, byte_size(text) - at))
     end)
   end
 
-  # A named value in a text, with its quotes kept.
-  defp quoted(name, value) do
-    [open, inner, close] =
-      Regex.run(~r/\A(\\*["'])?(.*?)(\\*["'])?\z/s, value, capture: :all_but_first)
-      |> then(&Enum.take(&1 ++ ["", ""], 3))
+  # A flag without a value: the end, another flag, or the next command.
+  defp no_value?(rest),
+    do: rest =~ ~r/\A(?:\z|--[A-Za-z]|-[A-Za-z][a-z-]*(?:[=\s"'\\]|\z)|[&|;<>)])/
 
-    level = level(name)
-    if level == nil or shown?(level, inner), do: value, else: open <> @hole <> close
+  defp clear?(_level, ""), do: true
+
+  defp clear?(level, rest) do
+    case Regex.named_captures(@clear_value, rest) do
+      %{"value" => value} -> shown?(level, value)
+      nil -> false
+    end
+  end
+
+  # `user:password@tcp(host:port)/x`, `user:password@host:port` or `user:password@/x`.
+  defp login?(text) do
+    String.contains?(text, "@") and
+      (password_before?(~r/\A(.*)@[a-z0-9]*\(/s, text) or
+         ~r/\S+/
+         |> Regex.scan(text)
+         |> Enum.any?(fn [word] ->
+           password_before?(
+             ~r/\A(.*)@(?:\/|(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):\d{1,5}(?!\w))/s,
+             word
+           )
+         end))
+  end
+
+  defp password_before?(host, text) do
+    with [_all, before] <- Regex.run(host, text),
+         [_all, password] <-
+           Regex.run(~r/(?<![\w.:@\/%+-])[\w.%+-]+:(?!\/\/)(.+)\z/s, before) do
+      not shown?(:sure, password)
+    else
+      _none -> false
+    end
+  end
+
+  defp address_secret?(text) do
+    String.contains?(text, "://") and
+      (~r/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/
+       |> Regex.scan(text)
+       |> Enum.any?(fn [url] -> address(url) != url end) or spaced_password?(text))
+  end
+
+  # A password with a blank or a quote in it, where an address seems to end.
+  defp spaced_password?(text) do
+    with [_all, before] <- Regex.run(~r/\A(.*)@/s, text),
+         [_all, password] <-
+           Regex.run(
+             ~r/:\/\/[^\/\s:@"']*:(?!(?:\d+|\$\{?\w+\}?)(?:[\/?#\s"']|\z))(.+)\z/s,
+             before
+           ) do
+      not shown?(:sure, password)
+    else
+      _none -> false
+    end
   end
 
   ## ------------------------------------------------------------------ names
@@ -291,6 +309,11 @@ defmodule SwarmCode.Settings.SecretPattern do
         nil
 
       last == "key" and Enum.at(words, -2) in @open_keys ->
+        nil
+
+      # The keys of a table and of a keyboard.
+      last in ~w(column columns field fields separator delimiter) or
+          joined =~ ~r/\Akey_(?:map|mapping|binding)s?\z/ ->
         nil
 
       joined =~
@@ -328,18 +351,25 @@ defmodule SwarmCode.Settings.SecretPattern do
   ## ----------------------------------------------------------------- values
 
   # What is no secret whatever its name says.
-  defp shown?(_level, value) when value in ["", @hole, "true", "false"], do: true
+  defp shown?(_level, value) when value in ["", @hole, "true", "false", "null"], do: true
 
   defp shown?(level, value) do
-    # A variable that the command, or its shell, fills in.
-    value =~ ~r/\A(?:[A-Za-z]+[ \t]+)?\$(?:[A-Z_][A-Z0-9_]*|\{[^}]*\})\z/ or
+    reference?(value) or value =~ ~r/\A\[\s*\]\z/ or
       (level != :sure and plain?(value)) or
       (level == :near and value =~ ~r/\A[a-z]{1,12}(?:-[a-z]{1,12})*\z/)
   end
 
+  # A variable that the command, or its shell, fills in. A text that it falls back to
+  # (`${NAME:-text}`) can be the secret itself.
+  defp reference?(value) do
+    value =~
+      ~r/\A(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:[A-Z_][A-Z0-9_]*|\{[\w.]+\}|\{(?:env|input|config|secrets?|command):\w[\w. -]*\}|\{\{[\w. ]+\}\})\z/
+  end
+
   defp plain?(value) do
     value =~ ~r/\A[0-9][0-9_.]*\z/ or
-      value =~ ~r/\A(?:(?:~|\.{1,2})?[\/\\]|[A-Za-z]:\\|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/ or
+      (value =~ ~r/\A(?:(?:~|\.{1,2})?[\/\\]|[A-Za-z]:\\|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/ and
+         not mixed?(value)) or
       value =~ ~r/\.(?:pem|key|crt|cer|p12|pfx|json|txt|env|ya?ml|toml|ini)\z/
   end
 

@@ -549,7 +549,8 @@ ncode config export settings.json && ncode config import settings.json --apply
 ```
 
 An export hides keys: saved secrets, and credentials it recognises in a server's arguments or in an
-address, are written as `<secret: set>`. A password that nothing marks as one, as in
+address, are written as `<secret: set>`. An argument that is a longer text (a shell command, JSON, a
+connection string) is hidden whole when it holds one. A password that nothing marks as one, as in
 `--user admin:pass`, is not recognised, so read the file before you share it. An import keeps the value
 you have saved in such a place. A server that is new here and misses one arrives turned off, and the
 answer says what to paste.

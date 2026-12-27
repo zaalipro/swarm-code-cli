@@ -399,6 +399,34 @@ defmodule SwarmCode.Daemon.Service.Settings.C74TransferTest do
              Enum.find(document["search_providers"], &(&1["kind"] == "tavily"))
   end
 
+  test "no part of a secret with a quote, a blank or a separator in it is in the file", fixture do
+    arguments = [
+      ~s({"Authorization":\n "Basic one-tail==",\n "x-api-key":\r\n "two-tail"}),
+      ~S(exec pkg --token "ab\"tail" --port 123),
+      ~S(exec pkg --token ab\ tail --port 123),
+      ~S(exec pkg --opts "{\"password\":\"ab\\\"tail\"}" -v),
+      ~S(Data Source=db;Password="ab""c;tail";Encrypt=true),
+      ~S(env API_KEY="${API_KEY:-tail}" command),
+      "root:#{String.duplicate("tail", 100)}@tcp(db:3306)/shop"
+    ]
+
+    mcp!(%{name: "tails", args: arguments})
+    path = Path.join(fixture.dir, "tails.json")
+    assert {:ok, _} = export!(fixture, path)
+    text = File.read!(path)
+    refute text =~ "tail\\"
+    refute text =~ "tailtail"
+
+    file = Enum.find(Jason.decode!(text)["mcp_servers"], &(&1["name"] == "tails"))
+    assert Enum.uniq(file["args"]) == ["<secret: set>"]
+
+    # The setup it came from fills every place again.
+    before = stored("mcp_servers")
+    assert %{} = import!(ctx(fixture), path)
+    assert stored("mcp_servers") == before
+    assert server("tails").args == arguments
+  end
+
   test "importing the file it came from changes nothing that is saved", fixture do
     mcp!(%{name: "stdio-keys", args: @arguments})
     mcp!(%{name: "of-project", args: ["--key", "abc123"], project_id: fixture.ailogic.id})

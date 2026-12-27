@@ -47,119 +47,103 @@ defmodule SwarmCode.Settings.SecretPatternTest do
                ["-e", "SLACK_TOKEN=" <> @mark, "-e", "LOG=debug"]
     end
 
-    test "a value inside a longer text" do
-      assert arg(~s({"apiKey":"abc def","port":3000})) ==
-               ~s({"apiKey":"#{@mark}","port":3000})
-
-      assert arg(~S({\"apiKey\":\"abc\",\"port\":3000})) ==
-               ~s({\\"apiKey\\":\\"#{@mark}\\",\\"port\\":3000})
-
-      assert arg("Server=db;User Id=sa;Password=abc;Encrypt=true") ==
-               "Server=db;User Id=sa;Password=#{@mark};Encrypt=true"
-
-      assert arg("host=db password=abc dbname=x") == "host=db password=#{@mark} dbname=x"
-
-      assert arg("export API_KEY='a b' && npx pkg --token abc --port 3000") ==
-               "export API_KEY='#{@mark}' && npx pkg --token #{@mark} --port 3000"
-
-      assert arg("curl -H 'X: Bearer abcdef12'") == "curl -H 'X: Bearer #{@mark}'"
-    end
-
-    test "the whole value of a header inside a longer text" do
-      for {before, behind} <- [
-            {"curl -H 'Authorization: ", "'"},
-            {"npx mcp-remote https://h.example/sse --header 'Authorization: ", "' --debug"},
-            {~s(npx mcp-remote https://h.example/sse --header "Authorization: ), ~s(" --debug)},
-            {~s(npx pkg --header="Authorization: ), ~s(")},
-            {~S(sh -c "npx pkg -H \"Authorization: ), ~S(\" -v")},
-            {~s({"command":"npx pkg","header":"Proxy-Authorization: ), ~s("})},
-            {"--header 'Authorization: ", "'"},
-            {"'Authorization: ", "'"}
+    test "a longer text whole when it holds a secret" do
+      for text <- [
+            ~s({"apiKey":"abc def","port":3000}),
+            ~S({\"apiKey\":\"abc\",\"port\":3000}),
+            ~s({"command":"npx pkg","header":"Proxy-Authorization: hunter2"}),
+            ~s({"env":[{"name":"API_KEY","value":"hunter2"}]}),
+            "export API_KEY='a b' && npx pkg --port 3000",
+            "npx pkg --token abc --port 3000",
+            "npx pkg --use-token --verbose --api-key hunter2 -k -v",
+            "npx pkg --opts token=abc,region=eu, and more",
+            "npx pkg --opts password=${A},apikey=hunter2",
+            "bash -lc 'npx pkg --token hunter2'",
+            ~S(sh -c "npx pkg --token \"ab cd\" -v"),
+            ~s(docker run -e "DB_PASSWORD=ab cd&ef" img),
+            "docker run --env=GITHUB_TOKEN=abc img",
+            "curl -H 'X: Bearer abcdef12'",
+            "curl -H 'Cookie: a=b; id=hunter2' https://h.example",
+            "npx mcp-remote https://h.example/sse --header 'Authorization: Basic aHVudGVyMg=='",
+            "mcp https://me:hunter2@h.example/x -v",
+            "mcp 'https://me:hunter 2@h.example/x' -v",
+            "npx pkg ghp_abcdef",
+            ~s({"args":["--token","hunter2"]}),
+            ~s({"API Key":"hunter2"}),
+            "docker run -e 'DB_PASSWORD=;hunter2' img",
+            "'root:hunter2@tcp(127.0.0.1:3306)/shop'"
           ],
-          value <- ["Bearer #{@random}", "Basic aHVudGVyMg==", "Api-Key hunter2", "hunter2"] do
-        assert arg(before <> value <> behind) == before <> @mark <> behind
-      end
+          do: assert(arg(text) == @mark, text)
 
-      assert args(["-H", "'Authorization: Basic aHVudGVyMg=='"]) ==
-               ["-H", "'Authorization: #{@mark}'"]
-
-      assert arg("curl -H 'Cookie: a=b; id=hunter2' https://h.example") ==
-               "curl -H 'Cookie: #{@mark}' https://h.example"
-
-      # Without quotes the word after the name belongs to the key.
-      assert arg("--header Authorization: Bearer hunter2 --port 3000") ==
-               "--header Authorization: #{@mark} --port 3000"
-
-      assert arg("npx pkg --auth-token Bearer hunter2 -v") == "npx pkg --auth-token #{@mark} -v"
-
-      assert arg("--header Authorization: basic aHVudGVyMg==") ==
-               "--header Authorization: #{@mark}"
-    end
-
-    test "a value of a longer text up to where it ends" do
-      assert arg(~s(docker run -e "DB_PASSWORD=ab cd&ef" img)) ==
-               ~s(docker run -e "DB_PASSWORD=#{@mark}" img)
-
-      assert arg("docker run --env=GITHUB_TOKEN=abc img") ==
-               "docker run --env=GITHUB_TOKEN=#{@mark} img"
-
-      assert arg(~S(export DB_PASSWORD=a,b{c}[d]\&e && npx pkg)) ==
-               "export DB_PASSWORD=#{@mark} && npx pkg"
-
-      assert arg("env DB_PASSWORD={x,y npx pkg") == "env DB_PASSWORD=#{@mark} npx pkg"
-
-      assert arg(~S(sh -c "npx pkg --token \"ab cd\" -v")) ==
-               ~s(sh -c "npx pkg --token \\"#{@mark}\\" -v")
-
-      # A flag before the flag is not its value.
-      assert arg("npx pkg --use-token --verbose --api-key hunter2 -k -v") ==
-               "npx pkg --use-token --verbose --api-key #{@mark} -k -v"
-
-      assert arg("bash -lc 'npx pkg --token hunter2'") == "bash -lc 'npx pkg --token #{@mark}'"
-
-      assert arg("npx pkg --opts token=abc,region=eu, and more") ==
-               "npx pkg --opts token=#{@mark},region=eu, and more"
-    end
-
-    test "the whole password of a connection string" do
-      for password <- [
-            "Xy7,Rk9wQ2pL",
-            "p&hunter2",
-            "a(b)c",
-            "a{b}[c]",
-            "a|b<c>d",
-            ~S(a\b"c),
-            "a'b"
-          ] do
-        for {before, behind} <- [
-              {"Server=db,1433;User Id=sa;Password=", ";Encrypt=true"},
-              {"Data Source=db;Initial Catalog=my shop;User Id=sa;Pwd=", ";"},
-              {"--connection-string=Server=db;User Id=sa;Password=", ""},
-              {"jdbc:sqlserver://db:1433;databaseName=x;user=sa;password=", ";encrypt=true"},
-              {"jdbc:sqlserver://db:1433;password=", ""},
-              {"host=db password=", " dbname=x"}
-            ] do
-          assert arg(before <> password <> behind) == before <> @mark <> behind
-        end
-      end
-
-      assert arg(~s(Server=db;Password="a;b=c&d";Encrypt=true)) ==
-               ~s(Server=db;Password="#{@mark}";Encrypt=true)
-
-      assert arg("Driver={ODBC Driver 17};Server=db;Uid=sa;Pwd={a;b=c}") ==
-               "Driver={ODBC Driver 17};Server=db;Uid=sa;Pwd=#{@mark}"
-
-      assert arg("host=db password='a b=c' dbname=x") == "host=db password='#{@mark}' dbname=x"
-
-      assert arg(~s(npx mssql-mcp --conn "Data Source=db;Password=a&b;Encrypt=true" -v)) ==
-               ~s(npx mssql-mcp --conn "Data Source=db;Password=#{@mark};Encrypt=true" -v)
-
-      assert arg(~s({"conn":"Server=db;Password=a&b;Encrypt=true"})) ==
-               ~s({"conn":"Server=db;Password=#{@mark};Encrypt=true"})
-
-      # A command is no list of pairs, and what follows a secret name is hidden as before.
-      assert arg("A=1;npx pkg --token abc --x=2") == "A=1;npx pkg --token #{@mark} --x=2"
+      # The name before it stays.
+      assert arg("--env=OPTS=--token abc -v") == "--env=OPTS=" <> @mark
+      assert arg("--dsn=Server=db;Password=abc") == "--dsn=Server=" <> @mark
       assert arg("PASSWORD=ab;c=d") == "PASSWORD=" <> @mark
+      assert arg("X: Bearer ${A:-hunter2}") == "X: " <> @mark
+    end
+
+    test "a secret with a quote, a blank, a separator or a line break in it" do
+      for value <- [
+            ~S("ab\"tail"),
+            ~S(ab\ tail),
+            ~S(ab\"c\'tail),
+            ~S(ab\&c\;tail),
+            ~S('ab'\''c tail'),
+            ~S('ab'"'"'c tail'),
+            ~S("ab"'c tail'),
+            ~S(ab"c tail"),
+            ~S("ab"tail),
+            ~S("ab""c;tail"),
+            ~S('ab''c;tail'),
+            "{a}};tail}",
+            "\"a;b=c&tail\"",
+            "a,b{c}[d]tail",
+            "a|b<c>tail",
+            "\n  \"tail\"",
+            "\r\n\"tail\"",
+            "${KEY:-tail}",
+            "${KEY-tail}",
+            "${KEY:=a tail}",
+            ~S(";tail"),
+            ~S(' tail'),
+            ~S(\;tail),
+            ~S(\ tail),
+            "#tail=x",
+            ~S(,\"tail),
+            ~S(''\'';tail'),
+            ~S("""; tail"),
+            "{}};tail}",
+            "Bearer tail",
+            "Basic dGVzdA==tail"
+          ],
+          text <- [
+            "exec pkg --token V --port 123",
+            "env API_KEY=V npx pkg",
+            "sh -c 'env API_KEY=V npx pkg'",
+            "curl -H Authorization: V https://h.example",
+            "Server=db;Uid=sa;Pwd=V;Encrypt=true",
+            "Driver={ODBC Driver 17};Server=db;Password=V",
+            "host=db password=V dbname=x",
+            "jdbc:sqlserver://db:1433;user=sa;password=V;encrypt=true",
+            ~s({"password":V,"port":1}),
+            ~s({"conn":"Server=db;Password=V;Encrypt=true"}),
+            ~S({\"password\" : V}),
+            "API_KEY=V",
+            "--api-key=V"
+          ] do
+        masked = arg(String.replace(text, "V", value))
+        refute masked =~ "tail", String.replace(text, "V", value)
+        assert masked =~ @mark
+        assert arg(masked) == masked
+      end
+    end
+
+    test "the text that a variable falls back to" do
+      for sign <- [":-", "-", ":=", "=", ":+", "+"] do
+        assert args(["--token", "${X#{sign}tail}"]) == ["--token", @mark]
+        assert arg("npx pkg --x ${API_KEY#{sign}tail} -v") == @mark
+        assert arg("${API_KEY#{sign}tail}") == @mark
+      end
     end
 
     test "a bare argument that can only be a key" do
@@ -192,7 +176,7 @@ defmodule SwarmCode.Settings.SecretPatternTest do
     end
   end
 
-  test "mask_args/1 hides the password of an address without a scheme" do
+  test "mask_args/1 hides an address without a scheme whole when it has a password" do
     for rest <- [
           "tcp(127.0.0.1:3306)/shop",
           "unix(/tmp/mysql.sock)/shop?parseTime=true",
@@ -201,11 +185,11 @@ defmodule SwarmCode.Settings.SecretPatternTest do
           "proxy.example:8080",
           "[::1]:3306/shop"
         ],
-        password <- ["hunter2", "a/b", "a@b:c", "a'b,c"] do
-      masked = "root:#{@mark}@#{rest}"
-      assert args(["--dsn", "root:#{password}@#{rest}"]) == ["--dsn", masked]
-      assert arg("--dsn=root:#{password}@#{rest}") == "--dsn=" <> masked
-      assert arg("mcp --dsn 'root:#{password}@#{rest}' -v") == "mcp --dsn '#{masked}' -v"
+        password <- ["hunter2", "a/b", "a@b:c", "a'b,c", String.duplicate("x", 5_000)] do
+      login = "root:#{password}@#{rest}"
+      assert args(["--dsn", login]) == ["--dsn", @mark]
+      assert arg("--dsn=" <> login) == "--dsn=" <> @mark
+      assert arg("mcp --dsn '#{login}' -v") == @mark
     end
   end
 
@@ -236,7 +220,10 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       ["npx mcp-remote https://h.example/sse --header 'Authorization: Bearer ${API_TOKEN}'"],
       ["export TOKEN=${API_TOKEN} && npx pkg", "npx pkg --mount type=bind,source=/x,target=/y"],
       ["Server=db,1433;Password=${DB_PASSWORD};Trusted_Connection=True;", "host=db port=5432"],
-      [~s({"use_token":true,"tokens":[],"keys":[{"id":1}],"credentials":{"type":"file"}})],
+      [~s({"use_token":true,"tokens":[],"token_file":"/run/token","max_tokens":100})],
+      ["--key-column", "user_id", "--key-field=user_id", "--token-column", "Tok_1"],
+      ["--key-map", "Ctrl+A=SelectAll", "--key-bindings", "j=Down", "--key-separator", "::"],
+      ["npx pkg --key-column user_id --key-map Ctrl+A=SelectAll", "npx pkg --use-token -v"],
       [~s({"ports":[1,2]}), ~s(sh -c "npx pkg --url=https://h.example/x")],
       ["Content-Type: application/json", "monkey=banana", "bypass=on", ""]
     ]
@@ -307,23 +294,19 @@ defmodule SwarmCode.Settings.SecretPatternTest do
     assert SecretPattern.mark() == @mark
   end
 
-  test "a long argument is read in one go" do
-    for text <- [
-          String.duplicate("a", 200_000),
-          String.duplicate("a-", 100_000),
-          String.duplicate("a=b ", 50_000),
-          String.duplicate("a=b;", 50_000),
-          String.duplicate("'a:b' ", 30_000),
-          String.duplicate("a:b@", 50_000),
-          String.duplicate("--", 100_000),
-          String.duplicate(~S(\"), 100_000),
-          String.duplicate("https://", 20_000),
-          ~s({"token":") <> String.duplicate("x", 200_000) <> ~s("})
-        ] do
+  test "an argument of any length takes no time" do
+    for part <-
+          ["a", "a-", "a=", "a:", "a=b ", "a=b;", "'a:b' ", "a:b@", "--", ~S(\"), "https://"] ++
+            ["key:/", "key=1 ", "--key 1 ", "--token ", "monkey=", "token=${A} ", "x@y "],
+        size <- [16_384, 200_000] do
+      text = part |> String.duplicate(div(size, byte_size(part)))
       {microseconds, [masked]} = :timer.tc(fn -> args([text]) end)
-      assert microseconds < 2_000_000, String.slice(text, 0, 10)
-      if text =~ "token", do: assert(masked == ~s({"token":"#{@mark}"}))
+      assert microseconds < 2_000_000, part
+      if size > 16_384, do: assert(masked == @mark)
     end
+
+    # What is that long is a program, and is hidden unread.
+    assert args(["-c", String.duplicate("x ", 9_000)]) == ["-c", @mark]
   end
 
   test "secret_flag?/1 says whether a flag's next argument is a secret" do

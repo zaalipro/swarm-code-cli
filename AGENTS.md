@@ -1303,8 +1303,11 @@ older `ncode serve` closes the connection on the new operations, so update the t
 - **What an export hides** is one rule, `SwarmCode.Settings.SecretPattern` in core (`mask_args/1`,
   `mask_url/1`): the value of a name that ends like a credential, a value that by its shape can only be
   a key, and a password before `@`. File paths, `${VAR}`, `--max-tokens 4096` and commit hashes stay.
-  Its patterns start only at a word's beginning, and a speed test pins that. `--user admin:pass` and
-  `-psecret` still reach the file: nothing marks them.
+  A longer text (a shell command, JSON, a connection string) is never taken apart: it is hidden whole
+  when it holds a secret, or whole behind the `NAME=` it begins with, and so is an argument over 16 KB.
+  Do not go back to hiding a part of one: where a secret ends there depends on the quotes of several
+  languages, and each wrong guess left half a key in the file. `--user admin:pass` and `-psecret` still
+  reach the file: nothing marks them.
 - **An import** finds the place of a hidden value (`<secret: set>`) by its text, its flag or its two
   neighbours. A new server with a hole arrives turned off, a project's server too, and an import never
   turns on a server that is off while a value is missing. A row that would lose a saved secret is
