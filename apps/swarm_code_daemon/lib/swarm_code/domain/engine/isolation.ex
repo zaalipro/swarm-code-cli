@@ -16,11 +16,16 @@ defmodule SwarmCode.Domain.Engine.Isolation do
   that short id, or every node that has it is finished and integrated. A dir
   whose node is still running, or finished and not integrated (the user may
   still integrate it), stays. The boot sweep runs it; it answers the count.
+  What a run that is over kept for its later workers goes as well.
   """
   @spec sweep_deltas(String.t()) :: non_neg_integer()
   def sweep_deltas(project_root) do
     root = Path.join([project_root, ".swarm_code", "isolation"])
 
+    __MODULE__.Merged.sweep(project_root) + sweep_nodes(root)
+  end
+
+  defp sweep_nodes(root) do
     case File.ls(root) do
       {:ok, entries} ->
         Enum.count(entries, fn short ->
@@ -53,6 +58,13 @@ defmodule SwarmCode.Domain.Engine.Isolation do
       status in ~w(done failed stopped) and integrated == true
     end)
   end
+
+  @doc """
+  The message of the commit a worker's branch starts with when work was merged before it began
+  that is not committed in the project (`Merged`). That commit is no work of the worker's.
+  """
+  @spec base_message() :: String.t()
+  def base_message, do: "swarm: work merged earlier in this run"
 
   @doc "Where an agent's delta patch lives: `<root>/.swarm_code/isolation/<short>`."
   @spec delta_dir(String.t(), String.t()) :: String.t()

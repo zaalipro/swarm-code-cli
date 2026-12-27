@@ -1,0 +1,30 @@
+# CLI-local change to lib/swarm_code/git.ex at 84b88fb, after the rewrite
+# rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
+--- a/apps/swarm_code_daemon/lib/swarm_code/domain/git.ex
++++ b/apps/swarm_code_daemon/lib/swarm_code/domain/git.ex
+@@ -125,6 +125,8 @@
+     if is_nil(executable) do
+       {:error, "git failed: command not found: #{git}"}
+     else
++      {executable, args} = as_the_user(executable, args)
++
+       case SwarmCode.Domain.OSProcess.run(executable, args,
+              cd: root,
+              env: env,
+@@ -142,6 +144,16 @@
+     e -> {:error, "git failed: " <> Exception.message(e)}
+   end
+ 
++  # The terminal's own files are private (`umask 077`), but what git writes in the user's project
++  # is the user's: a file that a merge creates there gets the permissions their own git gives it.
++  # Every argument stays one of its own and never becomes a part of the script.
++  defp as_the_user(git, args) do
++    case RunCommand.umask_prefix() do
++      "" -> {git, args}
++      umask -> {"/bin/sh", ["-c", umask <> ~s(exec "$@"), "sh", git | args]}
++    end
++  end
++
+   # spec 74 BUGS-13: the output used to lose up to 3 trailing bytes whenever
+   # it was not valid UTF-8 *anywhere* — a Latin-1 line in the middle of a diff
+   # cost the patch its last bytes, and `git apply` called it corrupt. Only a

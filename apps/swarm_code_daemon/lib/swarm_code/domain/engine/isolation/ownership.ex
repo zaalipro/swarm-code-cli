@@ -16,19 +16,23 @@ defmodule SwarmCode.Domain.Engine.Isolation.Ownership do
   @type marker :: %{
           pid: integer(),
           node_id: String.t(),
-          start_token: String.t() | nil
+          start_token: String.t() | nil,
+          base_sha: String.t() | nil
         }
 
   @doc "The marker's file name, for the git exclude list (spec 72 R5)."
   @spec marker_file() :: String.t()
   def marker_file, do: @marker_file
 
-  @doc "Write an ownership marker into `isolation_dir`."
-  @spec write(String.t(), String.t()) :: :ok | {:error, term()}
-  def write(isolation_dir, node_id) do
+  @doc """
+  Write an ownership marker into `isolation_dir`. `base_sha` is the commit the agent starts from,
+  once that is known.
+  """
+  @spec write(String.t(), String.t(), String.t() | nil) :: :ok | {:error, term()}
+  def write(isolation_dir, node_id, base_sha \\ nil) do
     pid = self_os_pid()
     token = process_start_token(pid)
-    marker = %{pid: pid, node_id: node_id, start_token: token}
+    marker = %{pid: pid, node_id: node_id, start_token: token, base_sha: base_sha}
     path = Path.join(isolation_dir, @marker_file)
     File.mkdir_p!(isolation_dir)
 
@@ -111,16 +115,18 @@ defmodule SwarmCode.Domain.Engine.Isolation.Ownership do
     end
   end
 
-  # spec 73 T12. spec 74 ARCHITECTURE-6: `{:removed, branch}` — the branch the
-  # dir had checked out (read before it goes), or `:kept`.
+  # spec 73 T12. spec 74 ARCHITECTURE-6: `{:removed, {branch, base}}` — the
+  # branch the dir had checked out and the commit its agent started from (read
+  # before it goes), or `:kept`.
   defp reclaim(subdir, project_root) do
     branch = if File.exists?(Path.join(subdir, ".git")), do: Git.current_branch(subdir)
+    base = base_sha(subdir)
 
     case preserve_work(subdir, project_root) do
       :ok ->
         Logger.info("swarm_code removing stale isolation dir: #{subdir}")
         File.rm_rf(subdir)
-        {:removed, branch}
+        {:removed, {branch, base}}
 
       {:error, reason} ->
         Logger.warning("swarm_code kept stale isolation dir #{subdir}: #{reason}")
@@ -128,20 +134,31 @@ defmodule SwarmCode.Domain.Engine.Isolation.Ownership do
     end
   end
 
+  defp base_sha(subdir) do
+    with {:ok, data} <- File.read(Path.join(subdir, @marker_file)),
+         {:ok, %{"base_sha" => base}} when is_binary(base) and base != "" <- Jason.decode(data) do
+      base
+    else
+      _unknown -> nil
+    end
+  end
+
   # spec 74 ARCHITECTURE-6: every dead dir used to leave its `swarm/<run>/<name>`
   # branch in the user's repository for good, most of them with nothing on
   # them. A branch with no commit the project's HEAD lacks is deleted — the
   # delete loses nothing; one with commits ahead is the user's recoverable
-  # work and stays.
-  defp drop_spent_branch(project_root, "swarm/" <> _ = branch) do
-    case Git.commits_ahead(project_root, "HEAD", branch) do
-      {:ok, 0} ->
-        Logger.info("swarm_code deleting spent branch #{branch}")
-        Git.branch_delete(project_root, branch)
-
-      _ahead_or_unknown ->
-        :ok
+  # work and stays. A branch that is still at the very commit its agent started
+  # from has nothing of the agent's either: that commit can be the copy of work
+  # that was merged earlier and is not committed in the project.
+  defp drop_spent_branch(project_root, {"swarm/" <> _ = branch, base}) do
+    if Git.commits_ahead(project_root, "HEAD", branch) == {:ok, 0} or
+         (base != nil and
+            Git.run(project_root, ["rev-parse", "refs/heads/" <> branch]) == {:ok, base <> "\n"}) do
+      Logger.info("swarm_code deleting spent branch #{branch}")
+      Git.branch_delete(project_root, branch)
     end
+
+    :ok
   end
 
   defp drop_spent_branch(_project_root, _other), do: :ok

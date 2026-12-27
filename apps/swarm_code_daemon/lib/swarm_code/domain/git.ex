@@ -66,8 +66,9 @@ defmodule SwarmCode.Domain.Git do
   @doc """
   Runs `git args` in `root`. Returns `{:ok, output}` on exit code 0.
 
-  `:timeout` (default 60 s) and `:executable` (default `"git"`, used by tests
-  that need a shim) are the only options.
+  `:timeout` (default 60 s), `:env` (`[{name, value}]`, added to the scrubbed
+  environment) and `:executable` (default `"git"`, used by tests that need a
+  shim) are the only options.
 
   spec 74 BUGS-8: every call carries the `@hardening` config overrides, a
   diff-printing subcommand gets `--no-ext-diff --no-textconv`, and
@@ -94,7 +95,8 @@ defmodule SwarmCode.Domain.Git do
       {:error, "not a directory: #{inspect(root)}"}
     else
       config = if opts[:hooks] == false, do: ["-c", "core.hooksPath=/dev/null"], else: []
-      do_run(root, config ++ harden(args), timeout, opts[:executable] || "git", caps)
+      env = RunCommand.clean_env() ++ (opts[:env] || [])
+      do_run(root, config ++ harden(args), timeout, opts[:executable] || "git", caps, env)
     end
   end
 
@@ -117,15 +119,17 @@ defmodule SwarmCode.Domain.Git do
   # spec 74 ARCHITECTURE-19: a thin wrapper over the shared bounded runner,
   # `OSProcess.run/3`; `on_cap: :drain` keeps git's contract (the bytes past
   # the bound are dropped while it runs to its exit code).
-  defp do_run(root, args, timeout, git, {max_bytes, max_chars}) do
+  defp do_run(root, args, timeout, git, {max_bytes, max_chars}, env) do
     executable = System.find_executable(git)
 
     if is_nil(executable) do
       {:error, "git failed: command not found: #{git}"}
     else
+      {executable, args} = as_the_user(executable, args)
+
       case SwarmCode.Domain.OSProcess.run(executable, args,
              cd: root,
-             env: RunCommand.clean_env(),
+             env: env,
              timeout: timeout,
              max_bytes: max_bytes,
              on_cap: :drain
@@ -138,6 +142,16 @@ defmodule SwarmCode.Domain.Git do
     end
   rescue
     e -> {:error, "git failed: " <> Exception.message(e)}
+  end
+
+  # The terminal's own files are private (`umask 077`), but what git writes in the user's project
+  # is the user's: a file that a merge creates there gets the permissions their own git gives it.
+  # Every argument stays one of its own and never becomes a part of the script.
+  defp as_the_user(git, args) do
+    case RunCommand.umask_prefix() do
+      "" -> {git, args}
+      umask -> {"/bin/sh", ["-c", umask <> ~s(exec "$@"), "sh", git | args]}
+    end
   end
 
   # spec 74 BUGS-13: the output used to lose up to 3 trailing bytes whenever
@@ -310,11 +324,14 @@ defmodule SwarmCode.Domain.Git do
   defp relative(path, ""), do: path
   defp relative(path, prefix), do: String.replace_prefix(path, prefix, "")
 
-  # spec 74 BUGS-72: where `root` sits in its repository — `"sub/"`, or `""`
-  # at the top — from `rev-parse --show-prefix`, cached per root under the
+  @doc """
+  Where `root` sits in its repository: `"sub/"`, or `""` at the top.
+  """
+  # spec 74 BUGS-72: from `rev-parse --show-prefix`, cached per root under the
   # `:project` tag (dropped with every project change). Only an answer is
   # cached: a folder that becomes a repository later is asked again.
-  defp prefix(root) do
+  @spec prefix(String.t()) :: String.t()
+  def prefix(root) do
     key = {:project, {:git_prefix, Path.expand(root)}}
 
     case SwarmCode.Domain.Cache.get(key) do
@@ -566,9 +583,90 @@ defmodule SwarmCode.Domain.Git do
     end
   end
 
+  @doc """
+  The commits of the current branch since `since` that merged one of `branches`, newest first and
+  short, by the message git and `merge_own/4` give them.
+  """
+  @spec merges_of(String.t(), [String.t()], DateTime.t()) ::
+          {:ok, [String.t()]} | {:error, String.t()}
+  def merges_of(root, branches, since) do
+    # The quote ends the name: a branch whose name starts like another one's is not that one.
+    named = Enum.map(branches, &"--grep=Merge branch '#{&1}'")
+
+    args = [
+      "log",
+      "--format=%h",
+      "--fixed-strings",
+      "-n",
+      "20",
+      "--since=#{DateTime.to_unix(since)}"
+    ]
+
+    with {:ok, out} <- run(root, args ++ named ++ ["HEAD", "--"], timeout: 10_000),
+         do: {:ok, String.split(out, "\n", trim: true)}
+  end
+
+  @doc """
+  Brings what `branch` did since `base` into the current branch of `root`, as one commit. For a
+  branch that has commits below its own work which are not the project's: `merge/3` would bring
+  them along. A conflict leaves everything as it was, like `merge/3`.
+  """
+  @spec merge_own(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, String.t()} | {:error, String.t() | {:conflicts, [String.t()]}}
+  def merge_own(root, base, branch, opts \\ []) do
+    run_opts = hooks_opts(root, opts)
+
+    with {:ok, base} <- validate_revision(base),
+         {:ok, branch} <- validate_revision(branch),
+         message = "Merge branch '#{branch}'",
+         tree = branch <> "^{tree}",
+         {:ok, commit} <- run(root, ["commit-tree", "-p", base, "-m", message, tree]) do
+      pick(root, String.trim(commit), run_opts)
+    end
+  end
+
+  # `--keep-redundant-commits`: work the project already has is an empty commit, as a merge
+  # would be, and no error.
+  defp pick(root, commit, run_opts) do
+    case run(root, ["cherry-pick", "--keep-redundant-commits", commit], run_opts) do
+      {:ok, out} ->
+        {:ok, out}
+
+      {:error, out} ->
+        conflicts = conflicted(root)
+
+        # Only what was started here is taken back: git refuses a second one beside the user's.
+        case run(root, ["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"]) do
+          {:ok, sha} ->
+            if String.trim(sha) == commit, do: run(root, ["cherry-pick", "--abort"], run_opts)
+
+          _none ->
+            :ok
+        end
+
+        if conflicts == [], do: {:error, out}, else: {:error, {:conflicts, conflicts}}
+    end
+  end
+
+  @doc "True when something is staged: git then makes no merge commit, whatever the files are."
+  @spec staged?(String.t()) :: boolean()
+  def staged?(root), do: match?({:ok, <<_, _::binary>>}, run(root, ["diff", "--cached", "--raw"]))
+
+  @doc """
+  Whether `rev` is a commit of the current branch's history. True as well when git does not
+  know it: only a clear no is one.
+  """
+  @spec in_history?(String.t(), String.t()) :: boolean()
+  def in_history?(root, rev) do
+    # Exit 1 without a word is the no; an unknown commit is a message.
+    with {:ok, rev} <- validate_revision(rev),
+         do: run(root, ["merge-base", "--is-ancestor", rev, "HEAD"]) != {:error, ""},
+         else: (_invalid -> true)
+  end
+
   # spec 74 BUGS-72: real names (`-z`), not quoted ones.
-  defp conflicted(root) do
-    case run(root, ["diff", "--name-only", "-z", "--diff-filter=U"]) do
+  defp conflicted(root, opts \\ []) do
+    case run(root, ["diff", "--name-only", "-z", "--diff-filter=U"], opts) do
       {:ok, out} -> out |> records() |> Enum.map(&String.replace_invalid/1)
       _ -> []
     end
@@ -603,42 +701,591 @@ defmodule SwarmCode.Domain.Git do
   @spec apply_patch(String.t(), binary(), keyword()) ::
           :ok | {:error, :conflicts | :already_applied | String.t()}
   def apply_patch(root, patch, opts \\ []) do
-    three_way? = Keyword.get(opts, :three_way, true)
-    tmp_dir = Path.join(root, ".swarm_code/tmp")
-    File.mkdir_p!(tmp_dir)
-    tmp_path = Path.join(tmp_dir, "delta_#{System.unique_integer([:positive])}.patch")
+    tmp_path = tmp_patch(root)
 
     try do
       File.write!(tmp_path, patch)
 
-      # Idempotency check: if the reverse patch applies cleanly, it's already in.
-      case run(root, ["apply", "--reverse", "--check", "--", tmp_path]) do
-        {:ok, _} ->
-          {:error, :already_applied}
-
-        {:error, _} ->
-          # spec 72 R3: `--3way` is not atomic — on a hunk it cannot merge it
-          # writes conflict markers into the working tree and leaves the paths
-          # unmerged in the index (exit 1), and `--3way --check` says
-          # "Applied … with conflicts" with exit 0. A plain dry run first, so a
-          # patch that does not apply never touches the caller's tree.
-          args = ["apply"] ++ if(three_way?, do: ["--3way"], else: []) ++ ["--", tmp_path]
-
-          with {:ok, _} <- run(root, ["apply", "--check", "--", tmp_path]),
-               {:ok, _} <- run(root, args, timeout: 60_000) do
-            :ok
-          else
-            {:error, msg} ->
-              if String.contains?(msg, "conflict") or String.contains?(msg, "does not apply") or
-                   String.contains?(msg, "patch failed"),
-                 do: {:error, :conflicts},
-                 else: {:error, msg}
-          end
+      case apply_file(root, tmp_path, opts) do
+        {:error, {:conflicts, _paths}} -> {:error, :conflicts}
+        other -> other
       end
     after
       File.rm(tmp_path)
     end
   end
+
+  @doc """
+  Applies the patch in `file` (an absolute path) to the repository of `root` and, unless
+  `three_way: false`, to its index as well. A patch that does not apply changes nothing and is
+  `{:error, {:conflicts, paths}}` when git names the files. One of a file that is not staged as
+  it is on disk changes nothing either, and the error names it.
+
+  Run from the top of the repository: below it git leaves out every file of the patch that is
+  not below as well, and calls a patch of such files alone applied.
+  """
+  @spec apply_file(String.t(), String.t(), keyword()) ::
+          :ok | {:error, {:conflicts, [String.t()]} | :already_applied | String.t()}
+  def apply_file(root, file, opts \\ []) do
+    three_way? = Keyword.get(opts, :three_way, true)
+    root = top(root)
+    parts = patch_parts(root, file)
+
+    if there_already?(root, file, parts, three_way?) do
+      {:error, :already_applied}
+    else
+      # spec 72 R3: `--3way` is not atomic — on a hunk it cannot merge it
+      # writes conflict markers into the working tree and leaves the paths
+      # unmerged in the index (exit 1). A plain dry run says whether the patch
+      # fits the files. It can find the place of a hunk elsewhere than the
+      # merge does, so the merge is tried on a copy of the index as well.
+      flags = if three_way?, do: ["--3way"], else: []
+
+      with {:ok, _} <- run(root, ["apply", "--check", "--", file]),
+           {:ok, _} <- if(three_way?, do: try_merge(root, file, parts), else: {:ok, :not_tried}),
+           :ok <- if(three_way?, do: all_staged(root, parts), else: :ok),
+           {:ok, _} <- run(root, ["apply"] ++ flags ++ ["--", file], timeout: 60_000) do
+        :ok
+      else
+        {:refused, words} -> {:error, words}
+        {:error, {:conflicts, _paths}} = error -> error
+        {:error, message} -> {:error, apply_error(root, file, message)}
+      end
+    end
+  end
+
+  # That the patch can be taken back in a dry run is not enough: git also finds the same text
+  # elsewhere in the file, and only warns about permissions that differ. So every file has to be
+  # as the patch leaves it, or merging the patch into it must change nothing any more. Taking the
+  # patch back and merging it again proves nothing: of equal lines, it takes back ones that the
+  # patch never brought.
+  defp there_already?(root, file, {:ok, parts, false} = patch, three_way?) do
+    with {:ok, _} <- run(root, ["apply", "--reverse", "--check", "--", file]) do
+      # A file that becomes a link is two parts, and the last one counts.
+      files = Map.new(parts)
+      left = as_left(root, files)
+
+      length(left) == map_size(files) or
+        (three_way? and try_merge(root, file, patch, left) == {:ok, :unchanged})
+    else
+      _no -> false
+    end
+  end
+
+  defp there_already?(_root, _file, _cut_or_unreadable, _three_way?), do: false
+
+  # What `git apply --3way` would do to the files as they are on disk, tried on a copy of the
+  # index: neither the index nor a file is touched. The copy is brought to what is on disk first:
+  # git checks a file out that is in the index and missing on disk, whatever index it was given.
+  # Files that are `done` are left out: git does not delete or rename one that is gone already.
+  defp try_merge(root, file, patch, done \\ [])
+
+  defp try_merge(_root, _file, {:error, _reason} = unreadable, _done), do: unreadable
+
+  defp try_merge(_root, _file, {:ok, _parts, true}, _done),
+    do: {:refused, "it changes too many files to be merged beside staged work; commit that first"}
+
+  defp try_merge(root, file, {:ok, parts, false}, done) do
+    with {:ok, index} <- run(root, ["rev-parse", "--git-path", "index"]) do
+      index = Path.expand(String.trim_trailing(index, "\n"), root)
+      copy = "#{index}.swarm-code-#{System.unique_integer([:positive])}"
+      opts = [env: [{"GIT_INDEX_FILE", copy}], timeout: 60_000]
+      # These are patterns.
+      done = Enum.map(done, &("--exclude=" <> Regex.replace(~r/[*?\[\\]/, &1, "\\\\\\0")))
+
+      try do
+        case File.cp(index, copy) do
+          # There is no index before anything was added.
+          copied when copied in [:ok, {:error, :enoent}] ->
+            with :ok <- stage_from_disk(root, patch_paths(parts), opts),
+                 do: merge_copy(root, done ++ ["--", file], opts)
+
+          {:error, reason} ->
+            {:error, "could not copy git's index: #{:file.format_error(reason)}"}
+        end
+      after
+        File.rm(copy)
+        File.rm(copy <> ".lock")
+      end
+    end
+  end
+
+  defp merge_copy(root, args, opts) do
+    before = run(root, ["write-tree"], opts)
+
+    case run(root, ["apply", "--cached", "--3way"] ++ args, opts) do
+      {:ok, _out} ->
+        same? = match?({:ok, _tree}, before) and run(root, ["write-tree"], opts) == before
+        {:ok, if(same?, do: :unchanged, else: :changed)}
+
+      {:error, message} ->
+        case conflicted(root, opts) do
+          [] -> {:error, message}
+          paths -> {:error, {:conflicts, paths}}
+        end
+    end
+  end
+
+  # Both names of a renamed file.
+  defp patch_paths(parts) do
+    for {name, part} <- parts,
+        path <- [name, part[:rename]],
+        is_binary(path),
+        uniq: true,
+        do: path
+  end
+
+  # git merges a patch only into a file that is staged as it is on disk, and puts one that is
+  # staged and missing on disk back there before anything else.
+  defp all_staged(root, {:ok, parts, false}) do
+    with {:ok, unstaged} <- differing(root, []) do
+      unstaged = MapSet.new(unstaged)
+
+      case Enum.filter(patch_paths(parts), &(&1 in unstaged)) do
+        [] ->
+          :ok
+
+        paths ->
+          {names, more} = Enum.split(paths, 20)
+
+          {:refused,
+           "git merges only into files that are staged as they are on disk, and these are not: " <>
+             Enum.map_join(names, ", ", &String.replace_invalid/1) <>
+             if(more == [], do: "", else: " and #{length(more)} more") <>
+             ". Nothing was merged; stage them with `git add -A -- <file>` in #{root}, then " <>
+             "merge again"}
+      end
+    end
+  end
+
+  # The names of the files that have the content and the permissions the patch gives them, or are
+  # gone. The content goes by the ids in the patch. A file that was only renamed has none: its
+  # new name counts as soon as the old one is gone.
+  defp as_left(root, files) do
+    left =
+      for {name, part} <- files,
+          same_kind?(Path.join(root, name), part),
+          do: {name, part[:id]}
+
+    {known, others} = Enum.split_with(left, &elem(&1, 1))
+    same_content(root, known) ++ Enum.map(others, &elem(&1, 0))
+  end
+
+  defp same_kind?(path, part) do
+    case File.lstat(path) do
+      {:ok, %{type: :symlink}} -> !part[:gone] and part[:to] == "120000"
+      {:ok, %{type: :regular, mode: mode}} -> !part[:gone] and part[:to] in [nil, git_mode(mode)]
+      # A folder can have taken the place of a file that is gone. A repository in the project is one.
+      {:ok, %{type: :directory}} -> part[:gone] == true and part[:to] != "160000"
+      _nothing_or_other -> part[:gone] == true
+    end
+  end
+
+  defp git_mode(mode), do: if(Bitwise.band(mode, 0o100) == 0, do: "100644", else: "100755")
+
+  defp same_content(root, files) do
+    {links, texts} =
+      files
+      |> Enum.map(fn {name, id} -> {name, id, File.read_link(Path.join(root, name))} end)
+      |> Enum.split_with(&match?({_name, _id, {:ok, _target}}, &1))
+
+    links =
+      for {name, id, {:ok, target}} <- links,
+          blob = "blob #{byte_size(target)}\0" <> target,
+          :sha |> :crypto.hash(blob) |> Base.encode16(case: :lower) |> String.starts_with?(id),
+          do: name
+
+    links ++ (texts |> Enum.chunk_every(200) |> Enum.flat_map(&same_texts(root, &1)))
+  end
+
+  # git hashes a file as it would store it.
+  defp same_texts(root, files) do
+    with {:ok, out} <- run(root, ["hash-object", "--"] ++ Enum.map(files, &elem(&1, 0))),
+         ids = String.split(out, "\n", trim: true),
+         true <- length(ids) == length(files) do
+      for {{name, id, _no_link}, hash} <- Enum.zip(files, ids),
+          String.starts_with?(hash, id),
+          do: name
+    else
+      _not_all -> []
+    end
+  end
+
+  # git names a file it could not change as " <path>:", whatever language it speaks.
+  defp apply_error(root, file, message) do
+    named =
+      case changed_paths(root, {:patch, file}) do
+        {:ok, %{changes: changes}} ->
+          for %{path: path} <- changes, String.contains?(message, " " <> path <> ":"), do: path
+
+        {:error, _unreadable} ->
+          []
+      end
+
+    cond do
+      named != [] -> {:conflicts, Enum.map(named, &String.replace_invalid/1)}
+      message =~ ~r/conflict|does not apply|patch failed/ -> {:conflicts, []}
+      true -> message
+    end
+  end
+
+  # A file of its own for a patch on its way in or out, in ncode's own folder of the tree.
+  defp tmp_patch(root) do
+    dir = Path.join(root, ".swarm_code/tmp")
+    File.mkdir_p!(dir)
+    Path.join(dir, "delta_#{System.unique_integer([:positive])}.patch")
+  end
+
+  @doc """
+  Runs `fun` with a file that holds what `branch` changed since `base`, as a patch. The file is
+  written by git itself, so its size costs no memory, and is gone afterwards.
+  """
+  @spec with_branch_patch(String.t(), String.t(), String.t(), (String.t() -> result)) ::
+          result | {:error, String.t()}
+        when result: term()
+  def with_branch_patch(root, base, branch, fun) do
+    file = tmp_patch(root)
+
+    try do
+      with {:ok, base} <- validate_revision(base),
+           {:ok, branch} <- validate_revision(branch),
+           {:ok, _} <- run(root, ["diff", "--binary", "--output=" <> file, base, branch, "--"]) do
+        fun.(file)
+      end
+    after
+      File.rm(file)
+    end
+  end
+
+  @typedoc """
+  One path a patch or a merge changes, relative to `top`. `from` is the old name of a renamed
+  file (which is a change of its own), `kind` is `:other` for what is not a plain file on one
+  side: a link, a submodule. `gone?` is true when nothing is left at the path, `mode?` when the
+  permissions of a file that stays where it is change.
+  """
+  @type change :: %{
+          path: String.t(),
+          from: String.t() | nil,
+          kind: :file | :other,
+          gone?: boolean(),
+          mode?: boolean()
+        }
+
+  # Names only: far more than any merge that is still worth listing.
+  @list_bytes 4_000_000
+
+  @doc """
+  What a patch file, or merging `branch` into HEAD, changes. `base` is the commit the branch
+  starts from, nil for the last one it shares with HEAD.
+
+  `top` is the folder of the repository that holds `root`: a project can be a folder inside its
+  repository, and git names every path from the top. `cut?` is true when the list was longer
+  than what is read, so it is not the whole list.
+  """
+  @spec changed_paths(String.t(), {:patch, String.t()} | {:merge, String.t() | nil, String.t()}) ::
+          {:ok, %{top: String.t(), changes: [change()], cut?: boolean()}} | {:error, String.t()}
+  def changed_paths(root, {:patch, file}) do
+    top = top(root)
+
+    with {:ok, parts, cut?} <- patch_parts(top, file) do
+      {:ok,
+       %{
+         top: top,
+         changes: parts |> Enum.flat_map(&patch_change/1) |> merge_changes(),
+         cut?: cut?
+       }}
+    end
+  end
+
+  def changed_paths(root, {:merge, base, branch}) do
+    with {:ok, branch} <- validate_revision(branch),
+         {:ok, base} <- merge_start(root, base, branch),
+         {:ok, theirs, cut?} <- raw_diff(root, [], base, branch),
+         {:ok, ours, ours_cut?} <- raw_diff(root, ["--diff-filter=R"], base, "HEAD") do
+      # A file the branch edits and the project has renamed since is edited under its new name.
+      renamed = for %{path: new, from: old} when is_binary(old) <- ours, into: %{}, do: {old, new}
+
+      changes =
+        for %{path: path} = change <- theirs do
+          if new = !change.gone? && renamed[path], do: %{change | path: new}, else: change
+        end
+
+      {:ok, %{top: top(root), changes: merge_changes(changes), cut?: cut? or ours_cut?}}
+    end
+  end
+
+  defp merge_start(root, nil, branch), do: merge_base(root, branch)
+  defp merge_start(_root, base, _branch), do: validate_revision(base)
+
+  @doc "The last commit `branch` shares with HEAD."
+  @spec merge_base(String.t(), String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def merge_base(root, branch) do
+    with {:ok, branch} <- validate_revision(branch),
+         {:ok, sha} <- run(root, ["merge-base", "HEAD", branch]),
+         do: {:ok, String.trim(sha)}
+  end
+
+  @doc """
+  The top folder of the repository `root` is in, spelled like `root` where that is possible (a
+  link can lead into the middle of a repository).
+  """
+  @spec top(String.t()) :: String.t()
+  def top(root) do
+    prefix = prefix(root)
+    expanded = Path.expand(root)
+
+    if prefix == "" or String.ends_with?(expanded <> "/", "/" <> prefix) do
+      prefix |> Path.split() |> Enum.reduce(expanded, fn _segment, dir -> Path.dirname(dir) end)
+    else
+      case run(root, ["rev-parse", "--show-toplevel"]) do
+        {:ok, top} -> String.trim_trailing(top, "\n")
+        {:error, _reason} -> expanded
+      end
+    end
+  end
+
+  # The names, from the top of the repository, of the files that `git diff` finds different.
+  defp differing(top, args) do
+    args = ~w(diff --name-only -z --no-renames --ignore-submodules=all) ++ args
+
+    with {:ok, out} <- run(top, args, raw: true, max_bytes: @list_bytes) do
+      if truncated?(out),
+        do: {:error, "too many files are changed to compare them all"},
+        else: {:ok, records(out)}
+    end
+  end
+
+  @doc """
+  Which of `paths`, named from the top of the repository, are staged with exactly what is on disk:
+  a file that is staged as gone is gone. None when git cannot say.
+  """
+  @spec staged_as_on_disk(String.t(), [String.t()]) :: [String.t()]
+  def staged_as_on_disk(_top, []), do: []
+
+  def staged_as_on_disk(top, paths) do
+    with {:ok, staged} <- differing(top, ["--cached", "--diff-filter=d"]),
+         {:ok, gone} <- differing(top, ["--cached", "--diff-filter=D"]),
+         {:ok, unstaged} <- differing(top, []) do
+      # One that git no longer has and that is still there is no difference to `git diff`. A
+      # folder in its place is not that file.
+      still? = &match?({:ok, %{type: type}} when type != :directory, File.lstat(&1))
+      gone = Enum.reject(gone, &still?.(Path.join(top, &1)))
+      same = MapSet.difference(MapSet.new(staged ++ gone), MapSet.new(unstaged))
+      Enum.filter(paths, &(&1 in same))
+    else
+      {:error, _reason} -> []
+    end
+  end
+
+  @doc """
+  Stages `paths`, named from the top of the repository, as they are on disk: one that is not there
+  goes from the index, and one that git ignores is staged all the same.
+  """
+  @spec stage_from_disk(String.t(), [String.t()], keyword()) :: :ok | {:error, String.t()}
+  def stage_from_disk(top, paths, opts \\ []) do
+    kinds =
+      for path <- paths,
+          {:ok, %{type: kind}} <- [File.lstat(Path.join(top, path))],
+          do: {path, kind}
+
+    folders = for {path, :directory} <- kinds, do: path
+    links = for {path, :symlink} <- kinds, do: path <> "/"
+
+    # git refuses both a folder and what is behind a link. It takes out of the index what stands
+    # in the way of a file in that folder or of that link. A file that it was told not to look at
+    # (`skip-worktree`) would go from the index, although it is there.
+    stage = ~w(update-index --add --remove --replace --ignore-skip-worktree-entries --)
+
+    (paths -- folders)
+    |> Enum.reject(&String.starts_with?(&1, links))
+    |> Enum.chunk_every(200)
+    |> Enum.reduce_while(:ok, fn some, :ok ->
+      case run(top, stage ++ some, opts) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  @no_mode "000000"
+
+  defp change(fields),
+    do:
+      Map.merge(%{path: "", from: nil, kind: :file, gone?: false, mode?: false}, Map.new(fields))
+
+  defp raw_diff(root, flags, from, to) do
+    args = ["diff", "--raw", "-z", "-M", "--no-abbrev"] ++ flags ++ [from, to, "--"]
+
+    with {:ok, out} <- run(root, args, raw: true, max_bytes: @list_bytes),
+         do: {:ok, out |> records() |> raw_changes([]), truncated?(out)}
+  end
+
+  # `:<old mode> <new mode> <old id> <new id> <status>`, then the path, or both of a rename.
+  defp raw_changes([":" <> header, path | rest], acc) do
+    case String.split(header, " ") do
+      [old, new, _old_id, _new_id, <<status, _similarity::binary>>] ->
+        change = raw_change(old, new)
+
+        case {status, rest} do
+          {?R, [to | rest]} ->
+            raw_changes(rest, [
+              %{change | path: to, from: path, mode?: false},
+              %{change | path: path, gone?: true, mode?: false} | acc
+            ])
+
+          _one_path ->
+            raw_changes(rest, [%{change | path: path} | acc])
+        end
+
+      _other ->
+        raw_changes(rest, acc)
+    end
+  end
+
+  defp raw_changes(_end_or_cut, acc), do: Enum.reverse(acc)
+
+  defp raw_change(old, new) do
+    plain? = plain_mode?(old) and plain_mode?(new)
+
+    change(
+      kind: if(plain?, do: :file, else: :other),
+      gone?: new == @no_mode,
+      mode?: plain? and old != new and @no_mode not in [old, new]
+    )
+  end
+
+  defp plain_mode?(mode), do: mode == @no_mode or String.starts_with?(mode, "100")
+
+  # One entry a path: a file that becomes a link is two parts of a patch.
+  defp merge_changes(changes) do
+    changes
+    |> Enum.group_by(& &1.path)
+    |> then(fn grouped ->
+      for path <- changes |> Enum.map(& &1.path) |> Enum.uniq() do
+        entries = grouped[path]
+
+        change(
+          path: path,
+          from: Enum.find_value(entries, & &1.from),
+          kind: if(Enum.any?(entries, &(&1.kind == :other)), do: :other, else: :file),
+          gone?: Enum.all?(entries, & &1.gone?),
+          mode?: Enum.any?(entries, & &1.mode?)
+        )
+      end
+    end)
+  end
+
+  defp patch_change({name, header}) do
+    kind = if header[:other], do: :other, else: :file
+
+    new =
+      change(
+        path: name,
+        from: header[:rename],
+        kind: kind,
+        gone?: header[:gone] == true,
+        mode?: header[:mode] == true and !header[:rename]
+      )
+
+    if header[:rename],
+      do: [new, change(path: header[:rename], kind: kind, gone?: true)],
+      else: [new]
+  end
+
+  # The parts of a patch: the name of a file and what the header says of it. A third element
+  # that is true says that there are more; these have names only.
+  defp patch_parts(top, file) do
+    # `nowarn`: a remark about whitespace would stand between the names.
+    args = ["apply", "--numstat", "-z", "--whitespace=nowarn", "--", file]
+
+    with {:ok, out} <- run(top, args, raw: true, max_bytes: @list_bytes) do
+      names = out |> records() |> Enum.map(&(&1 |> String.split("\t", parts: 3) |> List.last()))
+
+      if truncated?(out),
+        do: {:ok, Enum.map(names, &{&1, %{}}), true},
+        else: with_headers(names, file)
+    end
+  end
+
+  defp with_headers(names, file) do
+    with {:ok, headers} <- patch_headers(file) do
+      if length(names) == length(headers),
+        do: {:ok, Enum.zip(names, headers), false},
+        else: {:error, "git and the patch do not agree about the files it changes"}
+    end
+  end
+
+  # As much of a line as is looked at: the longest name there is, as git writes one it quotes.
+  @line_bytes 20_000
+
+  # What the header lines of each part of a patch say, in the order of `--numstat`. The lines of
+  # a text or a binary part never start like one: they start with a sign or have no spaces. One
+  # of those can be as long as its file, so the patch is read in chunks and no line is put
+  # together past its start.
+  defp patch_headers(file) do
+    {last, parts} =
+      file
+      |> File.stream!(65_536)
+      |> Enum.reduce({"", []}, fn chunk, {start, parts} ->
+        [rest | lines] = :binary.split(chunk, "\n", [:global])
+        Enum.reduce(lines, {start_of(start, rest), parts}, &{start_of("", &1), header_line(&2)})
+      end)
+
+    {:ok, Enum.reverse(header_line({last, parts}))}
+  rescue
+    error in File.Error -> {:error, Exception.message(error)}
+  end
+
+  defp start_of(start, rest),
+    do: start <> binary_part(rest, 0, min(byte_size(rest), @line_bytes - byte_size(start)))
+
+  defp header_line({"diff --git " <> _names, parts}), do: [%{} | parts]
+  defp header_line({_before_the_first, []}), do: []
+  defp header_line({line, [part | parts]}), do: [patch_header(line, part) | parts]
+
+  defp patch_header("rename from " <> name, part), do: Map.put(part, :rename, unquote_name(name))
+
+  defp patch_header("new mode " <> mode, part),
+    do: mode |> file_mode(part) |> Map.put(:mode, true)
+
+  defp patch_header("new file mode " <> mode, part), do: file_mode(mode, part)
+
+  defp patch_header("deleted file mode " <> mode, part),
+    do: mode |> file_mode(part) |> Map.put(:gone, true)
+
+  defp patch_header("index " <> ids, part) do
+    [ids | mode] = String.split(ids)
+    part = if mode == [], do: part, else: file_mode(hd(mode), part)
+
+    case String.split(ids, "..") do
+      [_old, new] when not is_map_key(part, :gone) -> Map.put(part, :id, :binary.copy(new))
+      _gone -> part
+    end
+  end
+
+  defp patch_header(_line, part), do: part
+
+  # `to` is the mode of the file that the patch leaves.
+  defp file_mode(mode, part) do
+    part = Map.put(part, :to, mode |> String.trim() |> :binary.copy())
+    if plain_mode?(mode), do: part, else: Map.put(part, :other, true)
+  end
+
+  # git writes a name with a quote, a backslash or a control character as a C string. Copied, as
+  # all that is kept of a header: a part of a chunk would keep the chunk.
+  defp unquote_name("\"" <> quoted), do: quoted |> String.replace_suffix("\"", "") |> unescape([])
+  defp unquote_name(name), do: :binary.copy(name)
+
+  @escapes %{?a => 7, ?b => 8, ?t => 9, ?n => 10, ?v => 11, ?f => 12, ?r => 13}
+
+  defp unescape(<<"\\", a, b, c, rest::binary>>, acc) when a in ?0..?3 and b in ?0..?7,
+    do: unescape(rest, [acc, (a - ?0) * 64 + (b - ?0) * 8 + (c - ?0)])
+
+  defp unescape(<<"\\", char, rest::binary>>, acc),
+    do: unescape(rest, [acc, Map.get(@escapes, char, char)])
+
+  defp unescape(<<char, rest::binary>>, acc), do: unescape(rest, [acc, char])
+  defp unescape(<<>>, acc), do: IO.iodata_to_binary(acc)
 
   @doc """
   Adds `line` to the repository's `info/exclude` when it is not there yet.

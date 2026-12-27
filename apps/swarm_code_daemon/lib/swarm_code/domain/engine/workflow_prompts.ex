@@ -128,8 +128,10 @@ defmodule SwarmCode.Domain.Engine.WorkflowPrompts do
                               path. `read_report(name)` reads one back (nil when missing).
       integrate(result)       Merges the branch of an `isolation: :worktree` agent. Pass the
                               agent's own text result (it ends with `[Changes on branch …]`) or a
-                              branch name. An isolated writer you want to integrate must NOT use
-                              `schema:` — its answer would be JSON with no branch in it.
+                              branch name. Returns :ok (also when the agent changed no file) or
+                              {:error, reason}: check it, a conflict merges nothing. An isolated
+                              writer you want to integrate must NOT use `schema:` — its answer
+                              would be JSON with no branch in it.
 
     Structured output (`schema:`) uses this subset: type (:object :array :string :integer :number
     :boolean), properties, required (atoms), items, enum, minimum, maximum, description. The host
@@ -308,8 +310,14 @@ defmodule SwarmCode.Domain.Engine.WorkflowPrompts do
               name: String.slice(task.title, 0, 24))
 
           if present?(r) and String.contains?(r, "STATUS: done") do
-            integrate(r)
-            {:cont, acc ++ [task.title]}
+            case integrate(r) do
+              :ok ->
+                {:cont, acc ++ [task.title]}
+
+              {:error, reason} ->
+                log("could not merge \#{task.title}: \#{reason}")
+                {:halt, acc}
+            end
           else
             log("blocked on \#{task.title}: \#{last_error() || "see the agent's report"}")
             {:halt, acc}

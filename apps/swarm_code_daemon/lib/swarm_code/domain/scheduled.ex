@@ -11,7 +11,7 @@ defmodule SwarmCode.Domain.Scheduled do
   alias SwarmCode.Domain.Conversations
   alias SwarmCode.Domain.Conversations.Conversation
   alias SwarmCode.Domain.Engine
-  alias SwarmCode.Domain.Engine.CrashReport
+  alias SwarmCode.Domain.Engine.{CrashReport, Questions}
   alias SwarmCode.Domain.Providers
   alias SwarmCode.Domain.Repo
   alias SwarmCode.Domain.Scheduled.{Run, Task}
@@ -104,7 +104,13 @@ defmodule SwarmCode.Domain.Scheduled do
 
   # spec 56 T2: the sidebar's task nodes — the newest six runs of every task
   # in one window-ranked select, and the run count in one grouped select.
-  @doc "The newest `limit` runs of every task in `task_ids`, newest first (spec 56 T2)."
+  @doc """
+  The newest `limit` runs of every task in `task_ids`, newest first (spec 56 T2).
+
+  When the newest is a time that was left out for a run that goes on, the occurrence of that run
+  (`going/1`) is one of them, in the place of the oldest if it would not have one, and shows what
+  goes on instead of how its own run ended.
+  """
   @spec recent_runs_by_task([binary()], pos_integer()) :: %{binary() => [map()]}
   def recent_runs_by_task([], _limit), do: %{}
 
@@ -115,21 +121,26 @@ defmodule SwarmCode.Domain.Scheduled do
     # occurrence ever with `row_number()`. The branch list is evaluated once
     # (a correlated subquery was re-run per outer row); the outer ORDER BY is
     # what orders the result, since UNION ALL order is unspecified.
-    # SQLite caps a compound SELECT at 500 terms: 200 tasks per statement.
+    # SQLite caps a compound SELECT at 500 terms: 200 tasks of two terms per statement.
     task_ids
     |> Enum.uniq()
     |> Enum.chunk_every(200)
-    |> Enum.flat_map(fn ids -> ids |> Enum.map(&newest_runs(&1, limit)) |> run_rows() end)
-    |> Enum.group_by(& &1.task_id, &Map.drop(&1, [:task_id, :archived?]))
+    |> Enum.flat_map(fn ids ->
+      ids |> Enum.flat_map(&[newest_run(&1), newest_runs(&1, limit)]) |> run_rows()
+    end)
+    |> Enum.group_by(& &1.task_id)
+    |> with_going_runs()
+    |> Map.new(fn {id, rows} -> {id, rows |> newest_with_last_run(limit) |> bare()} end)
   end
 
   @doc """
-  What the chat sidebar draws under its tasks, from one read: `{shown, newest}`, both in the
-  shape of `recent_runs_by_task/2` (pass 91).
+  What the chat sidebar draws under its tasks, from one read (and a few more for a task whose
+  newest time was left out, see `going/1`): `{shown, newest}`, both as `recent_runs_by_task/2`
+  (pass 91).
 
   `shown` is the newest `limit` runs of each task whose session is not archived. `newest` is
   each task's newest run whatever became of its session, for `statuses/2`: archiving a session
-  does not change how its task did.
+  does not change how its task did, nor does a time that was left out for a run that goes on.
   """
   @spec sidebar_runs([binary()], pos_integer()) ::
           {%{binary() => [map()]}, %{binary() => [map()]}}
@@ -142,18 +153,83 @@ defmodule SwarmCode.Domain.Scheduled do
       # Two terms per task of the 500 a compound SELECT may have.
       |> Enum.chunk_every(200)
       |> Enum.flat_map(fn ids ->
-        ids |> Enum.flat_map(&[newest_runs(&1, 1), listed_runs(&1, limit)]) |> run_rows()
+        ids |> Enum.flat_map(&[newest_run(&1), listed_runs(&1, limit)]) |> run_rows()
       end)
-      |> Enum.group_by(& &1.task_id, &Map.delete(&1, :task_id))
+      |> Enum.group_by(& &1.task_id)
+      |> with_going_runs()
 
     shown =
       Map.new(by_task, fn {id, rows} ->
-        {id, for(row <- rows, not row.archived?, do: Map.delete(row, :archived?))}
+        {id, rows |> Enum.reject(& &1.archived?) |> newest_with_last_run(limit) |> bare()}
       end)
 
-    newest = Map.new(by_task, fn {id, [row | _]} -> {id, [Map.delete(row, :archived?)]} end)
+    newest =
+      Map.new(by_task, fn {id, rows} -> {id, rows |> last_run() |> List.wrap() |> bare()} end)
+
     {shown, newest}
   end
+
+  defp bare(rows), do: Enum.map(rows, &Map.drop(&1, [:id, :task_id, :archived?]))
+
+  @going ~w(running paused waiting_user)
+
+  # A time is left out for a run that goes on, which need not be the last one: a newer one, started
+  # by hand, may be over. Only the tasks whose newest time was left out are asked for theirs.
+  defp with_going_runs(by_task) do
+    going = going(by_task)
+
+    if going == %{} do
+      by_task
+    else
+      [from(r in Run, where: r.id in ^Map.keys(going), select: %{id: r.id})]
+      |> run_rows()
+      |> Enum.group_by(& &1.task_id)
+      |> Map.merge(by_task, fn _id, going, rows ->
+        (rows ++ going)
+        |> Enum.uniq_by(& &1.id)
+        |> Enum.sort_by(& &1.scheduled_for, {:desc, DateTime})
+      end)
+      |> Map.new(fn {id, rows} -> {id, Enum.map(rows, &as_it_goes(&1, going))} end)
+    end
+  end
+
+  @doc """
+  The occurrences that `busy/1` counts, of the tasks whose newest time was left out: occurrence id
+  to the run that goes on (its own, one that run started, or the one that continues it) and its
+  status. `by_task` holds the rows of each task, the newest first.
+  """
+  @spec going(%{binary() => [map()]}) :: %{binary() => %{run_id: binary(), status: String.t()}}
+  def going(by_task) do
+    # Of several runs of one occurrence the last counts: "waiting_user", else "running".
+    for {task_id, [newest | _]} <- by_task,
+        busy_skip?(newest),
+        run <- task_id |> going_runs() |> Enum.sort_by(& &1.status),
+        into: %{},
+        do: {run.occurrence_id, Map.take(run, [:run_id, :status])}
+  end
+
+  @doc "The row of an occurrence with the run that goes on (`going/1`) if its own run is over."
+  @spec as_it_goes(map(), %{binary() => map()}) :: map()
+  def as_it_goes(%{status: status} = row, _going) when status in @going, do: row
+  def as_it_goes(row, going), do: Map.merge(row, Map.get(going, row.id, %{}))
+
+  # Of rows that are the newest of a task, newest first, and older ones that go on.
+  defp newest_with_last_run(rows, limit) do
+    newest = Enum.take(rows, limit)
+    last = last_run(rows)
+    if last == nil or last in newest, do: newest, else: Enum.take(rows, limit - 1) ++ [last]
+  end
+
+  # The run that says how the task does: its newest one, or while times are left out the one that
+  # goes on. A time that was left out for a run is none.
+  defp last_run([%{status: newest} | _] = rows) do
+    going = if newest in Run.busy_skips(), do: Enum.find(rows, &(&1.status in @going))
+    going || Enum.find(rows, &(not busy_skip?(&1)))
+  end
+
+  defp last_run([]), do: nil
+
+  defp busy_skip?(%{status: status}), do: status in Run.busy_skips()
 
   # The newest `limit` runs of one task, and those of them whose session is in the lists (an
   # occurrence that has no session yet counts as one).
@@ -165,6 +241,10 @@ defmodule SwarmCode.Domain.Scheduled do
       select: %{id: r.id}
     )
   end
+
+  # Passes over the times that were left out for a run that goes on.
+  defp newest_run(task_id),
+    do: from(r in newest_runs(task_id, 1), where: r.status not in ^Run.busy_skips())
 
   defp listed_runs(task_id, limit) do
     from(r in newest_runs(task_id, limit),
@@ -186,6 +266,7 @@ defmodule SwarmCode.Domain.Scheduled do
       on: c.id == r.conversation_id,
       order_by: [asc: r.task_id, desc: r.scheduled_for],
       select: %{
+        id: r.id,
         task_id: r.task_id,
         run_id: r.run_id,
         conversation_id: r.conversation_id,
@@ -215,7 +296,8 @@ defmodule SwarmCode.Domain.Scheduled do
   @doc """
   The sidebar status of every task (spec 08 §22): `:paused` when it is
   disabled, `:running` while its newest run is going, `:failed` when that run
-  failed, `:next` otherwise.
+  failed, `:next` otherwise. A time that was left out for a run that goes on is
+  not a run; that run counts then, also when a newer one is over.
   """
   @spec statuses([Task.t()]) :: %{binary() => :paused | :running | :failed | :next}
   def statuses(tasks) when is_list(tasks) do
@@ -235,16 +317,12 @@ defmodule SwarmCode.Domain.Scheduled do
           %{binary() => :paused | :running | :failed | :next}
   def statuses(tasks, recent) when is_list(tasks) and is_map(recent) do
     Map.new(tasks, fn task ->
-      latest =
-        case Map.get(recent, task.id) do
-          [%{status: status} | _] -> status
-          _none -> nil
-        end
+      latest = last_run(Map.get(recent, task.id, []))[:status]
 
       status =
         cond do
           not task.enabled -> :paused
-          latest in ["running", "paused", "waiting_user"] -> :running
+          latest in @going -> :running
           latest == "failed" -> :failed
           true -> :next
         end
@@ -298,6 +376,85 @@ defmodule SwarmCode.Domain.Scheduled do
   defp announce(other), do: other
 
   ## running
+
+  @doc """
+  What the runs of the task do that are not over: one waits for the user, one works, or all of
+  them are paused. nil when none is left.
+
+  A run of the task is the run of one of its occurrences, with everything that run started and
+  the run that continues it after a Resume. What the user asks in the session of an earlier
+  occurrence is not one.
+  """
+  @spec busy(Task.t()) :: :waiting | :running | :paused | nil
+  def busy(%Task{id: task_id}) do
+    going = task_id |> going_runs() |> Enum.map(& &1.status)
+
+    cond do
+      "waiting_user" in going -> :waiting
+      "running" in going or launching?(task_id) -> :running
+      going != [] -> :paused
+      true -> nil
+    end
+  end
+
+  defp going_runs(task_id) do
+    runs = unfinished_runs(task_id)
+    asking = MapSet.new(Questions.list(), & &1.run_id)
+
+    for run <- runs, occurrence_id = occurrence_id(run, task_id) do
+      status =
+        cond do
+          run.id in asking -> "waiting_user"
+          run.status in ["waiting_user", "paused"] -> run.status
+          true -> "running"
+        end
+
+      %{occurrence_id: occurrence_id, run_id: run.id, status: status}
+    end
+  end
+
+  # The unfinished runs in the sessions of the task's occurrences. One that reads "running", has no
+  # process and is not being resumed was cut off, and a paused one whose turn was edited waits for
+  # nobody. A workflow starts the turn that goes on with it before its process ends, so if that
+  # turn is not among the runs, the workflow was worked on before they were read.
+  defp unfinished_runs(task_id) do
+    before = worked_on()
+
+    runs =
+      Repo.all(
+        from(r in Conversations.Run,
+          join: s in Run,
+          on: s.conversation_id == r.conversation_id,
+          where: s.task_id == ^task_id,
+          where:
+            r.status == "running" or
+              (r.status in ["paused", "waiting_user"] and is_nil(r.superseded_at)) or
+              (r.kind == "workflow" and r.status == "done" and r.id in ^before),
+          distinct: true,
+          select: map(r, [:id, :status, :launched_by_run_id, :resumed_from_run_id])
+        )
+      )
+
+    worked_on = before ++ worked_on()
+    Enum.filter(runs, &(&1.status != "running" or &1.id in worked_on))
+  end
+
+  # In this order: a run that is resumed has its process before it is no longer taken up.
+  defp worked_on, do: SwarmCode.Domain.Workflows.runs_taken_up() ++ Engine.running_run_ids()
+
+  # The occurrence whose run it is, or whose run started it or is continued by it.
+  defp occurrence_id(%{id: id} = run, task_id) do
+    own = from(s in Run, where: s.task_id == ^task_id and s.run_id == ^id, limit: 1, select: s.id)
+
+    with nil <- Repo.one(own),
+         %{} = earlier <-
+           Conversations.get_run(run.launched_by_run_id || run.resumed_from_run_id),
+         do: occurrence_id(earlier, task_id)
+  end
+
+  # An occurrence that is being started has no run yet.
+  defp launching?(task_id),
+    do: Repo.exists?(from(s in Run, where: s.task_id == ^task_id and s.status == "claimed"))
 
   @doc """
   Starts the task right now, off-schedule. The stored schedule is untouched
@@ -606,12 +763,17 @@ defmodule SwarmCode.Domain.Scheduled do
     claimed |> Run.changeset(%{status: "failed"}) |> Repo.update()
   end
 
-  @doc "Marks the occurrence as skipped and moves the schedule on."
-  @spec skip(Task.t(), DateTime.t()) :: :ok
-  def skip(%Task{} = task, scheduled_for) do
+  @doc """
+  Marks the occurrence as skipped and moves the schedule on. `reason` is `busy/1`'s answer when
+  an earlier run is why.
+  """
+  @spec skip(Task.t(), DateTime.t(), :waiting | :running | :paused | nil) :: :ok
+  def skip(%Task{} = task, scheduled_for, reason \\ nil) do
     case claim(task, scheduled_for) do
       {:ok, claimed} ->
-        case claimed |> Run.changeset(%{status: "skipped"}) |> Repo.update() do
+        status = if reason, do: "skipped_#{reason}", else: "skipped"
+
+        case claimed |> Run.changeset(%{status: status}) |> Repo.update() do
           {:ok, _skipped} ->
             :ok
 

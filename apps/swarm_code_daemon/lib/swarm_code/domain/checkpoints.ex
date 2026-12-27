@@ -12,9 +12,12 @@ defmodule SwarmCode.Domain.Checkpoints do
   alias SwarmCode.Domain.AtomicFile
   alias SwarmCode.Domain.Checkpoints.Checkpoint
   alias SwarmCode.Domain.Conversations
-  alias SwarmCode.Domain.Conversations.Run
+  alias SwarmCode.Domain.Conversations.{Conversation, Node, Run}
   alias SwarmCode.Domain.Engine.CrashReport
+  alias SwarmCode.Domain.Git
+  alias SwarmCode.Domain.Projects.{Project, Workspace}
   alias SwarmCode.Domain.Repo
+  alias SwarmCode.Domain.Tools.Path, as: SafePath
 
   # Spec 32 §2: a checkpoint id arrives from the browser, and a rewind writes
   # files. Both the row and its target have to belong to the conversation the
@@ -28,6 +31,30 @@ defmodule SwarmCode.Domain.Checkpoints do
   # spec 74 BUGS-3: why a path was left alone by a rewind.
   @unrestorable_reason "binary or over 2 MB"
   @only_copy "kept: the moved copy of a file whose snapshot is binary or over 2 MB"
+
+  # What is kept of one merge, all in one place. A merge can bring in a whole vendored folder: the
+  # rows are one insert a file, and a list of more files is one nobody reads. The text of a merge
+  # is kept in the database for as long as the conversation, so it gets ten of the largest files
+  # that are kept at all; a merge of source code is a hundredth of that.
+  @merge_files 2_000
+  @merge_bytes 10 * @max_bytes
+
+  # What the row of a file says in the place of its text, and what a rewind says about it. A row
+  # with none of these is binary or too large.
+  @marks %{
+    "[link]" => "a link or a submodule",
+    "[limit]" => "more text than is kept of one merge",
+    "[mode]" => "its permissions",
+    "[moved]" => @only_copy,
+    "[files]" => "more than #{@merge_files} files",
+    "[no list]" => "git could not list its files"
+  }
+
+  # Why a file is left alone whose place a link has taken: its text would go where the link leads.
+  @linked "a merge has put a link in its place"
+
+  # Names in a sentence about files that are left as they are.
+  @named 20
 
   # pass 78 SAFE-6: bounded per-run lock over `SwarmCode.Domain.Registry` so snapshot
   # lookup, insertion, and failed-write cleanup serialize within a run.
@@ -266,6 +293,312 @@ defmodule SwarmCode.Domain.Checkpoints do
     end
   end
 
+  @doc """
+  Records the files a merge is about to change in the project at `root` and runs `fun`, which
+  makes the change. `changed` is `Git.changed_paths/2`'s answer, `target` the folder that is
+  merged into, `name` what is merged.
+
+  `fun` is given what a rewind will not be able to undo, as `{path, reason}`, so that it is said
+  before anything changes. When it answers an error (or raises) the rows are removed again.
+
+  Unlike `with_edit_snapshots/4` it reads one file after another, and the run's lock is not held
+  while `fun` runs: git can take longer than the #{div(@run_lock_timeout_ms, 1_000)} s that a
+  parallel write of the same run waits for it. Such a write may count on a row of this merge, so
+  only the rows of files that are as they were go again.
+
+  Nothing is recorded without a conversation, and nothing for a merge into an agent's own copy of
+  the project, which a rewind of the project has nothing to do with.
+  """
+  @spec with_merge_snapshots(
+          map(),
+          String.t(),
+          String.t(),
+          String.t(),
+          {:ok, map()} | {:error, term()},
+          ([{String.t(), String.t()}] -> result)
+        ) :: result | {:error, {:checkpoint, term()}}
+        when result: term()
+  def with_merge_snapshots(ctx, root, target, name, changed, fun) do
+    run_id = Map.get(ctx, :run_id)
+
+    with false <- copy?(root, target),
+         id when is_binary(id) <- Repo.retry(:checkpoint, fn -> conversation_id(ctx, run_id) end) do
+      ctx = Map.put(ctx, :conversation_id, id)
+
+      case with_run_lock(run_id, fn -> reserve_merge(ctx, root, name, changed) end) do
+        {:ok, rows, lost} -> run_merge(run_id, rows, fn -> fun.(lost) end)
+        {:error, :lock_timeout} -> {:error, {:checkpoint, :database_busy}}
+        {:error, reason} -> {:error, {:checkpoint, reason}}
+      end
+    else
+      {:error, :database_busy} -> {:error, {:checkpoint, :database_busy}}
+      _nothing_to_record -> fun.([])
+    end
+  end
+
+  # True for a folder or a file in an agent's own copy of the project.
+  defp copy?(root, path),
+    do: SafePath.inside?(Path.expand(Workspace.worktrees_dir(root)), Path.expand(path))
+
+  defp run_merge(run_id, rows, fun) do
+    case fun.() do
+      {:error, _reason} = error ->
+        drop_merge(run_id, rows)
+        error
+
+      done ->
+        done
+    end
+  catch
+    kind, reason ->
+      drop_merge(run_id, rows)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  # A row that has to stay is harmless: it holds what its file holds now, or held before a write
+  # of the same run changed it. `cleanup_snapshots/3` logs the ones it could not remove.
+  defp drop_merge(run_id, rows) do
+    dropped =
+      with_run_lock(run_id, fn ->
+        changed = for row <- rows, changed_since?(row), into: MapSet.new(), do: row.path
+        cleanup_snapshots(run_id, rows, changed)
+      end)
+
+    if dropped == {:error, :lock_timeout},
+      do: Logger.error("swarm_code: #{length(rows)} rows of a merge that failed stay (run busy)")
+  end
+
+  # Nothing to compare is kept of a file that cannot be restored; its row only names it.
+  defp changed_since?(%{restorable?: false}), do: false
+
+  defp changed_since?(%{id: id, path: path}) do
+    case get(id) do
+      %{previous_content: nil} -> not (File.dir?(path) or gone?(path))
+      %{previous_content: content} -> read(path) != {content, true}
+      nil -> false
+    end
+  end
+
+  # Nothing is at `path`, or there is a file where its folder was.
+  defp gone?(path), do: File.lstat(path) in [{:error, :enoent}, {:error, :enotdir}]
+
+  defp reserve_merge(ctx, root, name, {:ok, %{cut?: false, changes: changes, top: top}})
+       when length(changes) <= @merge_files do
+    {inside, outside} =
+      changes
+      |> Enum.map(&located(&1, root, top))
+      # Deleted on both sides.
+      |> Enum.reject(&(&1.gone? and &1.abs != nil and gone?(&1.abs)))
+      |> Enum.split_with(&is_binary(&1.abs))
+
+    outside = Enum.map(outside, &{&1.path, "outside the project folder"})
+
+    with {:ok, acc} <- reserve_changes(ctx, name, inside),
+         do: {:ok, acc.rows, Enum.reverse(acc.lost) ++ outside}
+  end
+
+  # The whole merge as one row where its files are not known or too many, so that a rewind names
+  # it: there is no such file, and a row that is not restorable is never written anywhere. A link
+  # still gets its own, for the files that the run changed before.
+  defp reserve_merge(ctx, root, name, changed) do
+    mark = if match?({:ok, _too_many}, changed), do: "[files]", else: "[no list]"
+    path = Path.join(root, "merge of " <> name)
+
+    links =
+      with {:ok, %{changes: changes, top: top}} <- changed do
+        for %{kind: :other} = change <- changes,
+            %{abs: abs} = located <- [located(change, root, top)],
+            is_binary(abs),
+            do: located
+      else
+        _no_list -> []
+      end
+
+    with {:ok, acc} <- reserve_changes(ctx, name, Enum.take(links, @merge_files)) do
+      case insert_merge_row(ctx, path, {mark, false}) do
+        {:ok, row} -> {:ok, [row | acc.rows], [{"any of it", @marks[mark]}]}
+        {:error, reason} -> not_reserved(ctx, name, acc.rows, reason)
+      end
+    end
+  end
+
+  # The old name of a renamed file comes before the new one, for which it decides. Links come
+  # last: a row that is older than the one of a link was made without that link (`behind_link?/2`).
+  defp reserve_changes(ctx, name, changes) do
+    none = %{rows: [], lost: [], bytes: 0, kept: %{}}
+
+    changes
+    |> Enum.sort_by(&{&1.kind == :other, is_binary(&1.from)})
+    |> Enum.reduce_while({:ok, none}, fn change, {:ok, acc} ->
+      case reserve_change(ctx, change, acc) do
+        {:ok, acc} -> {:cont, {:ok, acc}}
+        {:error, reason} -> {:halt, not_reserved(ctx, name, acc.rows, reason)}
+        {:error, reason, acc} -> {:halt, not_reserved(ctx, name, acc.rows, reason)}
+      end
+    end)
+  end
+
+  defp not_reserved(ctx, name, rows, reason) do
+    Logger.warning("swarm_code: no rewind point for the merge of #{name}, so it was not made")
+    cleanup_snapshots(ctx[:run_id], rows, MapSet.new())
+    {:error, reason}
+  end
+
+  # Paths are the repository's, and the project can be a folder of it. A link is in the project
+  # when its folder is, wherever it leads.
+  defp located(change, root, top) do
+    root = Path.expand(root)
+    place = &(top |> Path.join(&1) |> Path.expand())
+    abs = place.(change.path)
+
+    inside? =
+      SafePath.inside?(root, Path.dirname(abs)) and SafePath.confined?(root, Path.dirname(abs))
+
+    Map.merge(change, %{
+      abs: if(inside?, do: abs),
+      from: if(change.from, do: place.(change.from)),
+      path: if(inside?, do: SafePath.relative(root, abs), else: change.path)
+    })
+  end
+
+  defp reserve_change(ctx, change, acc) do
+    case Repo.retry(:checkpoint, fn -> existing_row(ctx[:run_id], change.abs) end) do
+      {:error, :database_busy} = busy ->
+        busy
+
+      nil ->
+        {content, restorable?} = snapshot = snapshot_of(change, acc)
+
+        with {:ok, row} <- insert_merge_row(ctx, change.abs, snapshot) do
+          size = if restorable?, do: byte_size(content || ""), else: 0
+          acc = %{acc | rows: [row | acc.rows], bytes: acc.bytes + size}
+          left = if restorable?, do: left_mark(change, content)
+          reserve_left(ctx, change, snapshot, left, acc)
+        end
+
+      # The run's oldest row for the path decides, as for every other write. It does not know of
+      # a link that is put there now.
+      %{restorable: restorable?, mark: content} ->
+        left = if restorable? or change.kind == :other, do: left_mark(change, content)
+        reserve_left(ctx, change, {content, restorable?}, left, acc)
+    end
+  end
+
+  # What a rewind will leave of a change is said before the merge, and a row for it says it again
+  # when the turn is rewound: the row with the file's text cannot.
+  defp reserve_left(ctx, change, {content, restorable?}, left, acc) do
+    mark = if restorable?, do: left, else: content
+    lost = if mark, do: [{change.path, mark_reason(mark)} | acc.lost], else: acc.lost
+    acc = %{acc | kept: Map.put(acc.kept, change.abs, restorable?), lost: lost}
+
+    case left && insert_merge_row(ctx, change.abs, {left, false}) do
+      nil -> {:ok, acc}
+      {:ok, row} -> {:ok, %{acc | rows: [row | acc.rows]}}
+      {:error, reason} -> {:error, reason, acc}
+    end
+  end
+
+  defp left_mark(%{kind: :other}, _content), do: "[link]"
+  # New in this run: a rewind removes it.
+  defp left_mark(_change, nil), do: nil
+
+  defp left_mark(change, _content) do
+    # A file that comes back is not executable, and one that stays keeps the mode it has.
+    if change.mode? or (change.gone? and executable?(change.abs)), do: "[mode]"
+  end
+
+  defp executable?(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular, mode: mode}} -> Bitwise.band(mode, 0o111) != 0
+      _other -> false
+    end
+  end
+
+  defp snapshot_of(%{kind: :other}, _acc), do: {"[link]", false}
+
+  defp snapshot_of(%{abs: path} = change, acc) do
+    case File.lstat(path) do
+      # A new file: a rewind removes it, unless it is all that is left of one that is not kept.
+      {:error, reason} when reason in [:enoent, :enotdir] ->
+        if Map.get(acc.kept, change.from, is_nil(change.from)),
+          do: {nil, true},
+          else: {"[moved]", false}
+
+      {:ok, %{type: :directory}} ->
+        {nil, true}
+
+      {:ok, %{type: :regular, size: size}} when size > @max_bytes ->
+        {"[too large]", false}
+
+      {:ok, %{type: :regular}} ->
+        case read(path) do
+          {content, true}
+          when is_binary(content) and acc.bytes + byte_size(content) > @merge_bytes ->
+            {"[limit]", false}
+
+          {content, true} ->
+            {content, true}
+
+          _binary_or_unreadable ->
+            {"[unreadable]", false}
+        end
+
+      _link_or_other ->
+        {"[link]", false}
+    end
+  end
+
+  defp existing_row(run_id, abs_path) when is_binary(run_id) do
+    Repo.one(
+      from(c in Checkpoint,
+        where: c.run_id == ^run_id and c.path == ^abs_path,
+        order_by: [asc: c.inserted_at, asc: c.id],
+        limit: 1,
+        select: %{
+          restorable: c.restorable,
+          mark: fragment("substr(?, 1, 16)", c.previous_content)
+        }
+      )
+    )
+  end
+
+  defp existing_row(_run_id, _abs_path), do: nil
+
+  # A row that cannot be restored names no operation: a new file of the operation that has one
+  # counts as the moved copy of it (`plan_restore/1`), and a merge has many files.
+  defp insert_merge_row(ctx, path, {content, restorable?}) do
+    ctx = if restorable?, do: ctx, else: Map.delete(ctx, :node_id)
+
+    case Repo.retry(:checkpoint, fn ->
+           ctx.conversation_id
+           |> build_changeset(ctx, path, content, restorable?, now())
+           |> Repo.insert()
+         end) do
+      {:ok, row} -> {:ok, %{id: row.id, path: path, restorable?: restorable?}}
+      {:error, :database_busy} -> {:error, :database_busy}
+      {:error, %Ecto.Changeset{}} -> {:error, :invalid_checkpoint}
+    end
+  end
+
+  defp mark_reason(mark), do: Map.get(@marks, mark, @unrestorable_reason)
+
+  @doc "What a merge says when a rewind cannot undo all of it; `\"\"` when it can."
+  @spec lost_note([{String.t(), String.t()}]) :: String.t()
+  def lost_note([]), do: ""
+
+  def lost_note(lost) do
+    "A rewind cannot undo all of it: " <>
+      Enum.map_join(capped(lost), ", ", fn {path, reason} -> "#{path} (#{reason})" end)
+  end
+
+  # The first names, and one entry for the rest.
+  defp capped(named) do
+    case Enum.split(named, @named) do
+      {first, []} -> first
+      {first, rest} -> first ++ [{"#{length(rest)} more", "not listed"}]
+    end
+  end
+
   defp with_run_lock(run_id, fun) when is_binary(run_id) do
     if Process.whereis(SwarmCode.Domain.Registry) do
       key = {:checkpoint_run, run_id}
@@ -349,6 +682,7 @@ defmodule SwarmCode.Domain.Checkpoints do
     Repo.one(
       from(c in Checkpoint,
         where: c.run_id == ^run_id and c.path == ^abs_path,
+        order_by: [asc: c.inserted_at, asc: c.id],
         select: c.restorable,
         limit: 1
       )
@@ -442,6 +776,33 @@ defmodule SwarmCode.Domain.Checkpoints do
   # without a byte of the snapshot leaving the database.
   @listing [:id, :conversation_id, :run_id, :node_id, :path, :restorable, :inserted_at]
 
+  # Without what agents wrote in their own copies of the project: their work is in the project
+  # once it was merged, and the rows of the merge are those files. A rewind has nothing to do
+  # with a copy, which is gone when its run is over.
+  defp in_project(query),
+    do:
+      from([c, project: p] in with_project(query),
+        where: fragment("coalesce(instr(?, ? || ?), 0) <> 1", c.path, p.root_path, ^copies())
+      )
+
+  defp in_copies(query),
+    do:
+      from([c, project: p] in with_project(query),
+        where: fragment("instr(?, ? || ?) = 1", c.path, p.root_path, ^copies())
+      )
+
+  defp with_project(query) do
+    from(c in query,
+      left_join: v in Conversation,
+      on: v.id == c.conversation_id,
+      left_join: p in Project,
+      as: :project,
+      on: p.id == v.project_id
+    )
+  end
+
+  defp copies, do: "/" <> Workspace.worktrees_dir("") <> "/"
+
   defp listing(query) do
     from(c in query,
       select: struct(c, ^@listing),
@@ -508,6 +869,7 @@ defmodule SwarmCode.Domain.Checkpoints do
           conversation_id: c.conversation_id
         }
       )
+      |> in_project()
       |> Repo.all()
       # `snapshot/2` keeps only the oldest row per (run, path) already; this is
       # the belt for rows written before spec 51 §1.4.
@@ -558,7 +920,9 @@ defmodule SwarmCode.Domain.Checkpoints do
   defp distinct_paths(_run_id, rows) when length(rows) < @run_diff_files, do: length(rows)
 
   defp distinct_paths(run_id, _rows) do
-    Repo.one(from(c in Checkpoint, where: c.run_id == ^run_id, select: count(c.path, :distinct)))
+    from(c in Checkpoint, where: c.run_id == ^run_id, select: count(c.path, :distinct))
+    |> in_project()
+    |> Repo.one()
   end
 
   defp build_run_diff(shown, total) do
@@ -711,7 +1075,8 @@ defmodule SwarmCode.Domain.Checkpoints do
 
   @doc """
   The conversation's checkpoints grouped by run, newest turn first:
-  `[%{run_id, turn, prompt, at, files: [checkpoint]}]`.
+  `[%{run_id, turn, prompt, at, files: [checkpoint]}]`. Only the project's own files count: a
+  turn whose agents wrote in their own copies alone changed nothing that a rewind could restore.
   """
   @spec for_conversation(String.t(), [map()] | nil) :: [map()]
   def for_conversation(conversation_id, runs \\ nil)
@@ -722,6 +1087,7 @@ defmodule SwarmCode.Domain.Checkpoints do
         where: c.conversation_id == ^conversation_id,
         order_by: [desc: c.inserted_at]
       )
+      |> in_project()
       |> listing()
       |> Repo.all()
 
@@ -772,7 +1138,8 @@ defmodule SwarmCode.Domain.Checkpoints do
   Restores one file to the content recorded in `checkpoint_id`.
 
   The checkpoint must belong to `conversation_id`, and its target must still be
-  inside that conversation's project.
+  inside that conversation's project. What is staged of the file goes back with it
+  (`with_index/3`).
   """
   #
   # spec 74 BUGS-3: a delete-on-restore row (the file did not exist) whose
@@ -783,9 +1150,64 @@ defmodule SwarmCode.Domain.Checkpoints do
   def restore_one(conversation_id, checkpoint_id) do
     with {:ok, root} <- project_root(conversation_id),
          {:ok, checkpoint} <- own(conversation_id, checkpoint_id),
+         :ok <- not_in_copy(root, checkpoint),
+         :ok <- not_behind_link(root, checkpoint),
          :ok <- not_only_copy(root, checkpoint) do
-      apply_checkpoint(root, checkpoint)
+      {result, _staged} =
+        with_index(root, [checkpoint], fn -> apply_checkpoint(root, checkpoint) end)
+
+      result
     end
+  end
+
+  # Runs `restore`, which puts the files of `rows` back, and answers its result and how many of
+  # them went back in git's index as well: those that were staged exactly as they were on disk.
+  # A merge beside staged work leaves its files so, and git merges into them again only while
+  # they are. Anything else that is staged is the user's, and is left alone. The files are what
+  # counts: a git that fails here leaves the index as it is.
+  defp with_index(root, rows, restore) do
+    top = Git.top(root)
+
+    names =
+      for %{path: path} <- rows, SafePath.inside?(top, path), do: Path.relative_to(path, top)
+
+    staged = Git.staged_as_on_disk(top, names)
+    result = restore.()
+    {result, if(Git.stage_from_disk(top, staged) == :ok, do: length(staged), else: 0)}
+  end
+
+  defp not_in_copy(root, %Checkpoint{path: path}) do
+    if copy?(root, path),
+      do:
+        {:error,
+         "that file is in an agent's own copy of the project, so there is nothing to restore " <>
+           "in the project"},
+      else: :ok
+  end
+
+  defp not_behind_link(root, checkpoint) do
+    if checkpoint.conversation_id |> merged_links() |> behind_link?(checkpoint),
+      do: {:error, "cannot restore #{relative(root, checkpoint.path)}: " <> @linked},
+      else: :ok
+  end
+
+  # The links that merges have put into the project and that are there now, and when.
+  defp merged_links(conversation_id) do
+    from(c in Checkpoint,
+      where: c.conversation_id == ^conversation_id,
+      where: c.restorable == false and c.previous_content == "[link]",
+      select: {c.path, c.inserted_at}
+    )
+    |> Repo.all()
+    |> Enum.filter(fn {path, _at} -> match?({:ok, _target}, File.read_link(path)) end)
+  end
+
+  # Whether the file of a row is a link now, or in a folder that is one, and was not when the row
+  # was made. A link that was there already is written through, as the run itself wrote.
+  defp behind_link?(links, %{path: path, inserted_at: made}) do
+    Enum.any?(links, fn {link, at} ->
+      SafePath.inside?(link, path) and DateTime.compare(at, made) != :lt
+    end)
   end
 
   defp not_only_copy(root, %Checkpoint{previous_content: nil, node_id: node_id} = checkpoint)
@@ -808,6 +1230,9 @@ defmodule SwarmCode.Domain.Checkpoints do
     case Repo.get_by(Checkpoint, id: checkpoint_id, conversation_id: conversation_id) do
       nil ->
         {:error, @foreign}
+
+      %Checkpoint{restorable: false, previous_content: mark} when is_map_key(@marks, mark) ->
+        {:error, "this cannot be restored: " <> @marks[mark]}
 
       %Checkpoint{restorable: false} ->
         {:error,
@@ -839,8 +1264,15 @@ defmodule SwarmCode.Domain.Checkpoints do
 
   defp apply_checkpoint(root, %Checkpoint{previous_content: nil, path: path}) do
     case AtomicFile.remove(root, path) do
-      :ok -> {:ok, path}
-      {:error, reason} -> {:error, restore_error(root, path, reason)}
+      :ok ->
+        {:ok, path}
+
+      {:error, reason} ->
+        # The new file is gone when a folder is there: it had taken the folder's place, and an
+        # earlier rewind has put the files of that back. So it is when its folder is a file.
+        if reason == :enotdir or match?({:ok, %{type: :directory}}, File.lstat(path)),
+          do: {:ok, path},
+          else: {:error, restore_error(root, path, reason)}
     end
   end
 
@@ -875,6 +1307,9 @@ defmodule SwarmCode.Domain.Checkpoints do
   `{:ok, %{restored: n, skipped: [{relative_path, reason}], message: text}}`,
   where `message` is the sentence the chat records ("Rewound 3 file(s) to
   before turn 2; could not restore data/big.json (binary or over 2 MB).").
+
+  What agents wrote in their own copies of the project is left alone and said (`copies`), and so
+  is a merge commit: a rewind changes files and what is staged of them, never git's history.
   """
   @spec restore_run_report(String.t(), String.t()) :: {:ok, map()} | {:error, String.t()}
   def restore_run_report(conversation_id, run_id) do
@@ -882,19 +1317,134 @@ defmodule SwarmCode.Domain.Checkpoints do
 
     case Enum.find(turns, &(&1.run_id == run_id)) do
       nil ->
-        {:error, "unknown turn"}
+        if copied_files(conversation_id, [run_id]) > 0,
+          do:
+            {:error,
+             "that turn changed files only in its agents' own copies of the project, so there " <>
+               "is nothing to restore"},
+          else: {:error, "unknown turn"}
 
       %{turn: turn} ->
-        rows =
-          turns
-          |> Enum.filter(&(&1.turn >= turn))
-          |> Enum.sort_by(& &1.turn, :asc)
-          |> Enum.flat_map(& &1.files)
+        turns = Enum.filter(turns, &(&1.turn >= turn))
+
+        # By time and not by turn: two runs can work at the same time, and a branch can be merged
+        # long after the turn whose agent wrote it.
+        rows = turns |> Enum.flat_map(& &1.files) |> Enum.sort_by(& &1.inserted_at, DateTime)
 
         with {:ok, root} <- project_root(conversation_id) do
-          {restored, skipped} = plan_restore(rows)
-          do_rewind(conversation_id, root, restored, turn, describe_skipped(root, skipped))
+          {restored, skipped} = plan_restore(rows, merged_links(conversation_id))
+          ids = for %{run_id: id} when is_binary(id) <- turns, do: id
+
+          left = %{
+            skipped: describe_skipped(root, skipped ++ other_permissions(ids, restored)),
+            copies: copied_files(conversation_id, ids),
+            commits: merge_commits(root, ids)
+          }
+
+          do_rewind(conversation_id, root, restored, turn, left)
         end
+    end
+  end
+
+  # The files that get their text back and not the permissions they had.
+  defp other_permissions(run_ids, restored) do
+    texts =
+      for %{previous_content: text, path: path} <- restored,
+          text != nil,
+          into: MapSet.new(),
+          do: path
+
+    from(c in Checkpoint,
+      where: c.run_id in ^run_ids,
+      where: c.restorable == false and c.previous_content == "[mode]",
+      distinct: true,
+      order_by: c.path,
+      select: c.path
+    )
+    |> Repo.all()
+    |> Enum.filter(&MapSet.member?(texts, &1))
+    |> Enum.map(&{&1, @marks["[mode]"]})
+  end
+
+  defp copied_files(conversation_id, run_ids) do
+    from(c in Checkpoint,
+      where: c.conversation_id == ^conversation_id and c.run_id in ^run_ids,
+      select: count(c.path, :distinct)
+    )
+    |> in_copies()
+    |> Repo.one()
+  rescue
+    Ecto.Query.CastError -> 0
+  end
+
+  # The commits that merged the work of these runs' agents; nil when none of it was merged. The
+  # name of an agent's branch has the run and the agent in it, so its commit is found by its
+  # message.
+  defp merge_commits(root, run_ids) do
+    with [_ | _] = branches <- merged_branches(run_ids),
+         %DateTime{} = since <-
+           Repo.one(from(r in Run, where: r.id in ^run_ids, select: min(r.started_at))),
+         {:ok, commits} <- Git.merges_of(root, branches, since) do
+      commits
+    else
+      _none -> nil
+    end
+  end
+
+  # What a rewind did to git, as a sentence: `staged` files went back in its index as well. After
+  # a merge also what it did not do.
+  defp git_words(root, commits, staged) do
+    kept =
+      case commits do
+        none when none in [nil, []] -> []
+        [commit] -> ["the merge commit #{commit} is still in its history"]
+        many -> ["the merge commits #{Enum.join(many, ", ")} are still in its history"]
+      end
+
+    still =
+      cond do
+        commits == nil or not Git.staged?(root) -> []
+        staged == 0 -> ["what was staged is still staged"]
+        true -> ["some changes are still staged"]
+      end
+
+    {did, otherwise} =
+      if staged == 0,
+        do: {"", ""},
+        else: {" Git's index was put back for #{staged} staged file(s) as well.", " otherwise"}
+
+    case kept ++ still do
+      [] -> did
+      left -> "#{did} Git was not changed#{otherwise}: #{Enum.join(left, ", and ")}."
+    end
+  end
+
+  # A resumed run merges what the agents of the run before it left: its own calls name those.
+  defp merged_branches(run_ids) do
+    nodes =
+      Repo.all(
+        from(n in Node,
+          where: n.run_id in ^run_ids,
+          where:
+            (n.kind == "agent" and n.integrated and not is_nil(n.branch)) or
+              (n.op_type == "integrate_agent" and n.status == "done"),
+          order_by: [desc: n.started_at],
+          limit: 500,
+          select: {n.branch, n.input}
+        )
+      )
+
+    for {branch, input} <- nodes,
+        name = branch || called_branch(input),
+        is_binary(name) and name != "",
+        uniq: true,
+        do: name
+  end
+
+  defp called_branch(input) do
+    case Jason.decode(to_string(input)) do
+      {:ok, %{"branch" => branch}} -> branch
+      _other -> nil
     end
   end
 
@@ -905,7 +1455,8 @@ defmodule SwarmCode.Domain.Checkpoints do
   # path whose earliest row is unrestorable is skipped, and so is a
   # delete-on-restore row of the same operation (`node_id`): that is the
   # destination of a moved binary, and deleting it deleted the only copy.
-  defp plan_restore(rows) do
+  # So is a file that `links` have taken the place of (`behind_link?/2`).
+  defp plan_restore(rows, links) do
     earliest = Enum.uniq_by(rows, & &1.path)
 
     unrestorable_nodes =
@@ -916,7 +1467,10 @@ defmodule SwarmCode.Domain.Checkpoints do
     Enum.reduce(earliest, {[], []}, fn row, {restored, skipped} ->
       cond do
         not row.restorable ->
-          {restored, [{row.path, @unrestorable_reason} | skipped]}
+          {restored, [{row.path, {:row, row.id}} | skipped]}
+
+        behind_link?(links, row) ->
+          {restored, [{row.path, @linked} | skipped]}
 
         is_nil(row.previous_content) and MapSet.member?(unrestorable_nodes, row.node_id) ->
           {restored, [{row.path, @only_copy} | skipped]}
@@ -925,13 +1479,32 @@ defmodule SwarmCode.Domain.Checkpoints do
           {[row | restored], skipped}
       end
     end)
-    |> then(fn {restored, skipped} -> {Enum.reverse(restored), Enum.reverse(skipped)} end)
+    # New files go first: one can stand where a folder was, or in a folder where a file was.
+    |> then(fn {restored, skipped} ->
+      {new, changed} = restored |> Enum.reverse() |> Enum.split_with(&is_nil(&1.previous_content))
+      {new ++ changed, Enum.reverse(skipped)}
+    end)
   end
 
-  defp describe_skipped(root, skipped),
-    do: Enum.map(skipped, fn {path, reason} -> {relative(root, path), reason} end)
+  defp describe_skipped(root, skipped) do
+    for {path, reason} <- capped(skipped) do
+      case reason do
+        {:row, id} -> {relative(root, path), row_reason(id)}
+        words -> {relative(root, path), words}
+      end
+    end
+  end
 
-  defp relative(root, path), do: SwarmCode.Domain.Tools.Path.relative(root, path)
+  defp row_reason(id) do
+    from(c in Checkpoint,
+      where: c.id == ^id,
+      select: fragment("substr(?, 1, 16)", c.previous_content)
+    )
+    |> Repo.one()
+    |> mark_reason()
+  end
+
+  defp relative(root, path), do: SafePath.relative(root, path)
 
   # Spec 32 §2: every failure used to be swallowed and the count reported as if
   # it had worked. It stops at the first one and says how far it got; retrying
@@ -939,15 +1512,25 @@ defmodule SwarmCode.Domain.Checkpoints do
   # Public for the spec 51 §1.3 test (a row deleted between listing and restore).
   @doc false
   def rewind(conversation_id, root, checkpoints, turn) do
-    with {:ok, %{restored: n}} <- do_rewind(conversation_id, root, checkpoints, turn, []),
+    left = %{skipped: [], copies: 0, commits: nil}
+
+    with {:ok, %{restored: n}} <- do_rewind(conversation_id, root, checkpoints, turn, left),
          do: {:ok, n}
   end
 
-  defp do_rewind(conversation_id, root, checkpoints, turn, skipped) do
-    result =
+  defp do_rewind(conversation_id, root, checkpoints, turn, left) do
+    # Where a file goes back to and a folder is now.
+    taken =
+      for %{previous_content: text, path: path} <- checkpoints,
+          text != nil,
+          match?({:ok, %{type: :directory}}, File.lstat(path)),
+          do: path
+
+    restore = fn ->
       Enum.reduce_while(checkpoints, {:ok, 0}, fn checkpoint, {:ok, done} ->
         case apply_checkpoint(root, Repo.get(Checkpoint, checkpoint.id)) do
-          {:ok, _path} ->
+          {:ok, path} ->
+            if is_nil(checkpoint.previous_content), do: make_room(taken, Path.dirname(path))
             {:cont, {:ok, done + 1}}
 
           {:error, reason} ->
@@ -955,9 +1538,10 @@ defmodule SwarmCode.Domain.Checkpoints do
             {:halt, {:error, "Could not restore #{relative}: #{reason} after #{done} file(s)."}}
         end
       end)
+    end
 
-    with {:ok, n} <- result do
-      message = rewind_message(n, turn, skipped)
+    with {{:ok, n}, staged} <- with_index(root, checkpoints, restore) do
+      message = rewind_message(n, turn, left) <> git_words(root, left.commits, staged)
 
       Conversations.create_message(%{
         conversation_id: conversation_id,
@@ -965,14 +1549,37 @@ defmodule SwarmCode.Domain.Checkpoints do
         content: message
       })
 
-      {:ok, %{restored: n, skipped: skipped, message: message}}
+      {:ok, %{restored: n, skipped: left.skipped, copies: left.copies, message: message}}
+    else
+      {error, _staged} -> error
     end
   end
 
-  defp rewind_message(n, turn, []), do: "Rewound #{n} file(s) to before turn #{turn}."
+  # A folder that stands where a file goes back to, once the new files in it are gone: `rmdir`
+  # removes only an empty one. No other folder is removed. It can have been there before the
+  # turn, which no snapshot says.
+  defp make_room(taken, dir) do
+    if Enum.any?(taken, &SafePath.inside?(&1, dir)) and File.rmdir(dir) == :ok,
+      do: make_room(taken, Path.dirname(dir)),
+      else: :ok
+  end
 
-  defp rewind_message(n, turn, skipped) do
-    names = Enum.map_join(skipped, ", ", fn {rel, reason} -> "#{rel} (#{reason})" end)
-    "Rewound #{n} file(s) to before turn #{turn}; could not restore #{names}."
+  defp rewind_message(n, turn, left) do
+    skipped =
+      case left.skipped do
+        [] ->
+          ""
+
+        files ->
+          names = Enum.map_join(files, ", ", fn {rel, reason} -> "#{rel} (#{reason})" end)
+          "; could not restore #{names}"
+      end
+
+    copies =
+      if left.copies == 0,
+        do: "",
+        else: "; #{left.copies} file(s) in agents' own copies of the project were left alone"
+
+    "Rewound #{n} file(s) to before turn #{turn}#{skipped}#{copies}."
   end
 end

@@ -70,6 +70,52 @@ defmodule SwarmCode.Domain.OSProcess do
   def kill_tree(_other), do: :ok
 
   @doc """
+  Ends the processes `known`, as `trees/2` gave them, like `kill_tree/1` ends a tree: TERM, a short
+  grace period, then KILL for what is left and what that has started since. Returns when they are
+  gone, or half a second after the KILL.
+
+  A number is signalled only while the process with it started when the known one did. One that
+  the TERM ended may have given its number to another program by the time of the KILL.
+  """
+  @spec kill_known([{pos_integer(), proc()}]) :: :ok
+  def kill_known(known) do
+    signal_known(known, "TERM")
+
+    with [_ | _] = left <- await_gone(known),
+         {:ok, all} <- processes(),
+         [_ | _] = left <- trees(all, for({pid, proc} <- left, same?(all, pid, proc), do: pid)) do
+      signal_known(left, "KILL")
+      await_gone(left)
+    end
+
+    :ok
+  end
+
+  defp signal_known(known, name),
+    do: known |> Enum.map(fn {pid, _proc} -> pid end) |> Enum.reverse() |> signal(name)
+
+  # What of `known` still runs after the grace period. Without a list nobody can tell.
+  defp await_gone(known), do: await_gone(known, System.monotonic_time(:millisecond) + @grace_ms)
+
+  defp await_gone(known, deadline) do
+    case processes(Enum.map(known, fn {pid, _proc} -> pid end)) do
+      {:ok, now} ->
+        left = Enum.filter(known, fn {pid, proc} -> same?(now, pid, proc) end)
+
+        cond do
+          left == [] -> []
+          System.monotonic_time(:millisecond) >= deadline -> left
+          true -> Process.sleep(@poll_ms) && await_gone(left, deadline)
+        end
+
+      :error ->
+        []
+    end
+  end
+
+  defp same?(processes, pid, proc), do: processes[pid][:start] == proc.start
+
+  @doc """
   Runs `executable args` through a Port with a deadline and a byte bound
   enforced while reading (spec 74 ARCHITECTURE-19): the one bounded runner
   for `rg`, `gh`, `df`, `du` and friends, which ran through `System.cmd/3`
@@ -86,6 +132,8 @@ defmodule SwarmCode.Domain.OSProcess do
     * `:stderr_to_stdout` — default `true`;
     * `:on_owner_exit` — a zero-argument cleanup run by the guardian after
       stopping the native tree if the caller dies during the command;
+    * `:alone` — true for a command that starts nothing: it is ended by its own number, without
+      the `ps` that `kill_tree/1` asks;
     * `:on_line` — `{fun, acc}`: the output is folded line by line
       (`fun.(line, acc)` returns the new acc, or `{:halt, acc}` to stop and
       kill the tree) and the acc is returned instead of the output; a line
@@ -109,6 +157,7 @@ defmodule SwarmCode.Domain.OSProcess do
       {:error, {:not_found, executable}}
     else
       line_fold = opts[:on_line]
+      kill = if opts[:alone], do: &kill_alone/1, else: &kill_tree/1
 
       port_opts =
         [:binary, :exit_status, args: args] ++
@@ -121,6 +170,7 @@ defmodule SwarmCode.Domain.OSProcess do
 
       state = %{
         port: port,
+        kill: kill,
         deadline: deadline,
         max: opts[:max_bytes] || 10 * 1024 * 1024,
         on_cap: opts[:on_cap] || :kill,
@@ -132,7 +182,7 @@ defmodule SwarmCode.Domain.OSProcess do
         cut?: false
       }
 
-      guardian = start_guard(port, false, opts[:on_owner_exit])
+      guardian = start_guard(port, false, opts[:on_owner_exit], kill)
 
       try do
         collect_run(state)
@@ -223,7 +273,7 @@ defmodule SwarmCode.Domain.OSProcess do
     :ok
   end
 
-  defp start_guard(port, track?, on_owner_exit \\ nil) do
+  defp start_guard(port, track?, on_owner_exit \\ nil, kill \\ &kill_tree/1) do
     owner = self()
     os_pid = port_pid(port)
     ref = make_ref()
@@ -247,7 +297,7 @@ defmodule SwarmCode.Domain.OSProcess do
             :ok
 
           {:DOWN, ^mon, :process, ^owner, _reason} ->
-            kill_tree(os_pid)
+            kill.(os_pid)
             if is_function(on_owner_exit, 0), do: on_owner_exit.()
         end
       end)
@@ -291,9 +341,14 @@ defmodule SwarmCode.Domain.OSProcess do
     end
   end
 
-  defp collect_run(%{port: port} = state) do
-    remaining = max(state.deadline - System.monotonic_time(:millisecond), 0)
+  # The clock is read before every receive: one with no time left still takes a message that is
+  # there, so output that never stops would never let it run out.
+  defp collect_run(state) do
+    remaining = state.deadline - System.monotonic_time(:millisecond)
+    if remaining > 0, do: collect_run(state, remaining), else: timed_out(state)
+  end
 
+  defp collect_run(%{port: port} = state, remaining) do
     receive do
       {^port, {:data, data}} ->
         case take(state, data) do
@@ -304,10 +359,13 @@ defmodule SwarmCode.Domain.OSProcess do
       {^port, {:exit_status, status}} ->
         {:ok, status, run_result(flush_partial(state)), state.cut?}
     after
-      remaining ->
-        close_run(port)
-        {:error, :timeout}
+      remaining -> timed_out(state)
     end
+  end
+
+  defp timed_out(state) do
+    close_run(state)
+    {:error, :timeout}
   end
 
   # Plain output: keep up to `max`, then kill or drain.
@@ -384,12 +442,12 @@ defmodule SwarmCode.Domain.OSProcess do
 
   # The runner ends the process itself: a cap or a halt.
   defp stop_run(state) do
-    close_run(state.port)
+    close_run(state)
     {:ok, nil, run_result(state), state.cut?}
   end
 
-  defp close_run(port) do
-    port |> port_pid() |> kill_tree()
+  defp close_run(%{port: port} = state) do
+    port |> port_pid() |> state.kill.()
 
     try do
       Port.close(port)
@@ -401,6 +459,9 @@ defmodule SwarmCode.Domain.OSProcess do
 
     flush_port(port)
   end
+
+  defp kill_alone(nil), do: :ok
+  defp kill_alone(os_pid), do: kill_now([os_pid])
 
   # Messages the port sent before it closed must not reach the caller later.
   defp flush_port(port) do
@@ -505,8 +566,8 @@ defmodule SwarmCode.Domain.OSProcess do
   defp snapshot do
     empty = %{children: %{}, groups: %{}}
 
-    case cmd("ps", ["-Ao", "pid=,ppid=,pgid="]) do
-      {out, 0} ->
+    case ps(["-Ao", "pid=,ppid=,pgid="]) do
+      {:ok, out} ->
         out
         |> String.split("\n", trim: true)
         |> Enum.reduce(empty, fn line, acc ->
@@ -524,69 +585,183 @@ defmodule SwarmCode.Domain.OSProcess do
           end
         end)
 
-      _ ->
+      :error ->
         empty
     end
   end
 
-  @doc "True while the OS process exists."
-  @spec alive?(pos_integer()) :: boolean()
-  def alive?(os_pid) when is_integer(os_pid), do: living([os_pid]) == [os_pid]
+  # A `ps` can take seconds on a busy machine; one that hangs must not hold its caller for good.
+  @ps_ms 10_000
 
-  @doc "The subset of `pids` that still exists, from one `ps` (spec 74 BUGS-54)."
-  @spec alive([pos_integer()]) :: [pos_integer()]
-  def alive(pids) when is_list(pids), do: living(pids)
+  # What one `ps` printed; `:error` when it did not end in time. It is ended by its own number
+  # then: to end it with a second `ps` could take as long.
+  defp ps(args, opts \\ []) do
+    opts = Keyword.merge([timeout: ps_ms(), alone: true], opts)
 
-  @doc """
-  The live members of process group `pgid`, from one `ps` (spec 74 BUGS-54).
-
-  A port's shell leads its own group, and a job it starts with `&` stays in it
-  (no job control in a non-interactive shell), so after the shell exits these
-  are what it left running — whether or not it lived to write `jobs -p`. The
-  group's id is only ever used to find its members; each member is signalled
-  by its own pid, never the group, whose id may be a recycled pid once it is
-  empty.
-  """
-  @spec group(pos_integer()) :: [pos_integer()]
-  def group(pgid) when is_integer(pgid) and pgid > 1 do
-    case cmd("ps", ["-Ao", "pid=,pgid="]) do
-      {out, 0} ->
-        for line <- String.split(out, "\n", trim: true),
-            [pid, group] <- [line |> String.trim() |> String.split(~r/\s+/, parts: 2)],
-            {group, ""} <- [Integer.parse(group)],
-            group == pgid,
-            {pid, ""} <- [Integer.parse(pid)],
-            pid > 1 and pid != self_pid(),
-            do: pid
-
-      _failed ->
-        []
+    case run("ps", args, opts) do
+      {:ok, _status, out, false} -> {:ok, out}
+      _late_or_cut -> :error
     end
   end
 
-  def group(_pgid), do: []
+  defp ps_ms, do: Application.get_env(:swarm_code_daemon, :ps_timeout_ms, @ps_ms)
 
-  # The subset of `pids` that still exists — one `ps` for all of them.
-  defp living([]), do: []
+  @doc """
+  True while the OS process exists, and when `ps` gave no answer in time (`limit_ms`, or
+  #{div(@ps_ms, 1_000)} s if that is less).
+  """
+  @spec alive?(pos_integer(), non_neg_integer()) :: boolean()
+  def alive?(os_pid, limit_ms \\ @ps_ms) when is_integer(os_pid),
+    do: living([os_pid], limit_ms) == [os_pid]
 
-  defp living(pids) do
-    case cmd("ps", ["-o", "pid=", "-p", Enum.map_join(pids, ",", &Integer.to_string/1)]) do
-      {out, _status} ->
-        # spec 73 T71: one pid per *line* — stderr is merged, and macOS `ps`
-        # answers a pid past its range with "process id too large: N", whose
-        # N read as a live process when the output was split on whitespace.
-        alive =
-          out
-          |> String.split("\n", trim: true)
-          |> Enum.flat_map(fn line ->
-            case Integer.parse(String.trim(line)) do
-              {pid, ""} -> [pid]
-              _ -> []
-            end
-          end)
-          |> MapSet.new()
+  @doc """
+  The subset of `pids` that still exists, from one `ps` (spec 74 BUGS-54): all of them when it did
+  not answer.
+  """
+  @spec alive([pos_integer()]) :: [pos_integer()]
+  def alive(pids) when is_list(pids), do: living(pids)
 
-        Enum.filter(pids, &MapSet.member?(alive, &1))
+  @typedoc """
+  A running process. `start` tells it from a later one that gets its number: whole seconds, counted
+  from the start of this VM as the same `ps` gives it, since on Linux a change of the clock moves
+  every start time that `ps` prints. `at` is that time (Unix seconds), to compare with the clock.
+  """
+  @type proc :: %{
+          ppid: non_neg_integer(),
+          pgid: non_neg_integer(),
+          start: integer(),
+          at: integer()
+        }
+
+  @doc """
+  The running processes among `pids`, or on the whole machine, by number, from one `ps`. Without
+  what has ended and only waits to be collected by its parent, and without the process group of
+  this VM. `:error` when `ps` gave no list in #{div(@ps_ms, 1_000)} s, which says nothing about
+  any process.
+  """
+  @spec processes([pos_integer()] | :all) :: {:ok, %{pos_integer() => proc()}} | :error
+  def processes(pids \\ :all) do
+    which =
+      if pids == :all,
+        do: ["-A"],
+        else: ["-p", Enum.map_join([self_pid() | pids], ",", &Integer.to_string/1)]
+
+    # `lstart` is the start time that both macOS and Linux have, in the language and the zone of
+    # the environment. This VM is in every list, so a list without it is no answer.
+    fields = Enum.flat_map(~w(pid ppid pgid stat lstart), &["-o", &1 <> "="])
+
+    # A number that is over makes `ps -p` end with 1.
+    with {:ok, out} <- ps(which ++ fields, env: [{"LC_ALL", "C"}, {"TZ", "UTC0"}]),
+         all = out |> String.split("\n", trim: true) |> Enum.flat_map(&proc(String.split(&1))),
+         {_pid, %{at: zero, pgid: own}} <- List.keyfind(all, self_pid(), 0) do
+      {:ok,
+       for {pid, p} <- all, pid > 1 and p.pgid != own, into: %{} do
+         {pid, Map.put(p, :start, p.at - zero)}
+       end}
+    else
+      _no_answer -> :error
+    end
+  end
+
+  @doc "The processes `roots` in `processes` and everything below them, the deepest last."
+  @spec trees(%{pos_integer() => proc()}, [pos_integer()]) :: [{pos_integer(), proc()}]
+  def trees(processes, roots) do
+    children = Enum.group_by(processes, fn {_pid, p} -> p.ppid end, fn {pid, _p} -> pid end)
+    for pid <- tree_of(roots, children), proc = processes[pid], do: {pid, proc}
+  end
+
+  @typedoc "A process with its tree (`trees/2`), itself included."
+  @type root :: %{
+          ppid: non_neg_integer(),
+          pgid: non_neg_integer(),
+          start: integer(),
+          at: integer(),
+          tree: [{pos_integer(), proc()}]
+        }
+
+  @doc """
+  The members of the process groups `groups` in `processes`, without those below another member:
+  stopping that one takes its whole tree.
+
+  A port's shell leads its own group, and what it starts stays in it (no job control in a shell
+  that is not interactive), so once the shell is over these are what it left running, whether or
+  not it lived to list its jobs. What made a group of its own (`setsid`, a daemon) is not found. A
+  group's number only finds its members: each is signalled by its own.
+  """
+  @spec group_roots(%{pos_integer() => proc()}, [pos_integer()]) :: %{pos_integer() => root()}
+  def group_roots(processes, groups) do
+    members = Map.filter(processes, fn {_pid, proc} -> proc.pgid in groups end)
+
+    for {pid, proc} <- members, not below?(proc, members, processes, @max_depth), into: %{} do
+      {pid, Map.put(proc, :tree, trees(processes, [pid]))}
+    end
+  end
+
+  defp below?(_proc, _members, _all, 0), do: false
+
+  defp below?(%{ppid: parent}, members, all, depth) do
+    is_map_key(members, parent) or
+      (is_map_key(all, parent) and below?(all[parent], members, all, depth - 1))
+  end
+
+  @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+
+  defp proc([_pid, _ppid, _pgid, "Z" <> _ended | _start]), do: []
+
+  # The last five are "Sat Dec 26 08:44:37 2026".
+  defp proc([pid, ppid, pgid, _stat, _weekday, month, day, time, year]) do
+    with {pid, ""} <- Integer.parse(pid),
+         {ppid, ""} <- Integer.parse(ppid),
+         {pgid, ""} <- Integer.parse(pgid),
+         index when is_integer(index) <- Enum.find_index(@months, &(&1 == month)),
+         [month, day] = Enum.map([index + 1, day], &String.pad_leading("#{&1}", 2, "0")),
+         {:ok, at, 0} <- DateTime.from_iso8601("#{year}-#{month}-#{day}T#{time}Z") do
+      [{pid, %{ppid: ppid, pgid: pgid, at: DateTime.to_unix(at)}}]
+    else
+      _other -> []
+    end
+  end
+
+  defp proc(_other), do: []
+
+  # The subset of `pids` that still exists — one `ps` for all of them. Without an answer none of
+  # them is known to be over. This VM is in every list, so a list without it is no answer.
+  defp living(pids, limit \\ @ps_ms)
+  defp living([], _limit), do: []
+
+  defp living(pids, limit) do
+    args = ["-o", "pid=", "-p", Enum.map_join([self_pid() | pids], ",", &Integer.to_string/1)]
+
+    with {:ok, out} <- ps(args, timeout: min(limit, ps_ms())) do
+      # spec 73 T71: one pid per *line* — stderr is merged, and macOS `ps`
+      # answers a pid past its range with "process id too large: N", whose
+      # N read as a live process when the output was split on whitespace.
+      alive =
+        out
+        |> String.split("\n", trim: true)
+        |> Enum.flat_map(fn line ->
+          case Integer.parse(String.trim(line)) do
+            {pid, ""} -> [pid]
+            _ -> []
+          end
+        end)
+        |> MapSet.new()
+
+      if MapSet.member?(alive, self_pid()),
+        do: Enum.filter(pids, &MapSet.member?(alive, &1)),
+        else: living_in_range(pids, out, limit)
+    else
+      :error -> pids
+    end
+  end
+
+  # That pid is no process, but the others get no answer with it.
+  defp living_in_range(pids, out, limit) do
+    too_large = Regex.scan(~r/process id too large: (\d+)/, out, capture: :all_but_first)
+
+    case pids -- Enum.map(too_large, fn [pid] -> String.to_integer(pid) end) do
+      ^pids -> pids
+      rest -> living(rest, limit)
     end
   end
 

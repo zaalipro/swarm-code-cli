@@ -1,8 +1,8 @@
-# CLI-local change to lib/swarm_code/tools/run_command.ex at 2059662, after the rewrite
+# CLI-local change to lib/swarm_code/tools/run_command.ex at 84b88fb, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/tools/run_command.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/tools/run_command.ex
-@@ -430,6 +430,24 @@
+@@ -493,6 +493,24 @@
    # `command` is concatenated, not `to_string/1`-ed: a provider that streams a
    # non-string `command` still raises here and the model is told the call
    # crashed, exactly as before this task (`failure_test.exs:72`).
@@ -27,8 +27,8 @@
    defp script(command, rc_file) do
      # Spec 51 §7.3 (R18): the port's stdin is a pipe nobody ever writes to, so
      # `cat`, `git commit` without `-m`, `python`, `npm init`, `ssh` and `sudo`
-@@ -451,7 +469,8 @@
-       ~s(jobs -p > ") <>
+@@ -517,7 +535,8 @@
+       ~s({ jobs -rp || true; set +u; printf "shell %s last %s\\n" "$$" "$!"; } > ") <>
          jobs_file(rc_file) <> ~s(" 2>/dev/null; printf %s "$__sc_rc" > ") <> rc_file <> ~s(")
  
 -    "exec </dev/null\n" <>

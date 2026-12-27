@@ -1,9 +1,9 @@
 defmodule SwarmCode.Domain.Scheduler do
   @moduledoc """
   Fires scheduled tasks. Ticks every 30 seconds: anything whose `next_run_at`
-  has passed is started (or skipped, when it is more than a day late and the
-  task does not want catch-ups), and running scheduled runs are reconciled with
-  their engine run.
+  has passed is started (or skipped, when it is more than a day late, when the
+  task does not want catch-ups, or when an earlier run of the task still goes
+  on), and running scheduled runs are reconciled with their engine run.
   """
 
   use GenServer
@@ -26,7 +26,7 @@ defmodule SwarmCode.Domain.Scheduler do
   @impl true
   def init(opts) do
     interval = Keyword.get(opts, :interval, @tick)
-    state = %{interval: interval, gap: Keyword.get(opts, :gap, @catch_up_gap)}
+    state = %{interval: interval, gap: Keyword.get(opts, :gap, @catch_up_gap), statuses: %{}}
 
     if Keyword.get(opts, :catch_up, true), do: send(self(), :boot)
     if interval > 0, do: Process.send_after(self(), :tick, interval)
@@ -45,7 +45,7 @@ defmodule SwarmCode.Domain.Scheduler do
     reconcile_then_run_due(0)
     retention()
     if state.interval > 0, do: Process.send_after(self(), :tick, state.interval)
-    {:noreply, state}
+    {:noreply, tell(state)}
   end
 
   def handle_info({:fire, task_id, scheduled_for}, state) do
@@ -70,7 +70,7 @@ defmodule SwarmCode.Domain.Scheduler do
     reconcile()
     reconcile_then_run_due(0)
     retention()
-    {:reply, :ok, state}
+    {:reply, :ok, tell(state)}
   end
 
   # Spec 49 §2: the storage retention sweep. It settles itself — `:skipped`
@@ -135,8 +135,8 @@ defmodule SwarmCode.Domain.Scheduler do
     end
   end
 
-  # Late by more than a day, or late at all on a task that does not want
-  # catch-ups: record a skip and jump to the next occurrence.
+  # Late by more than a day, late at all on a task that does not want catch-ups, or an earlier
+  # run of the task still goes on: record a skip and jump to the next occurrence.
   defp fire(task, now) do
     scheduled_for = task.next_run_at || now
     fire(task, now, scheduled_for)
@@ -144,11 +144,12 @@ defmodule SwarmCode.Domain.Scheduler do
 
   defp fire(task, now, scheduled_for) do
     late_ms = DateTime.diff(now, scheduled_for, :millisecond)
+    late? = late_ms > @catch_up_window or (not task.catch_up and late_ms > @fresh)
 
-    if late_ms > @catch_up_window or (not task.catch_up and late_ms > @fresh) do
-      Scheduled.skip(task, scheduled_for)
-    else
-      run(task, scheduled_for)
+    case Scheduled.busy(task) do
+      nil when late? -> Scheduled.skip(task, scheduled_for)
+      nil -> run(task, scheduled_for)
+      reason -> Scheduled.skip(task, scheduled_for, reason)
     end
   end
 
@@ -190,6 +191,18 @@ defmodule SwarmCode.Domain.Scheduler do
     e ->
       Logger.warning("swarm_code scheduler: reconcile skipped — #{Scheduled.said(e)}")
       :ok
+  end
+
+  # The lists show a task as running also for what an earlier run of it has started. When that is
+  # over no scheduled run changes, and nothing else tells them.
+  defp tell(state) do
+    statuses = Scheduled.statuses(Scheduled.list())
+    if statuses != state.statuses, do: Scheduled.broadcast()
+    %{state | statuses: statuses}
+  rescue
+    e ->
+      Logger.warning("swarm_code scheduler: statuses not read — #{Scheduled.said(e)}")
+      state
   end
 
   @doc """

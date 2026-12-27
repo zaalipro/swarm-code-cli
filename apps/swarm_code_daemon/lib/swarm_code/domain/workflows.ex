@@ -1271,18 +1271,44 @@ defmodule SwarmCode.Domain.Workflows do
       true ->
         prior = run.status
 
-        {claimed, _} =
-          Repo.update_all(
-            from(r in Conversations.Run, where: r.id == ^run_id and r.status == ^prior),
-            set: [status: "running", finished_at: nil, interrupted: false]
-          )
+        taking_up(run_id, fn ->
+          {claimed, _} =
+            Repo.update_all(
+              from(r in Conversations.Run, where: r.id == ^run_id and r.status == ^prior),
+              set: [status: "running", finished_at: nil, interrupted: false]
+            )
 
-        if claimed == 1 do
-          claim_resume(wf, run, prior, opts)
-        else
-          {:error, :not_paused}
-        end
+          if claimed == 1 do
+            claim_resume(wf, run, prior, opts)
+          else
+            {:error, :not_paused}
+          end
+        end)
     end
+  end
+
+  # A claim writes "running" before the run has its process. From before that until the process is
+  # there, or the row was given back, the run is entered here; a caller that dies leaves nothing.
+  # Each caller has an entry of its own: one that comes too late must not take away the other's.
+  defp taking_up(run_id, fun) do
+    key = {:taking_up, run_id, make_ref()}
+    _ = Registry.register(SwarmCode.Domain.Registry, key, nil)
+
+    try do
+      fun.()
+    after
+      Registry.unregister(SwarmCode.Domain.Registry, key)
+    end
+  end
+
+  @doc """
+  The runs that somebody is resuming or trying again right now: they read "running" and may have
+  no process yet. Who looks for a run that is cut off reads its row first, then this, then the
+  runs that have a process.
+  """
+  @spec runs_taken_up() :: [String.t()]
+  def runs_taken_up do
+    Registry.select(SwarmCode.Domain.Registry, [{{{:taking_up, :"$1", :_}, :_, :_}, [], [:"$1"]}])
   end
 
   # Resume and Retry failed, both the user's own; the watchdog's resume does not come here.
@@ -1337,7 +1363,10 @@ defmodule SwarmCode.Domain.Workflows do
   stop that landed first (status `stopped`) always wins, and so does a rewind.
   """
   @spec resume_parked_infrastructure(String.t()) :: :ok | {:error, term()}
-  def resume_parked_infrastructure(run_id) do
+  def resume_parked_infrastructure(run_id),
+    do: taking_up(run_id, fn -> take_up_parked(run_id) end)
+
+  defp take_up_parked(run_id) do
     was = Conversations.get_run(run_id)
 
     parked =
@@ -1577,7 +1606,9 @@ defmodule SwarmCode.Domain.Workflows do
   agents that did come back are not paid for twice.
   """
   @spec retry_failed(String.t()) :: :ok | {:error, term()}
-  def retry_failed(run_id) do
+  def retry_failed(run_id), do: taking_up(run_id, fn -> do_retry_failed(run_id) end)
+
+  defp do_retry_failed(run_id) do
     wf = get_run(run_id)
     # spec 68 T21: use get_run (not get_run!) to match control/3 :resume
     run = wf && Conversations.get_run(run_id)

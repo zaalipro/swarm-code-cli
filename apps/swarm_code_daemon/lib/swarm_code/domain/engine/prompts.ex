@@ -415,7 +415,7 @@ defmodule SwarmCode.Domain.Engine.Prompts do
   defp tool_line(_names), do: ""
 
   @worktrees """
-  Isolation: each sub-agent runs in its own git worktree on its own branch, so their edits are invisible to you and to each other until you merge them. When a sub-agent finishes it reports its branch and diff stat. Review the work (read_file inside the branch's worktree, or git_diff), then call integrate_agent with that branch name to merge it into the project. Merge every branch you want to keep before your final report; conflicts are reported back to you to resolve.
+  Isolation: each sub-agent runs in its own git worktree on its own branch, so their edits are invisible to you and to each other until you merge them. Its copy starts from the project's last commit and the work you merged earlier in this run: the user's own uncommitted changes are not in it, and neither is what an earlier run merged and nobody has committed, so put what it needs to know about them into its task. When a sub-agent finishes it reports its branch and diff stat. Review the work (read_file inside the branch's worktree, or git_diff), then call integrate_agent with that branch name to merge it into the project: merged work is staged in the project, not committed, unless the answer says otherwise. Merge every branch you want to keep before your final report; conflicts are reported back to you to resolve.
   """
 
   def lead(%Project{} = project, max_concurrent, opts \\ []) do

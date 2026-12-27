@@ -1,4 +1,4 @@
-# CLI-local change to lib/swarm_code/engine/run_server.ex at 2059662, after the rewrite
+# CLI-local change to lib/swarm_code/engine/run_server.ex at 84b88fb, after the rewrite
 # rules of provenance/sync-rules.json. Recorded by mix swarm_code.provenance.sync.
 --- a/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
 +++ b/apps/swarm_code_daemon/lib/swarm_code/domain/engine/run_server.ex
@@ -137,7 +137,7 @@
    def handle_call(:goes_on?, _from, state),
      do: {:reply, state.run.status == "running" and state[:stopping] != true, state}
  
-@@ -5368,7 +5459,13 @@
+@@ -5418,7 +5509,13 @@
  
      state =
        state
@@ -152,7 +152,7 @@
        |> put_node(node_id, %{status: "awaiting_answer", detail: first})
  
      SwarmCode.Domain.Engine.Questions.put(state.conversation.id, state.run.id, node_id)
-@@ -6340,7 +6437,10 @@
+@@ -6390,7 +6487,10 @@
    defp approval_text_of(state, node_id) do
      case Jason.decode(node_input(state, node_id)) do
        {:ok, %{} = args} ->

@@ -13,6 +13,11 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
     2. this month's spend of the conversations the scheduler opened;
     3. the `nodes` of the live runs (ops, files changed, progress).
 
+  A task whose newest time was left out has the run that goes on as its live card
+  (`Scheduled.going/1`), though that may be one its occurrence only started; an
+  occurrence from before the 14 days is read for that by its id, and a task
+  without a row in them is asked for its newest one.
+
   `today_count` and `month_total` are the calendar's own numbers and are passed
   in rather than computed a second time.
   """
@@ -21,6 +26,7 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
 
   alias SwarmCode.Domain.Conversations.{Node, Run, Conversation}
   alias SwarmCode.Domain.Repo
+  alias SwarmCode.Domain.Scheduled
   alias SwarmCode.Domain.Scheduled.Run, as: ScheduledRun
   alias SwarmCode.Domain.Scheduler.Next
 
@@ -56,11 +62,13 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
     today = now |> shift(zone) |> DateTime.to_date()
     rows = window_rows(now)
     by_task = Enum.group_by(rows, & &1.task_id)
-    live = live_cards(rows, tasks, now, zone)
+    going = Scheduled.going(by_task)
+    older = older_rows(Map.keys(going) -- Enum.map(rows, & &1.id))
+    live = Enum.map(rows ++ older, &Scheduled.as_it_goes(&1, going)) ++ rare_rows(tasks, by_task)
 
     %{
       kpis: kpis(rows, now, zone, Keyword.get(opts, :today_count, 0)),
-      live: live,
+      live: live_cards(live, tasks, now, zone),
       strips: Map.new(tasks, &{&1.id, strip(Map.get(by_task, &1.id, []), today, zone)}),
       streaks: tasks |> Enum.map(&{&1.id, streak(Map.get(by_task, &1.id, []))}) |> drop_nils(),
       groups: groups(tasks),
@@ -77,13 +85,26 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
   # worse than a full scan of a table this small.
   defp window_rows(now) do
     since = DateTime.add(now, -@days * 86_400, :second)
+    rows(dynamic([r], r.scheduled_for >= ^since or r.status in ^@live))
+  end
 
+  defp older_rows([]), do: []
+  defp older_rows(ids), do: rows(dynamic([r], r.id in ^ids))
+
+  # The newest time of a task that comes once a month may be from before the window as well.
+  defp rare_rows(tasks, by_task) do
+    ids = Enum.map(tasks, & &1.id) -- Map.keys(by_task)
+    for {id, [row]} <- Scheduled.recent_runs_by_task(ids, 1), do: Map.put(row, :task_id, id)
+  end
+
+  defp rows(which) do
     from(r in ScheduledRun,
       left_join: c in Conversation,
       on: c.id == r.conversation_id,
-      where: r.scheduled_for >= ^since or r.status in ^@live,
+      where: ^which,
       order_by: [desc: r.scheduled_for],
       select: %{
+        id: r.id,
         task_id: r.task_id,
         status: r.status,
         scheduled_for: r.scheduled_for,
@@ -240,11 +261,20 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
   end
 
   defp tone(nil), do: nil
-  defp tone(%{status: "done"}), do: "d"
-  defp tone(%{status: "skipped"}), do: "s"
-  defp tone(%{status: "failed"}), do: "f"
   defp tone(%{status: status}) when status in @pending, do: "l"
-  defp tone(_row), do: nil
+
+  defp tone(row) do
+    case outcome(row) do
+      "done" -> "d"
+      "skipped" -> "s"
+      "failed" -> "f"
+      _other -> nil
+    end
+  end
+
+  # A time that was left out is one, whatever the reason.
+  defp outcome(%{status: status}),
+    do: if(ScheduledRun.skipped?(status), do: "skipped", else: status)
 
   @doc "`14 days · 9 done · 2 skipped · 1 failed` — the strip's tooltip."
   @spec strip_title([map()]) :: String.t()
@@ -266,13 +296,19 @@ defmodule SwarmCode.Domain.Scheduled.Sidebar do
   # right now has still skipped its last two slots.
   defp streak(rows) do
     finished = Enum.reject(rows, &(&1.status in @pending))
+    outcomes = Enum.map(finished, &outcome/1)
 
-    case finished do
-      [%{status: status} | _] when status in ["skipped", "failed"] ->
-        n = Enum.count(Enum.take_while(finished, &(&1.status == status)))
+    case outcomes do
+      [status | _] when status in ["skipped", "failed"] ->
+        n = Enum.count(Enum.take_while(outcomes, &(&1 == status)))
 
         if n >= 2 do
-          %{n: n, status: status, conversation_id: Enum.find_value(rows, & &1.conversation_id)}
+          %{
+            n: n,
+            status: status,
+            reason: ScheduledRun.skip_reason(hd(finished).status),
+            conversation_id: Enum.find_value(rows, & &1.conversation_id)
+          }
         end
 
       _ ->

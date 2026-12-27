@@ -453,3 +453,16 @@ new `engine/keep_awake.ex` and `engine/turn_digest.ex`, the tests `engine/contex
 `workflows/pass76_watchdog_test.exs`, and the newly mapped `wave2_engine_perf_test.exs` and
 `test/support/local_name.ex`. The 62 migrations are unchanged. The recorded copyright, MIT license
 and NOTICE terms remain in place.
+
+## Addendum: desktop commit 84b88fb1 (merged work, rewinds and background processes, 2026-12-27)
+
+The CLI pins `84b88fb1fa533d701a46703bc0558a7568fbdc74`, from the same project and owner. The
+mapped upstream changes since `20596629` are `lib/swarm_code/checkpoints.ex`,
+`engine/isolation.ex`, `engine/isolation/ownership.ex`, `engine/prompts.ex`,
+`engine/run_server.ex`, `engine/workflow_prompts.ex`, `git.ex`, `hooks.ex`, `os_process.ex`,
+`scheduled.ex`, `scheduled/run.ex`, `scheduled/sidebar.ex`, `scheduler.ex`,
+`tools/background_procs.ex`, `tools/integrate_agent.ex`, `tools/run_command.ex`, `workflows.ex` and
+`workflows/api.ex`, the new `engine/isolation/merged.ex`, and the newly mapped tests
+`git_changed_paths_test.exs`, `os_process_kill_tree_test.exs` and `tools/background_jobs_test.exs`.
+The 62 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in
+place.

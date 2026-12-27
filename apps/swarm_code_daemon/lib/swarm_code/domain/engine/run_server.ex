@@ -4320,6 +4320,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   defp start_isolation(state, node_id, work) do
     generation = state.isolation_generation
     project_root = state.project.root_path
+    run_id = state.run.id
 
     task =
       Task.Supervisor.async_nolink(SwarmCode.Domain.TaskSupervisor, fn ->
@@ -4353,11 +4354,30 @@ defmodule SwarmCode.Domain.Engine.RunServer do
                 {:ok, attrs} ->
                   SwarmCode.Domain.Engine.Isolation.Ownership.write(work.path, node_id)
 
+                  # The copy starts at the last commit. What this run merged since and
+                  # nobody has committed goes in as a commit below the worker's own work.
+                  missing =
+                    Isolation.Merged.replay(project_root, run_id, work.parent_root, work.path)
+
                   # spec 72 D2: capture the baseline of the isolation directory.
                   # spec 74 BUGS-59: its HEAD — the directory starts clean.
                   {:ok, baseline} = SwarmCode.Domain.Engine.Isolation.Baseline.capture(work.path)
 
-                  {:ok, attrs |> Map.put(:backend, backend) |> Map.put(:baseline, baseline)}
+                  # The worker's own work is what comes after that, and is all that its diff
+                  # stat, its patch and the check for commits of its own look at.
+                  base_sha =
+                    if baseline.head_sha == "", do: attrs.base_sha, else: baseline.head_sha
+
+                  # After a crash the start of the app tells the worker's own work by it.
+                  SwarmCode.Domain.Engine.Isolation.Ownership.write(work.path, node_id, base_sha)
+
+                  {:ok,
+                   Map.merge(attrs, %{
+                     backend: backend,
+                     baseline: baseline,
+                     base_sha: base_sha,
+                     missing: missing
+                   })}
 
                 {:error, reason} ->
                   {:error, normalize_worktree_reason(reason)}
@@ -4399,7 +4419,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
         do: %{state | baselines: Map.put(state.baselines, node_id, baseline)},
         else: state
 
-    do_start_agent_process(state, node_id, attrs.root, attrs.branch)
+    state
+    |> tell_missing(node_id, Map.get(attrs, :missing, []))
+    |> do_start_agent_process(node_id, attrs.root, attrs.branch)
   end
 
   defp apply_isolation(state, node_id, {:shared, root}) do
@@ -4434,6 +4456,24 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     end
   end
 
+  # Merged work that could not be put into the worker's copy is named in its first message: it
+  # would write those files again, and the two versions would then conflict.
+  defp tell_missing(state, _node_id, []), do: state
+
+  defp tell_missing(state, node_id, missing) do
+    %{spec: spec} = agent = state.agents[node_id]
+    note = Isolation.Merged.missing_note(missing)
+
+    case spec.messages do
+      [%{role: "user", content: content} = first | rest] when is_binary(content) ->
+        messages = [%{first | content: content <> note} | rest]
+        put_agent(state, node_id, %{agent | spec: %{spec | messages: messages}})
+
+      _other ->
+        state
+    end
+  end
+
   # spec 72 R5: git ends its message with a newline, so the "last line" was "".
   defp normalize_worktree_reason(reason),
     do: reason |> to_string() |> String.split("\n", trim: true) |> List.last() |> to_string()
@@ -4462,6 +4502,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       Map.get(spec, :system_extra, "") <>
       "\nYou work in an isolated git worktree of the project at #{root} (branch #{branch}). " <>
       "Every path is relative to that directory; do not touch files outside it. " <>
+      "It starts from the project's last commit and the work merged earlier in this run. " <>
       "The lead merges your branch when your work is good.\n"
   end
 
@@ -4738,12 +4779,10 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           state
         else
           root = state.project.root_path
-          run_id = state.run.id
 
           started =
             Task.Supervisor.start_child(SwarmCode.Domain.Engine.CleanupSupervisor, fn ->
-              if IntegrateAgent.cleanup(root, node) == :ok,
-                do: update_node(run_id, node_id, %{integrated: true})
+              IntegrateAgent.cleanup(root, node)
             end)
 
           case started do
@@ -4776,7 +4815,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
           p != "",
           do: n
 
-    if nodes != [] do
+    # A swarm merges as well what an earlier attempt left, before it has a worker of its own.
+    if nodes != [] or map_size(state.isolation_backends) > 0 or state.run.kind == "swarm" do
       run_id = state.run.id
       run_sup = Map.get(state, :run_sup)
       early = state.early_cleanups
@@ -4793,6 +4833,7 @@ defmodule SwarmCode.Domain.Engine.RunServer do
 
         for node <- nodes,
             not early_cleanup_owns?(early, node, deadline),
+            not stored_integrated?(node),
             :ok == IntegrateAgent.validate_node(root, node) do
           # spec 60 T9 (spec 55 A16): keep the work on the branch; a failed commit never fails the finish.
           # spec 74 BUGS-4: a safety commit (no hooks, no signing); when even
@@ -4826,6 +4867,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
             _kept_or_unknown -> :ok
           end
         end
+
+        # No worker of this run starts any more.
+        Isolation.Merged.forget(root, run_id)
       end)
     end
 
@@ -4833,9 +4877,8 @@ defmodule SwarmCode.Domain.Engine.RunServer do
   end
 
   # pass 77 D-ARCH-6: a node whose early cleanup job is still running is not touched by the
-  # sweep until that job is down (one owner per tree). When the job finished the work
-  # (`IntegrateAgent.cleanup/2` marks the node integrated in the database before it returns),
-  # there is nothing left to do; a job that failed leaves the node for the sweep, as before;
+  # sweep until that job is down (one owner per tree). When the job finished the work, the row
+  # says so (`stored_integrated?/1`); a job that failed leaves the node for the sweep, as before;
   # one that is still running at the deadline keeps its tree.
   defp early_cleanup_owns?(early, node, deadline) do
     case Map.get(early, node.id) do
@@ -4845,11 +4888,18 @@ defmodule SwarmCode.Domain.Engine.RunServer do
       pid ->
         remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
-        case await_down(pid, remaining) do
-          :ok -> match?(%{integrated: true}, Conversations.get_node(node.id))
-          :timeout -> true
-        end
+        await_down(pid, remaining) == :timeout
     end
+  end
+
+  # The list of nodes is the run's own, made when it ended: its agents had to end first, and a
+  # branch can be merged or thrown away on the Changes page until now. `IntegrateAgent.cleanup/2`
+  # marks the row before it returns, and there is nothing left to save then. A row that cannot be
+  # read counts as not integrated: work that is missing is reported.
+  defp stored_integrated?(node) do
+    match?(%{integrated: true}, Conversations.get_node(node.id))
+  rescue
+    _error -> false
   end
 
   defp commit_and_stat(path, node) do
@@ -5633,9 +5683,9 @@ defmodule SwarmCode.Domain.Engine.RunServer do
     # spec 67 G30 (pass 62 T1 left this call site to pass 63): the commands a
     # run left running in the background are its own. Stop means stop — three
     # "start the server" turns no longer leave three servers on 4000–4002.
-    # Spec 74 UI-SPEED-17: the rows go now, the TERM/KILL runs in a
-    # TaskSupervisor child, so a survivor that ignores TERM no longer holds
-    # the stop for 500 ms each. Quit keeps the synchronous `kill/2`.
+    # Spec 74 UI-SPEED-17: the rows go now, the TERM/KILL runs outside this
+    # process, so a survivor that ignores TERM no longer holds the stop for
+    # 500 ms each. Quit keeps the synchronous `kill_all/1`.
     SwarmCode.Domain.Tools.BackgroundProcs.kill_all_async(state.run.id)
 
     state = %{state | approvals: %{}, questions: %{}} |> cancel_background_work(:all)

@@ -498,10 +498,14 @@ defmodule SwarmCode.Domain.Hooks do
   end
 
   # The first `cap` bytes are kept; everything past them is dropped as it
-  # streams, so a chatty hook costs its cap and no more.
+  # streams, so a chatty hook costs its cap and no more. The clock is read before
+  # every receive: one with no time left still takes a message that is there.
   defp collect(port, acc, bytes, cap, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    remaining = deadline - System.monotonic_time(:millisecond)
+    if remaining > 0, do: collect(port, acc, bytes, cap, deadline, remaining), else: reap(port)
+  end
 
+  defp collect(port, acc, bytes, cap, deadline, remaining) do
     receive do
       {^port, {:data, data}} ->
         keep = min(byte_size(data), max(cap - bytes, 0))
@@ -514,12 +518,15 @@ defmodule SwarmCode.Domain.Hooks do
       {:EXIT, ^port, _reason} ->
         collect(port, acc, bytes, cap, deadline)
     after
-      remaining ->
-        port |> SwarmCode.Domain.OSProcess.port_pid() |> SwarmCode.Domain.OSProcess.kill_tree()
-        close(port)
-        flush(port)
-        :timeout
+      remaining -> reap(port)
     end
+  end
+
+  defp reap(port) do
+    port |> SwarmCode.Domain.OSProcess.port_pid() |> SwarmCode.Domain.OSProcess.kill_tree()
+    close(port)
+    flush(port)
+    :timeout
   end
 
   defp close(port) do

@@ -400,26 +400,48 @@ defmodule SwarmCode.Domain.Workflows.API do
   @doc """
   Merges the branch of an isolated worker back into the project. Takes the
   worker's own report (its text ends with `[Changes on branch …]`), a branch
-  name or a node id.
+  name or a node id. `:ok`, also for a report that ends with
+  `[No file changes.]`, or `{:error, reason}`.
   """
   def integrate(agent_result_or_node_id) do
     ctx = context()
+    # The step is saved, and found again when a paused run goes on, by this name: how it is made
+    # never changes. What is merged is `branch_to_merge/2`'s answer.
     id = branch_of(agent_result_or_node_id)
+    wanted = branch_to_merge(agent_result_or_node_id, id)
 
     result =
       call(:host, {:integrate, id}, [], & &1, fn ->
         # spec 74 EFFICIENCY-49: one narrow read, not every node of the run.
-        case SwarmCode.Domain.Conversations.find_run_node(ctx.run_id, id) do
+        case find_worker(ctx.run_id, wanted) do
+          :no_changes ->
+            "ok"
+
           %{branch: branch} = node when is_binary(branch) ->
             # Spec 32 §4: the node this run owns is what gets merged and cleaned
             # up — never a branch name looked up again across the database.
             case SwarmCode.Domain.Tools.IntegrateAgent.validate_node(ctx.root, node) do
               :ok ->
-                case SwarmCode.Domain.Git.merge(ctx.root, branch) do
-                  {:ok, _} ->
+                opts = [
+                  beside_staged: false,
+                  checkpoint: %{run_id: ctx.run_id, node_id: node.id},
+                  say: &log("#{branch}: #{&1}")
+                ]
+
+                case SwarmCode.Domain.Tools.IntegrateAgent.merge_branch(
+                       ctx.root,
+                       ctx.root,
+                       node,
+                       opts
+                     ) do
+                  {:ok, _message} ->
                     SwarmCode.Domain.Tools.IntegrateAgent.cleanup(ctx.root, node)
                     "ok"
 
+                  {:error, reason} when is_binary(reason) ->
+                    "error: " <> reason
+
+                  # `{:conflicts, files}`, as a script reads it.
                   {:error, reason} ->
                     "error: " <> inspect(reason)
                 end
@@ -429,7 +451,7 @@ defmodule SwarmCode.Domain.Workflows.API do
             end
 
           _ ->
-            "error: no branch for " <> id
+            "error: no branch for " <> wanted
         end
       end)
 
@@ -438,6 +460,27 @@ defmodule SwarmCode.Domain.Workflows.API do
       other -> {:error, to_string(other)}
     end
   end
+
+  defp find_worker(_run_id, nil), do: :no_changes
+
+  defp find_worker(run_id, branch),
+    do: SwarmCode.Domain.Conversations.find_run_node(run_id, branch)
+
+  # The worker's own text can name any branch. The one it worked on is in the note that ncode
+  # adds after that text (`RunServer`), so the last one counts; nil when the note says that
+  # there is nothing to merge.
+  defp branch_to_merge(report, id) when is_binary(report) do
+    if report |> String.trim_trailing() |> String.ends_with?("[No file changes.]") do
+      nil
+    else
+      case Regex.scan(~r/\[Changes on branch (\S+) \(/, report) do
+        [] -> id
+        found -> found |> List.last() |> List.last()
+      end
+    end
+  end
+
+  defp branch_to_merge(_value, id), do: id
 
   defp branch_of(value) when is_map(value),
     do: to_string(Map.get(value, :branch) || Map.get(value, "branch") || "")

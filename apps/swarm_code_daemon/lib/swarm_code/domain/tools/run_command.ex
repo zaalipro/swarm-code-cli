@@ -22,7 +22,10 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
         "with its whole process tree, when it expires or the agent is stopped. " <>
         "A command that ends while leaving a background process running returns as soon as " <>
         "the command itself exits, whether or not that process keeps printing; the " <>
-        "background process is left running and is not killed. " <>
+        "background process is left running and is not killed. The answer names the os pid " <>
+        "of what still runs, except of a job that detached itself (setsid, a daemon), that " <>
+        "was disowned under job control (set -m), or that a script started with its output in " <>
+        "a file. " <>
         "A command still running after yield_ms (10 seconds by default) is not killed either: " <>
         "it keeps running in the background and the call returns \"exit code pending\" with " <>
         "the output so far and the os pid to poll — so starting a server and then curling it " <>
@@ -205,6 +208,16 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
     await_end(run_id, conversation_id, os_pid, until)
 
     case SwarmCode.Domain.Tools.BackgroundProcs.poll(run_id, conversation_id, os_pid) do
+      # Its output goes to a file, or it has closed it: there is nothing to come back for but its end.
+      {:ok, %{status: nil, quiet: true} = read} ->
+        progress.(100, "still running")
+
+        {:ok,
+         "exit code pending\n" <>
+           poll_body(read, args) <>
+           "\n[ncode: background process #{os_pid} is still running; what this process prints " <>
+           "does not come to ncode, so look where the command sent it; stop: #{os_pid} kills it]"}
+
       {:ok, %{status: nil} = read} ->
         progress.(100, "still running")
 
@@ -222,7 +235,8 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
          "exit code #{status}\n" <>
            poll_body(read, args) <>
            "\n[ncode: background process #{os_pid} has exited, but left " <>
-           "#{pid_list(survivors)} running; poll: #{os_pid} returns its output, " <>
+           "#{pid_list(survivors)} running; " <>
+           if(read.quiet, do: "", else: "poll: #{os_pid} returns its output, ") <>
            "stop: #{os_pid} kills it]"}
 
       {:ok, %{status: status} = read} ->
@@ -263,6 +277,17 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
       :ok ->
         progress.(100, "stopped #{os_pid}")
         {:ok, "stopped background process #{os_pid} and everything it had started"}
+
+      {:error, :none} ->
+        progress.(100, "not running")
+        {:ok, "background process #{os_pid} was not found running; nothing was stopped"}
+
+      {:error, :unchecked} ->
+        progress.(100, "not checked")
+
+        {:error,
+         "could not make sure that background process #{os_pid} is stopped; it stays listed, " <>
+           "so stop: #{os_pid} can be tried again"}
 
       {:error, :unknown} ->
         {:error, unknown_background(os_pid)}
@@ -357,16 +382,19 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
       ])
 
     deadline = System.monotonic_time(:millisecond) + timeout
+    watch = watch(args, ctx, rc_file, port)
     progress.(nil, "running")
 
-    case collect(port, watch(args, ctx, rc_file, port), deadline, progress) do
+    case collect(port, watch, deadline, progress) do
+      # Everything that wrote to the output is over. A job whose output goes to a file is not.
       {:ok, status, output} ->
+        left = list_left(watch, exited?: true)
         progress.(100, "exit code #{status}")
-        {:ok, "exit code #{status}\n" <> body(output)}
+        {:ok, "exit code #{status}\n" <> body(output) <> left_note("the command exited", left)}
 
       # spec 66 T1 / spec 67 B1: the command is over, something it started still
-      # holds the pipe. The port goes to a janitor process that reads and throws
-      # the rest away — closing it would send the survivor SIGPIPE/EPIPE, which
+      # holds the pipe. The port goes to a janitor process that goes on reading
+      # it: closing it would send the survivor SIGPIPE/EPIPE, which
       # kills a Node or Python server the model started on purpose.
       {:drained, drained_ms, pids, output} ->
         head = exit_line(read_rc(rc_file))
@@ -377,8 +405,8 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
            "\n" <>
            body(output) <>
            "\n[ncode: the command exited but left a background process running " <>
-           "(#{pid_list(pids)}); ncode stopped reading its output after #{drained_ms} ms " <>
-           "and left it running — anything it prints from now on is discarded]"}
+           "(#{pid_list(pids)}); ncode stopped waiting for its output after #{drained_ms} ms " <>
+           "and left it running#{hint(pids, "poll: PID returns what it prints from now on, ")}]"}
 
       # spec 67 G25: the yield passed and the command is still running. It is
       # not killed — it goes on in the background with the janitor reading it,
@@ -396,12 +424,47 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
            "poll: #{os_pid} returns more output, stop: #{os_pid} kills it]"}
 
       # spec 66 T2: the last thing a hung `mix test` printed is the whole point.
+      # What had left the shell's tree before (`(server &)`) is not killed with it.
       {:timeout, output} ->
         {:error,
          "command timed out after #{timeout} ms — raise Settings → Limits → " <>
            "Command timeout (now #{configured} ms). Output before the timeout:\n" <>
-           body(output)}
+           body(output) <> left_note("the command was stopped", list_left(watch))}
     end
+  end
+
+  # The pids of what the command left running although nothing holds its output any more, now
+  # listed. `:unknown` when there was no list of processes to find them in, and the shell named none.
+  defp list_left(watch, opts \\ []) do
+    case left_running(watch.command, watch.rc_file, watch.os_pid, opts) do
+      {:ok, none} when none == %{} ->
+        []
+
+      {:error, none} when none == %{} ->
+        :unknown
+
+      {_ok_or_error, left} ->
+        {:ok, pids} = hand_over(nil, watch, left: fn -> left end)
+        pids
+    end
+  end
+
+  defp left_note(_over, []), do: ""
+
+  defp left_note(over, :unknown),
+    do: "\n[ncode: #{over}; ncode could not check whether it left something running]"
+
+  defp left_note(over, pids) do
+    "\n[ncode: #{over} but left a background process running (#{pid_list(pids)}); " <>
+      "what it prints does not come to ncode#{hint(pids, "")}]"
+  end
+
+  # How to reach what was left running, with its number.
+  defp hint([], _poll), do: ""
+
+  defp hint(pids, poll) do
+    pid = Enum.map_join(pids, " or ", &Integer.to_string/1)
+    "; " <> String.replace(poll, "PID", pid) <> "stop: #{pid} kills it"
   end
 
   defp body(output), do: String.replace_invalid(output)
@@ -465,8 +528,11 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
     # three did not, so a status file is never rewritten while it is read. A
     # command that sets its own EXIT trap replaces this one; line three still
     # covers it unless it also exits early.
+    #
+    # `-r`: a job that is over is none, and its number may belong to another program by now.
+    # `set +u`: an unset `$!` ends the shell under the command's own `set -u`.
     handshake =
-      ~s(jobs -p > ") <>
+      ~s({ jobs -rp || true; set +u; printf "shell %s last %s\\n" "$$" "$!"; } > ") <>
         jobs_file(rc_file) <> ~s(" 2>/dev/null; printf %s "$__sc_rc" > ") <> rc_file <> ~s(")
 
     umask_prefix() <>
@@ -484,36 +550,96 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   @doc false
   def jobs_file(rc_file), do: rc_file <> ".jobs"
 
-  # `sh`, `dash` and `bash` print one bare pid per line; `zsh` prints its whole
-  # job line ("[1]  + 19603 running    (…)"). Anything else is ignored rather
-  # than guessed at — a wrong pid here is a wrong `kill` later.
+  # A `&` that starts a job, not one of `&&`, `2>&1`, `&>` and `|&`.
+  @background ~r/(?<![&<>|])&(?![&>])/
+
+  @doc false
+  # What `command` left running, `%{pid => process}`, once its shell is over. The shell says whether
+  # it started a job (`$!`), and which of its jobs run in a group of their own; one that a subshell
+  # started only the command's text can say. Without any sign of one `ps` is not asked, unless
+  # something still holds the command's output (`held?: true`).
+  #
+  # `start:` is when the shell started, where that is known (else it is a process that had started
+  # when the jobs were written down), `exited?: true` says that its exit status is here, and
+  # `processes:` is a list that was asked for already.
+  #
+  # `{:error, named}` when `ps` had no answer: the jobs that the shell itself named, without a start
+  # (`named_at` instead). The next list tells whether the process with the number is still the job.
+  #
+  # Not found: a job that left the shell's group by itself (`setsid`, a daemon), one that a
+  # program or a script started and that has its output elsewhere, and one that was disowned under
+  # job control (`set -m`): it has a group of its own that the shell no longer names. Only `$!`
+  # does, and nothing tells whether the process with that number is still the job.
+  @spec left_running(String.t(), String.t() | nil, pos_integer() | nil, keyword()) ::
+          {:ok, %{pos_integer() => SwarmCode.Domain.OSProcess.root()}}
+          | {:error, %{pos_integer() => map()}}
+  def left_running(command, rc_file, shell, opts \\ []) do
+    jobs = read_jobs(rc_file)
+    shell = shell || jobs.shell
+    sign? = opts[:held?] || jobs.started? || command =~ @background
+
+    with true <- is_integer(shell) and sign?,
+         {:ok, processes} <- listed_processes(opts[:processes]) do
+      # The shell may still be on its way out, until its exit status is here. If another process has
+      # its number, that one leads the group with this number, and none of its members is of this
+      # command. The same goes for a job that is over.
+      {holder, processes} = Map.pop(processes, shell)
+      ours? = holder == nil or (!opts[:exited?] and shell?(holder, opts[:start], jobs.at))
+      groups = Enum.reject(jobs.pids, &(processes[&1] && processes[&1].at > jobs.at))
+      groups = if ours?, do: [shell | groups], else: groups
+      {:ok, SwarmCode.Domain.OSProcess.group_roots(processes, groups)}
+    else
+      false ->
+        {:ok, %{}}
+
+      :error ->
+        named = %{pgid: shell, start: nil, named_at: jobs.at, tree: []}
+        {:error, Map.new(jobs.pids, &{&1, named})}
+    end
+  end
+
+  defp shell?(holder, nil, written_at), do: holder.at <= written_at
+  defp shell?(holder, start, _written_at), do: holder.start == start
+
+  defp listed_processes(nil), do: SwarmCode.Domain.OSProcess.processes()
+  defp listed_processes(processes), do: {:ok, processes}
+
+  # `bash` prints one bare pid per line; `zsh` prints its whole job line ("[1]  + 19603 running
+  # (…)"); `dash` and `ksh` have no `-r` and print none. Anything else is ignored rather than
+  # guessed at: a wrong pid here is a wrong `kill` later. `$!` is 0 in a `zsh` without a job.
   @sh_job ~r/^(\d+)$/
   @zsh_job ~r/^\[\d+\]\s*[-+]?\s*(\d+)\b/
+  @shell_line ~r/^shell (\d+) last ?(\d*)$/
 
-  # spec 74 BUGS-54: also read by the janitor of a yielded command, once its
-  # shell has exited.
-  @doc false
-  @spec read_jobs(String.t()) :: [pos_integer()]
-  def read_jobs(rc_file) do
-    case File.read(jobs_file(rc_file)) do
-      {:ok, text} ->
-        text
-        |> String.split("\n", trim: true)
-        |> Enum.flat_map(fn line ->
-          line = String.trim(line)
+  # `at` is when the shell wrote it: the jobs ran then.
+  defp read_jobs(rc_file) do
+    {text, at} =
+      with file when is_binary(file) <- rc_file && jobs_file(rc_file),
+           {:ok, text} <- File.read(file),
+           {:ok, %{mtime: at}} <- File.stat(file, time: :posix) do
+        {text, at}
+      else
+        _none -> {"", 0}
+      end
 
-          case Regex.run(@sh_job, line) || Regex.run(@zsh_job, line) do
-            [_match, pid] -> [String.to_integer(pid)]
-            _none -> []
-          end
-        end)
-        |> Enum.filter(&(&1 > 1))
-        |> Enum.uniq()
-        |> Enum.filter(&SwarmCode.Domain.OSProcess.alive?/1)
+    text
+    |> String.split("\n", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reduce(%{pids: [], shell: nil, started?: false, at: at}, fn line, jobs ->
+      job = Regex.run(@sh_job, line) || Regex.run(@zsh_job, line)
 
-      _error ->
-        []
-    end
+      case job || Regex.run(@shell_line, line) do
+        [_line, pid] ->
+          %{jobs | pids: [String.to_integer(pid) | jobs.pids], started?: true}
+
+        [_line, shell, last] ->
+          started? = jobs.started? or last not in ["", "0"]
+          %{jobs | shell: String.to_integer(shell), started?: started?}
+
+        nil ->
+          jobs
+      end
+    end)
   end
 
   defp read_rc(rc_file) do
@@ -805,6 +931,7 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   # to register, how much output to hand back and what to call the survivor.
   defp watch(args, ctx, rc_file, port) do
     %{
+      port: port,
       os_pid: SwarmCode.Domain.OSProcess.port_pid(port),
       rc_file: rc_file,
       run_id: Map.get(ctx, :run_id),
@@ -853,8 +980,8 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
 
   defp collect(port, buffers, tail, deadline, progress, watch) do
     now = System.monotonic_time(:millisecond)
-    remaining = max(deadline - now, 0)
-    wait = min(remaining, @poll_ms)
+    # What still comes from a command that is over has a time limit of its own.
+    wait = if watch.gone_at, do: @poll_ms, else: min(max(deadline - now, 0), @poll_ms)
 
     receive do
       {^port, {:data, data}} ->
@@ -863,7 +990,9 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
         tail = rolling_tail(tail, chunk)
         watch = report(watch, tail, progress, now)
         buffers = push(buffers, chunk)
-        watch = polled(%{watch | quiet_since: now}, now)
+        watch = polled(%{watch | quiet_since: now}, deadline)
+        # The look at the command may have taken long.
+        now = System.monotonic_time(:millisecond)
 
         # spec 67 B1: a chatty survivor never reaches the `after` clause, so the
         # drain has to be able to end here. spec 67 G25: neither does a command
@@ -880,7 +1009,7 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
           # path's decision (status file first, spec 67 B2) — `yes` under a
           # 1 s timeout and a 20 s yield ran 30 s and was yielded.
           is_nil(watch.gone_at) and now >= deadline ->
-            tick(port, buffers, tail, deadline, progress, watch, 0)
+            tick(port, buffers, tail, deadline, progress, watch)
 
           true ->
             collect(port, buffers, tail, deadline, progress, watch)
@@ -903,23 +1032,26 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
         exit(reason)
     after
       wait ->
-        tick(port, buffers, tail, deadline, progress, watch, remaining)
+        tick(port, buffers, tail, deadline, progress, watch)
     end
   end
 
-  defp tick(port, buffers, tail, deadline, progress, watch, remaining) do
+  defp tick(port, buffers, tail, deadline, progress, watch) do
+    watch = polled(watch, deadline, :always)
+    # Read after the look, which may have taken long.
     now = System.monotonic_time(:millisecond)
-    watch = polled(watch, now, :always)
 
     cond do
       # spec 67 B2: the deadline was the *command's*. A status file that says 0
       # is not a timeout however long what it left behind goes on draining —
-      # `remaining == 0` used to be tested first, so the exit code was thrown
+      # the deadline used to be tested first, so the exit code was thrown
       # away and `kill_tree/1` killed the survivor.
       watch.gone_at &&
-          (now - watch.gone_at >= @drain_ms or now - watch.quiet_since >= @quiet_ms or
-             remaining == 0) ->
+          (now - watch.gone_at >= @drain_ms or now - watch.quiet_since >= @quiet_ms) ->
         drained(port, buffers, watch, now)
+
+      watch.gone_at ->
+        collect(port, buffers, tail, deadline, progress, watch)
 
       # spec 67 G25: still running when the yield passed. Tested before the
       # deadline, because a yield shorter than the command timeout is the whole
@@ -927,7 +1059,7 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
       yield_due?(watch, now, deadline) ->
         yielded(port, buffers, watch)
 
-      remaining == 0 ->
+      now >= deadline ->
         kill(port)
         {:timeout, output(buffers, watch.limit)}
 
@@ -938,14 +1070,22 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
 
   # One `command_over?/1` per @poll_ms at most; `:always` on the timer path,
   # which is itself throttled to @poll_ms.
-  defp polled(watch, now, mode \\ :throttled)
+  defp polled(watch, deadline, mode \\ :throttled)
 
-  defp polled(%{gone_at: gone} = watch, _now, _mode) when not is_nil(gone), do: watch
+  defp polled(%{gone_at: gone} = watch, _deadline, _mode) when not is_nil(gone), do: watch
 
-  defp polled(watch, now, mode) do
+  defp polled(watch, deadline, mode) do
+    now = System.monotonic_time(:millisecond)
+
     if mode == :always or now - watch.last_check >= @poll_ms do
       watch = %{watch | last_check: now, ticks: watch.ticks + 1}
-      if command_over?(watch), do: %{watch | gone_at: now, quiet_since: now}, else: watch
+
+      if command_over?(watch, deadline - now) do
+        now = System.monotonic_time(:millisecond)
+        %{watch | gone_at: now, quiet_since: now}
+      else
+        watch
+      end
     else
       watch
     end
@@ -956,11 +1096,17 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   # Node and Python die on. The janitor reads and discards until the last writer
   # closes the pipe; the registry is what lets Stop reach the survivor later.
   #
-  # spec 74 BUGS-23: the port is handed over first and the job list read
-  # afterwards (one `ps` per job), so that work no longer delays the handover.
+  # spec 74 BUGS-23: the port is handed over first and the process list read
+  # afterwards, so that work no longer delays the handover.
   defp drained(port, buffers, watch, now) do
-    rc_file = watch.rc_file
-    {:ok, pids} = hand_over(port, watch, fn -> read_jobs(rc_file) end, [])
+    left = fn ->
+      {_ok_or_error, left} =
+        left_running(watch.command, watch.rc_file, watch.os_pid, held?: true)
+
+      left
+    end
+
+    {:ok, pids} = hand_over(port, watch, left: left)
     {:drained, now - watch.gone_at, pids, output(buffers, watch.limit)}
   end
 
@@ -969,43 +1115,41 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   # which is what `stop: <os_pid>` promises. The status and job files are the
   # janitor's to remove: the script has not written them yet.
   #
-  # spec 74 BUGS-54: the janitor watches that shell (`shell_pid`), so its exit
+  # spec 74 BUGS-54: the janitor watches that shell, so its exit
   # is seen even while something it started keeps the pipe open.
   defp yielded(port, buffers, watch) do
     os_pid = watch.os_pid || SwarmCode.Domain.OSProcess.port_pid(port)
 
-    hand_over(port, watch, List.wrap(os_pid), [watch.rc_file, jobs_file(watch.rc_file)],
-      shell_pid: os_pid
+    hand_over(port, watch,
+      os_pids: List.wrap(os_pid),
+      tmp: [watch.rc_file, jobs_file(watch.rc_file)]
     )
 
     {:yielded, os_pid, output(buffers, watch.limit)}
   end
 
-  defp hand_over(port, watch, pids, tmp, extra \\ []) do
+  defp hand_over(port, watch, info) do
     SwarmCode.Domain.Tools.BackgroundProcs.adopt(
       port,
-      Map.merge(
-        %{
-          run_id: watch.run_id,
-          conversation_id: watch.conversation_id,
-          os_pids: pids,
-          command: watch.command,
-          tmp: tmp,
-          rc_file: watch.rc_file
-        },
-        Map.new(extra)
-      )
+      watch
+      |> Map.take([:run_id, :conversation_id, :command, :rc_file])
+      |> Map.merge(Map.new(info))
     )
   end
 
   # The status file appears the instant the command is over; `ps` is the
   # fallback for a command that never reached the handshake, and it runs once a
-  # second rather than on every poll.
-  defp command_over?(watch) do
+  # second rather than on every poll, for no longer than the command still has (`left_ms`).
+  defp command_over?(watch, left_ms) do
     File.exists?(watch.rc_file) or
-      (rem(watch.ticks, @alive_every) == 0 and watch.os_pid != nil and
-         not SwarmCode.Domain.OSProcess.alive?(watch.os_pid))
+      (rem(watch.ticks, @alive_every) == 0 and watch.os_pid != nil and left_ms > 0 and
+         (not SwarmCode.Domain.OSProcess.alive?(watch.os_pid, left_ms) or ended_meanwhile?(watch)))
   end
+
+  # A slow `ps` can take all the time that was left, while the command ended in time. Without a
+  # status file its port says so, which is closed once the exit status is on its way here.
+  defp ended_meanwhile?(watch),
+    do: File.exists?(watch.rc_file) or SwarmCode.Domain.OSProcess.port_pid(watch.port) == nil
 
   # spec 73 T101
   defp report(watch, tail, progress, now) do
