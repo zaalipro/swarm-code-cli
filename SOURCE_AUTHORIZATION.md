@@ -466,3 +466,13 @@ mapped upstream changes since `20596629` are `lib/swarm_code/checkpoints.ex`,
 `git_changed_paths_test.exs`, `os_process_kill_tree_test.exs` and `tools/background_jobs_test.exs`.
 The 62 migrations are unchanged. The recorded copyright, MIT license and NOTICE terms remain in
 place.
+
+## Addendum: desktop commit 76895188 (settings, MCP, files and search, 2026-12-27)
+
+The CLI pins `76895188ccad13531927ef47a9cf9b6fbdfccb70`, from the same project and owner. The
+mapped upstream changes since `cd7606fe` are `lib/swarm_code/git.ex`, `lsp/client.ex`, `mcp.ex`,
+`mcp/client.ex`, `research.ex`, `storage.ex`, `tools/edit_file.ex`, `tools/grep.ex`,
+`tools/path.ex`, `tools/read_file.ex` and `tools/web_fetch.ex`, the new `tools/pdf.ex`, and the
+newly mapped tests `tools/grep_test.exs`, `tools/path_test.exs`, `tools/pdf_test.exs` and
+`tools/polish74_o2_read_file_test.exs`. The 62 migrations are unchanged. The recorded copyright,
+MIT license and NOTICE terms remain in place.

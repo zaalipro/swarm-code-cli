@@ -140,16 +140,6 @@ defmodule SwarmCode.Settings.Registry.Desktop do
       shared: true,
       parity: "D§3"
     ),
-    global("desktop.show_global_tasks", :desktop, "Show global scheduled tasks",
-      group: "look",
-      storage: {:setting, :sidebar_show_global_tasks},
-      type: :toggle,
-      default: true,
-      applies: :desktop,
-      desktop_only: true,
-      shared: true,
-      parity: "D§3"
-    ),
     global("desktop.show_reasoning", :desktop, "Expand activity & reasoning by default",
       group: "look",
       storage: {:setting, :show_reasoning},

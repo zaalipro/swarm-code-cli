@@ -48,34 +48,6 @@ defmodule SwarmCode.Domain.Storage do
   # Spec 49 §1.7: VACUUM writes a second copy of the file before it swaps.
   @vacuum_headroom 2
 
-  # Test seam for the sweep's transaction paths (mission storage-safety): an
-  # arity-1 function set as `:storage_transaction_seam` is called with
-  # `{step, ids, calls}` before each transaction and may return
-  # `{:error, reason}` to force the `{:error}` branch without touching the
-  # database. `calls` counts prior transactions of the same step. Absent, the
-  # seam is a no-op.
-  defp transaction_seam(step, ids, calls) do
-    case Application.get_env(:swarm_code_daemon, :storage_transaction_seam) do
-      fun when is_function(fun, 1) -> fun.({step, ids, calls})
-      _ -> :ok
-    end
-  end
-
-  defp with_seam(step, ids, calls, fun) do
-    case transaction_seam(step, ids, calls) do
-      {:error, reason} ->
-        send(self(), {:storage_seam_forced, step, ids, calls, reason})
-        {:error, reason}
-
-      _ ->
-        Repo.transaction(fun)
-    end
-  rescue
-    e ->
-      send(self(), {:storage_seam_forced, step, ids, calls, e})
-      reraise e, __STACKTRACE__
-  end
-
   @type selection :: map()
   @type plan :: map()
 
@@ -764,6 +736,10 @@ defmodule SwarmCode.Domain.Storage do
   (spec 49 §1.5).
 
   One at a time: a second call while one runs is `{:error, :busy}`.
+
+  It ends with one of two messages: `{:storage_done, result}`, or `{:storage_failed, reason}`
+  where the reason is `:busy`, the map of `failed/4` for a step that failed, or whatever else
+  ended the task.
   """
   @spec run(plan()) :: {:ok, pid()} | {:error, :busy | term()}
   def run(plan) do
@@ -772,29 +748,28 @@ defmodule SwarmCode.Domain.Storage do
     else
       Task.Supervisor.start_child(SwarmCode.Domain.TaskSupervisor, fn ->
         case Registry.register(SwarmCode.Domain.Registry, :storage_cleanup, nil) do
-          {:ok, _} ->
-            try do
-              execute(plan, &broadcast/1)
-            rescue
-              e ->
-                broadcast({:storage_failed, e})
-                reraise e, __STACKTRACE__
-            end
-
-          _ ->
-            broadcast({:storage_failed, :busy})
+          {:ok, _} -> execute_or_tell(plan)
+          _ -> broadcast({:storage_failed, :busy})
         end
       end)
     end
   end
 
+  # Whoever waits for this task hears of its end, whatever it is.
+  defp execute_or_tell(plan) do
+    execute(plan, &broadcast/1)
+  catch
+    kind, reason ->
+      broadcast({:storage_failed, Exception.normalize(kind, reason, __STACKTRACE__)})
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
   @doc """
   Runs a plan in the calling process — the retention sweep's path (spec 49 §2),
-  and what the tests drive.
+  and what the tests drive. `notify` gets the messages that `run/1` broadcasts.
 
-  Unlike `run/1`, the caller's `notify` is the sweep's own channel: pass a
-  function capturing the events (e.g. `&send(self(), &1)`) to observe
-  `{:storage_progress, _}`, `{:storage_failed, _}` and `{:storage_done, _}`.
+  A step that fails is the last one: `errors` of the result holds it, and `count` and
+  `bytes_freed` are what was removed before.
   """
   @spec run_sync(plan(), (tuple() -> term())) :: map()
   def run_sync(plan, notify \\ fn _ -> :ok end), do: execute(plan, notify)
@@ -808,10 +783,9 @@ defmodule SwarmCode.Domain.Storage do
       bytes: 0,
       step: "",
       errors: [],
+      vacuum: nil,
       notify: notify
     }
-
-    if plan[:__raise__], do: raise(plan[:__raise__])
 
     state =
       state
@@ -820,12 +794,7 @@ defmodule SwarmCode.Domain.Storage do
       |> step("Agent details", &prune_payloads(&1, plan))
       |> step("Research reports", &delete_research(&1, plan))
       |> step("Sessions", &delete_sessions(&1, plan))
-
-    vacuum =
-      if plan.vacuum do
-        emit(%{state | done: state.total, step: "Reclaiming disk space"})
-        vacuum()
-      end
+      |> reclaim(plan)
 
     result = %{
       count: state.done,
@@ -833,18 +802,62 @@ defmodule SwarmCode.Domain.Storage do
       before: before.db,
       after: file_bytes().db,
       reclaimable: reclaimable_bytes(),
-      vacuum: vacuum,
-      errors: Enum.reverse(state.errors)
+      vacuum: state.vacuum,
+      errors: state.errors
     }
 
-    notify.({:storage_done, result})
+    case state.errors do
+      [] ->
+        notify.({:storage_done, result})
+
+      [error | _] ->
+        removed = %{count: state.done, bytes_freed: state.bytes}
+        notify.({:storage_failed, Map.merge(error, removed)})
+    end
+
     result
   end
+
+  defp step(%{errors: [_ | _]} = state, _label, _fun), do: state
 
   defp step(state, label, fun) do
     state = %{state | step: label}
     emit(state)
-    fun.(state)
+    # For what a step reads before its first piece.
+    attempt(state, fun)
+  end
+
+  defp reclaim(state, %{vacuum: true}) do
+    step(state, "Reclaiming disk space", fn state ->
+      emit(%{state | done: state.total})
+      %{state | vacuum: vacuum()}
+    end)
+  end
+
+  defp reclaim(state, _plan), do: state
+
+  # One piece of a step: `work` gives the state after it. When the database refuses the piece,
+  # the state stays that of the pieces before it, which are gone for good, and the clean-up ends
+  # here: a full or a busy database would refuse the rest as well.
+  defp attempt(%{errors: [_ | _]} = state, _work), do: state
+
+  defp attempt(state, work) do
+    case work.(state) do
+      {:error, reason} -> failed(state, :exit, reason, [])
+      state -> state
+    end
+  catch
+    kind, reason ->
+      failed(state, kind, Exception.normalize(kind, reason, __STACKTRACE__), __STACKTRACE__)
+  end
+
+  defp failed(state, kind, reason, stack) do
+    Logger.warning(
+      "swarm_code storage: #{state.step} failed after #{state.done} items, " <>
+        "#{mb(state.bytes)}: " <> CrashReport.format(kind, reason, stack)
+    )
+
+    %{state | errors: [%{step: state.step, reason: reason}]}
   end
 
   defp emit(state) do
@@ -867,15 +880,10 @@ defmodule SwarmCode.Domain.Storage do
     query = prunable_journals(plan.journal_days, plan.session_ids, plan.planned_at)
 
     state
-    |> batch_delete(
-      JournalEntry,
-      from(j in query, select: j.id),
-      fn ids ->
-        Repo.one(from(j in JournalEntry, where: j.id in ^ids, select: sum(col_bytes(j.result)))) ||
-          0
-      end,
-      plan
-    )
+    |> batch_delete(JournalEntry, from(j in query, select: j.id), fn ids ->
+      Repo.one(from(j in JournalEntry, where: j.id in ^ids, select: sum(col_bytes(j.result)))) ||
+        0
+    end)
     |> log("workflow journal rows")
   end
 
@@ -887,53 +895,35 @@ defmodule SwarmCode.Domain.Storage do
     query = prunable_checkpoints(plan.checkpoint_days, plan.session_ids, plan.planned_at)
 
     state
-    |> batch_delete(
-      Checkpoint,
-      from(c in query, select: c.id),
-      fn ids ->
-        Repo.one(
-          from(c in Checkpoint, where: c.id in ^ids, select: sum(col_bytes(c.previous_content)))
-        ) || 0
-      end,
-      plan
-    )
+    |> batch_delete(Checkpoint, from(c in query, select: c.id), fn ids ->
+      Repo.one(
+        from(c in Checkpoint, where: c.id in ^ids, select: sum(col_bytes(c.previous_content)))
+      ) || 0
+    end)
     |> log("rewind snapshots")
   end
 
-  defp batch_delete(state, schema, id_query, measure, plan) do
-    batch_size = plan[:__batch_size__] || @batch
-    do_batch_delete(state, schema, id_query, measure, batch_size, 0)
-  end
-
-  defp do_batch_delete(state, schema, id_query, measure, batch_size, calls) do
-    case Repo.all(from(q in id_query, limit: ^batch_size)) do
-      [] ->
-        state
-
-      ids ->
-        bytes = measure.(ids)
-
-        case with_seam(:journal_delete, ids, calls, fn ->
-               Repo.delete_all(from(s in schema, where: s.id in ^ids))
-             end) do
-          {:ok, {count, _}} ->
+  defp batch_delete(state, schema, id_query, measure) do
+    next =
+      attempt(state, fn state ->
+        case Repo.all(from(q in id_query, limit: @batch)) do
+          [] ->
             state
-            |> advance(count, bytes)
-            |> do_batch_delete(schema, id_query, measure, batch_size, calls + 1)
 
-          {:error, reason} ->
-            Logger.warning(
-              "storage batch delete failed for #{inspect(schema)}: #{inspect(reason)}"
-            )
+          ids ->
+            bytes = measure.(ids)
 
-            state.notify.({:storage_failed, %{step: :journal_delete, reason: reason}})
-            record_error(state, :journal_delete, reason)
+            with {:ok, {count, _}} <-
+                   Repo.transaction(fn ->
+                     Repo.delete_all(from(s in schema, where: s.id in ^ids))
+                   end),
+                 do: advance(state, count, bytes)
         end
-    end
-  end
+      end)
 
-  defp record_error(state, step, reason),
-    do: %{state | errors: [%{step: step, reason: reason} | state.errors]}
+    # The same count as before: nothing was left, or the batch was refused.
+    if next.done == state.done, do: next, else: batch_delete(next, schema, id_query, measure)
+  end
 
   # 3. payload prune -------------------------------------------------------
 
@@ -945,12 +935,11 @@ defmodule SwarmCode.Domain.Storage do
     from(r in query, select: r.id)
     |> Repo.all()
     |> Enum.chunk_every(@run_batch)
-    |> Enum.with_index()
-    |> Enum.reduce(state, fn {ids, calls}, state -> prune_batch(state, ids, calls) end)
+    |> Enum.reduce(state, fn ids, state -> attempt(state, &prune_batch(&1, ids)) end)
     |> log("runs pruned")
   end
 
-  defp prune_batch(state, ids, calls) do
+  defp prune_batch(state, ids) do
     # Spec 51 §1.9: consensus is reconstructed from the judge's prompt/result
     # and the submit_plan / write_spec op results (spec 37 §3); those rows
     # keep their text, and the reclaimed figure leaves them out the same way.
@@ -989,24 +978,18 @@ defmodule SwarmCode.Domain.Storage do
         )
       ) || 0
 
-    case with_seam(:prune_payloads, ids, calls, fn ->
-           Repo.update_all(from(n in Node, where: n.run_id in ^ids and n.id not in ^keep),
-             set: [result: nil, input: nil, prompt: nil, detail: nil]
-           )
-
-           Repo.update_all(from(r in Run, where: r.id in ^ids), set: [pruned: true])
-         end) do
-      {:ok, _} ->
-        advance(state, length(ids), bytes)
-
-      {:error, reason} ->
-        Logger.warning(
-          "storage prune payloads failed for runs #{inspect(ids)}: #{inspect(reason)}"
+    pruned =
+      Repo.transaction(fn ->
+        # Spec 49 §4.4: the node rows stay. Status, tokens, cost, timings,
+        # titles and the tree all keep working; only the exhaust goes.
+        Repo.update_all(from(n in Node, where: n.run_id in ^ids and n.id not in ^keep),
+          set: [result: nil, input: nil, prompt: nil, detail: nil]
         )
 
-        state.notify.({:storage_failed, %{step: :prune_payloads, reason: reason}})
-        record_error(state, :prune_payloads, reason)
-    end
+        Repo.update_all(from(r in Run, where: r.id in ^ids), set: [pruned: true])
+      end)
+
+    with {:ok, _} <- pruned, do: advance(state, length(ids), bytes)
   end
 
   # 4. research ------------------------------------------------------------
@@ -1016,9 +999,11 @@ defmodule SwarmCode.Domain.Storage do
   defp delete_research(state, plan) do
     plan.research_ids
     |> Enum.reduce(state, fn id, state ->
-      bytes = research_bytes(id)
-      Research.delete(id)
-      advance(state, 1, bytes)
+      attempt(state, fn state ->
+        bytes = research_bytes(id)
+        Research.delete(id)
+        advance(state, 1, bytes)
+      end)
     end)
     |> log("researches")
   end
@@ -1063,19 +1048,21 @@ defmodule SwarmCode.Domain.Storage do
 
     plan.session_ids
     |> Enum.reduce(state, fn id, state ->
-      # Pass 91: the row is read again at its own turn. The ones before it take time, and one
-      # that was archived, pinned or deleted meanwhile is no longer this clean-up's to delete.
-      with {:ok, bytes} <- Map.fetch(bytes_by_id, id),
-           %{} = conversation <- deletable(id, picked, include_pinned?) do
-        delete_one(state, conversation, bytes)
-      else
-        _ ->
-          Logger.info(
-            "swarm_code storage: skipped session #{id} (live, open, archived, pinned or gone)"
-          )
+      attempt(state, fn state ->
+        # Pass 91: the row is read again at its own turn. The ones before it take time, and one
+        # that was archived, pinned or deleted meanwhile is no longer this clean-up's to delete.
+        with {:ok, bytes} <- Map.fetch(bytes_by_id, id),
+             %{} = conversation <- deletable(id, picked, include_pinned?) do
+          delete_one(state, conversation, bytes)
+        else
+          _ ->
+            Logger.info(
+              "swarm_code storage: skipped session #{id} (live, open, archived, pinned or gone)"
+            )
 
-          state
-      end
+            state
+        end
+      end)
     end)
     |> log("sessions")
   end
@@ -1278,8 +1265,8 @@ defmodule SwarmCode.Domain.Storage do
   Now it reads the policy from the cached settings and, when a sweep is due
   and no cleanup runs, starts one in a supervised task that registers
   `:storage_cleanup` first, reports progress on `topic/0` like `run/1`, and
-  stamps the day only after the plan executed. A raise logs a warning and
-  leaves the stamp unset: the next tick tries again.
+  stamps the day only after the plan executed. A raise or a step that failed
+  logs a warning and leaves the stamp unset: the next tick tries again.
   """
   @spec maybe_start_retention(DateTime.t()) :: {:ok, pid()} | :skipped | {:error, term()}
   def maybe_start_retention(now \\ DateTime.utc_now()) do
@@ -1319,16 +1306,21 @@ defmodule SwarmCode.Domain.Storage do
         )
 
         # The progress goes out as it happens; `:storage_done` waits for the
-        # stamp, so whoever hears it reads the day as swept.
+        # stamp, so whoever hears it reads the day as swept. A failure is in the
+        # log only: nobody waits for this sweep, and the next tick tries again.
         execute(plan, fn
-          {:storage_done, _result} -> :ok
-          message -> broadcast(message)
+          {:storage_progress, _} = message -> broadcast(message)
+          _end -> :ok
         end)
       end
 
-    {:ok, _} = Settings.update_quiet(%{storage_last_cleanup_at: now})
-    if result, do: broadcast({:storage_done, result})
-    :ok
+    if result == nil or result.errors == [] do
+      {:ok, _} = Settings.update_quiet(%{storage_last_cleanup_at: now})
+      if result, do: broadcast({:storage_done, result})
+      :ok
+    else
+      :error
+    end
   rescue
     error ->
       message = error |> Exception.message() |> SwarmCode.Domain.LLM.HTTP.redact()

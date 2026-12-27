@@ -19,8 +19,10 @@ defmodule SwarmCode.Domain.LSP.Client do
   @request_timeout 30_000
   @init_timeout 30_000
 
-  # spec 70 B2 — 1 MB cap on didOpen file content
+  # spec 70 B2 — 1 MB cap on didOpen file content. A server takes an open document for the whole
+  # file, so a larger one is not opened with a part of it.
   @max_file_size 1_048_576
+  @too_large "file is over 1 MB; use grep"
 
   # spec 70 B8 — 16 MB cap on the read buffer
   @max_buffer_size 16_777_216
@@ -56,12 +58,18 @@ defmodule SwarmCode.Domain.LSP.Client do
     # is read here, in the caller (the tool's op task), not inside the
     # GenServer that owns the port and every pending request — a disk read
     # there stalled every other agent waiting on the same server.
-    text = did_open_text(method, params)
-    # spec 74 BUGS-73: its digest too, so the client can tell an edited file
-    # from the text the server already holds without keeping that text.
-    text = if text, do: {text, :crypto.hash(:sha256, text)}
-    # Extra 5 s so the internal timer fires before GenServer.call times out.
-    GenServer.call(pid, {:request, method, params, timeout, text}, timeout + 5_000)
+    case did_open_text(method, params) do
+      {:error, :too_large} ->
+        GenServer.cast(pid, {:too_large, params["textDocument"]["uri"]})
+        {:error, @too_large}
+
+      text ->
+        # spec 74 BUGS-73: its digest too, so the client can tell an edited file
+        # from the text the server already holds without keeping that text.
+        text = if text, do: {text, :crypto.hash(:sha256, text)}
+        # Extra 5 s so the internal timer fires before GenServer.call times out.
+        GenServer.call(pid, {:request, method, params, timeout, text}, timeout + 5_000)
+    end
   catch
     # spec 74 EFFICIENCY-53: the client stopped (its idle shutdown, a
     # worktree's cleanup) between the lookup and the call — `LSP.request/5`
@@ -239,6 +247,13 @@ defmodule SwarmCode.Domain.LSP.Client do
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
+  end
+
+  # A document that was open and has grown past the limit: the server would go on answering from
+  # the text it was given, for the other files too. Closed, it reads the file itself.
+  @impl true
+  def handle_cast({:too_large, uri}, state) do
+    {:noreply, if(is_map_key(state.open_docs, uri), do: close_doc(state, uri), else: state)}
   end
 
   @impl true
@@ -522,7 +537,8 @@ defmodule SwarmCode.Domain.LSP.Client do
   end
 
   # spec 73 T79: the file's text (1 MB cap) for a `textDocument/*` request,
-  # read in the caller; nil when the request opens nothing.
+  # read in the caller; nil when the request opens nothing. Only a regular
+  # file is read: a named pipe would hold the caller until somebody writes.
   #
   # spec 74 BUGS-17: LSP text is JSON, so it must be valid UTF-8 — a Latin-1
   # file (or a 1 MB cut through a character) crashed the client. Invalid
@@ -530,18 +546,33 @@ defmodule SwarmCode.Domain.LSP.Client do
   defp did_open_text(method, params) do
     with true <- String.starts_with?(method, "textDocument/"),
          uri when is_binary(uri) <- get_in(params, ["textDocument", "uri"]) do
-      case File.read(uri_to_path(uri)) do
-        {:ok, data} when byte_size(data) <= @max_file_size ->
-          String.replace_invalid(data)
+      path = uri_to_path(uri)
 
-        {:ok, data} ->
-          data |> binary_part(0, @max_file_size) |> String.replace_invalid()
-
-        {:error, _} ->
-          ""
+      with {:ok, %File.Stat{type: :regular, size: size}} <- File.stat(path),
+           {:ok, data} <- read_document(path, size) do
+        String.replace_invalid(data)
+      else
+        {:error, :too_large} -> {:error, :too_large}
+        _unreadable -> ""
       end
     else
       _ -> nil
+    end
+  end
+
+  # One byte past the limit is asked for, since the file can grow after its size was read.
+  defp read_document(_path, size) when size > @max_file_size, do: {:error, :too_large}
+
+  defp read_document(path, _size) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, @max_file_size + 1)) do
+      {:ok, data} when is_binary(data) and byte_size(data) > @max_file_size ->
+        {:error, :too_large}
+
+      {:ok, data} when is_binary(data) ->
+        {:ok, data}
+
+      _empty_or_unreadable ->
+        {:ok, ""}
     end
   end
 
@@ -613,7 +644,10 @@ defmodule SwarmCode.Domain.LSP.Client do
 
   defp close_least_used(state) do
     {uri, _doc} = Enum.min_by(state.open_docs, fn {_uri, doc} -> doc.used end)
+    close_doc(state, uri)
+  end
 
+  defp close_doc(state, uri) do
     send_json(state.port, %{
       "jsonrpc" => "2.0",
       "method" => "textDocument/didClose",

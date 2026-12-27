@@ -31,6 +31,7 @@ defmodule SwarmCode.Domain.MCP.Client do
   use GenServer, restart: :transient
   require Logger
 
+  alias SwarmCode.Domain.Engine.CrashReport
   alias SwarmCode.Domain.LLM.SSE
   alias SwarmCode.Domain.MCP
   alias SwarmCode.Domain.MCP.{LoginPath, Server, SSEFramer}
@@ -79,6 +80,7 @@ defmodule SwarmCode.Domain.MCP.Client do
           try do
             case handshake(state) do
               {:ok, state} -> {{:ok, state.tools}, state}
+              {:error, {:permanent, reason}, state} -> {{:error, reason}, state}
               {:error, reason, state} -> {{:error, safe(state, reason)}, state}
             end
           rescue
@@ -134,6 +136,8 @@ defmodule SwarmCode.Domain.MCP.Client do
       # the handshake is past its first step, so `initialize` itself is clean.
       protocol_version: nil,
       attempt: 0,
+      # Failures in a row that waiting does not repair (`permanent?/1`).
+      misses: 0,
       status: :connecting,
       # Sakana task 11: HTTP calls that arrive before a session exists wait
       # here while exactly one request establishes it, so two concurrent calls
@@ -342,9 +346,8 @@ defmodule SwarmCode.Domain.MCP.Client do
 
   # spec 62 T1: the owner switched a tool on or off. The cached row is the one a
   # reconnect republishes from, so it has to learn the new set without a restart.
-  def handle_info({:tools_toggled, disabled}, state) when is_list(disabled) do
-    {:noreply, %{state | server: %{state.server | disabled_tools: disabled}}}
-  end
+  def handle_info({:tools_toggled, disabled}, state) when is_list(disabled),
+    do: {:noreply, switched(state, disabled)}
 
   def handle_info(_msg, state), do: {:noreply, state}
 
@@ -468,8 +471,7 @@ defmodule SwarmCode.Domain.MCP.Client do
     do: push_output(state, "tools/list_changed failed: " <> to_string(reason))
 
   defp publish_tools(state, tools) do
-    state = %{state | tools: tools}
-    MCP.put_tools(state.server, tools)
+    state = put_tools(%{state | tools: tools})
     MCP.broadcast()
     push_output(state, "tools/list_changed: #{length(tools)} tools")
   rescue
@@ -490,19 +492,16 @@ defmodule SwarmCode.Domain.MCP.Client do
 
   defp method_result(_method, _state, _other), do: {:error, "unexpected response"}
 
-  defp redact_deep(%{secrets: secrets}, value), do: do_redact_deep(secrets, value)
-  defp redact_deep(_state, value), do: do_redact_deep([], value)
+  defp redact_deep(state, value), do: map_texts(value, &safe(state, &1))
 
-  defp do_redact_deep(prepared, value) when is_binary(value),
-    do: SwarmCode.Domain.LLM.HTTP.redact_prepared(value, prepared)
+  # Every string of a JSON value, but the keys of its objects.
+  defp map_texts(value, fun) when is_binary(value), do: fun.(value)
+  defp map_texts(value, fun) when is_list(value), do: Enum.map(value, &map_texts(&1, fun))
 
-  defp do_redact_deep(prepared, value) when is_list(value),
-    do: Enum.map(value, &do_redact_deep(prepared, &1))
+  defp map_texts(value, fun) when is_map(value),
+    do: Map.new(value, fn {key, item} -> {key, map_texts(item, fun)} end)
 
-  defp do_redact_deep(prepared, value) when is_map(value),
-    do: Map.new(value, fn {key, item} -> {key, do_redact_deep(prepared, item)} end)
-
-  defp do_redact_deep(_prepared, value), do: value
+  defp map_texts(value, _fun), do: value
 
   @impl true
   def handle_call(:status, _from, state), do: {:reply, state.status, state}
@@ -580,12 +579,44 @@ defmodule SwarmCode.Domain.MCP.Client do
     end
   end
 
+  # Asked wherever a request is about to be sent, not once as it arrives: a call can wait in a
+  # queue or for a new session, and an agent keeps the tools it was started with.
+  defp call_to_send(state, ref) do
+    state = switched(state, newest_switches())
+
+    with {:ok, call} <- live_call(state, ref) do
+      if switched_off?(state, call),
+        do: {:gone, finish_call(state, ref, {:error, "this tool was switched off"})},
+        else: {:ok, call, state}
+    end
+  end
+
+  # What was switched while this process was busy waits in the mailbox behind the work at hand.
+  # The last message has the switches as they are now; nil when there is none.
+  defp newest_switches(newest \\ nil) do
+    receive do
+      {:tools_toggled, disabled} when is_list(disabled) -> newest_switches(disabled)
+    after
+      0 -> newest
+    end
+  end
+
+  defp switched(state, nil), do: state
+
+  defp switched(state, disabled),
+    do: %{state | server: %{state.server | disabled_tools: disabled}}
+
+  defp switched_off?(state, %{method: "tools/call", params: %{"name" => name}}),
+    do: name in (state.server.disabled_tools || [])
+
+  defp switched_off?(_state, _call), do: false
+
   defp start_call(state, ref) do
-    case live_call(state, ref) do
+    case call_to_send(state, ref) do
       {:gone, state} ->
         state
 
-      {:ok, call} ->
+      {:ok, call, state} ->
         case state.server.transport do
           "stdio" ->
             if state.port == nil do
@@ -735,9 +766,9 @@ defmodule SwarmCode.Domain.MCP.Client do
   # connection (`settle_http/6`), so a stopped task never answers anyone and a
   # caller is answered exactly once.
   defp dispatch_http(state, ref) do
-    case live_call(state, ref) do
+    case call_to_send(state, ref) do
       {:gone, state} -> state
-      {:ok, call} -> dispatch_live_http(state, call)
+      {:ok, call, state} -> dispatch_live_http(state, call)
     end
   end
 
@@ -957,7 +988,7 @@ defmodule SwarmCode.Domain.MCP.Client do
       # The round-trip task crashed without an outcome (an exit or a throw the
       # `rescue` does not see): the caller is answered, the queue moves on.
       {:task, id, entry} ->
-        message = "request failed: " <> inspect(reason)
+        message = safe(state, "request failed: " <> inspect(reason))
         state = %{state | http_tasks: Map.delete(state.http_tasks, id)}
         settle_http(state, id, entry, {:error, message}, nil, {:malformed, message})
 
@@ -1108,7 +1139,7 @@ defmodule SwarmCode.Domain.MCP.Client do
 
         case live_call(state, ref) do
           {:gone, state} -> state
-          {:ok, call} -> finish_call(state, ref, call_reply(state, reply, call.method))
+          {:ok, call} -> finish_call(state, ref, read_reply(state, reply, call.method))
         end
 
       {{from, timer, mref}, pending} ->
@@ -1149,6 +1180,21 @@ defmodule SwarmCode.Domain.MCP.Client do
   defp answer(state, from, reply) do
     GenServer.reply(from, call_reply(state, reply, "tools/call"))
     state
+  end
+
+  # A reply of a shape that nothing here expects is the error of its own call: this process has
+  # the calls of other agents out, and they would end with it. It can be a mistake of ours as
+  # well, so the log says what failed and where.
+  defp read_reply(state, reply, method) do
+    call_reply(state, reply, method)
+  rescue
+    e ->
+      Logger.warning(
+        "swarm_code mcp #{state.server.name}: a reply could not be read: " <>
+          safe(state, CrashReport.format(:error, e, __STACKTRACE__))
+      )
+
+      {:error, safe(state, "malformed response: " <> Exception.message(e))}
   end
 
   defp call_reply(state, %{} = json, method), do: rpc_reply(state, json, method)
@@ -1379,6 +1425,7 @@ defmodule SwarmCode.Domain.MCP.Client do
 
     case outcome do
       :ok -> handshake_done(state)
+      {:error, {:permanent, reason}} -> handshake_failed(state, reason, permanent: true)
       {:error, reason} -> handshake_failed(state, safe(state, reason))
     end
   rescue
@@ -1390,10 +1437,12 @@ defmodule SwarmCode.Domain.MCP.Client do
   defp handshake_done(state) do
     then = state.handshake.then
     state = cancel_handshake(state)
-    MCP.put_tools(state.server, state.tools)
+    # A client that crashed came back with the row of its first start, and the switches of the
+    # tools may have moved since.
+    state = state |> switched(MCP.disabled_tools(state.server)) |> put_tools()
     MCP.put_prompts(state.server, state.prompts)
     MCP.put_status(state.server.id, :ready)
-    state = %{state | status: :ready, attempt: 0}
+    state = %{state | status: :ready, attempt: 0, misses: 0}
 
     state =
       case then do
@@ -1407,14 +1456,22 @@ defmodule SwarmCode.Domain.MCP.Client do
     state |> drain_waiting() |> drain_http_queue()
   end
 
-  defp handshake_failed(state, reason) do
+  # A tool that was switched while the rows were written can have one from before that.
+  defp put_tools(state) do
+    MCP.put_tools(state.server, state.tools)
+    disabled = newest_switches()
+    if disabled, do: MCP.switch_tools(state.server.id, disabled)
+    switched(state, disabled)
+  end
+
+  defp handshake_failed(state, reason, opts \\ []) do
     state =
       case state.handshake do
         %{then: {:retry_call, ref, error}} -> finish_call(state, ref, error)
         _other -> state
       end
 
-    state |> fail_http_queue(reason) |> fail(reason)
+    state |> fail_http_queue(reason) |> fail(reason, opts)
   end
 
   # Drops the handshake in flight: its deadline, its HTTP task (stopped, and
@@ -1475,9 +1532,10 @@ defmodule SwarmCode.Domain.MCP.Client do
            | protocol_version: negotiated_version(info),
              capabilities: capabilities(info)
          },
+         # Its answer is not read: a list goes out next, with the same key.
          state <- notify(state, "notifications/initialized", %{}),
          {:ok, tools, state} <- initial_tools(state) do
-      {:ok, list_prompts(%{state | tools: tools})}
+      list_prompts(%{state | tools: tools})
     else
       {:error, reason, state} -> {:error, reason, state}
     end
@@ -1496,15 +1554,21 @@ defmodule SwarmCode.Domain.MCP.Client do
   defp tools?(_state), do: false
 
   # pass 77 D-FEAT-12: the blocking `prompts/list` of the HTTP handshake and the
-  # probe. A server that fails it simply has no prompts.
+  # probe. A server that fails it simply has no prompts. Only a refused key is told, and only
+  # where no list of tools was asked for: with one, the server has just taken that key.
   defp list_prompts(state) do
     if prompts?(state) do
       case request(state, "prompts/list", %{}, @handshake_timeout) do
-        {:ok, result, state} -> %{state | prompts: prompts_from(state, %{"result" => result})}
-        {:error, _reason, state} -> %{state | prompts: []}
+        {:ok, result, state} ->
+          {:ok, %{state | prompts: prompts_from(state, %{"result" => result})}}
+
+        {:error, reason, state} ->
+          if match?({:permanent, _}, reason) and skip_tools?(state),
+            do: {:error, reason, state},
+            else: {:ok, %{state | prompts: []}}
       end
     else
-      %{state | prompts: []}
+      {:ok, %{state | prompts: []}}
     end
   end
 
@@ -1592,7 +1656,7 @@ defmodule SwarmCode.Domain.MCP.Client do
       next when is_binary(next) and next != "" ->
         if MapSet.member?(seen, next) or pages >= @max_tool_pages do
           Logger.warning(
-            "swarm_code mcp #{state.server.name}: tools/list cursor #{inspect(next)} " <>
+            "swarm_code mcp #{state.server.name}: tools/list cursor #{inspect(safe(state, next))} " <>
               "repeated or over #{@max_tool_pages} pages — keeping #{length(acc)} tools"
           )
 
@@ -1613,13 +1677,14 @@ defmodule SwarmCode.Domain.MCP.Client do
   Keeps only maps with a non-empty binary `name`; a non-map `annotations`
   (`"annotations": []` from PHP-style servers) becomes `%{}`, a non-map
   `inputSchema` is dropped (the default object schema applies), a non-binary `description`/`title` is dropped. Anything else is logged and left out.
+  The configured secrets of the server are taken out of what is kept: a model reads it.
   """
   @spec sanitize_tools(map() | nil, list()) :: [map()]
   def sanitize_tools(state \\ nil, tools) when is_list(tools) do
     {kept, dropped} =
       Enum.reduce(tools, {[], 0}, fn
         %{"name" => name} = tool, {kept, dropped} when is_binary(name) and name != "" ->
-          {[sanitize_tool(tool) | kept], dropped}
+          {[tool |> sanitize_tool() |> hide_secrets(state) | kept], dropped}
 
         _other, {kept, dropped} ->
           {kept, dropped + 1}
@@ -1643,6 +1708,64 @@ defmodule SwarmCode.Domain.MCP.Client do
     |> text_field("description")
     |> text_field("title")
   end
+
+  # Only the exact values. The patterns of `safe/2` would change words of a description ("Bearer
+  # authentication") and values that a call has to repeat. The names, of the tool and of its
+  # parameters, stay: a call is made with them.
+  defp hide_secrets(tool, %{secrets: [_ | _] = secrets}) do
+    hide = fn text -> Enum.reduce(secrets, text, &String.replace(&2, &1, "[REDACTED]")) end
+
+    Map.new(tool, fn
+      {"name", name} -> {"name", name}
+      {"inputSchema", schema} -> {"inputSchema", schema_texts(schema, hide)}
+      {key, item} -> {key, map_texts(item, hide)}
+    end)
+  end
+
+  defp hide_secrets(tool, _state), do: tool
+
+  # The words of a schema whose value is one schema or a list of them, and those whose value has
+  # a schema under each name.
+  @schema_parts ~w(items prefixItems additionalItems additionalProperties unevaluatedItems
+    unevaluatedProperties contains propertyNames contentSchema allOf anyOf oneOf not if then else)
+  @schema_tables ~w(properties patternProperties dependentSchemas $defs definitions)
+
+  # The strings of a schema, but not where it repeats the names of its parameters or has words of
+  # its own: a secret can be as plain as "password", and a provider refuses a schema that requires
+  # an unknown name. Everything else, such as a default or an example, is data, in which a field
+  # called "required" or "format" is like any other.
+  defp schema_texts(%{} = schema, fun) do
+    Map.new(schema, fn
+      {key, word} when key in ["$ref", "format"] and is_binary(word) ->
+        {key, word}
+
+      {"required", names} when is_list(names) ->
+        {"required", parameter_names(names, fun)}
+
+      # What a parameter needs beside it: a list of names or, in the older word, a schema.
+      {key, %{} = table} when key in ["dependentRequired", "dependencies"] ->
+        {key,
+         Map.new(table, fn
+           {name, names} when is_list(names) -> {name, parameter_names(names, fun)}
+           {name, part} -> {name, schema_texts(part, fun)}
+         end)}
+
+      {key, %{} = table} when key in @schema_tables ->
+        {key, Map.new(table, fn {name, part} -> {name, schema_texts(part, fun)} end)}
+
+      {key, part} when key in @schema_parts ->
+        {key, schema_texts(part, fun)}
+
+      {key, data} ->
+        {key, map_texts(data, fun)}
+    end)
+  end
+
+  defp schema_texts(parts, fun) when is_list(parts), do: Enum.map(parts, &schema_texts(&1, fun))
+  defp schema_texts(other, fun), do: map_texts(other, fun)
+
+  defp parameter_names(names, fun),
+    do: Enum.map(names, &if(is_binary(&1), do: &1, else: map_texts(&1, fun)))
 
   defp map_field(tool, key) do
     case tool do
@@ -1678,7 +1801,8 @@ defmodule SwarmCode.Domain.MCP.Client do
       {:ok, %{"result" => result}, state} -> {:ok, result, state}
       {:ok, %{"error" => err}, state} -> {:error, rpc_error(state, err), state}
       {:ok, _other, state} -> {:error, "unexpected response to #{method}", state}
-      # spec 61 T1: the handshake fails the same way whatever the class is.
+      # A key that was refused is not tried again; any other class is a failure that may pass.
+      {:error, reason, :permanent, state} -> {:error, {:permanent, reason}, state}
       {:error, reason, _class, state} -> {:error, reason, state}
       {:error, reason, state} -> {:error, reason, state}
     end
@@ -1690,12 +1814,14 @@ defmodule SwarmCode.Domain.MCP.Client do
 
   defp safe(_state, text), do: SwarmCode.Domain.LLM.HTTP.redact(text)
 
-  defp rpc_error(state, %{"code" => code, "message" => message}) when is_binary(message),
-    do: safe(state, "#{code} #{message}")
+  defp rpc_error(state, %{"code" => code, "message" => message})
+       when (is_integer(code) or is_binary(code)) and is_binary(message),
+       do: safe(state, "#{code} #{message}")
 
-  # spec 60 T11: a message that is not text is shown, not interpolated (which raised).
-  defp rpc_error(state, %{"code" => code, "message" => message}),
-    do: safe(state, "#{code} #{inspect(message)}")
+  # spec 60 T11: what is not text is shown, not interpolated (which raised).
+  defp rpc_error(state, %{"code" => code, "message" => message})
+       when is_integer(code) or is_binary(code),
+       do: safe(state, "#{code} #{inspect(message)}")
 
   defp rpc_error(state, other), do: safe(state, inspect(other))
 
@@ -1704,9 +1830,12 @@ defmodule SwarmCode.Domain.MCP.Client do
   defp open(%{server: %Server{transport: "stdio"} = server} = state) do
     cwd = cwd(server)
     path = LoginPath.path()
-    executable = find_command(server.command, cwd, path)
+    executable = cwd && find_command(server.command, cwd, path)
 
     cond do
+      is_nil(cwd) ->
+        {:error, "the project folder is not available"}
+
       is_nil(executable) ->
         {:error, "command not found: #{server.command}"}
 
@@ -1806,13 +1935,17 @@ defmodule SwarmCode.Domain.MCP.Client do
 
   def find_command(_command, _cwd, _path), do: nil
 
-  defp cwd(server) do
-    with id when is_binary(id) <- server.project_id,
-         %{root_path: root} <- SwarmCode.Domain.Projects.get(id),
+  # Only a server without a project runs in the home folder. A project's server would read and
+  # write there in place of the project, whose folder can be on a disk that comes back: every
+  # connect asks again, and nil says it is not there.
+  defp cwd(%Server{project_id: nil}), do: System.user_home!()
+
+  defp cwd(%Server{project_id: id}) do
+    with %{root_path: root} <- SwarmCode.Domain.Projects.get(id),
          true <- File.dir?(root) do
       root
     else
-      _ -> System.user_home!()
+      _ -> nil
     end
   end
 
@@ -1856,8 +1989,9 @@ defmodule SwarmCode.Domain.MCP.Client do
         end
 
       {:ok, %Req.Response{status: status} = resp} ->
-        reason = safe(state, "HTTP #{status}: " <> snippet(body_of(resp)))
-        {:error, reason, http_class(status, state.session_id), state}
+        # Before the cut, which could leave a part of a key.
+        reason = "HTTP #{status}: " <> refusal(status, snippet(safe(state, body_of(resp))))
+        {:error, reason, http_class(resp, state.session_id), state}
 
       # spec 61 T2: both transports say "timed out" the same way, so
       # `Tools.with_limit_hint/2` points at Settings → Limits → Tool timeout.
@@ -1873,13 +2007,22 @@ defmodule SwarmCode.Domain.MCP.Client do
   end
 
   # spec 61 T1: the status table of the spec, in one place.
-  defp http_class(status, session_id) do
+  defp http_class(%Req.Response{status: status} = resp, session_id) do
     cond do
-      status in [401, 403] -> :permanent
+      status == 401 or (status == 403 and not passing_403?(resp)) -> :permanent
       status in [404, 410] and is_binary(session_id) -> :session_expired
       status >= 400 -> :call_error
       true -> :transport_error
     end
+  end
+
+  # A 403 that says nothing about the key: a rate limit names the time to wait, and a proxy or a
+  # firewall in front of the server answers with a page. One that asks for another key means the
+  # key, whatever else it says.
+  defp passing_403?(resp) do
+    Req.Response.get_header(resp, "www-authenticate") == [] and
+      (Req.Response.get_header(resp, "retry-after") != [] or
+         resp |> Req.Response.get_header("content-type") |> Enum.any?(&(&1 =~ "text/html")))
   end
 
   # spec 61 T3: `MCP-Protocol-Version` rides on every request after initialize.
@@ -2028,8 +2171,17 @@ defmodule SwarmCode.Domain.MCP.Client do
     resp |> Req.Response.get_header("content-type") |> Enum.any?(&(&1 =~ "text/event-stream"))
   end
 
+  # A server that wants another sign-in often sends no text at all.
+  defp refusal(status, body) when status in [401, 403] do
+    if String.trim(body) == "",
+      do: "the server did not accept the sign-in; check its headers",
+      else: body
+  end
+
+  defp refusal(_status, body), do: body
+
   defp snippet(body) do
-    body |> to_string() |> String.replace(~r/\s+/, " ") |> String.slice(0, 200)
+    body |> String.replace(~r/\s+/, " ") |> String.slice(0, 200)
   end
 
   # Only messages of OUR port are taken out of the mailbox; anything else waits.
@@ -2244,8 +2396,8 @@ defmodule SwarmCode.Domain.MCP.Client do
   # (`{:transport_error, reason}`) and this text test is gone.
 
   defp fail(state, reason, opts \\ []) do
-    reason = reason |> to_string() |> String.slice(0, 200)
-    safe_reason = safe(state, reason)
+    # Redacted before it is cut, which could leave a part of a key.
+    safe_reason = state |> safe(reason) |> String.slice(0, 200)
     Logger.warning("swarm_code MCP #{state.server.name}: connection failed")
 
     # spec 67 T8 (B11): two failures used to arm two timers, and the second
@@ -2276,9 +2428,12 @@ defmodule SwarmCode.Domain.MCP.Client do
     # (Settings) instead of warning, probing and re-rendering for ever.
     # spec 61 T1: `permanent: true` is the 401/403 case — the credential is
     # wrong, so the client waits for `reconnect/1` instead of retrying.
+    # The strikes are counted on their own: a project's folder that was away has used up none
+    # of the tries of the command inside it.
+    misses = if permanent?(safe_reason), do: state.misses + 1, else: 0
+
     timer =
-      if Keyword.get(opts, :permanent, false) or
-           (permanent?(reason) and state.attempt >= length(backoff) - 1) do
+      if Keyword.get(opts, :permanent, false) or misses >= length(backoff) do
         Logger.warning("swarm_code MCP #{state.server.name}: giving up until reconnected")
         nil
       else
@@ -2289,6 +2444,7 @@ defmodule SwarmCode.Domain.MCP.Client do
       state
       | status: {:error, safe_reason},
         attempt: min(state.attempt + 1, length(backoff) - 1),
+        misses: misses,
         connect_timer: timer
     }
   end

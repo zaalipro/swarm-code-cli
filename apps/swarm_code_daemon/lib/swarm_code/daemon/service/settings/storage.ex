@@ -12,7 +12,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
 
   alias SwarmCode.Daemon.Service.Settings.Kit
   alias SwarmCode.Daemon.Service.Settings.Providers, as: ProviderSettings
-  alias SwarmCode.Domain.Settings
+  alias SwarmCode.Domain.{Repo, Settings}
   alias SwarmCode.Domain.Storage, as: Store
 
   @measure_ms 120_000
@@ -463,9 +463,9 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
         Process.demonitor(ref, [:flush])
         {:error, @busy}
 
-      {:storage_failed, _reason} ->
+      {:storage_failed, reason} ->
         Process.demonitor(ref, [:flush])
-        {:error, "The cleanup failed; what was already removed stays removed."}
+        {:error, failure(reason)}
 
       {:DOWN, ^ref, :process, _pid, _reason} ->
         {:error, "the cleanup stopped without a result"}
@@ -492,6 +492,30 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
     }
   end
 
+  defp failure(%{step: step, reason: reason, count: count, bytes_freed: bytes}) do
+    removed =
+      case count do
+        0 -> "Nothing was removed."
+        1 -> "1 item (#{Kit.bytes(bytes)}) was removed before that."
+        n -> "#{n} items (#{Kit.bytes(bytes)}) were removed before that."
+      end
+
+    "The cleanup stopped at #{step}: #{why(reason)}. #{removed}"
+  end
+
+  defp failure(reason),
+    do: "The cleanup stopped: #{why(reason)}. What was already removed stays removed."
+
+  defp why(%{__exception__: true} = error) do
+    cond do
+      Repo.busy_error?(error) -> "the database was busy"
+      Exception.message(error) =~ "disk is full" -> "the disk is full"
+      true -> why(:other)
+    end
+  end
+
+  defp why(_reason), do: "something went wrong, the log says what"
+
   defp vacuum_words({:ok, %{before: before, after: after_bytes}}),
     do: %{"before" => before, "after" => after_bytes}
 
@@ -517,7 +541,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
 
   @doc false
   # The retention sweep now: only the policies that are set, the open and
-  # running sessions kept back by the plan, then the stamp.
+  # running sessions kept back by the plan, then the stamp. A sweep that failed has no stamp.
   def retention(selection, report) do
     guarded(fn ->
       plan = Store.plan(selection, Store.sessions([]))
@@ -528,8 +552,14 @@ defmodule SwarmCode.Daemon.Service.Settings.Storage do
           _other -> :ok
         end)
 
-      Settings.update_quiet(%{storage_last_cleanup_at: DateTime.utc_now()})
-      {:ok, done(result)}
+      case result.errors do
+        [failed | _] ->
+          {:error, failure(Map.merge(failed, Map.take(result, [:count, :bytes_freed])))}
+
+        [] ->
+          Settings.update_quiet(%{storage_last_cleanup_at: DateTime.utc_now()})
+          {:ok, done(result)}
+      end
     end)
   end
 

@@ -278,7 +278,7 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
         readable(url, text, note, args, progress)
 
       {:error, nil} ->
-        {:error, error}
+        {:error, error <> reader_hint(cause)}
 
       # pass 78 fix R21: the reader was asked and failed as well — said, so the same reader
       # is not tried again for this page. No detail of the provider's answer.
@@ -289,6 +289,14 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
 
   defp reader_after_failure(_url, {error, _cause}, false, _args, _progress, _timeout),
     do: {:error, error}
+
+  # Nobody has chosen a page reader, and a site that refuses this tool may answer one.
+  defp reader_hint("HTTP 403"),
+    do:
+      ". The site refuses a plain fetch. A page reader may get the page: the user can select " <>
+        "one in Settings → Deep research, and the address is then sent to that service."
+
+  defp reader_hint(_cause), do: ""
 
   # pass 78 fix R18: the 4 MB limit is on what this tool keeps of the origin's body. A public
   # page over it still goes to the selected reader, which returns its markdown (the
@@ -336,14 +344,15 @@ defmodule SwarmCode.Domain.Tools.WebFetch do
 
   defp pdf_error(url, nil) do
     "#{url} is a PDF, which web_fetch cannot extract directly. " <>
-      "Select a page reader (Jina Reader or Firecrawl) in Settings → Deep research for public PDFs, " <>
-      "or download it and extract text locally (for example with pdftotext)."
+      "Download it into the project with run_command (for example with curl) and read it with " <>
+      "read_file, or, for public PDFs, select a page reader (Jina Reader or Firecrawl) in " <>
+      "Settings → Deep research."
   end
 
   defp pdf_error(url, reader_label) do
     "#{url} is a PDF and #{reader_label} could not extract text from it. " <>
-      "Download the file and extract text locally (for example with pdftotext), " <>
-      "or switch the page reader in Settings → Deep research."
+      "Download it into the project with run_command (for example with curl) and read it with " <>
+      "read_file, or switch the page reader in Settings → Deep research."
   end
 
   # Spec 24 §4.4: when a configured reader (Jina, Firecrawl) is selected, a

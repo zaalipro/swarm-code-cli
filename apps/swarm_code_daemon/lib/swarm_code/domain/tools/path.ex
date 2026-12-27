@@ -364,6 +364,36 @@ defmodule SwarmCode.Domain.Tools.Path do
     |> elem(1)
   end
 
+  @doc "True when no link lies between `root` and `path`, so git and other programs name it the same."
+  @spec direct?(String.t(), String.t()) :: boolean()
+  def direct?(root, path) do
+    with {:ok, real_root} <- real_path(root),
+         {:ok, real} <- real_path(path),
+         do: relative(real_root, real) == relative(root, path),
+         else: (_ -> false)
+  end
+
+  @doc """
+  The checkout `start` is in, whose ignore files say what `walk/3` leaves out below it: the
+  nearest directory from there up to `root` with a `.git` of its own, else `root`.
+  """
+  @spec checkout(String.t(), String.t()) :: String.t()
+  def checkout(root, start) do
+    cond do
+      start == root or not inside?(root, start) -> root
+      File.exists?(Elixir.Path.join(start, ".git")) -> start
+      true -> checkout(root, Elixir.Path.dirname(start))
+    end
+  end
+
+  @doc """
+  True when git ignores all there is in `start`: it is in an ignored directory of `checkout`, or
+  a repository around the checkout ignores that. `walk/3` still lists it when it starts there.
+  """
+  @spec all_ignored?(String.t(), String.t()) :: boolean()
+  def all_ignored?(checkout, start),
+    do: Map.has_key?(ignore_set(checkout), ".") or gitignored?(checkout, start)
+
   @doc "Forgets the memoised ignore set — for a test that has just written a `.gitignore`."
   @spec forget_ignores(String.t()) :: :ok
   def forget_ignores(root) do
@@ -381,7 +411,7 @@ defmodule SwarmCode.Domain.Tools.Path do
         set
 
       _stale ->
-        set = Map.new(SwarmCode.Domain.Git.ignored_paths(root), &{&1, true})
+        set = Map.new(SwarmCode.Domain.Git.ignored_paths(root), &{as_listed(&1), true})
         Process.put(key, {set, now})
         set
     end
@@ -406,37 +436,51 @@ defmodule SwarmCode.Domain.Tools.Path do
   def entries(real_root, root, dir, dot? \\ true, opts \\ []) do
     case real_path(dir) do
       {:ok, real_dir} ->
-        do_entries(
-          real_root,
-          Elixir.Path.expand(root),
-          dir,
-          real_dir,
-          dot?,
-          opts[:ignored] == true
-        )
+        root = Elixir.Path.expand(root)
+        checkout = if opts[:ignored] == true, do: nil, else: root
+
+        do_entries(real_root, root, dir, real_dir, list(dir), %{
+          dot?: dot?,
+          links?: true,
+          checkout: checkout
+        })
 
       _error ->
         []
     end
   end
 
-  defp do_entries(real_root, root, dir, real_dir, dot?, ignored?) do
+  @doc """
+  `names` from another program as `File.ls/1` gives them: macOS keeps a name the way it was
+  typed, and Erlang lists it with its accents composed.
+  """
+  @spec as_listed(String.t()) :: String.t()
+  def as_listed(names) do
+    if :os.type() == {:unix, :darwin}, do: String.normalize(names, :nfc), else: names
+  end
+
+  defp list(dir) do
+    case File.ls(dir) do
+      {:ok, names} -> names
+      {:error, _reason} -> []
+    end
+  end
+
+  # The one place that decides which of `names` in `dir` a file tool may see.
+  defp do_entries(real_root, root, dir, real_dir, names, see) do
     if inside?(real_root, real_dir) do
-      case File.ls(dir) do
-        {:ok, names} -> names
-        {:error, _reason} -> []
-      end
+      names
       |> Enum.reject(&ignored_dir?/1)
-      |> Enum.reject(&(not dot? and String.starts_with?(&1, ".")))
-      |> reject_gitignored(root, dir, ignored?)
+      |> Enum.reject(&(not see.dot? and String.starts_with?(&1, ".")))
+      |> reject_gitignored(see.checkout, dir)
       |> Enum.sort_by(&String.downcase/1)
-      |> Enum.flat_map(&child(real_root, root, dir, real_dir, &1))
+      |> Enum.flat_map(&child(real_root, root, dir, real_dir, &1, see.links?))
     else
       []
     end
   end
 
-  defp reject_gitignored(names, _root, _dir, true), do: names
+  defp reject_gitignored(names, nil, _dir), do: names
 
   # One map lookup and one concatenation per entry, and the relative prefix of
   # the directory is built once — `gitignored?/2`'s two `Path.expand/1`s per
@@ -444,14 +488,14 @@ defmodule SwarmCode.Domain.Tools.Path do
   # measures `grep` over this repository against a 300 ms budget). The prefix
   # walk is not needed here: an ignored directory is rejected at its own parent,
   # so the walk never gets inside one to ask about its children.
-  defp reject_gitignored(names, root, dir, _ignored?) do
-    set = ignore_set(root)
+  defp reject_gitignored(names, checkout, dir) do
+    set = ignore_set(checkout)
 
     if map_size(set) == 0 do
       names
     else
       prefix =
-        case relative(root, dir) do
+        case relative(checkout, dir) do
           "." -> ""
           rel -> rel <> "/"
         end
@@ -465,14 +509,14 @@ defmodule SwarmCode.Domain.Tools.Path do
   # up to `/` — that walk was ~12 `read_link_all` calls *per entry* and most of
   # what E3 measured (spec 51 §7.1). Only a symlink pays the full resolution,
   # and only a symlink can point out of the project.
-  defp child(real_root, root, dir, real_dir, name) do
+  defp child(real_root, root, dir, real_dir, name, links?) do
     full = Elixir.Path.join(dir, name)
 
     case File.lstat(full, time: :posix) do
       {:ok, %{type: type}} when type in [:directory, :regular] ->
         keep_unless_checkout(name, type, full, Elixir.Path.join(real_dir, name))
 
-      {:ok, %{type: :symlink}} ->
+      {:ok, %{type: :symlink}} when links? ->
         with {:ok, real} <- real_confined(real_root, root, full),
              {:ok, %{type: type}} when type in [:directory, :regular] <-
                File.stat(full, time: :posix) do
@@ -499,136 +543,6 @@ defmodule SwarmCode.Domain.Tools.Path do
   defp keep_unless_checkout(name, type, full, real), do: [{name, type, full, real}]
 
   @doc """
-  Filters pre-enumerated candidate paths (such as ripgrep matches) with the same
-  confinement, ignored-directory, nested-checkout and glob contracts as
-  `walk/3`, without listing the whole tree or spawning `git ls-files`.
-  """
-  @spec filter_candidates(String.t(), String.t(), [String.t()], keyword()) :: [String.t()]
-  def filter_candidates(root, start, paths, opts \\ []) do
-    root = Elixir.Path.expand(root)
-    start = Elixir.Path.expand(to_string(start || "."), root)
-    glob = opts[:glob]
-    matcher = if glob in [nil, ""], do: nil, else: compile_glob(to_string(glob))
-    dot? = Keyword.get(opts, :dot, true)
-
-    with {:ok, real_root} <- real_path(root),
-         {:ok, real_start} <- real_confined(real_root, root, start),
-         true <- File.dir?(start) do
-      {kept, _cache} =
-        Enum.reduce(paths, {[], %{}}, fn raw, {acc, cache} ->
-          full = Elixir.Path.expand(raw, start)
-          rel = relative(start, full)
-
-          if rel == "." or not inside?(start, full) do
-            {acc, cache}
-          else
-            segments = Elixir.Path.split(rel)
-            name = List.last(segments)
-
-            cond do
-              not dot? and Enum.any?(segments, &String.starts_with?(&1, ".")) ->
-                {acc, cache}
-
-              Enum.any?(segments, &ignored_dir?/1) ->
-                {acc, cache}
-
-              not matches?(matcher, start, full, name) ->
-                {acc, cache}
-
-              true ->
-                dir_segs = Enum.drop(segments, -1)
-
-                case check_candidate_ancestors(
-                       start,
-                       real_start,
-                       real_root,
-                       root,
-                       dir_segs,
-                       cache
-                     ) do
-                  {{:ok, real_dir}, cache} ->
-                    if confined_regular_child?(real_root, root, real_dir, full, name) do
-                      {[full | acc], cache}
-                    else
-                      {acc, cache}
-                    end
-
-                  {:reject, cache} ->
-                    {acc, cache}
-                end
-            end
-          end
-        end)
-
-      kept |> Enum.uniq() |> Enum.sort()
-    else
-      _ -> []
-    end
-  end
-
-  defp check_candidate_ancestors(_dir, real_dir, _real_root, _root, [], cache),
-    do: {{:ok, real_dir}, cache}
-
-  defp check_candidate_ancestors(dir, real_dir, real_root, root, [seg | rest], cache) do
-    next_dir = Elixir.Path.join(dir, seg)
-
-    case Map.get(cache, next_dir) do
-      :reject ->
-        {:reject, cache}
-
-      {:ok, next_real} ->
-        check_candidate_ancestors(next_dir, next_real, real_root, root, rest, cache)
-
-      nil ->
-        status = inspect_candidate_dir(real_root, root, real_dir, next_dir, seg)
-        cache = Map.put(cache, next_dir, status)
-
-        case status do
-          {:ok, next_real} ->
-            check_candidate_ancestors(next_dir, next_real, real_root, root, rest, cache)
-
-          :reject ->
-            {:reject, cache}
-        end
-    end
-  end
-
-  defp inspect_candidate_dir(real_root, root, real_parent, full, name) do
-    case File.lstat(full, time: :posix) do
-      {:ok, %{type: :directory}} ->
-        if File.exists?(Elixir.Path.join(full, ".git")),
-          do: :reject,
-          else: {:ok, Elixir.Path.join(real_parent, name)}
-
-      {:ok, %{type: :symlink}} ->
-        with {:ok, real} <- real_confined(real_root, root, full),
-             {:ok, %{type: :directory}} <- File.stat(full, time: :posix),
-             false <- File.exists?(Elixir.Path.join(full, ".git")) do
-          {:ok, real}
-        else
-          _ -> :reject
-        end
-
-      _other ->
-        :reject
-    end
-  end
-
-  defp confined_regular_child?(real_root, root, real_dir, full, name) do
-    case File.lstat(full, time: :posix) do
-      {:ok, %{type: :regular}} ->
-        inside?(real_root, Elixir.Path.join(real_dir, name))
-
-      {:ok, %{type: :symlink}} ->
-        match?({:ok, _real}, real_confined(real_root, root, full)) and
-          match?({:ok, %{type: :regular}}, File.stat(full, time: :posix))
-
-      _other ->
-        false
-    end
-  end
-
-  @doc """
   Every regular file under `start` (itself inside `root`), sorted, with the
   build and vendor directories pruned **before** they are entered.
 
@@ -649,6 +563,10 @@ defmodule SwarmCode.Domain.Tools.Path do
     * `:dot` — descend into and return dot entries (default `true`).
     * `:ignored` — also walk what `.gitignore` ignores (default `false`,
       spec 67 T27).
+    * `:links` — follow symbolic links (default `true`). With `false` a linked file or
+      directory below `start` is left out; `start` itself may be one.
+    * `:only` — paths somebody else found (ripgrep, git). No directory is listed: exactly those
+      of them that the walk would have returned are.
   """
   @spec walk(String.t(), String.t(), keyword()) :: [String.t()]
   def walk(root, start, opts \\ []) do
@@ -660,9 +578,23 @@ defmodule SwarmCode.Domain.Tools.Path do
     with {:ok, real_root} <- real_path(root),
          {:ok, real_start} <- real_confined(real_root, root, start),
          true <- File.dir?(start) do
-      cfg =
-        {real_root, root, start, matcher, opts[:dirs] == true, Keyword.get(opts, :dot, true),
-         opts[:ignored] == true}
+      see = %{
+        dot?: Keyword.get(opts, :dot, true),
+        links?: Keyword.get(opts, :links, true),
+        checkout: if(opts[:ignored] == true, do: nil, else: checkout(root, start))
+      }
+
+      names =
+        case opts[:only] do
+          nil ->
+            &list/1
+
+          paths ->
+            tree = Enum.reduce(paths, %{}, &lead_to(&2, start, Elixir.Path.expand(&1, start)))
+            fn dir -> tree |> Map.get(dir, %{}) |> Map.keys() end
+        end
+
+      cfg = {real_root, root, start, matcher, opts[:dirs] == true, names, see}
 
       [{start, real_start}]
       |> do_walk(MapSet.new([real_start]), cfg, [])
@@ -672,14 +604,31 @@ defmodule SwarmCode.Domain.Tools.Path do
     end
   end
 
+  # The tree of `only:`: the names to look at in each directory from `start` down to `path`.
+  defp lead_to(tree, start, path) do
+    dir = Elixir.Path.dirname(path)
+    name = Elixir.Path.basename(path)
+
+    cond do
+      path == start or not inside?(start, path) ->
+        tree
+
+      is_map_key(Map.get(tree, dir, %{}), name) ->
+        tree
+
+      true ->
+        tree |> Map.update(dir, %{name => true}, &Map.put(&1, name, true)) |> lead_to(start, dir)
+    end
+  end
+
   defp do_walk([], _seen, _cfg, acc), do: acc
 
   defp do_walk([{dir, real_dir} | rest], seen, cfg, acc) do
-    {real_root, root, start, matcher, dirs?, dot?, ignored?} = cfg
+    {real_root, root, start, matcher, dirs?, names, see} = cfg
 
     {queue, seen, acc} =
       real_root
-      |> do_entries(root, dir, real_dir, dot?, ignored?)
+      |> do_entries(root, dir, real_dir, names.(dir), see)
       |> Enum.reduce({rest, seen, acc}, fn {name, type, full, real}, {queue, seen, acc} ->
         keep? = matches?(matcher, start, full, name)
 
@@ -707,9 +656,9 @@ defmodule SwarmCode.Domain.Tools.Path do
   # than raise, so a source that will not compile falls back to the literal.
   defp compile_glob(glob) do
     re =
-      case Regex.compile("^" <> glob_source(glob) <> "$") do
+      case Regex.compile("^" <> glob_source(glob) <> "\\z") do
         {:ok, re} -> re
-        {:error, _reason} -> Regex.compile!("^" <> Regex.escape(glob) <> "$")
+        {:error, _reason} -> Regex.compile!("^" <> Regex.escape(glob) <> "\\z")
       end
 
     if String.contains?(glob, "/"), do: {:path, re}, else: {:base, re}

@@ -44,8 +44,6 @@ defmodule SwarmCode.Domain.StorageTest do
     )
 
     on_exit(fn ->
-      Application.delete_env(:swarm_code_daemon, :storage_transaction_seam)
-
       if prior,
         do: Application.put_env(:swarm_code_daemon, :domain_config_dir, prior),
         else: Application.delete_env(:swarm_code_daemon, :domain_config_dir)
@@ -81,58 +79,33 @@ defmodule SwarmCode.Domain.StorageTest do
     assert is_integer(result.bytes_freed)
   end
 
-  test "batch_delete broadcasts storage_failed and preserves partial progress on transaction error" do
+  test "a refused batch ends the clean-up and is said once, nothing is counted" do
     journal_ids = seed_journal_fixture!()
-    assert length(journal_ids) > 1
-
-    test = self()
-
-    Application.put_env(:swarm_code_daemon, :storage_transaction_seam, fn
-      {:journal_delete, _ids, _calls} ->
-        send(test, :journal_delete_attempted)
-        {:error, :injected_transaction_failure}
-
-      _ ->
-        :ok
-    end)
+    refuse("DELETE", "workflow_journal")
 
     plan = Storage.plan(%{journal_days: 30}, Storage.sessions())
     assert plan.total_count == length(journal_ids)
 
-    log =
-      capture_log(fn ->
-        assert %{count: 0} = Storage.run_sync(plan, &send(self(), &1))
-      end)
+    {result, log} = with_log(fn -> Storage.run_sync(plan, &send(self(), &1)) end)
 
-    assert log =~ "storage batch delete failed"
-    assert_received :journal_delete_attempted
-
-    assert_received {:storage_failed,
-                     %{step: :journal_delete, reason: :injected_transaction_failure}}
-
-    # No rows were deleted: the failed batch is not recorded as progress, and
-    # the sweep returns instead of raising.
+    assert %{count: 0, bytes_freed: 0, errors: [%{step: "Workflow journals"}]} = result
+    assert log =~ "Workflow journals failed after 0 items"
+    assert_received {:storage_failed, %{step: "Workflow journals", count: 0, reason: reason}}
+    assert %Exqlite.Error{} = reason
+    refute_received {:storage_done, _}
     assert Repo.aggregate(JournalEntry, :count) == length(journal_ids)
   end
 
-  test "prune_payloads broadcasts storage_failed when its transaction fails" do
+  test "a prune that is refused leaves its run as it was" do
     run_id = seed_prune_fixture!()
-
-    Application.put_env(:swarm_code_daemon, :storage_transaction_seam, fn
-      {:prune_payloads, _ids, _calls} -> {:error, :injected_transaction_failure}
-      _ -> :ok
-    end)
+    refuse("UPDATE", "runs")
 
     plan = Storage.plan(%{prune_days: 30}, Storage.sessions())
     assert plan.total_count == 1
 
-    log =
-      capture_log(fn ->
-        assert %{count: 0} = Storage.run_sync(plan, &send(self(), &1))
-      end)
-
-    assert log =~ "storage prune payloads failed"
-    assert_received {:storage_failed, %{step: :prune_payloads}}
+    {result, _log} = with_log(fn -> Storage.run_sync(plan, &send(self(), &1)) end)
+    assert %{count: 0, errors: [%{step: "Agent details"}]} = result
+    assert_received {:storage_failed, %{step: "Agent details"}}
 
     # The run is untouched: payloads still present, pruned flag still false.
     node = Repo.one!(from(n in Node, where: n.run_id == ^run_id, select: n))
@@ -140,74 +113,53 @@ defmodule SwarmCode.Domain.StorageTest do
     refute Repo.get!(Run, run_id).pruned
   end
 
-  test "a partial failure emits done-with-errors instead of a clean storage_done" do
-    journal_ids = seed_journal_fixture!()
+  test "a clean-up that ends in any other way says so too" do
+    capture_log(fn ->
+      assert {:ok, pid} = Storage.run(%{vacuum: false})
+      ref = Process.monitor(pid)
 
-    Application.put_env(:swarm_code_daemon, :storage_transaction_seam, fn
-      {:journal_delete, _ids, _calls} -> {:error, :injected_transaction_failure}
-      _ -> :ok
+      assert_receive {:storage_failed, %KeyError{}}
+      assert_receive {:DOWN, ^ref, :process, ^pid, {{:badkey, :total_count, _}, _}}
     end)
+  end
+
+  test "the batches before a refused one stay deleted" do
+    # Room for the first batch of 500 only.
+    seed_journal_fixture!(count: 1)
+    seed_more_journal!(500)
+    refuse("DELETE", "workflow_journal", "(SELECT count(*) FROM workflow_journal) <= 1")
 
     plan = Storage.plan(%{journal_days: 30}, Storage.sessions())
+    assert plan.total_count == 501
 
-    capture_log(fn ->
-      Storage.run_sync(plan, &send(self(), &1))
-    end)
+    {result, _log} = with_log(fn -> Storage.run_sync(plan, &send(self(), &1)) end)
 
-    assert_received {:storage_failed, _}
-    assert_received {:storage_done, result}
-    assert result.count == 0
-    assert [%{step: :journal_delete, reason: :injected_transaction_failure}] = result.errors
-    assert Repo.aggregate(JournalEntry, :count) == length(journal_ids)
-  end
-
-  test "run/1 rescue route broadcasts storage_failed before reraising" do
-    plan =
-      Storage.plan(%{}, Storage.sessions())
-      |> Map.put(:__raise__, %RuntimeError{message: "storage boom"})
-
-    assert {:ok, pid} = Storage.run(plan)
-    ref = Process.monitor(pid)
-
-    assert_receive {:storage_failed, %RuntimeError{message: "storage boom"}}
-    assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: "storage boom"}, _}}
-  end
-
-  test "earlier successful batches stay deleted when a later batch fails" do
-    journal_ids = seed_journal_fixture!(count: 3)
-
-    test = self()
-
-    Application.put_env(:swarm_code_daemon, :storage_transaction_seam, fn
-      {:journal_delete, _ids, 0} ->
-        :ok
-
-      {:journal_delete, _ids, _calls} = step ->
-        send(test, :second_batch_attempted)
-        assert elem(step, 0) == :journal_delete
-        {:error, :injected_transaction_failure}
-
-      _ ->
-        :ok
-    end)
-
-    plan =
-      Storage.plan(%{journal_days: 30}, Storage.sessions())
-      |> Map.put(:__batch_size__, 2)
-
-    assert plan.total_count == 3
-
-    log =
-      capture_log(fn ->
-        assert %{count: 2} = Storage.run_sync(plan, &send(self(), &1))
-      end)
-
-    assert log =~ "storage batch delete failed"
-    assert_received :second_batch_attempted
-    assert_received {:storage_done, %{count: 2, errors: [_]}}
-    # The first batch's two rows are gone; the failed batch's row survives.
+    assert %{count: 500, errors: [%{step: "Workflow journals"}]} = result
+    assert_received {:storage_failed, %{count: 500}}
+    refute_received {:storage_done, _}
     assert Repo.aggregate(JournalEntry, :count) == 1
-    assert Repo.all(from(j in JournalEntry, select: j.id)) -- journal_ids == []
+  end
+
+  # The database refuses every `change` of `table` while `condition` holds, as a full disk does.
+  defp refuse(change, table, condition \\ "1") do
+    Repo.query!("""
+    CREATE TRIGGER refuse BEFORE #{change} ON #{table} WHEN #{condition}
+    BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+    """)
+  end
+
+  # `count` more journal rows of the run that `seed_journal_fixture!/1` made.
+  defp seed_more_journal!(count) do
+    row = Repo.one!(from(j in JournalEntry, limit: 1))
+
+    rows =
+      for n <- 1..count do
+        row
+        |> Map.take(JournalEntry.__schema__(:fields))
+        |> Map.merge(%{id: Ecto.UUID.generate(), seq: row.seq + n, fingerprint: row.seq + n})
+      end
+
+    for chunk <- Enum.chunk_every(rows, 100), do: Repo.insert_all(JournalEntry, chunk)
   end
 
   defp fixture_root do

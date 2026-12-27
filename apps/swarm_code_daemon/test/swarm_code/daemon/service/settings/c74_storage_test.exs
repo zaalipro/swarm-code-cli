@@ -224,6 +224,31 @@ defmodule SwarmCode.Daemon.Service.Settings.C74StorageTest do
       assert Settings.get().storage_last_cleanup_at
     end
 
+    test "a cleanup and a sweep that the database refuses say where they stopped" do
+      {:ok, _} = Settings.update(%{storage_retention_days: 30})
+      sessions = "(SELECT count(*) FROM conversations)"
+      kept = SwarmCode.Domain.Repo.aggregate(SwarmCode.Domain.Conversations.Conversation, :count)
+
+      SwarmCode.Domain.Repo.query!("""
+      CREATE TRIGGER refuse BEFORE DELETE ON conversations WHEN #{sessions} <= #{kept - 1}
+      BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+      """)
+
+      report = fn _ -> :ok end
+      selection = %{older_than_days: 30}
+
+      {swept, _log} = ExUnit.CaptureLog.with_log(fn -> Storage.retention(selection, report) end)
+      assert {:error, "The cleanup stopped at Sessions: the disk is full. 1 item (" <> _} = swept
+      # A sweep that failed has not swept.
+      assert Settings.get().storage_last_cleanup_at == nil
+
+      plan = SwarmCode.Domain.Storage.plan(selection)
+      {ran, _log} = ExUnit.CaptureLog.with_log(fn -> Storage.run(plan, report) end)
+
+      assert ran ==
+               {:error, "The cleanup stopped at Sessions: the disk is full. Nothing was removed."}
+    end
+
     test "while a cleanup runs: busy before the task, and inside it", c do
       {:ok, _} = Settings.update(%{storage_retention_days: 30})
       me = self()

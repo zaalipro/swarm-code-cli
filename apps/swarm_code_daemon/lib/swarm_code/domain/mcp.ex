@@ -242,16 +242,18 @@ defmodule SwarmCode.Domain.MCP do
     :ok
   end
 
+  @doc false
   # The persisted set wins over the (possibly stale) struct; a busy or missing
   # row falls back to what the caller handed us.
-  defp disabled_tools(%Server{id: id} = server) when is_binary(id) do
+  @spec disabled_tools(%Server{}) :: [String.t()]
+  def disabled_tools(%Server{id: id} = server) when is_binary(id) do
     case Repo.retry(:mcp_disabled_tools, fn -> Repo.get(Server, id) end) do
       %Server{disabled_tools: list} when is_list(list) -> list
       _other -> server.disabled_tools || []
     end
   end
 
-  defp disabled_tools(%Server{} = server), do: server.disabled_tools || []
+  def disabled_tools(%Server{} = server), do: server.disabled_tools || []
 
   @doc """
   Switches one tool of a server on or off (spec 62 T1). The change reaches the
@@ -300,10 +302,17 @@ defmodule SwarmCode.Domain.MCP do
       [] -> :ok
     end
 
+    switch_tools(server.id, disabled)
+  end
+
+  @doc false
+  # Every published row of the server says whether its tool is in `disabled`.
+  @spec switch_tools(String.t(), [String.t()]) :: :ok
+  def switch_tools(server_id, disabled) do
     if :ets.whereis(@tools_table) != :undefined do
       # spec 68 T13: fetch only this server's rows instead of scanning all.
       @tools_table
-      |> :ets.match_object({:_, server.id, :_, :_, :_, :_, :_})
+      |> :ets.match_object({:_, server_id, :_, :_, :_, :_, :_})
       |> Enum.each(fn {name, sid, project_id, tool, read_only?, server_name, _enabled?} ->
         :ets.insert(
           @tools_table,

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "cd7606fe10e11c5f34ed948c4734997cd288ee6f",
+  "upstream_commit": "76895188ccad13531927ef47a9cf9b6fbdfccb70",
   "rewrite_rules": [
     {
       "id": "desktop-notify",
@@ -156,16 +156,20 @@
         "skills_test.exs",
         "tools/background_jobs_test.exs",
         "tools/git_tools_test.exs",
+        "tools/grep_test.exs",
         "tools/pass76_command_safety_test.exs",
         "tools/pass77_command_safety_test.exs",
         "tools/pass77_load_skill_test.exs",
         "tools/pass77_sandbox_test.exs",
+        "tools/path_test.exs",
+        "tools/pdf_test.exs",
         "tools/polish53_tools_test.exs",
         "tools/polish60_command_safety_test.exs",
         "tools/polish62_command_safety_test.exs",
         "tools/polish62_output_budget_test.exs",
         "tools/polish63_yield_test.exs",
         "tools/polish74_bo2_command_safety_test.exs",
+        "tools/polish74_o2_read_file_test.exs",
         "wave2_engine_perf_test.exs",
         "workflows/host_test.exs",
         "workflows/panel_bound_test.exs",

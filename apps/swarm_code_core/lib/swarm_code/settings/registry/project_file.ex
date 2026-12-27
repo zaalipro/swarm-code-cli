@@ -59,7 +59,7 @@ defmodule SwarmCode.Settings.Registry.ProjectFile do
     action("project_file.edit", :project_file, "Edit the whole file in your editor", "file.save",
       description:
         "JSON errors are reported after the save and the file is saved as typed; a new or changed hook command in a trusted project asks first.",
-      synonyms: ["edit config.json"],
+      synonyms: ["edit config.json", "sandbox"],
       since: :c74,
       parity: "NEW"
     )

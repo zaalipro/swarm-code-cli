@@ -943,8 +943,9 @@ defmodule SwarmCode.Domain.Research do
         :ok
 
       research ->
+        # The row first: a database that refuses leaves the report whole, to be deleted again.
+        {:ok, _} = Repo.delete(research)
         remove_dir(research)
-        Repo.delete(research)
         Events.broadcast(id, {:research_deleted, id})
         :ok
     end

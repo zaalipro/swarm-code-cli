@@ -197,7 +197,6 @@ Override: the environment variable or flag that wins over the stored value. The 
 | `desktop.bench_layout` | Consensus card | global | enum | scales | desktop | — |
 | `desktop.consensus_layout` | Consensus panes | global | enum | stacked | desktop | — |
 | `desktop.focus_on_finish` | Bring the window to front when a run finishes | global | toggle | off | desktop | — |
-| `desktop.show_global_tasks` | Show global scheduled tasks | global | toggle | on | desktop | — |
 | `desktop.show_reasoning` | Expand activity & reasoning by default | global | toggle | off | desktop | — |
 | `desktop.keys.close_window` | Key · Close window | global | combo | default (meta+w) | desktop | — |
 | `desktop.keys.file_finder` | Key · File finder | global | combo | default (meta+p) | desktop | — |

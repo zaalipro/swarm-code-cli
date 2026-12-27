@@ -325,8 +325,15 @@ defmodule SwarmCode.Domain.Tools.EditFile do
   # Ported from `codex-rs/apply-patch/src/seek_sequence.rs:12`: the first pass
   # that matches at all decides, and the replacement is made on the **original**
   # lines, so every byte outside the matched region survives untouched.
+  #
+  # A leading byte-order mark belongs to the file and not to its first line: it is taken off
+  # before the lines are looked at and put back after, also when the first line goes. The
+  # model's own copy of it is dropped, unless only `new` has one: then it is asked for.
   defp fuzzy(content, old, new, replace_all, rel) do
-    lines = String.split(content, "\n")
+    body = strip_bom(content)
+    mark = binary_part(content, 0, byte_size(content) - byte_size(body))
+    new = if mark != "" or strip_bom(old) != old, do: strip_bom(new), else: new
+    lines = String.split(body, "\n")
     needle = lines_of(old)
 
     Enum.reduce_while([:trailing, :indent, :unicode], nil, fn pass, _acc ->
@@ -347,7 +354,7 @@ defmodule SwarmCode.Domain.Tools.EditFile do
       {pass, positions} ->
         positions = if replace_all, do: positions, else: [hd(positions)]
         replaced = splice(lines, positions, length(needle), new)
-        {:ok, Enum.join(replaced, "\n"), %{pass: pass, count: length(positions)}}
+        {:ok, mark <> Enum.join(replaced, "\n"), %{pass: pass, count: length(positions)}}
     end
   end
 
@@ -422,8 +429,7 @@ defmodule SwarmCode.Domain.Tools.EditFile do
 
   # Replaces `k` original lines at each position with the replacement's lines,
   # last position first so the earlier indexes stay valid. The file's own line
-  # ending and a leading BOM are kept: a CRLF file stays CRLF instead of gaining
-  # one LF line in the middle.
+  # endings are kept (`keep_endings/4`).
   #
   # spec 67 B7: the replacement loses its own trailing newline for the same
   # reason the needle does (it would insert a blank line after every edit), and
@@ -433,46 +439,90 @@ defmodule SwarmCode.Domain.Tools.EditFile do
   # spec 73 T19: one walk as well — three `Enum.slice`s per position were the
   # same quadratic shape as the old `find_all/3` under `replace_all`.
   defp splice(lines, positions, k, new) do
-    do_splice(lines, Enum.sort(positions), k, 0, new, [])
+    replacement = if new == "", do: [], else: lines_of(new)
+    do_splice(lines, Enum.sort(positions), k, 0, replacement, [])
   end
 
   defp do_splice(rest, [], _k, _i, _new, acc), do: Enum.reverse(acc, rest)
 
   defp do_splice(lines, [i | positions], k, i, new, acc) do
     {original, rest} = Enum.split(lines, k)
-    replacement = if new == "", do: [], else: new |> lines_of() |> keep_shape(original, i)
-    do_splice(rest, positions, k, i + k, new, Enum.reverse(replacement, acc))
+    acc = keep_endings(new, original, rest, acc)
+    do_splice(rest, positions, k, i + k, new, acc)
   end
 
   defp do_splice([line | rest], positions, k, i, new, acc),
     do: do_splice(rest, positions, k, i + 1, new, [line | acc])
 
-  defp keep_shape(replacement, original, index) do
-    replacement =
-      if original != [] and Enum.all?(original, &String.ends_with?(&1, "\r")) do
-        Enum.map(replacement, fn line ->
-          if String.ends_with?(line, "\r"), do: line, else: line <> "\r"
-        end)
-      else
-        replacement
-      end
+  # Puts the replacement's lines in front of `acc`, the reversed lines before the match, with
+  # the endings of this file whatever the model wrote. A line here still has the "\r" of its
+  # "\r\n"; only the last line of the file has no ending. Each new line ends like the matched
+  # line in its place and the further ones like the last of them, so a line that only stays
+  # as context keeps its ending in a file that mixes them.
+  defp keep_endings(new, original, [_ | _], acc), do: terminated(new, original, acc)
 
-    with 0 <- index,
-         [first | _] <- original,
-         true <- String.starts_with?(first, @bom),
-         [head | tail] <- replacement,
-         false <- String.starts_with?(head, @bom) do
-      [@bom <> head | tail]
-    else
-      _ -> replacement
+  # The match runs to the end of the file, and the end stays as it is: with a last line ending
+  # (what follows it is an empty string, which a blank last line of `old` may have matched; then
+  # a blank last line of `new` stands for the same) or without one.
+  defp keep_endings(new, original, [], acc) do
+    {ended, [last]} = Enum.split(original, -1)
+
+    cond do
+      last == "" and (ended != [] or acc != []) ->
+        new = if String.trim(List.last(new, "")) == "", do: Enum.drop(new, -1), else: new
+        ["" | terminated(new, ended, acc)]
+
+      new == [] ->
+        # The line before is the last one now, so its ending goes, both bytes of it.
+        case acc do
+          [before | acc] -> [drop_cr(before) | acc]
+          [] -> []
+        end
+
+      true ->
+        {new, [new_last]} = Enum.split(new, -1)
+        [drop_cr(new_last) <> cr(last) | terminated(new, ended, acc)]
     end
   end
 
+  # With no matched line that has an ending, the line before the match says how lines end here.
+  # In a file of one line without one, nothing does: then the model's own endings stay.
+  defp terminated(new, [], []), do: Enum.reverse(new)
+  defp terminated(new, [], [before | _] = acc), do: terminated(new, [before], acc)
+
+  defp terminated([], _original, acc), do: acc
+
+  defp terminated([line | new], [like | original], acc) do
+    original = if original == [], do: [like], else: original
+    terminated(new, original, [drop_cr(line) <> cr(like) | acc])
+  end
+
+  defp cr(line), do: if(String.ends_with?(line, "\r"), do: "\r", else: "")
+  defp drop_cr(line), do: binary_part(line, 0, byte_size(line) - byte_size(cr(line)))
+
   # spec 66 T9: "not found" used to be the whole message, and the model's only
   # move was to re-read the file. The closest line by token overlap is usually
-  # the line it meant, one edit away.
+  # the line it meant, one edit away. A text in another encoding gets no such line: comparing
+  # the words needs valid UTF-8, and its foreign bytes, which the model has never seen as they
+  # are, are the likely reason for the miss.
   defp not_found(content, old, rel) do
     base = "old_string not found in #{rel}."
+
+    cond do
+      not String.valid?(content) ->
+        base <>
+          " Re-read the file if it changed. It has bytes that are not valid UTF-8, which " <>
+          "old_string cannot match: leave them out of old_string, or edit the file with run_command."
+
+      not String.valid?(old) ->
+        base <> " Re-read the file if it changed."
+
+      true ->
+        closest_line(base, content, old)
+    end
+  end
+
+  defp closest_line(base, content, old) do
     first = old |> String.split("\n") |> List.first() |> to_string()
     wanted = tokens(first)
 

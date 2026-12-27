@@ -2,6 +2,7 @@ defmodule SwarmCode.Domain.Tools.Grep do
   @moduledoc "Search file contents with a regular expression."
   @behaviour SwarmCode.Domain.Tools.Tool
 
+  alias SwarmCode.Domain.Git
   alias SwarmCode.Domain.Tools.Path
   alias SwarmCode.Domain.Tools.Ripgrep
 
@@ -22,8 +23,8 @@ defmodule SwarmCode.Domain.Tools.Grep do
     do:
       "Search file contents with a regular expression (Elixir/PCRE syntax, case-sensitive) " <>
         "and return matching lines as \"path:line: text\". Searches the project tree under " <>
-        "path, skipping binaries, files over 1 MB and the usual ignored directories; lines " <>
-        "are cut at 4 096 characters and the result stops at max_results, so a broad pattern " <>
+        "path, skipping binaries, links, files over 1 MB and the usual ignored directories; " <>
+        "lines are cut at 4 096 characters and the result stops at max_results, so a broad pattern " <>
         "returns a truncated sample rather than everything. It reports where matches are, " <>
         "not the surrounding code — read_file the hits you care about."
 
@@ -61,8 +62,9 @@ defmodule SwarmCode.Domain.Tools.Grep do
           {:error, "invalid regex: #{msg}"}
 
         {:ok, re} ->
-          compiled = {Regex.re_pattern(re), file_filter(source)}
-          files = file_candidates(abs, args["glob"], ctx, source)
+          wider = wider_pattern(source)
+          compiled = {Regex.re_pattern(re), file_filter(wider)}
+          files = file_candidates(abs, args["glob"], ctx, wider)
           scan(files, compiled, max, ctx.project_root, progress)
       end
     end
@@ -71,31 +73,69 @@ defmodule SwarmCode.Domain.Tools.Grep do
   # spec 70 C3: true when rg is available and supports --pcre2.
   defp use_rg?, do: Ripgrep.available?() and Ripgrep.pcre2?()
 
-  # spec 70 G1: when rg is available, narrow the candidate list to files that
-  # contain a content match before the Elixir scanner touches them. rg cannot
-  # restrict matching to the first 4 KB of a line (spec 51 §7.2), so the
-  # scanner handles every line-level contract: 4 KB window, match_limit
-  # backtracking refusal, progress detail, and output formatting.
   @ignored_globs ~w(_build* .git deps node_modules .elixir_ls .superpowers .DS_Store cover doc)
 
-  defp file_candidates(abs, glob, ctx, source) do
+  # Which files are searched is decided by `Path.walk/3` alone. Confinement runs there per
+  # entry, before a file is ever stat-ed or read, and the ignored directories are pruned before
+  # they are entered (spec 51 §7.1, E3). Links are not followed: their targets are inside the
+  # project and found under their own names, and ripgrep does not list them either.
+  #
+  # spec 70 G1: when rg is available it names the files that can have a match, and the walk only
+  # looks at those. rg cannot restrict matching to the first 4 KB of a line (spec 51 §7.2), so
+  # the scanner handles every line-level contract: 4 KB window, match_limit backtracking
+  # refusal, progress detail, and output formatting.
+  defp file_candidates(abs, glob, ctx, wider) do
     # pass 77 C-FEAT-12: a walk inside an extra read-only root is confined to it.
     root = Path.read_root(ctx, abs)
-    all_files = fn -> candidates(abs, glob, root) end
+    opts = [glob: glob, links: false]
 
-    if File.dir?(abs) and use_rg?() do
-      case rg_matching_set(source, abs, glob, SwarmCode.Domain.Tools.timeout(ctx)) do
-        {:ok, rg_set} when map_size(rg_set) > 0 ->
-          Path.filter_candidates(root, abs, Map.keys(rg_set), glob: glob)
+    cond do
+      File.regular?(abs) ->
+        [abs]
 
-        {:ok, _empty} ->
-          []
+      not File.dir?(abs) ->
+        []
 
-        :fallback ->
-          all_files.()
-      end
-    else
-      all_files.()
+      wider != nil and use_rg?() and Path.direct?(root, abs) ->
+        case rg_candidates(wider, abs, root, glob, SwarmCode.Domain.Tools.timeout(ctx)) do
+          {:ok, paths} -> Path.walk(root, abs, [only: paths] ++ opts)
+          :fallback -> Path.walk(root, abs, opts)
+        end
+
+      true ->
+        Path.walk(root, abs, opts)
+    end
+  end
+
+  # At least every file of the walk that can have a match. rg reads the ignore files, so it
+  # passes over a file that is tracked although its name is ignored: git names those. And it
+  # finds nothing in an ignored directory, where the walk goes when the search starts there:
+  # that is searched again without the ignore files. git is asked while rg searches; the walk
+  # needs its answer anyway.
+  #
+  # When git does not answer, the walk does not know what is ignored, and matches in there could
+  # fill the result before those of the project. rg reads the ignore files itself, so what it
+  # found is kept, without the tracked files whose names are ignored.
+  defp rg_candidates(pattern, abs, root, glob, timeout) do
+    checkout = Path.checkout(root, abs)
+    hits = Task.async(fn -> rg_hits(pattern, abs, glob, timeout, []) end)
+    tracked = Task.async(fn -> Git.tracked_ignored(checkout) end)
+    all_ignored? = Path.all_ignored?(checkout, abs)
+    hits = Task.await(hits, :infinity)
+    tracked = Task.await(tracked, :infinity)
+
+    hits =
+      if all_ignored?, do: rg_hits(pattern, abs, glob, timeout, ["--no-ignore"]), else: hits
+
+    case {hits, tracked} do
+      {{:ok, paths}, {:ok, names}} ->
+        {:ok, Enum.map(names, &Elixir.Path.join(checkout, Path.as_listed(&1))) ++ paths}
+
+      {{:ok, paths}, {:error, :failed}} ->
+        {:ok, paths}
+
+      _incomplete ->
+        :fallback
     end
   end
 
@@ -109,17 +149,21 @@ defmodule SwarmCode.Domain.Tools.Grep do
   # failure falls back to the Elixir scan, and the process tree is reaped.
   @rg_max_bytes 8_000_000
 
-  defp rg_matching_set(pattern, abs_path, glob, timeout) do
+  # rg looks at the bytes, as the scanner does: no Unicode classes, no text encoding guessed from
+  # a byte-order mark, and no opinion of its own on what is binary. `.ignore` files mean nothing
+  # to git. The size limit is above the scanner's.
+  @rg_args ["--no-config", "--pcre2", "--no-unicode", "--text", "--encoding=none"] ++
+             ["--files-with-matches", "--null", "--no-follow", "--color=never"] ++
+             ["--no-messages", "--max-filesize=1M", "--hidden", "--no-ignore-dot"]
+
+  defp rg_hits(pattern, abs_path, glob, timeout, extra) do
     rg = Ripgrep.rg_path()
     skip = Enum.flat_map(@ignored_globs, &["--glob", "!#{&1}"])
 
     # Search `.` with `cd: abs_path` so `--glob` matches relative to `abs_path`
     # just like `Path.walk/3`; `skip` comes after the user's glob so ignored
     # directories stay excluded under ripgrep's last-match-wins precedence.
-    args =
-      ["--no-config", "--pcre2", "--files-with-matches", "--no-follow", "--color", "never"] ++
-        ["--no-messages", "--max-filesize", "1M", "--hidden"] ++
-        rg_glob_args(glob) ++ skip ++ ["--regexp=" <> pattern, "--", "."]
+    args = @rg_args ++ extra ++ rg_glob_args(glob) ++ skip ++ ["--regexp=" <> pattern, "--", "."]
 
     # spec 74 ARCHITECTURE-19: the shared bounded runner. A cut at the byte
     # bound would silently drop matches, so it falls back like a timeout.
@@ -131,12 +175,11 @@ defmodule SwarmCode.Domain.Tools.Grep do
            max_bytes: @rg_max_bytes
          ) do
       {:ok, code, output, false} when code in [0, 1] ->
-        set =
-          output
-          |> String.split("\n", trim: true)
-          |> Map.new(&{Elixir.Path.expand(&1, abs_path), true})
-
-        {:ok, set}
+        {:ok,
+         output
+         |> Path.as_listed()
+         |> String.split(<<0>>, trim: true)
+         |> Enum.map(&Elixir.Path.join(abs_path, &1))}
 
       _failed_timed_out_or_too_big ->
         :fallback
@@ -145,13 +188,15 @@ defmodule SwarmCode.Domain.Tools.Grep do
     _ -> :fallback
   end
 
-  defp rg_glob_args(glob) when is_binary(glob) and glob != "" do
-    if String.starts_with?(glob, "!") or String.starts_with?(glob, "/") or
-         String.contains?(glob, ["\\", <<0>>]) do
-      []
-    else
-      ["--glob=" <> glob]
-    end
+  # A glob goes to rg only when it means the same there: `**` as a whole part of a path, else
+  # plain characters, `*` and `{a,b}`. With any other rg would hide files from the walk, which
+  # matches the glob itself in any case.
+  @rg_glob_part ~r/\A(?:[\w.+-]|\*(?!\*)|\{[\w.+-]+(?:,[\w.+-]+)*\})+\z/
+
+  defp rg_glob_args(glob) when is_binary(glob) do
+    parts = String.split(glob, "/")
+    same? = Enum.all?(parts, &(&1 == "**" or Regex.match?(@rg_glob_part, &1)))
+    if same?, do: ["--glob=" <> glob], else: []
   end
 
   defp rg_glob_args(_glob), do: []
@@ -162,33 +207,39 @@ defmodule SwarmCode.Domain.Tools.Grep do
   # mean "line" — is run **once** over the whole file first, and only a file
   # that can match is split and walked line by line.
   #
-  # Two constructs mean something different against a line than against a file:
-  # the subject-anchored escapes (`\A`, `\z`, `\Z`, `\G`) and lookbehind, which
-  # sees `\n` in a file where it saw the start of the subject in a line. A
-  # pattern that uses either keeps the line-by-line pass alone.
-  @not_line_safe ["\\A", "\\z", "\\Z", "\\G", "(?<"]
+  # The file is searched for `wider_pattern/1`, which matches in every file with a line that the
+  # line-by-line pass matches; so it also serves rg.
+  defp file_filter(nil), do: nil
 
-  defp file_filter(source) do
-    with false <- Enum.any?(@not_line_safe, &String.contains?(source, &1)),
-         {:ok, re} <- Regex.compile(source, "m") do
-      Regex.re_pattern(re)
-    else
-      _no_filter -> nil
+  defp file_filter(wider) do
+    case Regex.compile(wider, "m") do
+      {:ok, re} -> Regex.re_pattern(re)
+      {:error, _reason} -> nil
     end
   end
 
-  # Sakana task 2: the wildcard followed directory symlinks, so a link to `/etc`
-  # inside the repo used to hand back outside files that the starting-directory
-  # check never saw. Confinement still runs per candidate, before the file is
-  # ever stat-ed or read — but now inside `Path.walk/3`, which prunes the
-  # ignored directories before it enters them and resolves the root once
-  # (spec 51 §7.1, E3: 20 017 entries and 7.7 s of listing, gone).
-  defp candidates(abs, glob, root) do
-    cond do
-      File.regular?(abs) -> [abs]
-      File.dir?(abs) -> Path.walk(root, abs, glob: glob)
-      true -> []
-    end
+  # A line is matched on its first 4 KB with nothing before or after them, so what looks at its
+  # surroundings can hold there and not in the file: `$` and `\b` at the cut, `\z` and `\A` at
+  # every line. The wider pattern leaves these out. `^` stays: a line starts where it starts.
+  #
+  # There is no such simple pattern for a lookahead or lookbehind, nor for an atomic group or a
+  # possessive repeat, which take more in the file than the line has and never give it back.
+  # With these, with a `(*VERB)`, and with an option that changes how the pattern itself is
+  # read, the answer is nil and every file is matched line by line, without rg. So it is for
+  # whatever this does not know: that costs time, and the other mistake costs matches.
+  @token ~r/\\.|\[\^?\]?(?:\[:\^?[a-z]+:\]|\\.|[^\]\\])*\]|./s
+  @surroundings ["$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G"]
+  @not_line_safe ["\\Q", "\\c", "\\g", "\\X", "\\R", "[:>:]"]
+  @not_line_safe_shape ~r/\(\*|\(\?(?![ims]*[:)])|[*+?}]\+|\[/
+
+  defp wider_pattern(source) do
+    tokens = @token |> Regex.scan(source) |> List.flatten()
+    # An escaped character and a class count as one character, whatever is in them.
+    shape = Enum.map_join(tokens, &if(byte_size(&1) > 1, do: "x", else: &1))
+
+    if String.contains?(source, @not_line_safe) or Regex.match?(@not_line_safe_shape, shape),
+      do: nil,
+      else: Enum.map_join(tokens, &if(&1 in @surroundings, do: "(?:)", else: &1))
   end
 
   defp scan(files, pattern, max, root, progress) do
@@ -243,7 +294,7 @@ defmodule SwarmCode.Domain.Tools.Grep do
       rel = Path.relative(root, file)
 
       content
-      |> String.split("\n")
+      |> lines()
       |> Enum.with_index(1)
       |> Enum.reduce_while({acc, count}, fn {line, n}, {acc, count} ->
         cond do
@@ -265,6 +316,18 @@ defmodule SwarmCode.Domain.Tools.Grep do
         end
       end)
     end
+  end
+
+  # What follows the last line ending is a line only when there is something.
+  defp lines(""), do: []
+
+  defp lines(content) do
+    text =
+      if String.ends_with?(content, "\n"),
+        do: binary_part(content, 0, byte_size(content) - 1),
+        else: content
+
+    String.split(text, "\n")
   end
 
   defp prefilter(nil, _content), do: :match

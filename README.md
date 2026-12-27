@@ -264,7 +264,11 @@ ncode acp
   only; nothing is written to the providers or the conversation. While ncode serve runs, an attached `--model` is refused (exit 2, `usage`); pick the model with `/model`.
 - `-p PROMPT` runs one turn in a new conversation (add `-c` or `--resume ID` to
   continue one) without the full-screen view and prints the answer
-  as it streams (`-p -` reads the prompt from stdin). The project's approval mode
+  as it streams (`-p -` reads the prompt from stdin). With a pipe or a file on stdin, its text is
+  sent after the prompt, so ncode reads it to its end first; when a pipe sends nothing for 3 seconds,
+  ncode says once on stderr that it is waiting. Give it `</dev/null` when there is no input, always
+  in a loop that reads a list, or ncode takes the rest of the list:
+  `while read -r f; do ncode -p "review $f" </dev/null; done < list.txt`. The project's approval mode
   applies; anything that would still need a person is denied, and a line on
   stderr says what (and, in full access, that nothing asks). A question stops the run. A swarm or workflow the
   run launches (a workflow's own continuation too) is followed to its end and named on stderr; a paused
@@ -302,9 +306,12 @@ ncode acp
   downloads) and runs it. On a terminal it asks first; without one it needs
   `--yes`. A database from a newer ncode is refused with "Run: ncode update".
 - `ncode acp` is an [Agent Client Protocol](https://agentclientprotocol.com) (v1)
-  agent on stdin and stdout, for editors such as Zed: text prompts, answers
-  streamed as they are written, and cancel (`session/cancel`). One prompt runs at
-  a time; images, `mcpServers` and `loadSession` are not supported. Approvals
+  agent on stdin and stdout, for editors such as Zed: text prompts with links, answers
+  streamed as they are written, and cancel (`session/cancel`). A link to a file in the
+  project folder reaches the model as `@path` with its lines, any other link as its name
+  and address. One prompt runs at a time; images, audio, embedded files, `mcpServers` and
+  `loadSession` are not supported, and a prompt with one of the first three is refused with
+  words that say so. Approvals
   follow the project's approval mode like `-p`: what would need a person is denied.
   Logs go to `cli.log`, never to stdout.
 - Closing the terminal (SIGHUP) with runs still going does not stop them: they
@@ -452,6 +459,8 @@ Saved slash commands are parsed and dispatched through the typed service boundar
 and `/resume-run` have daemon execution mappings; `/new` (`/clear`), `/resume`
 (the picker), `/approval`, `/trust`, `/queue`, `/panel`, `/diff`, `/logs`,
 `/theme`, `/mouse`, `/help` and `/quit` are answered by the client.
+`/review` looks at the uncommitted changes, or at your branch when there are none;
+`/review main..feature`, `/review HEAD~3` or `/review #12` reviews what you name.
 `/attach <image-path>` stages a confined project image for the next saved
 message; the attachment is consumed when that message starts. `/swarm`, a swarm
 goal, a swarm custom command and a workflow take text only: while an image or a
@@ -538,6 +547,12 @@ ncode config set models.chat DeepSeek/deepseek-v4-pro
 ncode config search order tavily,exa
 ncode config export settings.json && ncode config import settings.json --apply
 ```
+
+An export hides keys: saved secrets, and credentials it recognises in a server's arguments or in an
+address, are written as `<secret: set>`. A password that nothing marks as one, as in
+`--user admin:pass`, is not recognised, so read the file before you share it. An import keeps the value
+you have saved in such a place. A server that is new here and misses one arrives turned off, and the
+answer says what to paste.
 
 Secrets are read from stdin only (an argument is refused with the sentence that says
 so). While a `ncode` session is open, settings stored in the database are changed

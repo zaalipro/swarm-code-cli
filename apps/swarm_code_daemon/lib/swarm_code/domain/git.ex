@@ -213,8 +213,7 @@ defmodule SwarmCode.Domain.Git do
   is what a file tool wants: a checked-in file is part of the project whatever
   `.gitignore` says about its name.
 
-  `[]` for a directory that is not a git work tree at all — `ls-files` exits
-  non-zero there, and "nothing is ignored" is the same answer.
+  `[]` for a directory that is not a git work tree at all, without a process.
   """
   @spec ignored_paths(String.t()) :: [String.t()]
   def ignored_paths(root) do
@@ -228,18 +227,58 @@ defmodule SwarmCode.Domain.Git do
       "--no-empty-directory"
     ]
 
-    case run(root, args, timeout: 10_000) do
+    case in_repo?(root) && run(root, args, timeout: 10_000) do
       {:ok, out} ->
         out
         |> String.split(<<0>>, trim: true)
-        |> Enum.map(&(&1 |> String.trim() |> String.trim_trailing("/")))
+        # Whatever else is in a name, also a space around it, is part of the name.
+        |> Enum.map(&String.trim_trailing(&1, "/"))
         # A listing long enough to hit `cap/1` ends with the marker after the
         # last NUL; a partial ignore set is still better than none.
         |> Enum.reject(&(&1 == "" or String.contains?(&1, "…[truncated]")))
 
-      {:error, _reason} ->
+      _none ->
         []
     end
+  end
+
+  @doc """
+  The tracked files under `root` whose names git would ignore, relative to it. They are part of
+  the project (`ignored_paths/1` leaves them out), but a program that reads the ignore files and
+  not the index, like ripgrep, passes them over. Reads the index only. There are none outside a
+  work tree. `{:error, :cut}` when there are more than are read, `{:error, :failed}` when git gave
+  no answer.
+  """
+  @spec tracked_ignored(String.t()) :: {:ok, [String.t()]} | {:error, :cut | :failed}
+  def tracked_ignored(root) do
+    args = ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"]
+
+    if in_repo?(root) do
+      case run(root, args, timeout: 10_000, max_bytes: 8_000_000, raw: true) do
+        {:ok, out} ->
+          if truncated?(out),
+            do: {:error, :cut},
+            else: {:ok, String.split(out, <<0>>, trim: true)}
+
+        {:error, _reason} ->
+          {:error, :failed}
+      end
+    else
+      {:ok, []}
+    end
+  end
+
+  # git looks for its repository from the real folder upwards.
+  defp in_repo?(root) do
+    case SwarmCode.Domain.Tools.Path.real_path(root) do
+      {:ok, real} -> dot_git?(real)
+      _error -> false
+    end
+  end
+
+  defp dot_git?(dir) do
+    parent = Path.dirname(dir)
+    File.exists?(Path.join(dir, ".git")) or (parent != dir and dot_git?(parent))
   end
 
   @spec head(String.t()) :: String.t() | nil

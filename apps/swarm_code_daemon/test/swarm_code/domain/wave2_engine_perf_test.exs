@@ -1,7 +1,7 @@
 defmodule SwarmCode.Domain.Wave2EnginePerfTest do
   @moduledoc """
   Wave 2 synced engine/domain performance golden and regression tests:
-  - Tools.Grep + Tools.Path.filter_candidates/4 (rg glob forwarding, no git ls-files on rg hit)
+  - Tools.Grep + Tools.Path.walk/3 with `only:` (rg glob forwarding, one set of files both ways)
   - Tools.ReadFile (streaming :raw chunk reader with exact metadata & boundary parity)
   - Engine.Context.fit/2 / compress/2 / cut_recent (single compress pass & byte-identical output)
   """
@@ -13,7 +13,7 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
   alias SwarmCode.Domain.Tools.Path, as: ToolPath
   alias SwarmCode.Domain.Tools.Ripgrep
 
-  describe "Tools.Grep + Tools.Path.filter_candidates/4" do
+  describe "Tools.Grep + Tools.Path.walk/3 with only:" do
     setup do
       dir = Fixtures.tmp_dir()
       File.mkdir_p!(Path.join(dir, "lib/nested"))
@@ -63,7 +63,6 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
     end
 
     test "rg path matches Elixir Path.walk fallback across globs and subpaths", %{
-      dir: dir,
       ctx: ctx,
       p: p
     } do
@@ -80,6 +79,10 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
           %{"pattern" => "needle", "glob" => "[a-"},
           %{"pattern" => "needle", "path" => "lib", "glob" => "*.ex"},
           %{"pattern" => "needle", "path" => "lib", "glob" => "nested/*.ex"},
+          %{"pattern" => "needle", "glob" => "lib/**.ex"},
+          %{"pattern" => "needle", "glob" => "**/*.ex"},
+          %{"pattern" => "needle", "glob" => "lib/**"},
+          %{"pattern" => "needle", "glob" => "{lib,test}/**/*.{ex,exs}"},
           %{"pattern" => "no_such_token_xyz", "glob" => "*.ex"}
         ]
 
@@ -104,20 +107,10 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
         refute all_out =~ "outside_secret"
         assert all_out =~ "lib/a.ex"
         assert all_out =~ "!bang.txt"
-
-        # Verify rg path did not populate the git ls-files ignore-set cache
-        Process.delete({ToolPath, :ignores, Path.expand(dir)})
-
-        assert {:ok, _} =
-                 run_with_rg_mode(:rg, fn ->
-                   Tools.run("grep", %{"pattern" => "needle", "glob" => "*.ex"}, ctx, p)
-                 end)
-
-        assert Process.get({ToolPath, :ignores, Path.expand(dir)}) == nil
       end
     end
 
-    test "rg path excludes .gitignore entries in a git repo without spawning git ls-files", %{
+    test "rg path excludes .gitignore entries in a git repo", %{
       dir: dir,
       ctx: ctx,
       p: p
@@ -129,12 +122,8 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
         File.write!(Path.join(dir, "ignored_by_git/hit.ex"), "needle gitignored_dir\n")
         File.write!(Path.join(dir, "debug.log"), "needle gitignored_file\n")
 
-        Process.delete({ToolPath, :ignores, Path.expand(dir)})
-
         rg_res =
           run_with_rg_mode(:rg, fn -> Tools.run("grep", %{"pattern" => "needle"}, ctx, p) end)
-
-        assert Process.get({ToolPath, :ignores, Path.expand(dir)}) == nil
 
         ex_res =
           run_with_rg_mode(:elixir, fn -> Tools.run("grep", %{"pattern" => "needle"}, ctx, p) end)
@@ -146,7 +135,7 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
       end
     end
 
-    test "filter_candidates/4 enforces confinement, ignored dirs, nested checkouts, dot and glob",
+    test "walk/3 with only: enforces confinement, ignored dirs, nested checkouts, dot and glob",
          %{dir: dir} do
       candidates = [
         Path.join(dir, "lib/a.ex"),
@@ -162,19 +151,19 @@ defmodule SwarmCode.Domain.Wave2EnginePerfTest do
         "/etc/hosts"
       ]
 
-      filtered = ToolPath.filter_candidates(dir, dir, candidates, glob: "*.ex")
+      filtered = ToolPath.walk(dir, dir, only: candidates, glob: "*.ex")
       assert Enum.map(filtered, &ToolPath.relative(dir, &1)) == ["lib/a.ex", "lib/nested/c.ex"]
 
       File.write!(Path.join(dir, ".hidden.ex"), "h\n")
       hidden_list = [Path.join(dir, ".hidden.ex") | candidates]
 
       assert Enum.map(
-               ToolPath.filter_candidates(dir, dir, hidden_list, glob: "*.ex", dot: false),
+               ToolPath.walk(dir, dir, only: hidden_list, glob: "*.ex", dot: false),
                &ToolPath.relative(dir, &1)
              ) == ["lib/a.ex", "lib/nested/c.ex"]
 
       assert Enum.map(
-               ToolPath.filter_candidates(dir, dir, hidden_list, glob: "*.ex", dot: true),
+               ToolPath.walk(dir, dir, only: hidden_list, glob: "*.ex", dot: true),
                &ToolPath.relative(dir, &1)
              ) == [".hidden.ex", "lib/a.ex", "lib/nested/c.ex"]
     end

@@ -2,11 +2,13 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
   @moduledoc "Read a text file from the project."
   @behaviour SwarmCode.Domain.Tools.Tool
 
-  alias SwarmCode.Domain.Tools.Path
+  alias SwarmCode.Domain.Tools.{Path, Pdf}
 
   @chunk 65_536
   @sniff 8_192
   @max_size 5_000_000
+  # A PDF is mostly fonts and pictures, and only its text is read into memory.
+  @max_pdf_size 50_000_000
   # Hard cap on what goes back to the model, whatever the line count is.
   @max_chars 40_000
 
@@ -20,7 +22,8 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
     do:
       "Read a text file from the project and return its plain content, without line numbers. " <>
         "Files over 5 MB are refused and a directory is an error — use list_dir for those. An " <>
-        "image (PNG, JPEG, GIF, WebP, up to 5 MB) comes back as an image you can look at; any " <>
+        "image (PNG, JPEG, GIF, WebP, up to 5 MB) comes back as an image you can look at, and a " <>
+        "PDF (up to 50 MB) as its text, with a line like \"--- page 2 ---\" before each page; any " <>
         "other binary file is refused rather than returned as bytes. The " <>
         "result is capped at 40 000 characters whatever the line count is, so page through a " <>
         "long file with offset and limit rather than re-reading it whole."
@@ -45,7 +48,11 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
   def title(args), do: "read " <> SwarmCode.Domain.Tools.arg_text(args["path"] || "")
 
   @impl true
-  def run(args, ctx, progress) do
+  def run(args, ctx, progress), do: run(args, ctx, progress, [])
+
+  @doc false
+  # `opts` is a test seam: `read:` stands in for `:file.read/2`, `pdf:` goes to `Pdf.text/4`.
+  def run(args, ctx, progress, opts) do
     with {:ok, abs} <- Path.resolve_read(ctx, args["path"]) do
       rel = Path.relative(ctx.project_root, abs)
 
@@ -62,21 +69,26 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
         {:ok, %{type: type}} when type != :regular ->
           {:error, "#{rel} is not a regular file (#{type})"}
 
-        {:ok, %{size: size}} when size > @max_size ->
-          {:error, "file too large: #{rel} (#{size} bytes)"}
+        {:ok, %{size: size}} when size > @max_pdf_size ->
+          too_large(rel, size)
 
         {:ok, %{size: size}} ->
-          open_and_read(abs, rel, size, args, progress)
+          open_and_read(abs, rel, size, args, progress, opts)
       end
     end
   end
+
+  defp too_large(rel, size), do: {:error, "file too large: #{rel} (#{size} bytes)"}
 
   # spec 67 B8: a PNG used to come back as its raw bytes, which are not valid
   # UTF-8, and the next provider request died on `Jason.EncodeError` — the turn
   # ended with a crash instead of "that is a binary file". `Grep.binary?/1` has
   # sniffed for a NUL byte since spec 13; nothing called it from here.
-  # pass 77 D3-1: the same head also tells an image (magic bytes) from other binaries.
-  defp open_and_read(abs, rel, size, args, progress) do
+  # pass 77 D3-1: the same head also tells an image (magic bytes) from other binaries, and a PDF,
+  # which may look like text for longer than the head is.
+  defp open_and_read(abs, rel, size, args, progress, opts) do
+    read = opts[:read] || (&:file.read/2)
+
     case :file.open(abs, [:read, :binary, :raw]) do
       {:error, reason} ->
         {:error, "cannot read #{rel}: #{reason}"}
@@ -84,15 +96,9 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
       {:ok, fd} ->
         head_result =
           try do
-            case :file.read(fd, @sniff) do
+            case read.(fd, @sniff) do
               {:ok, data} ->
-                case SwarmCode.Domain.Attachments.sniff(data) do
-                  {:ok, mime} ->
-                    {:image, mime}
-
-                  _ ->
-                    if SwarmCode.Domain.Tools.Grep.binary?(data), do: :binary, else: {:text, data}
-                end
+                kind_of(data, size)
 
               :eof ->
                 {:text, <<>>}
@@ -107,6 +113,17 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
           end
 
         case head_result do
+          :pdf ->
+            try do
+              read_pdf(fd, size, rel, args, progress, opts[:pdf] || [])
+            after
+              :file.close(fd)
+            end
+
+          :too_large ->
+            :file.close(fd)
+            too_large(rel, size)
+
           {:image, mime} ->
             :file.close(fd)
             read_image(abs, rel, size, mime)
@@ -124,11 +141,34 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
 
           {:text, head} ->
             try do
-              stream_content(fd, head, rel, size, args, progress)
+              next = fn -> read.(fd, @chunk) end
+              stream_content(head, next, rel, "", size, args, progress)
             after
               :file.close(fd)
             end
         end
+    end
+  end
+
+  defp kind_of(head, size) do
+    image = SwarmCode.Domain.Attachments.sniff(head)
+
+    cond do
+      Pdf.pdf?(head) -> :pdf
+      size > @max_size -> :too_large
+      match?({:ok, _mime}, image) -> {:image, elem(image, 1)}
+      SwarmCode.Domain.Tools.Grep.binary?(head) -> :binary
+      true -> {:text, head}
+    end
+  end
+
+  # The pages' text is paged like the text of any file.
+  defp read_pdf(fd, size, rel, args, progress, opts) do
+    progress.(10, "reading the PDF")
+
+    with {:ok, text, about} <- Pdf.text(fd, size, rel, opts) do
+      about = "PDF, #{about}, "
+      stream_content(text, fn -> :eof end, rel, about, byte_size(text), args, progress)
     end
   end
 
@@ -186,7 +226,9 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
       (mime == "image/webp" or SwarmCode.Domain.Attachments.dimensions(raw, mime) != nil)
   end
 
-  defp stream_content(fd, head, rel, size, args, progress) do
+  # `next` gives what follows `head`, as `:file.read/2` does. `about` is what the first line says
+  # besides the number of lines.
+  defp stream_content(head, next, rel, about, size, args, progress) do
     offset = max(args["offset"] || 1, 1)
     limit = (args["limit"] || 2000) |> max(1) |> min(5000)
     last_wanted = offset + limit - 1
@@ -211,52 +253,47 @@ defmodule SwarmCode.Domain.Tools.ReadFile do
       if byte_size(head) == 0 do
         {:ok, state}
       else
-        case feed_chunk(head, state, size, progress) do
-          {:ok, state} -> stream_loop(fd, state, size, progress)
-          {:error, :too_large} -> {:error, :too_large}
-        end
+        head |> feed_chunk(state, size, progress) |> then(&stream_loop(next, &1, size, progress))
       end
 
     case result do
       {:error, :too_large} ->
         {:error, "file too large: #{rel} (exceeds #{@max_size} bytes)"}
 
+      # What was read so far is not the file: neither its text nor its line count is given.
+      {:error, {:read, reason}} ->
+        {:error, "cannot read #{rel}: #{reason}"}
+
       {:ok, state} ->
         state = finalize_stream(state)
         total = total_lines(state)
         progress.(100, "#{total} lines")
-        {:ok, "#{rel} (#{total} lines)\n" <> format_window(state, total)}
+        {:ok, "#{rel} (#{about}#{total} lines)\n" <> format_window(state, total)}
     end
   end
 
-  defp stream_loop(fd, state, size, progress) do
-    case :file.read(fd, @chunk) do
+  defp stream_loop(next, state, size, progress) do
+    case next.() do
       :eof ->
         {:ok, state}
 
-      {:error, _reason} ->
-        {:ok, state}
+      {:error, reason} ->
+        {:error, {:read, reason}}
+
+      {:ok, chunk} when state.read + byte_size(chunk) > @max_size ->
+        {:error, :too_large}
 
       {:ok, chunk} ->
-        case feed_chunk(chunk, state, size, progress) do
-          {:ok, state} -> stream_loop(fd, state, size, progress)
-          {:error, :too_large} -> {:error, :too_large}
-        end
+        stream_loop(next, feed_chunk(chunk, state, size, progress), size, progress)
     end
   end
 
   defp feed_chunk(chunk, state, size, progress) do
     read = state.read + byte_size(chunk)
-
-    if read > @max_size do
-      {:error, :too_large}
-    else
-      pct = min(99, div(read * 100, max(size, 1)))
-      progress.(pct, "#{pct}%")
-      last_byte = if byte_size(chunk) > 0, do: :binary.last(chunk), else: state.last_byte
-      state = %{state | read: read, last_byte: last_byte}
-      {:ok, process_chunk(chunk, state)}
-    end
+    pct = min(99, div(read * 100, max(size, 1)))
+    progress.(pct, "#{pct}%")
+    last_byte = if byte_size(chunk) > 0, do: :binary.last(chunk), else: state.last_byte
+    process_chunk(chunk, %{state | read: read, last_byte: last_byte})
   end
 
   # When we are not collecting (either done with `[offset, offset + limit)` or
