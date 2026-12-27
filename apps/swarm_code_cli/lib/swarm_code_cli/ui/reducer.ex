@@ -149,7 +149,9 @@ defmodule SwarmCodeCLI.UI.Reducer do
   def update(%State{} = state, action) do
     case Action.validate(action) do
       {:ok, action} ->
-        {next, effects} = transition(leave_modes(state, action), action)
+        {next, effects} =
+          state |> drop_faded_notice() |> leave_modes(action) |> transition(action)
+
         next = drop_hint_under_layer(next)
         {next, effects} = replay_deferred(next, effects)
         {next, effects} = track_sent_turn(next, effects)
@@ -3264,9 +3266,19 @@ defmodule SwarmCodeCLI.UI.Reducer do
   # rejected", "Stopping the turn.") is a toast, not a banner. The moment it
   # appears is stamped here; `State.shown_notice/1` stops showing it a few
   # seconds later instead of leaving it over the key hints until the next one.
-  defp stamp_notice(%{notice: notice}, %{notice: notice} = next), do: next
+  defp stamp_notice(%{notice: notice}, %{notice: notice, notice_at: at} = next)
+       when not is_nil(at),
+       do: next
+
   defp stamp_notice(_previous, %{notice: nil} = next), do: %{next | notice_at: nil}
   defp stamp_notice(_previous, next), do: %{next | notice_at: next.now}
+
+  # What has faded is gone: kept, the same words said again would be no news and stay unseen.
+  defp drop_faded_notice(%{notice: nil} = state), do: state
+
+  defp drop_faded_notice(state) do
+    if State.shown_notice(state), do: state, else: %{state | notice: nil, notice_at: nil}
+  end
 
   defp quit_hint, do: "Press Ctrl-C again to quit."
 

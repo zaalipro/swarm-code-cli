@@ -10,7 +10,7 @@ defmodule SwarmCodeCLI.UI.Settings.C74ProviderTest do
 
   import SwarmCodeCLI.UI.Pass73Helpers
 
-  alias SwarmCodeCLI.UI.{Input, Keymap, Projector, Reducer, SafeText}
+  alias SwarmCodeCLI.UI.{Input, Keymap, Projector, Reducer, SafeText, State}
   alias SwarmCodeCLI.UI.DataSource.{Delivery, DTO}
   alias SwarmCodeCLI.UI.Settings.{ChatProvider, Layer}
 
@@ -50,6 +50,23 @@ defmodule SwarmCodeCLI.UI.Settings.C74ProviderTest do
     assert text(state) == "hello there"
     assert state.notice == {:command_feedback, @words}
     assert status_text(state) =~ "No model provider can answer: openrouter has no key"
+  end
+
+  # The words of the first Enter stayed in the state once they had faded, so the same words were
+  # no news to the next Enter, which then did nothing and said nothing.
+  test "a second Enter, once the words have faded, says them again" do
+    {state, _} = %{keyless() | now: 1_000_000} |> type("hello there") |> enter()
+    assert status_text(state) =~ "No model provider can answer"
+
+    later = %{state | now: 1_000_000 + State.notice_ms()}
+    refute status_text(later) =~ "No model provider can answer"
+
+    {again, effects} = enter(later)
+    assert requests(effects) == []
+    assert status_text(again) =~ "No model provider can answer"
+
+    # And they fade again.
+    refute status_text(%{again | now: later.now + State.notice_ms()}) =~ "No model provider"
   end
 
   test "S1's shape: chat_provider_usable false beside the provider's name" do
