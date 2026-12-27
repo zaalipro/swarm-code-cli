@@ -75,7 +75,8 @@ defmodule SwarmCode.Domain.Tools.Grep do
 
   @ignored_globs ~w(_build* .git deps node_modules .elixir_ls .superpowers .DS_Store cover doc)
 
-  # Which files are searched is decided by `Path.walk/3` alone. Confinement runs there per
+  # Which files are searched is decided by `Path.walk/3` alone, except when git gives no answer:
+  # then only ripgrep knows what is ignored, and its files stand. Confinement runs there per
   # entry, before a file is ever stat-ed or read, and the ignored directories are pruned before
   # they are entered (spec 51 §7.1, E3). Links are not followed: their targets are inside the
   # project and found under their own names, and ripgrep does not list them either.

@@ -14,7 +14,9 @@ defmodule SwarmCode.Settings.C74RegistryParityTest do
   alias SwarmCode.Settings.Registry.{Desktop, Lsp, ProjectFile}
 
   # §2.24 N1 / §2.26: columns that are deliberately not registry values.
-  @not_settings ~w(id inserted_at updated_at tavily_api_key pricing)
+  # The desktop dropped its switch for scheduled tasks without a project; the column stays, since a
+  # migration for it is not worth one.
+  @not_settings ~w(id inserted_at updated_at tavily_api_key pricing sidebar_show_global_tasks)
 
   test "every settings column is a registry storage, a fact, a record map or listed as not ported" do
     columns = Setting.__schema__(:fields) |> Enum.map(&Atom.to_string/1)
