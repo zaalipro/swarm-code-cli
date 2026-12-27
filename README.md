@@ -754,6 +754,38 @@ alternate-key/text extensions are currently unsupported. See the
 [candidate design](docs/superpowers/specs/2026-09-06-guarded-terminal-port-design.md)
 and [draw wire contract](docs/implementation/terminal-port-wire-v1.md).
 
+- [Whole-app review (2026-10-11)](docs/research/2026-10-11-whole-app-review.md)
+- [App hardening implementation spec](.specs/01_app_hardening_spec.md)
+
+### Hardening pass (2026-10-13)
+
+The pass in the spec above changed these behaviors:
+
+- In `auto` mode, a command with quoted or escaped options is no longer treated as safe and asks first.
+  The safety check fails closed and never uses a shell to parse the command.
+- Workflow smoke checks reject forged structs, protocol-bearing values, JSON options that would create atoms
+  and unsafe indirect forms. Built-in workflows still pass.
+- Swarm and workflow child runs inherit the parent run's approval override, such as `ncode -p --approval read-only`.
+- Each queued MCP tool call keeps one caller, one deadline and one cleanup across handshake, retry,
+  timeout, reconnect and caller exit.
+- `--plain` sessions give every request a fresh deadline, so long sessions no longer send already-expired requests.
+- Human-readable `ncode config` output neutralizes terminal control bytes and bounds long values.
+  `--json` output and stored values are unchanged.
+- `ncode config record set --expect` checks the expectation's type and shape before doing anything else.
+  Exit codes stay 0, 2, 3 and 4.
+- Pasted text placeholders (`[Pasted text #N · L lines]`) survive undo/redo, selection deletes and Ctrl-X editing. The last 64 pastes are kept.
+  If expanding pastes on send would exceed 256 KiB, the whole send is refused: `The message is over 256 KiB.`
+- Joining Unicode sequences, such as Arabic lam-alef followed by a tab, and regional-indicator flag pairs measure and wrap consistently.
+  A bracketed paste split across reads keeps its arrow-key bytes and never becomes scrolling. Repeated arrows outside a paste still scroll.
+- Queued prompts stay with their conversation. Switching conversations neither starts nor drops them; each starts once when its own conversation's turn ends.
+  After 8 failed start retries, 250 ms apart, the notice is `The queued prompt could not start.`
+- Quit waits for background commands already being killed in the background, within the existing 15-second cleanup budget.
+  If they do not finish in time, the log says `background reapers did not finish before shutdown deadline`.
+- The status rate-limit item updates from the provider's real rate-limit headers. Run totals include usage that arrives after a run ends.
+- In unsaved (live) sessions, Enter or `o` on a tool row opens its full output instead of failing on the detail reference.
+- Workflow host `read_file` accepts only regular files (`Error: not a regular file`) and refuses files over 5,000,000 bytes (`Error: file exceeds 5000000 bytes`).
+  It reads in 64 KiB chunks and returns at most 200,000 characters (graphemes).
+
 The 2026-09-01 source authorization, MIT license, and NOTICE terms are recorded in
 [`SOURCE_AUTHORIZATION.md`](SOURCE_AUTHORIZATION.md), [`LICENSE`](LICENSE), and [`NOTICE`](NOTICE).
 The current desktop does not take the shared lease. Since its pass 76 it refuses to start
