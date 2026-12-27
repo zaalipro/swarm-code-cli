@@ -456,7 +456,7 @@ defmodule SwarmCodeCLI.Entry.BuildReleaseScriptTest do
     dev = Path.join(repo, "scripts/dev")
     File.mkdir_p!(dev)
     File.cp!(@check, Path.join(dev, "check_terminal_port.sh"))
-    File.write!(Path.join(repo, ".tool-versions"), "rust 1.97.1\n")
+    File.write!(Path.join(repo, ".tool-versions"), "rust 1.101.0\n")
     {physical, 0} = System.cmd("/bin/pwd", ["-P"], cd: repo)
     root = String.trim_trailing(physical, "\n")
     runner = Path.join(base, "runner temp")

@@ -26,7 +26,7 @@ never modify that repo). The approved architecture is
 rejected, project-owned Rust port adopted) is `docs/decisions/tui-renderer.md`.
 
 Toolchain is pinned by `.tool-versions` through mise (Erlang 28.4.2, Elixir 1.18.4-otp-28,
-Rust 1.97.1). Run every Mix command as `mise exec -- mix …` from the umbrella root unless a
+Rust 1.101.0). Run every Mix command as `mise exec -- mix …` from the umbrella root unless a
 command below says otherwise. Native builds also need `cc` (C11), `python3`, and on macOS
 `/usr/bin/clang` plus `codesign`.
 
