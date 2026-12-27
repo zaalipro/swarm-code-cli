@@ -82,6 +82,9 @@ defmodule SwarmCodeCLI.Release do
 
   # The prompt's size is the composer's: one paste.
   @max_prompt_bytes 262_144
+  # How long a pipe beside a prompt may send nothing before that is said.
+  @stdin_wait_ms 3_000
+  @stdin_waiting "ncode: waiting for standard input to end; use </dev/null if there is none."
 
   # C-FEAT-10: the images a `-p` run takes.
   @max_images 4
@@ -593,11 +596,16 @@ defmodule SwarmCodeCLI.Release do
   PROMPT` gets when the launcher saw a pipe or a file there
   (`SWARM_STDIN_PIPED=1`). Both are read in unicode mode (B2) and bounded to
   256 KiB in bytes.
-  """
-  @spec read_prompt(map(), atom() | pid(), map()) :: {:ok, map()} | {:error, String.t()}
-  def read_prompt(options, device \\ :stdio, env \\ System.get_env())
 
-  def read_prompt(%{mode: :prompt, prompt: "-"} = options, device, _env) do
+  A pipe that comes with a PROMPT and has sent nothing for `:wait_ms` (3 s) is
+  said once on `:error` (stderr), since a pipe that nobody closes looks like a
+  hang; the wait for its end goes on.
+  """
+  @spec read_prompt(map(), atom() | pid(), map(), keyword()) ::
+          {:ok, map()} | {:error, String.t()}
+  def read_prompt(options, device \\ :stdio, env \\ System.get_env(), opts \\ [])
+
+  def read_prompt(%{mode: :prompt, prompt: "-"} = options, device, _env, _opts) do
     case read_stdin(device) do
       {:ok, text} ->
         if String.trim(text) == "",
@@ -615,10 +623,10 @@ defmodule SwarmCodeCLI.Release do
     end
   end
 
-  def read_prompt(%{mode: :prompt, prompt: prompt} = options, device, env)
+  def read_prompt(%{mode: :prompt, prompt: prompt} = options, device, env, opts)
       when is_binary(prompt) do
     if Map.get(env, "SWARM_STDIN_PIPED") == "1" do
-      case read_stdin(device) do
+      case device |> first_char(opts) |> read_rest(device) do
         {:ok, stdin} ->
           if String.trim(stdin) == "",
             do: {:ok, options},
@@ -638,7 +646,7 @@ defmodule SwarmCodeCLI.Release do
     end
   end
 
-  def read_prompt(options, _device, _env), do: {:ok, options}
+  def read_prompt(options, _device, _env, _opts), do: {:ok, options}
 
   defp piped(options, text) do
     if byte_size(text) <= @max_prompt_bytes,
@@ -646,9 +654,36 @@ defmodule SwarmCodeCLI.Release do
       else: {:error, "the prompt and its piped stdin are over 256 KiB."}
   end
 
+  # A read answers only once it has all it asked for or the pipe has ended, so
+  # the first character is asked for alone: it tells that something came.
+  defp first_char(device, opts) do
+    first = Task.async(fn -> IO.read(device, 1) end)
+
+    case Task.yield(first, Keyword.get(opts, :wait_ms, @stdin_wait_ms)) do
+      {:ok, read} ->
+        read
+
+      nil ->
+        IO.puts(Keyword.get(opts, :error, :stderr), @stdin_waiting)
+        Task.await(first, :infinity)
+    end
+  end
+
+  defp read_rest(first, device) when is_binary(first) do
+    case IO.read(device, @max_prompt_bytes) do
+      rest when is_binary(rest) -> stdin_text(first <> rest)
+      :eof -> stdin_text(first)
+      error -> stdin_text(error)
+    end
+  end
+
+  defp read_rest(ended, _device), do: stdin_text(ended)
+
+  defp read_stdin(device), do: device |> IO.read(@max_prompt_bytes + 1) |> stdin_text()
+
   # A unicode device counts characters, so the byte bound is checked again.
-  defp read_stdin(device) do
-    case IO.read(device, @max_prompt_bytes + 1) do
+  defp stdin_text(read) do
+    case read do
       :eof ->
         {:error, :empty}
 

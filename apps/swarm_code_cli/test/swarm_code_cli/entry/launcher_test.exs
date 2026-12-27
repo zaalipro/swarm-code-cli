@@ -79,6 +79,19 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
     }
   end
 
+  defp quoted(word), do: "'" <> String.replace(word, "'", "'\\''") <> "'"
+
+  # The first whole line in `file`, or what is there when the time is over.
+  defp said_by(file, deadline) do
+    text = if File.exists?(file), do: File.read!(file), else: ""
+
+    if String.ends_with?(text, "\n") or System.monotonic_time(:millisecond) > deadline do
+      text
+    else
+      receive after: (50 -> said_by(file, deadline))
+    end
+  end
+
   defp launch(context, args, env \\ []) do
     env =
       [
@@ -370,6 +383,56 @@ defmodule SwarmCodeCLI.Release.LauncherTest do
 
       launch(context, ["-p", "-"])
       assert stub(context)["PIPED"] == "<unset>"
+    end
+
+    # The release behind the launcher is a real VM that reads the prompt, so
+    # the pipe, the mark and the words on stderr are the ones a user gets.
+    test "a pipe that stays open is said on stderr, and is read when it ends", context do
+      elixir = System.find_executable("elixir") || flunk("elixir executable is unavailable")
+
+      ebins =
+        for app <- [:swarm_code_cli, :swarm_code_core],
+            do: ["-pa", Application.app_dir(app, "ebin")]
+
+      script = """
+      alias SwarmCodeCLI.Release
+      Release.configure_io()
+      {:ok, options} = Release.parse(System.argv())
+      {:ok, options} = Release.read_prompt(options)
+      IO.write(options.prompt)
+      """
+
+      command =
+        Enum.map_join([elixir | List.flatten(ebins)] ++ ["-e", script, "--"], " ", &quoted/1)
+
+      File.write!(
+        Path.join(Path.dirname(context.launcher), "swarm_code_cli"),
+        "#!/usr/bin/env bash\nshift 2\nexec #{command} \"$@\"\n"
+      )
+
+      [out, err, go] = for name <- ~w(out err go), do: Path.join(context.project, name)
+
+      # The writer of the pipe sends nothing until the file is there (30 s at most).
+      held = """
+      { for _ in $(seq 300); do [[ -e "$4" ]] && break; sleep 0.1; done; printf 'late diff'; } |
+        bash "$1" -p review >"$2" 2>"$3"
+      """
+
+      task =
+        Task.async(fn ->
+          System.cmd("bash", ["-c", held, "_", context.launcher, out, err, go],
+            cd: context.project
+          )
+        end)
+
+      waiting = "ncode: waiting for standard input to end; use </dev/null if there is none.\n"
+      said = said_by(err, System.monotonic_time(:millisecond) + 25_000)
+      File.write!(go, "")
+
+      assert {_, 0} = Task.await(task, 40_000)
+      assert said == waiting
+      assert File.read!(err) == waiting
+      assert File.read!(out) == "review\n\n<stdin>\nlate diff\n</stdin>"
     end
 
     test "--fail-on-denied is passed to the headless entry", context do

@@ -367,7 +367,131 @@ defmodule SwarmCodeCLI.Release.R1019AcpTest do
     assert_received :stopped
   end
 
-  test "an image block, an unknown session and an unknown method are refused", %{cwd: cwd} do
+  describe "links in a prompt" do
+    defp link(uri, fields \\ %{"name" => "a file"}),
+      do: Map.merge(%{"type" => "resource_link", "uri" => uri}, fields)
+
+    # The prompt the one-shot gets for these blocks.
+    defp prompt_for(cwd, blocks) do
+      agent = start_agent(events_prompt([], %{}))
+      session = new_session(agent, cwd)
+      request(agent, 1, "session/prompt", %{"sessionId" => session, "prompt" => blocks})
+      assert_receive {:prompt, {:prompt, text, :json}, _options}, 2_000
+      assert_receive {:acp_out, %{"id" => 1, "result" => _}}, 2_000
+      eof(agent.input)
+      assert Task.await(agent.task) == 0
+      text
+    end
+
+    # The error the editor gets for these blocks; nothing was started.
+    defp refusal_for(cwd, blocks) do
+      agent = start_agent(events_prompt([], %{}))
+      session = new_session(agent, cwd)
+      request(agent, 1, "session/prompt", %{"sessionId" => session, "prompt" => blocks})
+      assert_receive {:acp_out, %{"id" => 1, "error" => error}}, 2_000
+      refute_received {:prompt, _, _}
+      eof(agent.input)
+      assert Task.await(agent.task) == 0
+      assert error["code"] == -32_602
+      error["message"]
+    end
+
+    test "a file inside the folder is the composer's @path", %{cwd: cwd} do
+      blocks = [
+        %{"type" => "text", "text" => "look at"},
+        link("file://#{cwd}/lib/app.ex"),
+        %{"type" => "text", "text" => "and say why"}
+      ]
+
+      # No file is there: a link is a path, nothing is read.
+      assert prompt_for(cwd, blocks) == "look at\n@lib/app.ex\nand say why"
+    end
+
+    test "a percent-encoded name and the lines of a link are told", %{cwd: cwd} do
+      for {rest, expected} <- [
+            {"docs/my%20notes%20%231.md", "@docs/my notes #1.md"},
+            {"docs/caf%C3%A9.md", "@docs/café.md"},
+            {"lib/a.ex#L10-20", "@lib/a.ex (lines 10-20)"},
+            {"lib/a.ex#L10-L20", "@lib/a.ex (lines 10-20)"},
+            {"lib/a.ex?symbol=run#L10:20", "@lib/a.ex (lines 10-20)"},
+            {"lib/a.ex#L7", "@lib/a.ex (line 7)"},
+            {"lib/a.ex#L7:7", "@lib/a.ex (line 7)"},
+            {"README.md#the%20install", "@README.md (#the install)"},
+            {"lib/../lib/./a.ex", "@lib/a.ex"},
+            {"100%.md", "@100%.md"},
+            {"lib/", "@lib"},
+            {"", "@."}
+          ] do
+        assert prompt_for(cwd, [link("file://#{cwd}/#{rest}")]) == expected, rest
+      end
+
+      assert prompt_for(cwd <> "/", [link("file://localhost#{cwd}/a.ex")]) == "@a.ex"
+    end
+
+    test "a file outside the folder and a web page are a name and an address", %{cwd: cwd} do
+      for {uri, name, expected} <- [
+            {"file:///etc/hosts", "hosts", "[hosts](file:///etc/hosts)"},
+            {"file://#{cwd}-other/a.ex", "a.ex", "[a.ex](file://#{cwd}-other/a.ex)"},
+            {"file://#{cwd}/../a.ex", "a.ex", "[a.ex](file://#{cwd}/../a.ex)"},
+            {"file://server#{cwd}/a.ex", "a.ex", "[a.ex](file://server#{cwd}/a.ex)"},
+            {"https://example.com/a?b=1#c", "The page",
+             "[The page](https://example.com/a?b=1#c)"},
+            {"zed:///agent/thread/1", "Old thread", "[Old thread](zed:///agent/thread/1)"},
+            # A name that looks like a command does not become one.
+            {"file:///etc/hosts", "/etc/hosts", "[/etc/hosts](file:///etc/hosts)"}
+          ] do
+        assert prompt_for(cwd, [link(uri, %{"name" => name})]) == expected, uri
+      end
+    end
+
+    test "a link without a name is its address", %{cwd: cwd} do
+      for fields <- [%{}, %{"name" => "  "}, %{"name" => nil}, %{"name" => "file:///etc/hosts"}] do
+        assert prompt_for(cwd, [link("file:///etc/hosts", fields)]) == "<file:///etc/hosts>"
+      end
+
+      assert prompt_for(cwd, [link("file://#{cwd}/a.ex", %{})]) == "@a.ex"
+    end
+
+    test "an address that hides a line break or is not text stays on one line", %{cwd: cwd} do
+      for path <- ["a%0Ab.ex", "a%00.ex", "a%FF.ex"] do
+        uri = "file://#{cwd}/#{path}"
+        assert prompt_for(cwd, [link(uri)]) == "[a file](#{uri})"
+      end
+
+      assert prompt_for(cwd, [link("https://example.com/\nx", %{"name" => "a\nb"})]) ==
+               "[a b](https://example.com/ x)"
+    end
+
+    test "what ncode cannot take is refused in words that name it", %{cwd: cwd} do
+      text = %{"type" => "text", "text" => "look"}
+
+      for {block, words} <- [
+            {%{"type" => "image", "data" => "AAAA", "mimeType" => "image/png"},
+             "ncode acp takes text and links in a prompt, not an image."},
+            {%{"type" => "audio", "data" => "AAAA", "mimeType" => "audio/wav"},
+             "ncode acp takes text and links in a prompt, not audio."},
+            {%{"type" => "resource", "resource" => %{"uri" => "file:///a", "text" => "x"}},
+             "ncode acp takes text and links in a prompt, not an embedded file; send a link to it."},
+            {%{"type" => "resource", "resource" => %{"uri" => "file:///a", "blob" => "AA"}},
+             "ncode acp takes text and links in a prompt, not an embedded file; send a link to it."},
+            {%{"type" => "hologram"},
+             "ncode acp takes text and links in a prompt, not \"hologram\"."},
+            {%{"type" => "text", "text" => 5}, "a text block of the prompt has no text"},
+            {%{"type" => "resource_link", "name" => "x"}, "a link of the prompt has no address"},
+            {link(" "), "a link of the prompt has no address"},
+            {%{"text" => "x"}, "a block of the prompt has no type"},
+            {"look", "a block of the prompt has no type"}
+          ] do
+        assert refusal_for(cwd, [text, block]) == words
+      end
+
+      long = refusal_for(cwd, [%{"type" => String.duplicate("x", 5_000)}])
+      assert byte_size(long) < 200
+      assert refusal_for(cwd, []) == "the prompt has nothing in it"
+    end
+  end
+
+  test "an image, an unknown session and an unknown method are refused", %{cwd: cwd} do
     agent = start_agent(lines_prompt([]))
     session = new_session(agent, cwd)
 
@@ -376,15 +500,7 @@ defmodule SwarmCodeCLI.Release.R1019AcpTest do
       "prompt" => [%{"type" => "image", "data" => "AAAA", "mimeType" => "image/png"}]
     })
 
-    assert_receive {:acp_out,
-                    %{
-                      "id" => 1,
-                      "error" => %{
-                        "code" => -32_602,
-                        "message" => "ncode accepts text prompts only"
-                      }
-                    }},
-                   2_000
+    assert_receive {:acp_out, %{"id" => 1, "error" => %{"code" => -32_602}}}, 2_000
 
     request(agent, 2, "session/prompt", %{"sessionId" => "nope", "prompt" => text_prompt("x")})
     assert_receive {:acp_out, %{"id" => 2, "error" => %{"code" => -32_602}}}, 2_000

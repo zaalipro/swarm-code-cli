@@ -6,9 +6,15 @@ defmodule SwarmCodeCLI.Release.Acp do
   Logs go to cli.log, never to stdout.
 
   The smallest useful agent: `initialize`, `session/new`, `session/prompt`
-  (text blocks only), `session/cancel`. A session is a working folder plus the
+  (text and links), `session/cancel`. A session is a working folder plus the
   conversation its first prompt creates; each later prompt continues that
   conversation. `mcpServers` and `loadSession` are not supported.
+
+  Every agent has to take the links of a prompt (`resource_link`). One to a file
+  inside the session's folder becomes the `@relative/path` the composer writes,
+  with its lines; any other is its name and address. Only the text of the link is
+  used: no file is read here. Images, audio and embedded files, which `initialize`
+  says ncode does not take, are refused in words that name them.
 
   A prompt is one `ncode -p --json` turn (`Release.Headless.run/2`) run in a
   worker process whose standard output is an in-memory IO server, so what the
@@ -300,7 +306,7 @@ defmodule SwarmCodeCLI.Release.Acp do
 
   defp request(state, id, "session/prompt", %{"sessionId" => session, "prompt" => blocks}) do
     with {:ok, info, state} <- fetch_session(state, session),
-         {:ok, text} <- prompt_text(blocks),
+         {:ok, text} <- prompt_text(blocks, info.cwd),
          :ok <- idle(state) do
       start_prompt(state, id, session, info, text)
     else
@@ -357,9 +363,9 @@ defmodule SwarmCodeCLI.Release.Acp do
     end
   end
 
-  defp prompt_text(blocks) when is_list(blocks) and blocks != [] do
-    if Enum.all?(blocks, &match?(%{"type" => "text", "text" => text} when is_binary(text), &1)) do
-      text = Enum.map_join(blocks, "\n", & &1["text"])
+  defp prompt_text([_ | _] = blocks, cwd) do
+    with {:ok, texts} <- block_texts(blocks, Path.expand(cwd), []) do
+      text = Enum.join(texts, "\n")
 
       cond do
         String.trim(text) == "" -> {:error, @invalid_params, "the prompt is empty"}
@@ -367,12 +373,90 @@ defmodule SwarmCodeCLI.Release.Acp do
         not String.valid?(text) -> {:error, @invalid_params, "the prompt is not valid text"}
         true -> {:ok, text}
       end
-    else
-      {:error, @invalid_params, "ncode accepts text prompts only"}
     end
   end
 
-  defp prompt_text(_blocks), do: {:error, @invalid_params, "the prompt needs text blocks"}
+  defp prompt_text(_blocks, _cwd), do: {:error, @invalid_params, "the prompt has nothing in it"}
+
+  defp block_texts([], _cwd, texts), do: {:ok, Enum.reverse(texts)}
+
+  defp block_texts([block | rest], cwd, texts) do
+    case block_text(block, cwd) do
+      {:ok, text} -> block_texts(rest, cwd, [text | texts])
+      {:error, words} -> {:error, @invalid_params, words}
+    end
+  end
+
+  defp block_text(%{"type" => "text"} = block, _cwd) do
+    if is_binary(block["text"]),
+      do: {:ok, block["text"]},
+      else: {:error, "a text block of the prompt has no text"}
+  end
+
+  defp block_text(%{"type" => "resource_link"} = block, cwd) do
+    case one_line(block["uri"]) do
+      "" -> {:error, "a link of the prompt has no address"}
+      address -> {:ok, file_mention(block["uri"], cwd) || named(one_line(block["name"]), address)}
+    end
+  end
+
+  defp block_text(%{"type" => type}, _cwd) when is_binary(type),
+    do: {:error, "ncode acp takes text and links in a prompt, not #{kind(type)}."}
+
+  defp block_text(_block, _cwd), do: {:error, "a block of the prompt has no type"}
+
+  defp kind("image"), do: "an image"
+  defp kind("audio"), do: "audio"
+  defp kind("resource"), do: "an embedded file; send a link to it"
+  defp kind(type), do: type |> String.slice(0, 40) |> inspect()
+
+  # `@relative/path` for a `file:` address inside the folder, else nil. The path is only
+  # compared as text; one that cannot be written on a line is left to its address.
+  defp file_mention(uri, cwd) do
+    with %URI{scheme: "file", host: host, path: "/" <> _ = path} = uri <- URI.parse(uri),
+         true <- host in [nil, "", "localhost"],
+         {:ok, path} <- decoded(path),
+         relative = path |> Path.expand() |> Path.relative_to(cwd),
+         :relative <- Path.type(relative) do
+      "@" <> relative <> place(uri.fragment)
+    else
+      _ -> nil
+    end
+  end
+
+  defp decoded(text) do
+    text = URI.decode(text)
+    if String.valid?(text) and not (text =~ ~r/\p{Cc}/u), do: {:ok, text}, else: :error
+  end
+
+  # The lines of a link, as editors write them (`L10`, `L10-20`, `L10-L20`, `L10:20`), or
+  # the place in the file it names.
+  defp place(fragment) when fragment in [nil, ""], do: ""
+
+  defp place(fragment) do
+    case Regex.run(~r/\AL(\d{1,9})(?:[-:]L?(\d{1,9}))?\z/, fragment) do
+      [_, line] -> " (line #{line})"
+      [_, line, line] -> " (line #{line})"
+      [_, first, last] -> " (lines #{first}-#{last})"
+      nil -> " (##{named_place(fragment)})"
+    end
+  end
+
+  defp named_place(fragment) do
+    case decoded(fragment) do
+      {:ok, name} -> name
+      :error -> one_line(fragment)
+    end
+  end
+
+  # The brackets also keep a name such as `/etc/hosts` from being read as a command.
+  defp named(name, address) when name in ["", address], do: "<#{address}>"
+  defp named(name, address), do: "[#{name}](#{address})"
+
+  defp one_line(text) when is_binary(text),
+    do: text |> String.replace(~r/\p{Cc}+/u, " ") |> String.trim()
+
+  defp one_line(_), do: ""
 
   defp idle(%{worker: nil}), do: :ok
   defp idle(_state), do: {:error, @busy, "a prompt is already running"}
