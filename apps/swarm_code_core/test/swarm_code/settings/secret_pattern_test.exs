@@ -146,6 +146,24 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       end
     end
 
+    test "a header or a variable whose value is the next argument" do
+      for flag <- ~w(-H --headers --env -e),
+          {name, value} <- [
+            {"X-API-Key", "0123456789abcdef0123456789abcdef"},
+            {"GITHUB_TOKEN", "hunter2"},
+            {"Authorization", "Basic dXNlcjpodW50ZXIy"}
+          ] do
+        assert args([flag, name, value, "https://h.example/sse"]) ==
+                 [flag, name, @mark, "https://h.example/sse"]
+      end
+    end
+
+    test "a number that is a password" do
+      assert arg("Server=db;Uid=root;Pwd=48151623;Database=shop") == "Server=" <> @mark
+      assert arg("MYSQL_PWD=48151623") == "MYSQL_PWD=" <> @mark
+      assert arg("PWD=/srv/app") == "PWD=/srv/app"
+    end
+
     test "a bare argument that can only be a key" do
       for key <- [
             "sk-ant-api03-abcdef",
@@ -220,6 +238,26 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       ["npx mcp-remote https://h.example/sse --header 'Authorization: Bearer ${API_TOKEN}'"],
       ["export TOKEN=${API_TOKEN} && npx pkg", "npx pkg --mount type=bind,source=/x,target=/y"],
       ["Server=db,1433;Password=${DB_PASSWORD};Trusted_Connection=True;", "host=db port=5432"],
+      [
+        "run",
+        "-e",
+        "GITHUB_TOKEN",
+        "alpine",
+        "-e",
+        "API_KEY",
+        "mcp/github",
+        "-e",
+        "A_TOKEN",
+        "x:v1"
+      ],
+      ["-v", "/home/me/.aws/credentials:/root/.aws/credentials:ro", "--from", "token-mcp==1.2.3"],
+      ["ghcr.io/x/secret-scanner:v1", "docker run --rm ghcr.io/x/secret-scanner:v1 -v"],
+      ["http://token-service:3000/mcp", "https://secrets.example.com:8443/mcp?page=1"],
+      ["mcp --url http://token-service:3000/mcp -v", "secrets.example.com:8443/mcp"],
+      ["-c", "GITHUB_TOKEN=$(gh auth token) npx -y pkg"],
+      [~s|exec npx pkg --token "$(op read op://dev/x/token)"|, "--token=$(pass show x)"],
+      ["-c", "API_KEY=${OTHER} exec npx pkg"],
+      [~s|exec mcp-remote https://h.example/ --header "Authorization: Bearer $(gh auth token)"|],
       [~s({"use_token":true,"tokens":[],"token_file":"/run/token","max_tokens":100})],
       ["--key-column", "user_id", "--key-field=user_id", "--token-column", "Tok_1"],
       ["--key-map", "Ctrl+A=SelectAll", "--key-bindings", "j=Down", "--key-separator", "::"],
@@ -239,6 +277,18 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       assert url("redis://:pw@cache:6379") == "redis://:#{@mark}@cache:6379"
       assert url("https://abc123def@h.example/x") == "https://#{@mark}@h.example/x"
 
+      for {user, password} <- [
+            {"0123456789abcdef0123456789abcdef01234567", ""},
+            {@random, ":"},
+            {@random, ":x-oauth-basic"}
+          ],
+          scheme <- ["https", "git+https"] do
+        masked = url("#{scheme}://#{user}#{password}@git.example/o/r.git")
+        refute masked =~ user
+        assert masked =~ "@git.example/o/r.git"
+        assert url(masked) == masked
+      end
+
       assert url("https://h.example/mcp?key=abc&v=2&access_token=x#token=y") ==
                "https://h.example/mcp?key=#{@mark}&v=2&access_token=#{@mark}#token=#{@mark}"
 
@@ -256,12 +306,27 @@ defmodule SwarmCode.Settings.SecretPatternTest do
                "https://api.example.org/#{@mark}/x"
     end
 
+    test "hides a key that a service puts into the path or into `code`" do
+      hex = "0123456789abcdef0123456789abcdef"
+      assert url("https://h.example/fc-#{hex}/v2/mcp") == "https://h.example/#{@mark}/v2/mcp"
+      code = "J2vU6_KqpmPw9t-Ue4mKx5b9_hYgPz9JT-jF9p6YSu-Y65bde7L3Qw"
+
+      for ending <- ["==", "%3D%3D"] do
+        assert url("https://h.example/sse?code=#{code}#{ending}") ==
+                 "https://h.example/sse?code=#{@mark}"
+      end
+    end
+
     test "leaves an ordinary address, no address and an unset one" do
       for text <- [
             "https://api.deepseek.com/v1",
             "http://localhost:11434/v1?timeout=30",
             "http://[::1]:8080/mcp",
             "https://h.example/a:b@c",
+            "https://h.example/fc-cache-2024-01?code=us&zip_code=12345",
+            "http://token-service:3000/mcp",
+            "https://secrets.example.com:8443/mcp",
+            "https://h.example/?u=https://a.example/x",
             "https://h.example:8080/a@b",
             "localhost:3000",
             "",
@@ -291,13 +356,16 @@ defmodule SwarmCode.Settings.SecretPatternTest do
     assert args(once) == once
     masked = url("https://u:p@h.example/x?key=c")
     assert url(masked) == masked
+    longest = url("https://h.example/?api_key=ab&n=" <> String.duplicate("x", 16_352))
+    assert longest =~ "h.example" and url(longest) == longest
     assert SecretPattern.mark() == @mark
   end
 
   test "an argument of any length takes no time" do
     for part <-
           ["a", "a-", "a=", "a:", "a=b ", "a=b;", "'a:b' ", "a:b@", "--", ~S(\"), "https://"] ++
-            ["key:/", "key=1 ", "--key 1 ", "--token ", "monkey=", "token=${A} ", "x@y "],
+            ["key:/", "key=1 ", "--key 1 ", "--token ", "monkey=", "token=${A} ", "x@y "] ++
+            ["https://a.example/?u=", "TOKEN=$(", "x/token:", "-e TOKEN "],
         size <- [16_384, 200_000] do
       text = part |> String.duplicate(div(size, byte_size(part)))
       {microseconds, [masked]} = :timer.tc(fn -> args([text]) end)

@@ -45,7 +45,7 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   # Prefixes that ordinary words have too (`hf_transfer`, `sk-learn`): these
   # need more than the prefix.
-  @loose_prefixes ~w(sk- hf_ AKIA ASIA gsk_ ntn_ lin_api_ figd_ sbp_ pplx- xai- npm_)
+  @loose_prefixes ~w(sk- fc- hf_ AKIA ASIA gsk_ ntn_ lin_api_ figd_ sbp_ pplx- xai- npm_)
   @sure_prefixes @token_prefixes -- @loose_prefixes
 
   @mark "<secret: set>"
@@ -67,7 +67,7 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   # The names in a longer text, each with what stands between it and its value. A flag has a
   # blank or a comma there, any name a `:` or a `=`, and a JSON list of pairs a "value".
-  @name_and_sign ~r/(?<![\w.-])((?:(?i:api|access|secret|private) )?-{0,2}[A-Za-z_][\w.-]*+)(?:\\*["'])?\s*(?:[:=]|,\s*\\*["']value\\*["']\s*:)\s*/
+  @name_and_sign ~r/(?<![\w.-])(?!(?<=\/)[\w.-]*+:)((?:(?i:api|access|secret|private) )?-{0,2}[A-Za-z_][\w.-]*+)(?:\\*["'])?\s*(?::|=(?!=\d+\.\d)|,\s*\\*["']value\\*["']\s*:)\s*/
   @flag_and_blank ~r/(?<![\w.-])(--?[A-Za-z][\w.-]*+)(?:\\*["'][\s,]|\\?\s)(?:\s|\\(?=\s))*/
 
   # What a shell takes when the variable is not set: `${API_KEY:-text}`.
@@ -75,7 +75,7 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   # A value that ends where it seems to, in every language a text can be in. What does not look
   # like this is taken for a secret.
-  @clear_value ~r/\A(?<quote>\\*["'])?+(?<value>(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:\{\{[^{}"'\\]*\}\}|\{[^{}"'\\]*\}|\w+)|\[\s*\]|\x00|[\w.\/~@:+%-]*)(?(quote)\k<quote>(?!\k<quote>)|(?:(?<=[^=:\s])|(?=\s*\z)))(?:\\*["'])?(?:[)}\]]+(?:\\*["'])?)?(?:[\s;]|\z|&&|\|\||(?<=[^=:\s])[&#][\w.%-]+=|(?<=[^=:\s]),(?:\s|\\*["'{\[]|[A-Za-z_][\w.-]*[=:]))/s
+  @clear_value ~r/\A(?<quote>\\*["'])?+(?<value>(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:\{\{[^{}"'\\]*\}\}|\{[^{}"'\\]*\}|\([^()"'\\]*\)|\w+)|\[\s*\]|\x00|[\w.\/~@:+%-]*)(?(quote)\k<quote>(?!\k<quote>)|(?:(?<=[^=:\s])|(?=\s*\z)))(?:\\*["'])?(?:[)}\]]+(?:\\*["'])?)?(?:[\s;]|\z|&&|\|\||(?<=[^=:\s])[&#][\w.%-]+=|(?<=[^=:\s]),(?:\s|\\*["'{\[]|[A-Za-z_][\w.-]*[=:]))/s
 
   @doc "The desktop's name rule (caseless)."
   @spec kv_key_regex() :: Regex.t()
@@ -139,11 +139,11 @@ defmodule SwarmCode.Settings.SecretPattern do
   @doc "The arguments of a command with `mark/0` for each secret, one for one."
   @spec mask_args([term()]) :: [term()]
   def mask_args(args) when is_list(args) do
-    [nil | args]
-    |> Enum.zip(args)
+    [[nil, nil | args], [nil | args], args]
+    |> Enum.zip()
     |> Enum.map(fn
-      {before, arg} when is_binary(arg) -> marked(arg, &argument(before, &1))
-      {_before, other} -> other
+      {flag, before, arg} when is_binary(arg) -> marked(arg, &argument(flag, before, &1))
+      {_flag, _before, other} -> other
     end)
   end
 
@@ -156,14 +156,33 @@ defmodule SwarmCode.Settings.SecretPattern do
   @spec secret_flag?(term()) :: boolean()
   def secret_flag?(flag), do: flag?(flag) and level(flag) != nil
 
-  defp marked(text, _mask) when byte_size(text) > @longest, do: @mark
-
-  defp marked(text, mask),
-    do: text |> String.replace(@mark, @hole) |> mask.() |> String.replace(@hole, @mark)
+  defp marked(text, mask) do
+    text = String.replace(text, @mark, @hole)
+    masked = if byte_size(text) > @longest, do: @hole, else: mask.(text)
+    String.replace(masked, @hole, @mark)
+  end
 
   # A flag's value is the next argument, unless that is a flag as well.
-  defp argument(before, arg) do
-    if flag?(before) and not next_flag?(arg), do: value(before, arg), else: value(nil, arg)
+  defp argument(flag, before, arg) do
+    cond do
+      next_flag?(arg) -> value(nil, arg)
+      flag?(before) -> value(before, arg)
+      pair?(flag, before) and not image?(flag, arg) -> value(before, arg)
+      true -> value(nil, arg)
+    end
+  end
+
+  # `--headers NAME VALUE` and `--env NAME VALUE`: a flag with two arguments.
+  defp pair?(flag, name) do
+    flag in ~w(-H --header --headers -e --env) and is_binary(name) and
+      name =~ ~r/\A[A-Za-z_][A-Za-z0-9_-]*\z/
+  end
+
+  # What follows `docker run -e NAME` is the image.
+  defp image?(flag, arg) do
+    flag in ~w(-e --env) and
+      arg =~
+        ~r/\A(?:[a-z][a-z-]*|[a-z0-9][\w.-]*(?::\d+)?(?:\/[\w.-]+)+(?::[\w.-]+)?(?:@sha256:\w+)?|[a-z][a-z0-9-]*:[a-z0-9][\w.-]*)\z/
   end
 
   defp flag?(arg), do: is_binary(arg) and arg =~ ~r/\A--?[A-Za-z][A-Za-z0-9_.-]*\z/
@@ -179,7 +198,7 @@ defmodule SwarmCode.Settings.SecretPattern do
     level = level(name)
 
     cond do
-      level != nil and not shown?(level, text) -> @hole
+      level != nil and not shown?(level, text) and not command?(level, text) -> @hole
       text =~ ~r/\A[A-Za-z0-9_-]{32,}\z/ and mixed?(text) and not about?(name) -> @hole
       text =~ ~r/\A[A-Za-z][A-Za-z0-9+.-]*:\/\/\S*\z/ -> link(text)
       start = depth < 8 && named_start(text) -> named(start, text, depth)
@@ -188,9 +207,12 @@ defmodule SwarmCode.Settings.SecretPattern do
     end
   end
 
+  # `TOKEN=$(gh auth token) npx pkg`: a variable for the command behind it.
+  defp command?(level, text), do: text =~ ~r/\A"?\$\S.*\s[a-z]/s and clear?(level, text)
+
   # The name a text begins with. `user:password@host` begins with none.
   defp named_start(text) do
-    Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(?=.)/s, text) ||
+    Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(?!=\d+\.\d)(?=.)/s, text) ||
       (not login?(text) &&
          Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*):(?!\/\/)[ \t]*(?=.)/s, text))
   end
@@ -203,14 +225,23 @@ defmodule SwarmCode.Settings.SecretPattern do
   # An address keeps what is no secret, unless there is one where no address has it.
   defp link(text) do
     masked = address(text)
-    if holds_secret?(masked), do: @hole, else: masked
+
+    behind =
+      String.replace(
+        masked,
+        ~r/\A[A-Za-z][\w+.-]*:\/\/(?:[^@\/?#;\s]*@)?[\w.:\[\]-]+(?=[\/?#]|\z)/,
+        ""
+      )
+
+    if holds_secret?(behind), do: @hole, else: masked
   end
 
   ## ----------------------------------------------------------- longer texts
 
   defp holds_secret?(text) do
     named_secret?(text) or login?(text) or address_secret?(text) or
-      text =~ ~r/\bbearer[ \t]+(?!-|\$(?:[A-Z_]|\{[\w.]+\}|\{\w+:\w|\{\{))\S{4}/i or
+      text =~
+        ~r/\bbearer[ \t]+(?!-|\$(?:[A-Z_]|\{[\w.]+\}|\{\w+:\w|\{\{|\((?!\s*(?:echo|printf)\b)[^()"'\\]*\)))\S{4}/i or
       ~r/(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]{5,}/
       |> Regex.scan(text)
       |> Enum.any?(fn [word] -> token?(word) end)
@@ -294,7 +325,7 @@ defmodule SwarmCode.Settings.SecretPattern do
   ## ------------------------------------------------------------------ names
 
   # How sure a name is about its value: `:sure` ends like a credential, `:key` is as
-  # often a file or a number, `:near` only has such a word in it.
+  # often a file or a number, `:pwd` a folder, `:near` only has such a word in it.
   defp level(nil), do: nil
   defp level("-k"), do: :key
   defp level(name), do: if(name =~ ~r/#{@named}/, do: named_level(name))
@@ -323,7 +354,10 @@ defmodule SwarmCode.Settings.SecretPattern do
       last == "key" and (tl(words) != [] or String.starts_with?(name, "-")) ->
         :key
 
-      last in ~w(keys tokens pwd credential credentials cookie cookies) ->
+      last == "pwd" ->
+        :pwd
+
+      last in ~w(keys tokens credential credentials cookie cookies) ->
         :key
 
       joined =~
@@ -355,15 +389,15 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   defp shown?(level, value) do
     reference?(value) or value =~ ~r/\A\[\s*\]\z/ or
-      (level != :sure and plain?(value)) or
-      (level == :near and value =~ ~r/\A[a-z]{1,12}(?:-[a-z]{1,12})*\z/)
+      (level != :sure and plain?(value) and not (level == :pwd and value =~ ~r/\A[\d_.]+\z/)) or
+      (level == :near and value =~ ~r/\A(?:[a-z]{1,12}(?:-[a-z]{1,12})*|\d{1,5}\/[\w.\/-]*)\z/)
   end
 
-  # A variable that the command, or its shell, fills in. A text that it falls back to
+  # A variable or a command that the shell fills in. A text that it falls back to
   # (`${NAME:-text}`) can be the secret itself.
   defp reference?(value) do
     value =~
-      ~r/\A(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:[A-Z_][A-Z0-9_]*|\{[\w.]+\}|\{(?:env|input|config|secrets?|command):\w[\w. -]*\}|\{\{[\w. ]+\}\})\z/
+      ~r/\A(?:(?i:bearer|basic|token|api-?key)[ \t]+)?\$(?:[A-Z_][A-Z0-9_]*|\{[\w.]+\}|\{(?:env|input|config|secrets?|command):\w[\w. -]*\}|\{\{[\w. ]+\}\}|\((?!\s*(?:echo|printf)\b)[^()"'\\]*\))\z/
   end
 
   defp plain?(value) do
@@ -388,6 +422,7 @@ defmodule SwarmCode.Settings.SecretPattern do
   defp loose_key?("sk-", rest),
     do: rest =~ ~r/[A-Za-z0-9]{12}/ or (byte_size(rest) >= 8 and rest =~ ~r/[A-Z0-9]/)
 
+  defp loose_key?("fc-", rest), do: rest =~ ~r/\A[0-9a-f]{32}\z/
   defp loose_key?(_prefix, rest), do: byte_size(rest) >= 8 and rest =~ ~r/[0-9]/
 
   # A long run of small and capital letters and digits: no word, no hash.
@@ -399,7 +434,12 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   ## -------------------------------------------------------------- addresses
 
+  # Each address in the query of another is read as one, so there is an end to it.
   defp address(url) do
+    if length(String.split(url, "://", parts: 6)) > 5, do: @hole, else: one_address(url)
+  end
+
+  defp one_address(url) do
     # A password may hold a `/`, which ends the host of every other address.
     case Regex.run(
            ~r/\A([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/?#@:\s\[]*:)(?!\d+(?:[\/?#]|\z))[^@\/?#]*[\/?#].*@(.*)\z/s,
@@ -432,19 +472,22 @@ defmodule SwarmCode.Settings.SecretPattern do
     end
   end
 
-  defp userinfo(_scheme, [user, password]) do
-    user = if token?(user), do: @hole, else: user
-    user <> ":" <> if(shown?(:sure, password), do: password, else: @hole)
+  defp userinfo(scheme, [user, password]) do
+    user(scheme, user, password) <>
+      ":" <> if(shown?(:sure, password), do: password, else: @hole)
   end
 
-  # Alone before the `@` of a web address stands a token, elsewhere a user.
-  defp userinfo(scheme, [user]) do
-    web? = String.starts_with?(String.downcase(scheme), "http")
+  defp userinfo(scheme, [user]), do: user(scheme, user, "")
+
+  # Without a password, a token stands before the `@` of a web address, elsewhere a user.
+  defp user(scheme, user, password) do
+    web? = scheme =~ ~r/\A(?:[a-z]+\+)?https?:/i
     name? = user =~ ~r/\A[a-z][a-z._-]{0,15}\z/
 
-    if user != "" and (token?(user) or mixed?(user) or (web? and not name?)),
-      do: @hole,
-      else: user
+    if token?(user) or mixed?(user) or user =~ ~r/\A(?=.*\d)[A-Za-z0-9_-]{24,}\z/ or
+         (web? and user != "" and password == "" and not reference?(user) and not name?),
+       do: @hole,
+       else: user
   end
 
   defp path(path) do
@@ -472,8 +515,12 @@ defmodule SwarmCode.Settings.SecretPattern do
        end))
   end
 
+  # `code` is the key of an Azure function.
   defp query_value(name, value) do
-    if mixed?(value) and not about?(name), do: @hole, else: value(name, value)
+    if (mixed?(value) and not about?(name)) or
+         (name == "--code" and value =~ ~r/\A[\w%=-]{40,}\z/),
+       do: @hole,
+       else: value(name, value)
   end
 
   defp token_prefix?(value) do
