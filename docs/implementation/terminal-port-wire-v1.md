@@ -159,10 +159,16 @@ CLI 0.2.0 adds:
 - Redraw forgets the painted screen, so the next Draw repaints every cell
   (Ctrl-L).
 - Scroll: with mouse reports off (Init flag 16 clear) and the alternate screen
-  on, activation writes `CSI ? 1007 h` (alternate scroll: the terminal sends
-  the wheel as arrow keys) and restoration `CSI ? 1007 l`; Mouse on writes
-  `CSI ? 1007 l` before `CSI ? 1000 h CSI ? 1006 h`, Mouse off writes
-  `CSI ? 1007 h` back. One tty read that consists only of two or more identical
+  on, activation writes `CSI ? 1007 s CSI ? 1007 h`: it saves the terminal's
+  own alternate scroll mode and switches it on (the terminal sends the wheel as
+  arrow keys). Every restoration (shutdown, suspend, the guard after a crash)
+  writes `CSI ? 1007 r` before it leaves the alternate screen, and a Resume
+  saves again. There is one save for one restoration. Mouse on writes only
+  `CSI ? 1000 h CSI ? 1006 h`, since reports go before alternate scroll; Mouse
+  off writes `CSI ? 1007 h`, with the save first when Init had the mouse flag
+  and nothing is saved yet. The mode is never switched off (`CSI ? 1007 l`): a
+  terminal without save and restore is left with it on, as Alacritty starts.
+  One tty read that consists only of two or more identical
   `CSI A`/`CSI B` (or `SS3 A`/`SS3 B`) sequences is one Scroll (count capped at
   32); a single arrow stays a Key.
 - Ready's flags byte may carry bit 128 `READY_ENHANCED_KEYS` (Ready only; Init
@@ -175,5 +181,11 @@ CLI 0.2.0 adds:
   in order) and a late answer is consumed by the decoder, never a key. With
   disambiguate, `CSI 27 u` is Esc at once, `CSI <codepoint>;<mods> u` gives the
   same events as the legacy bytes (Ctrl-C, Ctrl- and Alt-letters) and
-  `CSI 13;2 u` is Shift-Enter. Every restoration pops the mode (`CSI < u`)
+  `CSI 13;2 u` is Shift-Enter. The keypad has codes of its own there: 57414 is
+  Enter with the same modifiers as 13, 57417 to 57426 are Left, Right, Up, Down,
+  PageUp, PageDown, Home, End, Insert and Delete, 57427 (also `CSI E` and
+  `CSI 57427 ~`) is KeypadBegin, and 57399 to 57413 with 57415 and 57416 are the
+  text `0` to `9`, `.`, `/`, `*`, `-`, `+`, `=` and `,`, with their modifiers and
+  phase. Every other code of 57344 to 63743 without a key here gives no event.
+  Every restoration pops the mode (`CSI < u`)
   before anything else; Resume pushes it again.

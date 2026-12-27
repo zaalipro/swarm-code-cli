@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import struct
@@ -620,14 +621,93 @@ class TerminalPortPTY(unittest.TestCase):
         os.write(p.master, b'\x1b[B')
         p.send(command(2, 2))
         self.assertEqual(p.recv(), struct.pack('>BBQQBBBB', 1, 17, GEN, 2, 0, 0, 5, 0))
-        mark = len(p.terminal)
-        p.send(packet(struct.pack('>BBQQB', 1, 8, GEN, 3, 1)))
-        self.wait_terminal(p, b'\x1b[?1007l\x1b[?1000h\x1b[?1006h', mark)
-        mark = len(p.terminal)
+        p.send(command(4, 3))
+        self.assertEqual(p.recv()[1], 19)
+        p.restored()
+        # The terminal's own wheel mode is saved before it is changed and put
+        # back at the end. It is never switched off: a terminal that does not
+        # know save and restore (Alacritty) has it on by itself.
+        self.assertEqual(self.wheel(p), b'shr')
+        self.assertLess(p.terminal.index(b'\x1b[?1007r'), p.terminal.index(b'\x1b[?1049l'))
+
+    @staticmethod
+    def wheel(p):
+        """What was done to the alternate scroll mode, in order: s, h, l, r."""
+        return b''.join(re.findall(rb'\x1b\[\?1007([a-z])', bytes(p.terminal)))
+
+    def test_wheel_mode_is_saved_once_and_put_back_on_every_way_out(self):
+        def mouse(p, token, on):
+            done = b'\x1b[?1000h' if on else b'\x1b[?1006l'
+            mark = len(p.terminal)
+            p.send(packet(struct.pack('>BBQQB', 1, 8, GEN, token, on)))
+            self.wait_terminal(p, done, mark)
+
+        # Wheel reports on and off in a session: nothing is saved twice.
+        p = self.port(flags=7)
+        for token, on in [(1, 1), (2, 0), (3, 1), (4, 0), (5, 1)]:
+            mouse(p, token, on)
+        p.send(command(4, 6))
+        self.assertEqual(p.recv()[1], 19)
+        p.restored()
+        self.assertRegex(self.wheel(p), rb'^sh+r$')
+
+        # Reports from the start: the mode is not touched until they go off.
+        p = self.port(flags=7 | 16)
+        self.assertEqual(self.wheel(p), b'')
+        mouse(p, 1, 0)
+        self.assertEqual(self.wheel(p), b'sh')
+        p.send(command(4, 2))
+        self.assertEqual(p.recv()[1], 19)
+        p.restored()
+        self.assertEqual(self.wheel(p), b'shr')
+        for flags in [7 | 16, 6]:
+            p = self.port(flags=flags)
+            p.send(command(4, 1))
+            self.assertEqual(p.recv()[1], 19)
+            p.restored()
+            self.assertEqual(self.wheel(p), b'')
+
+        # An editor between suspend and resume has the terminal's own mode.
+        p = self.port(flags=7)
+        p.send(command(5, 1))
+        self.assertEqual(p.recv()[1], 19)
+        self.assertEqual(self.wheel(p), b'shr')
+        p.send(command(6, 2))
+        self.assertEqual(p.recv()[1], 16)
+        self.assertEqual(self.wheel(p), b'shrsh')
+        p.send(command(4, 3))
+        self.assertEqual(p.recv()[1], 19)
+        p.restored()
+        self.assertEqual(self.wheel(p), b'shrshr')
+
+        # A signal, an owner that is gone and a killed writer: the guard does it.
+        p = self.port(flags=7)
+        os.kill(p.pid, signal.SIGTERM)
+        p.restored()
+        self.assertEqual(self.wheel(p), b'shr')
+        p = self.port(flags=7)
+        p.process.stdin.close()
+        p.restored()
+        self.assertEqual(self.wheel(p), b'shr')
+        p = self.port(flags=7)
+        listing = subprocess.check_output(['ps', '-axo', 'ppid=,pid='], text=True)
+        [writer] = [int(line.split()[1]) for line in listing.splitlines() if line.split()[0] == str(p.pid)]
+        os.kill(writer, signal.SIGKILL)
+        p.restored()
+        self.assertEqual(self.wheel(p), b'shr')
+
+    def test_keypad_enter_and_digits_reach_the_owner(self):
+        p = self.port(flags=7)
+        os.write(p.master, b'\x1b[57400u\x1b[57414u\x1b[57414;2u')
+        p.send(command(2, 1))
+        self.assertEqual(p.recv(), struct.pack('>BBQQBBB H', 1, 17, GEN, 1, 1, 0, 0, 1) + b'1')
+        p.send(command(2, 2))
+        self.assertEqual(p.recv(), struct.pack('>BBQQBBBB', 1, 17, GEN, 2, 0, 0, 1, 0))
+        p.send(command(2, 3))
+        self.assertEqual(p.recv(), struct.pack('>BBQQBBBB', 1, 17, GEN, 3, 0, 0, 1, 1))
         p.send(command(4, 4))
         self.assertEqual(p.recv()[1], 19)
         p.restored()
-        self.assertIn(b'\x1b[?1007l', p.terminal[mark:])
 
     def test_redraw_repaints_every_cell(self):
         # cli020 D11: tag 10 forgets the painted screen, so an identical

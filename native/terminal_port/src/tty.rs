@@ -15,6 +15,8 @@ pub struct Tty {
     original_status_flags: libc::c_int,
     /// cli020 D2: the kitty keyboard protocol's disambiguate mode is pushed.
     kitty: bool,
+    /// The terminal's own alternate scroll mode is saved and not yet put back.
+    wheel_saved: bool,
 }
 impl Tty {
     pub fn open() -> io::Result<Self> {
@@ -101,6 +103,7 @@ impl Tty {
             flags: 0,
             original_status_flags,
             kitty: false,
+            wheel_saved: false,
         })
     }
     pub fn activate(&mut self, flags: u8) -> io::Result<()> {
@@ -133,9 +136,23 @@ impl Tty {
         } else if flags & 1 != 0 {
             // cli020 D5: no mouse reports, so the terminal keeps its own
             // selection; alternate scroll turns the wheel into arrow keys.
-            out.write_all(b"\x1b[?1007h")?;
+            self.wheel_arrows(&mut out)?;
         }
         out.flush()
+    }
+    /// Switches alternate scroll on, saving first what the terminal had
+    /// (`CSI ? 1007 s`): many have it on by themselves, for less and man, and a
+    /// restoration puts that back. One save for one restoration, since a second
+    /// one would save the mode of this program. The mode is never switched off
+    /// here: mouse reports go before it, and a terminal that knows neither save
+    /// nor restore (Alacritty) keeps it on, which is what it starts with.
+    fn wheel_arrows(&mut self, out: &mut FdWriter) -> io::Result<()> {
+        if !self.wheel_saved {
+            out.write_all(b"\x1b[?1007s")?;
+            // Only now: a restoration without a save would switch it off.
+            self.wheel_saved = true;
+        }
+        out.write_all(b"\x1b[?1007h")
     }
     /// cli020 D2: pushes the kitty keyboard protocol's disambiguate mode
     /// (`CSI > 1 u`); every restoration pops it first.
@@ -156,12 +173,12 @@ impl Tty {
         }
         let mut out = FdWriter::new(self.file.as_raw_fd(), false);
         if on {
-            out.write_all(b"\x1b[?1007l\x1b[?1000h\x1b[?1006h")?;
+            out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
             self.flags |= crate::protocol::FLAG_MOUSE;
         } else {
             out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")?;
             if self.flags & 1 != 0 {
-                out.write_all(b"\x1b[?1007h")?;
+                self.wheel_arrows(&mut out)?;
             }
             self.flags &= !crate::protocol::FLAG_MOUSE;
         }
@@ -186,7 +203,11 @@ impl Tty {
                 self.kitty = false;
             }
             out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l")?;
-            out.write_all(b"\x1b[?1007l")?;
+            // Cleared once it is written, so a retry puts the mode back too.
+            if self.wheel_saved {
+                out.write_all(b"\x1b[?1007r")?;
+                self.wheel_saved = false;
+            }
             if self.flags & 1 != 0 {
                 out.write_all(b"\x1b[?1049l")?;
             }

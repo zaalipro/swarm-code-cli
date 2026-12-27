@@ -598,6 +598,7 @@ fn decode_sequence(params: &[u8], final_byte: u8, ss3: bool) -> Option<Event> {
             21 => Key::F10,
             23 => Key::F11,
             24 => Key::F12,
+            57427 => Key::KeypadBegin,
             _ => return None,
         }
     } else {
@@ -688,7 +689,7 @@ fn decode_csi_u(params: &[u8]) -> Option<Event> {
         0 => Key::Null,
         8 | 127 | 57347 => Key::Backspace,
         9 | 57346 => Key::Tab,
-        10 | 13 | 57345 => Key::Enter,
+        10 | 13 | 57345 | 57414 => Key::Enter,
         27 | 57344 => Key::Escape,
         57348 => Key::Insert,
         57349 => Key::Delete,
@@ -718,7 +719,22 @@ fn decode_csi_u(params: &[u8]) -> Option<Event> {
         57373 => Key::F10,
         57374 => Key::F11,
         57375 => Key::F12,
+        57417 => Key::Left,
+        57418 => Key::Right,
+        57419 => Key::Up,
+        57420 => Key::Down,
+        57421 => Key::PageUp,
+        57422 => Key::PageDown,
+        57423 => Key::Home,
+        57424 => Key::End,
+        57425 => Key::Insert,
+        57426 => Key::Delete,
         57427 => Key::KeypadBegin,
+        // The keypad's digits and signs type what is on the key.
+        57399..=57413 | 57415 | 57416 => {
+            let typed = b"0123456789./*-+\0=,"[(code - 57399) as usize];
+            return Some(text_event(char::from(typed), phase, mods));
+        }
         _ => {
             let scalar = char::from_u32(code)?;
             // Reserve Kitty's complete functional-key range; unsupported keys

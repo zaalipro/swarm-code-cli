@@ -248,7 +248,7 @@ fn controls_alt_and_modified_keys() {
 }
 #[test]
 fn standard_csi_ss3_and_function_keys() {
-    let cases: [(&[u8], Key); 26] = [
+    let cases: [(&[u8], Key); 28] = [
         (b"\x1b[A", Key::Up),
         (b"\x1b[B", Key::Down),
         (b"\x1b[C", Key::Right),
@@ -261,6 +261,8 @@ fn standard_csi_ss3_and_function_keys() {
         (b"\x1b[6~", Key::PageDown),
         (b"\x1b[Z", Key::BackTab),
         (b"\x1bOE", Key::KeypadBegin),
+        (b"\x1b[E", Key::KeypadBegin),
+        (b"\x1b[57427~", Key::KeypadBegin),
         (b"\x1bOP", Key::F1),
         (b"\x1bOQ", Key::F2),
         (b"\x1bOR", Key::F3),
@@ -308,13 +310,87 @@ fn csi_u_phases_and_closed_modifiers() {
         b"\x1b[97;257u".as_slice(),
         b"\x1b[97;1:4u",
         b"\x1b[1114112u",
-        b"\x1b[57399u",
+        b"\x1b[57398u",
+        b"\x1b[57428u",
         b"\x1b[97:65u",
         b"\x1b[97;1;98u",
     ] {
         assert!(feed(&mut p, seq).is_empty());
     }
     assert!(Modifiers::from_bits(64).is_none());
+}
+#[test]
+fn keypad_keys_are_the_keys_they_stand_for() {
+    let keys = [
+        (57414, Key::Enter),
+        (57417, Key::Left),
+        (57418, Key::Right),
+        (57419, Key::Up),
+        (57420, Key::Down),
+        (57421, Key::PageUp),
+        (57422, Key::PageDown),
+        (57423, Key::Home),
+        (57424, Key::End),
+        (57425, Key::Insert),
+        (57426, Key::Delete),
+        (57427, Key::KeypadBegin),
+    ];
+    let phases = [
+        ("", Phase::Press),
+        (":1", Phase::Press),
+        (":2", Phase::Repeat),
+        (":3", Phase::Release),
+    ];
+    // Shift, Alt and Control as a terminal counts them, and Num Lock, which is dropped.
+    let held = [(1, 0), (2, 1), (3, 4), (5, 2), (129, 0), (130, 1)];
+    for (code, expected) in keys {
+        let mut p = InputParser::new();
+        assert_eq!(
+            feed(&mut p, format!("\x1b[{code}u").as_bytes()),
+            vec![key(expected)]
+        );
+        for (wire, bits) in held {
+            for (suffix, phase) in phases {
+                assert_eq!(
+                    feed(&mut p, format!("\x1b[{code};{wire}{suffix}u").as_bytes()),
+                    vec![Event::Key {
+                        phase,
+                        key: expected,
+                        modifiers: Modifiers::from_bits(bits).unwrap()
+                    }]
+                );
+            }
+        }
+    }
+    // Enter of the keypad is Enter, Shift-Enter too.
+    for held in ["", ";2", ";5", ";2:3"] {
+        let mut p = InputParser::new();
+        let keypad = feed(&mut p, format!("\x1b[57414{held}u").as_bytes());
+        assert_eq!(keypad, feed(&mut p, format!("\x1b[13{held}u").as_bytes()));
+    }
+    // The digits and signs type what is on the key, as those of the main row do.
+    for (code, typed) in (57399..=57413)
+        .chain(57415..=57416)
+        .zip("0123456789./*-+=,".chars())
+    {
+        let mut p = InputParser::new();
+        assert_eq!(
+            feed(&mut p, format!("\x1b[{code}u").as_bytes()),
+            vec![text(&typed.to_string())]
+        );
+        for (wire, bits) in held {
+            for (suffix, phase) in phases {
+                assert_eq!(
+                    feed(&mut p, format!("\x1b[{code};{wire}{suffix}u").as_bytes()),
+                    vec![Event::Text {
+                        phase,
+                        text: typed.to_string(),
+                        modifiers: Modifiers::from_bits(bits).unwrap()
+                    }]
+                );
+            }
+        }
+    }
 }
 #[test]
 fn control_string_floods_and_csi_overflow_remain_constant() {
