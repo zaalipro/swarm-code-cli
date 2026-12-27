@@ -65,6 +65,103 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       assert arg("curl -H 'X: Bearer abcdef12'") == "curl -H 'X: Bearer #{@mark}'"
     end
 
+    test "the whole value of a header inside a longer text" do
+      for {before, behind} <- [
+            {"curl -H 'Authorization: ", "'"},
+            {"npx mcp-remote https://h.example/sse --header 'Authorization: ", "' --debug"},
+            {~s(npx mcp-remote https://h.example/sse --header "Authorization: ), ~s(" --debug)},
+            {~s(npx pkg --header="Authorization: ), ~s(")},
+            {~S(sh -c "npx pkg -H \"Authorization: ), ~S(\" -v")},
+            {~s({"command":"npx pkg","header":"Proxy-Authorization: ), ~s("})},
+            {"--header 'Authorization: ", "'"},
+            {"'Authorization: ", "'"}
+          ],
+          value <- ["Bearer #{@random}", "Basic aHVudGVyMg==", "Api-Key hunter2", "hunter2"] do
+        assert arg(before <> value <> behind) == before <> @mark <> behind
+      end
+
+      assert args(["-H", "'Authorization: Basic aHVudGVyMg=='"]) ==
+               ["-H", "'Authorization: #{@mark}'"]
+
+      assert arg("curl -H 'Cookie: a=b; id=hunter2' https://h.example") ==
+               "curl -H 'Cookie: #{@mark}' https://h.example"
+
+      # Without quotes the word after the name belongs to the key.
+      assert arg("--header Authorization: Bearer hunter2 --port 3000") ==
+               "--header Authorization: #{@mark} --port 3000"
+
+      assert arg("npx pkg --auth-token Bearer hunter2 -v") == "npx pkg --auth-token #{@mark} -v"
+
+      assert arg("--header Authorization: basic aHVudGVyMg==") ==
+               "--header Authorization: #{@mark}"
+    end
+
+    test "a value of a longer text up to where it ends" do
+      assert arg(~s(docker run -e "DB_PASSWORD=ab cd&ef" img)) ==
+               ~s(docker run -e "DB_PASSWORD=#{@mark}" img)
+
+      assert arg("docker run --env=GITHUB_TOKEN=abc img") ==
+               "docker run --env=GITHUB_TOKEN=#{@mark} img"
+
+      assert arg(~S(export DB_PASSWORD=a,b{c}[d]\&e && npx pkg)) ==
+               "export DB_PASSWORD=#{@mark} && npx pkg"
+
+      assert arg("env DB_PASSWORD={x,y npx pkg") == "env DB_PASSWORD=#{@mark} npx pkg"
+
+      assert arg(~S(sh -c "npx pkg --token \"ab cd\" -v")) ==
+               ~s(sh -c "npx pkg --token \\"#{@mark}\\" -v")
+
+      # A flag before the flag is not its value.
+      assert arg("npx pkg --use-token --verbose --api-key hunter2 -k -v") ==
+               "npx pkg --use-token --verbose --api-key #{@mark} -k -v"
+
+      assert arg("bash -lc 'npx pkg --token hunter2'") == "bash -lc 'npx pkg --token #{@mark}'"
+
+      assert arg("npx pkg --opts token=abc,region=eu, and more") ==
+               "npx pkg --opts token=#{@mark},region=eu, and more"
+    end
+
+    test "the whole password of a connection string" do
+      for password <- [
+            "Xy7,Rk9wQ2pL",
+            "p&hunter2",
+            "a(b)c",
+            "a{b}[c]",
+            "a|b<c>d",
+            ~S(a\b"c),
+            "a'b"
+          ] do
+        for {before, behind} <- [
+              {"Server=db,1433;User Id=sa;Password=", ";Encrypt=true"},
+              {"Data Source=db;Initial Catalog=my shop;User Id=sa;Pwd=", ";"},
+              {"--connection-string=Server=db;User Id=sa;Password=", ""},
+              {"jdbc:sqlserver://db:1433;databaseName=x;user=sa;password=", ";encrypt=true"},
+              {"jdbc:sqlserver://db:1433;password=", ""},
+              {"host=db password=", " dbname=x"}
+            ] do
+          assert arg(before <> password <> behind) == before <> @mark <> behind
+        end
+      end
+
+      assert arg(~s(Server=db;Password="a;b=c&d";Encrypt=true)) ==
+               ~s(Server=db;Password="#{@mark}";Encrypt=true)
+
+      assert arg("Driver={ODBC Driver 17};Server=db;Uid=sa;Pwd={a;b=c}") ==
+               "Driver={ODBC Driver 17};Server=db;Uid=sa;Pwd=#{@mark}"
+
+      assert arg("host=db password='a b=c' dbname=x") == "host=db password='#{@mark}' dbname=x"
+
+      assert arg(~s(npx mssql-mcp --conn "Data Source=db;Password=a&b;Encrypt=true" -v)) ==
+               ~s(npx mssql-mcp --conn "Data Source=db;Password=#{@mark};Encrypt=true" -v)
+
+      assert arg(~s({"conn":"Server=db;Password=a&b;Encrypt=true"})) ==
+               ~s({"conn":"Server=db;Password=#{@mark};Encrypt=true"})
+
+      # A command is no list of pairs, and what follows a secret name is hidden as before.
+      assert arg("A=1;npx pkg --token abc --x=2") == "A=1;npx pkg --token #{@mark} --x=2"
+      assert arg("PASSWORD=ab;c=d") == "PASSWORD=" <> @mark
+    end
+
     test "a bare argument that can only be a key" do
       for key <- [
             "sk-ant-api03-abcdef",
@@ -95,6 +192,23 @@ defmodule SwarmCode.Settings.SecretPatternTest do
     end
   end
 
+  test "mask_args/1 hides the password of an address without a scheme" do
+    for rest <- [
+          "tcp(127.0.0.1:3306)/shop",
+          "unix(/tmp/mysql.sock)/shop?parseTime=true",
+          "/shop",
+          "db.example:3306/shop",
+          "proxy.example:8080",
+          "[::1]:3306/shop"
+        ],
+        password <- ["hunter2", "a/b", "a@b:c", "a'b,c"] do
+      masked = "root:#{@mark}@#{rest}"
+      assert args(["--dsn", "root:#{password}@#{rest}"]) == ["--dsn", masked]
+      assert arg("--dsn=root:#{password}@#{rest}") == "--dsn=" <> masked
+      assert arg("mcp --dsn 'root:#{password}@#{rest}' -v") == "mcp --dsn '#{masked}' -v"
+    end
+  end
+
   test "mask_args/1 leaves an ordinary argument as it is" do
     ordinary = [
       ["-y", "@modelcontextprotocol/server-github@1.2.3"],
@@ -117,6 +231,13 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       ["https://user.example.com:8443/a/b?page=2&sort=name#top", "git@github.com:x/y.git"],
       ["https://raw.example.com/o/r/3f786850e387550fdab836ed7e6dc881de23001b/x.json"],
       ["ssh://git@github.com/x/y", "postgres://app@db/x"],
+      ["npm:typescript@5.1.2", "npm:chalk@5/x", "ghcr.io/x/y:v1@sha256:9f86d081884c7d659a2f"],
+      ["me@h.example:22", "root:${DB_PASSWORD}@tcp(db:3306)/x", "http://h.example/a:b@c:80/"],
+      ["npx mcp-remote https://h.example/sse --header 'Authorization: Bearer ${API_TOKEN}'"],
+      ["export TOKEN=${API_TOKEN} && npx pkg", "npx pkg --mount type=bind,source=/x,target=/y"],
+      ["Server=db,1433;Password=${DB_PASSWORD};Trusted_Connection=True;", "host=db port=5432"],
+      [~s({"use_token":true,"tokens":[],"keys":[{"id":1}],"credentials":{"type":"file"}})],
+      [~s({"ports":[1,2]}), ~s(sh -c "npx pkg --url=https://h.example/x")],
       ["Content-Type: application/json", "monkey=banana", "bypass=on", ""]
     ]
 
@@ -171,7 +292,11 @@ defmodule SwarmCode.Settings.SecretPatternTest do
       "https://u:p@h.example/x?key=c",
       "Authorization: d",
       ~s({"apiKey":"e"}),
-      "password=f host=g"
+      "password=f host=g",
+      "curl -H 'Authorization: Basic h' -H \"Cookie: i=j; k=l\"",
+      "Server=db;Password=m&n;Encrypt=true",
+      "host=db password=o&p dbname=x",
+      "root:q@tcp(db:3306)/x"
     ]
 
     once = args(list)
@@ -187,6 +312,9 @@ defmodule SwarmCode.Settings.SecretPatternTest do
           String.duplicate("a", 200_000),
           String.duplicate("a-", 100_000),
           String.duplicate("a=b ", 50_000),
+          String.duplicate("a=b;", 50_000),
+          String.duplicate("'a:b' ", 30_000),
+          String.duplicate("a:b@", 50_000),
           String.duplicate("--", 100_000),
           String.duplicate(~S(\"), 100_000),
           String.duplicate("https://", 20_000),

@@ -19,8 +19,12 @@ defmodule SwarmCode.Settings.SecretPattern do
       that has such a word in it, unless the value is plainly something else
       (a number, a file, a short word);
     * a value that can only be a key by its shape;
-    * the password or token before the `@` of an address, and what looks like
-      a key in its path and query.
+    * the password or token before the `@` of an address, also of one without
+      a scheme (`user:password@tcp(host:port)`), and what looks like a key in
+      its path and query.
+
+  A longer text (a command for a shell, JSON, a connection string) is read for
+  the same names, and its value goes as far as its quotes or its separator.
 
   They leave a name that says it is about something else (`--token-file`,
   `--api-key-env`, `--max-tokens 4096`), a reference to a variable
@@ -53,6 +57,11 @@ defmodule SwarmCode.Settings.SecretPattern do
             provider algorithm alg jar store manager cache usage window)
   # What goes before `key` when it is no secret one.
   @open_keys ~w(public publishable primary foreign sort partition group)
+  # Every name of a secret has one of these in it, or is `-k`.
+  @named "(?i:token|secret|pass|authorization|basic.?auth|bearer|jwt|sig|key|pat|pwd|credential|cookie)"
+
+  # What can stand between the name of a header and its key.
+  @scheme "(?:(?i:bearer|basic|digest|token|api-?key)[ \\t]+(?!--|-[A-Za-z]\\s))?"
 
   @doc "The desktop's name rule (caseless)."
   @spec kv_key_regex() :: Regex.t()
@@ -158,6 +167,8 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   # `NAME=value`, `--flag=value` or `Header: value` as a whole, else what is in the text.
   defp text(text) do
+    text = text |> pairs() |> login()
+
     case Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)(=|:(?!\/\/)[ \t]*)(.+)\z/s, text,
            capture: :all_but_first
          ) do
@@ -166,8 +177,57 @@ defmodule SwarmCode.Settings.SecretPattern do
     end
   end
 
+  # The secrets of a connection string, which is nothing but pairs: `Server=db;Password=x`,
+  # also behind an address (`jdbc:sqlserver://db;`), or `host=db password=x`. Only the `;`,
+  # or the blank, ends a value there: a password holds what would end a word of a command.
+  defp pairs(text) do
+    text
+    |> pairs(
+      ";",
+      ~r/\G((?:[a-z][a-z0-9+.-]*:[^\s;=]*;)?[A-Za-z_][\w.-]*(?: [A-Za-z][\w.-]*){0,3})(\s*=\s*)((?:"[^"]*"|'[^']*'|\{[^}]*\})(?=;|\z)|[^;]*)(;[;\s]*|\z)/
+    )
+    |> pairs(" ", ~r/\G([A-Za-z_][\w.-]*)(=)('(?:[^'\\]++|\\.)*+'(?=\s|\z)|\S*)(\s+|\z)/)
+  end
+
+  defp pairs(text, stop, pair) do
+    found = if String.contains?(text, stop), do: Regex.scan(pair, text), else: []
+
+    if Enum.map_join(found, &hd/1) == text do
+      Enum.map_join(found, fn [_all, name, sign, value, stop] ->
+        name <> sign <> quoted(name, value) <> stop
+      end)
+    else
+      text
+    end
+  end
+
+  # An address without a scheme: `user:password@tcp(host:port)/x`, `user:password@host:port`.
+  defp login(text) do
+    if String.contains?(text, "@") do
+      Regex.replace(
+        ~r/(?<![\w.:@\/%+-])([\w.%+-]+:)(?!\/\/)((?:(?!:\/\/|["'](?:[\s,;:)}\]]|\z))\S){1,256})(?=@(?:[a-z0-9]*\(|\/|(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):\d{1,5}(?!\w)))/,
+        text,
+        fn _all, user, password ->
+          user <> if(shown?(:sure, password), do: password, else: @hole)
+        end
+      )
+    else
+      text
+    end
+  end
+
   # Each pattern starts at the beginning of a word, so that a long text is read once.
   defp parts(text) do
+    # A named value in quotes ends with them: it is read like an argument of its own.
+    text =
+      Regex.replace(
+        ~r/(?<!\\)(\\*+["'])(?=[A-Za-z_-][\w .-]*+[:=])(.*?)(?<!\\)\1/s,
+        text,
+        fn all, quote, inner ->
+          if inner =~ ~r/#{@named}/, do: quote <> text(inner) <> quote, else: all
+        end
+      )
+
     text =
       Regex.replace(
         ~r/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/,
@@ -175,20 +235,22 @@ defmodule SwarmCode.Settings.SecretPattern do
         &address/1
       )
 
+    # Without quotes a value is one word, and the key behind it when that word is `Bearer`.
+    # A comma, a bracket or a backslash ends it only before a blank, a quote or a name, and
+    # behind a backslash stands a sign that the shell does not read. After the `:` of a JSON
+    # text a bracket opens a list, which is no value.
     text =
       Regex.replace(
-        ~r/(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]++)((?:\\*["'])?[ \t]*[:=][ \t]*)(\\+["'].*?\\+["']|"(?:[^"\\]++|\\.)*+"|'[^']*'|[^\s"'\\&;,|<>(){}\[\]]+)/s,
+        ~r/(?<![A-Za-z0-9_.-])(?=-k[^A-Za-z0-9_.-]|[A-Za-z0-9_.-]*?#{@named})([A-Za-z0-9_.-]++)((?:\\*["'])?[ \t]*[:=][ \t]*)(\\+["'].*?\\+["']|"(?:[^"\\]++|\\.)*+"|'[^']*'|(?:(?<==)|(?![,{}\[\]]))#{@scheme}(?:\$\{[^}\s"']*\}|\\[&;|<>()]|[,{}\[\]\\](?![\s"']|\z|[\w.-]+[=:])|[^\s"'\\&;,|<>(){}\[\]])+)/s,
         text,
         fn _all, name, sign, value -> name <> sign <> quoted(name, value) end
       )
 
     text =
       Regex.replace(
-        ~r/(?<![A-Za-z0-9_-])(--?[A-Za-z][A-Za-z0-9_-]*)([ \t]+)("[^"]*"|'[^']*'|[^\s"'&;|<>()]+)/,
+        ~r/(?<![A-Za-z0-9_-])(?=-k\s|[A-Za-z0-9_-]*?#{@named})(--?[A-Za-z][A-Za-z0-9_-]*)([ \t]+)(?!--[A-Za-z]|-[A-Za-z][a-z-]*(?:[=\s"'&;|<>()]|\z))(\\+["'].*?\\+["']|"[^"]*"|'[^']*'|#{@scheme}[^\s"'&;|<>()]+)/s,
         text,
-        fn all, flag, blank, value ->
-          if next_flag?(value), do: all, else: flag <> blank <> quoted(flag, value)
-        end
+        fn _all, flag, blank, value -> flag <> blank <> quoted(flag, value) end
       )
 
     text =
@@ -216,8 +278,10 @@ defmodule SwarmCode.Settings.SecretPattern do
   # How sure a name is about its value: `:sure` ends like a credential, `:key` is as
   # often a file or a number, `:near` only has such a word in it.
   defp level(nil), do: nil
+  defp level("-k"), do: :key
+  defp level(name), do: if(name =~ ~r/#{@named}/, do: named_level(name))
 
-  defp level(name) do
+  defp named_level(name) do
     words = words(name)
     last = List.last(words)
     joined = Enum.join(words, "_")
@@ -233,7 +297,7 @@ defmodule SwarmCode.Settings.SecretPattern do
           ~r/(?:token|secret|password|passwd|passphrase|passcode|authorization|bearer|jwt|signature|api_?key|access_?key|auth_?key|secret_?key|basic_?auth|(?:^|_)(?:pass|pat|sig))\z/ ->
         :sure
 
-      name == "-k" or (last == "key" and (tl(words) != [] or String.starts_with?(name, "-"))) ->
+      last == "key" and (tl(words) != [] or String.starts_with?(name, "-")) ->
         :key
 
       last in ~w(keys tokens pwd credential credentials cookie cookies) ->
