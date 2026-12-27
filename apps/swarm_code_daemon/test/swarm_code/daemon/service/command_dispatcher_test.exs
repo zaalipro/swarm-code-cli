@@ -17,6 +17,10 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
 
   alias SwarmCode.Test.LoopbackHTTP, as: HTTP
 
+  # What /review sends; the desktop app has the same words and pins them too.
+  @changes "Review the current uncommitted changes: call git_status and git_diff. If the working tree is clean, review what this branch adds to the repository's default branch instead: find that branch with `git symbolic-ref --short refs/remotes/origin/HEAD`, or, when that names none, in the list of `git branch -a` (often main or master), then read `git log --oneline <default>..HEAD` and `git diff <default>...HEAD`. If that is empty too, say that there is nothing to review. Report problems with file:line references ordered by severity, and suggest concrete fixes. Do not modify files and do not switch branches."
+  @target "It is a branch, a commit, a range of commits or a pull request; find out which first, and quote it in a command. For a pull request (#12 or its URL) read `gh pr view` and `gh pr diff` with its number or URL. For a branch read what it adds to the repository's default branch, `git log --oneline <default>..<branch>` and `git diff <default>...<branch>`; find that branch with `git symbolic-ref --short refs/remotes/origin/HEAD`, or, when that names none, in the list of `git branch -a` (often main or master). For a commit read `git show <commit>`. For a range read `git log --oneline <range>` and `git diff <range>`. If it is none of these, say so and review nothing else. Report problems with file:line references ordered by severity, and suggest concrete fixes. Do not modify files and do not switch branches."
+
   setup_all do
     path =
       Path.join(System.tmp_dir!(), "dispatcher-" <> Base.encode16(:crypto.strong_rand_bytes(12)))
@@ -332,11 +336,24 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcherTest do
     assert Conversations.get_run(id).status == "done"
     assert Enum.any?(Conversations.list_messages(c.id), &(&1.content == "Fixture complete."))
 
-    assert {:ok, %{type: :started, command: "review", run_id: review_id}} =
-             Dispatcher.dispatch(c.id, "/review")
+    for {text, prompt} <- [
+          {"/review", @changes},
+          {"/review #12", "Review this: #12\n\n" <> @target},
+          {~s|/review the "old parser"; $(touch x)|,
+           ~s|Review this: the "old parser"; $(touch x)\n\n| <> @target}
+        ] do
+      assert {:ok, %{type: :started, command: "review", run_id: review_id}} =
+               Dispatcher.dispatch(c.id, text)
 
-    assert eventually(fn -> Conversations.get_run(review_id).status in ["done", "failed"] end)
-    assert Conversations.get_run(review_id).status == "done"
+      assert eventually(fn -> Conversations.get_run(review_id).status in ["done", "failed"] end)
+      assert Conversations.get_run(review_id).status == "done"
+
+      assert %{content: ^prompt} =
+               c.id
+               |> Conversations.list_messages()
+               |> Enum.find(&(&1.role == "user" and &1.run_id == review_id))
+    end
+
     Engine.stop_all(c.id)
   end
 

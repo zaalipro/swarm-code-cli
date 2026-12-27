@@ -259,9 +259,31 @@ defmodule SwarmCode.CommandsTest do
     end
   end
 
+  test "/review keeps what to review as it was typed, and nothing when it stands alone" do
+    assert {:ok, %{action: :review_changes, target: ""}} = Commands.parse("/review")
+
+    for target <- [
+          "main",
+          "HEAD~3",
+          "main..feature",
+          "#12",
+          "https://example.com/team/app/pull/12",
+          ~s|the "old  parser" branch; $(touch x) `id`|
+        ] do
+      assert {:ok, %{kind: :builtin, action: :review_changes, target: ^target}} =
+               Commands.parse("/review  " <> target <> " ")
+    end
+
+    # The app's own command is the one of that name here, also with an argument.
+    assert {:ok, %{kind: :builtin, target: "docs"}} =
+             Commands.parse("/review docs", custom: [%{name: "review", body: "Mine $ARGUMENTS"}])
+
+    assert Enum.find(Commands.catalogue(), &(&1.name == "review")).args == "[branch|commit|#PR]"
+  end
+
   test "no argument commands reject trailing arguments" do
     for name <-
-          ~w(review rewind stop resume-run workflows new clear trust diff cost agents help quit) do
+          ~w(rewind stop resume-run workflows new clear trust diff cost agents help quit) do
       assert {:error, %{type: :unexpected_argument}} = Commands.parse("/#{name} extra")
     end
   end

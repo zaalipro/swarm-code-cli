@@ -15,7 +15,8 @@ defmodule SwarmCode.Commands do
     {"goal", "<text>", "Set the conversation goal every agent keeps in mind"},
     {"plan", "[task]",
      "Toggle plan mode; with a task, plan it now as a read-only run beside the others"},
-    {"review", "", "Review the uncommitted changes and report problems"},
+    {"review", "[branch|commit|#PR]",
+     "Review the uncommitted changes, this branch or what you name, and report problems"},
     {"effort", "[default|<level>]", "Reasoning effort of this conversation's chat model"},
     {"worker_effort", "[default|<level>]",
      "Reasoning effort of this conversation's worker model"},
@@ -110,7 +111,6 @@ defmodule SwarmCode.Commands do
   }
   @controls %{"pause" => :pause, "resume" => :resume, "stop" => :stop}
   @no_args %{
-    "review" => :review_changes,
     "rewind" => :select_rewind,
     "stop" => :stop_all,
     "resume-run" => :resume_last,
@@ -382,6 +382,10 @@ defmodule SwarmCode.Commands do
       do: ok(item, :add_read_root, %{path: path}),
       else: error(:invalid_argument)
   end
+
+  # A branch, a commit or a pull request as it was typed: only the model reads it.
+  defp parse_known(%{name: "review"} = item, target, _),
+    do: ok(item, :review_changes, %{target: target})
 
   defp parse_known(%{name: "compact"} = item, focus, _), do: ok(item, :compact, %{focus: focus})
 
