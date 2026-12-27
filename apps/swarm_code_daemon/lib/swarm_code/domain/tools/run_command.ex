@@ -887,6 +887,10 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
   @min_output 2_000
   @default_output 160_000
 
+  # Lines are counted in this much of the output. Counting is slower than a command that never
+  # stops printing: its output waited for the reader, 1 GB of it after 1.6 s, and so did a stop.
+  @counted_cap 16 * 1_048_576
+
   # Spec 13 §11 A-6: the whole accumulator used to be re-serialised on every
   # port chunk just to find the last line — quadratic in the number of chunks,
   # and the buffer itself grew without a bound. `buf` is a rolling 4 KB tail for
@@ -1196,11 +1200,12 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
         total: buffers.total + byte_size(chunk),
         # spec 67 G33: the middle is dropped as it streams, so the only moment
         # its lines can be counted is while it goes past.
-        lines: buffers.lines + newlines(chunk)
+        lines: buffers.lines + if(counted?(buffers), do: newlines(chunk), else: 0)
     }
   end
 
   defp newlines(chunk), do: chunk |> :binary.matches("\n") |> length()
+  defp counted?(buffers), do: buffers.total < @counted_cap
 
   # spec 73 T101: the rolling tail is a queue of whole chunks with a byte
   # count. `tail <> chunk` followed by `binary_part/3` handed the next append
@@ -1251,9 +1256,10 @@ defmodule SwarmCode.Domain.Tools.RunCommand do
       # so the model could not tell a trimmed log from a short one. spec 67 G33:
       # nor could it tell 40 dropped lines from 40 000.
       lines = max(buffers.lines - newlines(head) - newlines(tail), 0)
+      at_least = if counted?(buffers), do: "", else: "at least "
 
       head <>
-        "\n…[#{omitted} bytes omitted from the middle (#{lines} lines)]\n" <> tail
+        "\n…[#{omitted} bytes omitted from the middle (#{at_least}#{lines} lines)]\n" <> tail
     else
       head <> tail
     end

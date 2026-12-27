@@ -48,6 +48,34 @@ defmodule SwarmCode.Domain.Tools.Polish62OutputBudgetTest do
     assert String.length(out) <= 81_000
   end
 
+  # Counting every line was slower than a command that never stops printing: what it had printed
+  # waited in the memory of the app (1 GB after 1.6 s), and a stop waited behind it.
+  test "the lines left out are counted up to 16 MB, and said to be at least so many past it", %{
+    ctx: ctx,
+    p: p
+  } do
+    note = ~r/…\[(\d+) bytes omitted from the middle \((at least )?(\d+) lines\)\]/
+
+    left_out = fn bytes ->
+      command = "yes 0123456 | head -c #{bytes}"
+
+      assert {:ok, "exit code 0\n" <> out} =
+               RunCommand.run(%{"command" => command, "max_output_chars" => 8_000}, ctx, p)
+
+      assert [_, omitted, at_least, lines] = Regex.run(note, out)
+      # What is kept is cut at the ends of lines, of 8 bytes each.
+      omitted = String.to_integer(omitted)
+      assert omitted in (bytes - 8_000)..(bytes - 7_900)
+      {at_least, String.to_integer(lines), div(omitted, 8)}
+    end
+
+    assert {"", lines, all} = left_out.(8_000_000)
+    assert_in_delta lines, all, 1
+
+    assert {"at least ", lines, all} = left_out.(40_000_000)
+    assert lines > 2_000_000 and lines < all
+  end
+
   test "the budget is clamped at both ends", %{ctx: ctx, p: p} do
     assert {:ok, "exit code 0\n" <> tiny} =
              RunCommand.run(%{"command" => @long, "max_output_chars" => 1}, ctx, p)
