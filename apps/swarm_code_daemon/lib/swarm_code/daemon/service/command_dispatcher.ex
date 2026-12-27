@@ -68,9 +68,26 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
                         "Run /trust in ncode first, or use --approval read-only."
   # A report is read in a dialog: bounded like the goal report.
   @report_bytes 60_000
-  @review_prompt "Review the current uncommitted changes: call git_status and git_diff, then " <>
-                   "report problems with file:line references ordered by severity, and suggest " <>
-                   "concrete fixes. Do not modify files."
+
+  # What `/review` sends. The desktop app has the same words.
+  @review_default "find that branch with `git symbolic-ref --short refs/remotes/origin/HEAD`, " <>
+                    "or, when that names none, in the list of `git branch -a` (often main or " <>
+                    "master)"
+  @review_rules "Report problems with file:line references ordered by severity, and suggest " <>
+                  "concrete fixes. Do not modify files and do not switch branches."
+  @review_changes "Review the current uncommitted changes: call git_status and git_diff. If the " <>
+                    "working tree is clean, review what this branch adds to the repository's " <>
+                    "default branch instead: #{@review_default}, then read `git log --oneline " <>
+                    "<default>..HEAD` and `git diff <default>...HEAD`. If that is empty too, " <>
+                    "say that there is nothing to review. " <> @review_rules
+  @review_target "It is a branch, a commit, a range of commits or a pull request; find out " <>
+                   "which first, and quote it in a command. For a pull request (#12 or its " <>
+                   "URL) read `gh pr view` and `gh pr diff` with its number or URL. For a " <>
+                   "branch read what it adds to the repository's default branch, `git log " <>
+                   "--oneline <default>..<branch>` and `git diff <default>...<branch>`; " <>
+                   "#{@review_default}. For a commit read `git show <commit>`. For a range " <>
+                   "read `git log --oneline <range>` and `git diff <range>`. If it is none " <>
+                   "of these, say so and review nothing else. " <> @review_rules
 
   @spec dispatch(term(), term(), keyword()) :: {:ok, map()} | {:error, atom()}
   def dispatch(conversation_id, text, opts \\ []) do
@@ -435,7 +452,7 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
         cmd.name,
         Engine.start_chat_turn(
           SessionConfiguration.overlay(conv),
-          @review_prompt,
+          review_prompt(cmd.target),
           attachments(opts),
           [research_ids: research_ids(opts)] ++ chat_opts(opts)
         )
@@ -1303,6 +1320,9 @@ defmodule SwarmCode.Daemon.Service.CommandDispatcher do
   # folders (`--add-dir`, `/add-dir`; pass 77 C-FEAT-12, review fix RC-7).
   defp chat_opts(opts),
     do: approval(opts) ++ [conversation_overlay: &SessionConfiguration.overlay/1] ++ roots(opts)
+
+  defp review_prompt(""), do: @review_changes
+  defp review_prompt(target), do: "Review this: #{target}\n\n" <> @review_target
 
   defp roots(opts) do
     case Keyword.get(opts, :extra_read_roots, []) do

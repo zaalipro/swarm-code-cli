@@ -356,7 +356,7 @@ defmodule SwarmCode.Daemon.Service.Pass73SendRoutingTest do
           {"/compact", "nothing_to_compact", "Nothing to compact yet"},
           {"/swarm", "missing_argument", "/swarm needs <task>."},
           {"/nosuch thing", "unknown_command", "There is no /nosuch; /help lists the commands."},
-          {"/review now", "unexpected_argument", "/review takes no argument"}
+          {"/agents now", "unexpected_argument", "/agents takes no argument"}
         ] do
       assert {:ok, %{"value" => value}} = request(c, "refused-" <> code, send_request(text))
       assert %{"status" => "rejected", "reason" => %{"code" => ^code, "text" => said}} = value
