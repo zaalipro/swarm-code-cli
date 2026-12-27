@@ -15,6 +15,7 @@ defmodule SwarmCode.Daemon.Service.Settings.ProjectConfig do
   alias SwarmCode.Daemon.Service.Settings.Kit
   alias SwarmCode.Domain.{AtomicFile, Projects}
   alias SwarmCode.Domain.Projects.Workspace
+  alias SwarmCode.Domain.Tools.Sandbox
 
   @max_bytes 1_048_576
   # cli020 C23: F9's five events too (`SwarmCode.Domain.Hooks`).
@@ -32,7 +33,9 @@ defmodule SwarmCode.Daemon.Service.Settings.ProjectConfig do
   @denylist ~w(tavily_api_key default_chat_provider_id default_swarm_provider_id
                default_scheduled_provider_id default_workflow_provider_id
                monthly_budget_usd workflow_budget)
-  @known @top_level ++ ["hooks", "profiles", "permissions"] ++ @denylist
+  # The one sandbox the engine knows (`ProjectConfig`); any other value is none.
+  @sandbox "workspace-write"
+  @known @top_level ++ ["hooks", "profiles", "permissions", "sandbox"] ++ @denylist
   @invalid "the file is not valid JSON; fix it first (e opens it)"
 
   @doc false
@@ -226,6 +229,7 @@ defmodule SwarmCode.Daemon.Service.Settings.ProjectConfig do
       # cli020 M2 (E30): the valid permission rules, read-only (the Project
       # file page lists them; `project_config.summary` answers the same).
       "permissions" => Map.new(@rule_lists, &{&1, valid_rules(json, &1)}),
+      "sandbox" => if(get(json, "sandbox") == @sandbox, do: @sandbox),
       "top_level" => top_level_of(json),
       "denied" => Enum.filter(@denylist, &has?(json, &1)),
       "unknown_keys" => if(json, do: Enum.reject(keys(json), &(&1 in @known)), else: []),
@@ -298,7 +302,27 @@ defmodule SwarmCode.Daemon.Service.Settings.ProjectConfig do
   def ignored(json) do
     hook_entries(get(json, "hooks"), has?(json, "hooks")) ++
       profile_entries(get(json, "profiles"), has?(json, "profiles")) ++
-      permission_entries(get(json, "permissions"), has?(json, "permissions"))
+      permission_entries(get(json, "permissions"), has?(json, "permissions")) ++
+      sandbox_entries(get(json, "sandbox"))
+  end
+
+  # A command runs without a sandbox for any value but the one, so a misspelt
+  # one has to be said, and so does a system that has none.
+  defp sandbox_entries(nil), do: []
+
+  defp sandbox_entries(@sandbox) do
+    if Sandbox.available?(),
+      do: [],
+      else: [
+        entry("sandbox", "needs macOS · commands run without a sandbox", "warning", ["sandbox"])
+      ]
+  end
+
+  defp sandbox_entries(value) do
+    value = value |> shown() |> clip_bytes(120)
+    reason = "#{value} is not #{shown(@sandbox)}, the only value · commands run without a sandbox"
+
+    [entry("sandbox", reason, "error", ["sandbox"])]
   end
 
   # cli020 C23: what `Engine.Rules.parse/1` drops.

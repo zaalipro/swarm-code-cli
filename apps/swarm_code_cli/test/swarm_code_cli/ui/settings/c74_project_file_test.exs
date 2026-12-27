@@ -86,6 +86,21 @@ defmodule SwarmCodeCLI.UI.Settings.C74ProjectFileTest do
     assert text =~ "fast — low —"
   end
 
+  test "the sandbox the file asks for is one row to read, and none without it" do
+    refute text(page(ctx())) =~ "sandbox"
+    ctx = ctx(%{"sandbox" => "workspace-write"})
+    row = Enum.find(page(ctx), &(&1.id == "pf:sandbox"))
+    assert %{kind: :info, keys: []} = row
+    assert all_words(row) =~ "sandbox workspace-write"
+
+    for verb <- [:open_row, :toggle, :delete],
+        do: assert(Sections.act(:project_file, ctx, row, verb) == :default)
+
+    # The fake's project has the same row, from its own record.
+    {state, _fake} = opened(:project_file)
+    assert text(page(Nav.ctx(state))) =~ "sandbox workspace-write"
+  end
+
   test "the header's parse state words" do
     invalid = ctx(%{"parse" => "invalid", "error" => "line 3, column 7"}) |> page() |> hd()
     assert words(invalid) == "✗ not valid JSON (line 3, column 7)"

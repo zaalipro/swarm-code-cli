@@ -807,5 +807,32 @@ defmodule SwarmCodeCLI.UI.DataSource.C74SettingsIntegrationsTest do
            ]
 
     assert fields["unknown_keys"] == ["x-custom"]
+    assert fields["sandbox"] == "workspace-write"
+  end
+
+  test "a misspelt sandbox is an ignored entry that can be removed" do
+    state = put_in(I.seed().project_config[@ids.ailogic], %{"sandbox" => "workspace_write"})
+    fields = record!(state, "project_config", @ids.ailogic)
+    assert fields["sandbox"] == nil
+
+    assert [%{"path" => "sandbox", "severity" => "error", "reason" => reason}] =
+             fields["ignored_entries"]
+
+    assert reason =~ ~s("workspace_write" is not "workspace-write")
+
+    {result, state} =
+      ok(
+        state,
+        cmd(
+          "project_config.remove_entry",
+          %{"path" => "sandbox", "project_id" => @ids.ailogic},
+          %{},
+          expected: %{"fingerprint" => fields["fingerprint"]}
+        )
+      )
+
+    assert result["status"] == "accepted"
+
+    assert record!(state, "project_config", @ids.ailogic)["ignored_entries"] == []
   end
 end

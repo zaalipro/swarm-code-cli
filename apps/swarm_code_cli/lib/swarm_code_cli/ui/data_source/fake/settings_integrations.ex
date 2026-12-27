@@ -3529,8 +3529,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
         config
         |> Map.keys()
         |> Enum.reject(
-          &(&1 in @ignored_top or &1 in @denied or &1 in ~w(hooks profiles permissions))
+          &(&1 in @ignored_top or &1 in @denied or &1 in ~w(hooks profiles permissions sandbox))
         ),
+      "sandbox" => if(config["sandbox"] == "workspace-write", do: "workspace-write"),
       "ignored_entries" => ignored_entries(config),
       "hooks" => Map.new(@hook_events, &{&1, config |> Map.get("hooks", %{}) |> Map.get(&1, [])}),
       "profiles" => Map.get(config, "profiles", %{}),
@@ -3562,7 +3563,19 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
             "severity" => "warning"
           }
 
-    Enum.sort_by(unknown_events, & &1["path"]) ++ Enum.sort_by(profile_keys, & &1["path"])
+    # The service's words (`Settings.ProjectConfig`).
+    sandbox =
+      for value when value not in [nil, "workspace-write"] <- [config["sandbox"]],
+          do: %{
+            "path" => "sandbox",
+            "reason" =>
+              "#{Jason.encode!(value)} is not \"workspace-write\", the only value · " <>
+                "commands run without a sandbox",
+            "severity" => "error"
+          }
+
+    Enum.sort_by(unknown_events, & &1["path"]) ++
+      Enum.sort_by(profile_keys, & &1["path"]) ++ sandbox
   end
 
   defp hooks_need_confirmation?(state, ref, content, attrs) do
@@ -3719,6 +3732,9 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
     cond do
       path not in Enum.map(ignored_entries(config), & &1["path"]) ->
         {:error, "only an ignored entry can be removed here"}
+
+      path == "sandbox" ->
+        {:ok, Map.delete(config, path), "Removed #{path}"}
 
       String.starts_with?(path, "hooks.") ->
         event = String.replace_prefix(path, "hooks.", "")
@@ -4118,6 +4134,7 @@ defmodule SwarmCodeCLI.UI.DataSource.Fake.SettingsIntegrations do
         "allow" => ["run_command(mix test*)"],
         "deny" => ["run_command(rm -rf *)"]
       },
+      "sandbox" => "workspace-write",
       "x-custom" => true
     }
   end

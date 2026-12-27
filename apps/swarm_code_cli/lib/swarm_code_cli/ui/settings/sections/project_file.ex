@@ -25,6 +25,8 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ProjectFile do
 
   @rules_hint "Edit .swarm_code/config.json; ncode reads it for trusted projects only."
 
+  @sandbox_hint "Writes stay in the project and the temp folders; no network unless in full access."
+
   @impl true
   def loads(ctx) do
     case project_id(ctx) do
@@ -52,6 +54,7 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ProjectFile do
           ignored_keys(config, id) ++
           hooks(config, ctx, id) ++
           rules(config) ++
+          sandbox(config) ++
           ignored_entries(config, id) ++ profiles(config, id)
     end
   end
@@ -597,6 +600,25 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ProjectFile do
       end
 
     [Row.heading("permission rules", [{@rules_hint, :text_faint}]) | rows]
+  end
+
+  # To read only: the file is edited as text (`e`).
+  defp sandbox(config) do
+    case get(config, :sandbox) do
+      mode when is_binary(mode) ->
+        [
+          Row.heading("the model's commands", [{@sandbox_hint, :text_faint}]),
+          %Row{
+            id: "pf:sandbox",
+            kind: :info,
+            label: "sandbox",
+            value: [{mode, :text_primary}]
+          }
+        ]
+
+      _ ->
+        []
+    end
   end
 
   defp event_hooks(hooks, event) when is_map(hooks) do

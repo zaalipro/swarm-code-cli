@@ -33,6 +33,14 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ProjectConfigTest do
     )
   end
 
+  # Whether this system has the sandbox is read once and kept.
+  defp available!(value) do
+    key = {SwarmCode.Domain.Tools.Sandbox, :available}
+    before = :persistent_term.get(key, :unknown)
+    on_exit(fn -> :persistent_term.put(key, before) end)
+    :persistent_term.put(key, value)
+  end
+
   defp decoded(project), do: project |> config_path() |> File.read!() |> Jason.decode!()
 
   describe "the record" do
@@ -102,6 +110,52 @@ defmodule SwarmCode.Daemon.Service.Settings.C74ProjectConfigTest do
              ]
 
       assert fields["denied"] == ["tavily_api_key"]
+    end
+
+    test "the sandbox is told, and a value the engine does not know is listed as ignored", c do
+      available!(true)
+
+      told = fn value ->
+        File.write!(config_path(c.ailogic), Jason.encode!(value))
+        fields = record!(c.ailogic)
+        entries = Enum.map(fields["ignored_entries"], &{&1["path"], &1["reason"], &1["severity"]})
+        assert fields["unknown_keys"] == []
+        {fields["sandbox"], entries}
+      end
+
+      assert told.(%{"sandbox" => "workspace-write"}) == {"workspace-write", []}
+      assert told.(%{}) == {nil, []}
+      assert told.(%{"sandbox" => nil}) == {nil, []}
+
+      for {value, shown} <- [
+            {"workspace_write", ~s("workspace_write")},
+            {true, "true"},
+            {"off", ~s("off")},
+            {%{"mode" => "x"}, ~s({"mode":"x"})}
+          ] do
+        reason =
+          ~s(#{shown} is not "workspace-write", the only value · commands run without a sandbox)
+
+        assert told.(%{"sandbox" => value}) == {nil, [{"sandbox", reason, "error"}]}
+        assert SwarmCode.Domain.Tools.Sandbox.mode(%{project_root: c.ailogic.root_path}) == :off
+      end
+
+      # It goes as every ignored entry does; one the engine follows stays.
+      assert {:ok, %{status: :accepted}} =
+               run(c, "project_config.remove_entry", %{"path" => "sandbox"})
+
+      assert decoded(c.ailogic) == %{}
+      told.(%{"sandbox" => "workspace-write"})
+
+      assert {:ok, %{status: :rejected}} =
+               run(c, "project_config.remove_entry", %{"path" => "sandbox"})
+
+      # Where the system has no sandbox the page does not promise one.
+      available!(false)
+
+      assert told.(%{"sandbox" => "workspace-write"}) ==
+               {"workspace-write",
+                [{"sandbox", "needs macOS · commands run without a sandbox", "warning"}]}
     end
 
     test "invalid JSON is reported with its position (AT7); writes are refused", c do
