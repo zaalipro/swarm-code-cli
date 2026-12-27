@@ -22,6 +22,8 @@ defmodule SwarmCode.Daemon.Service do
   # the socket's cleanup always runs inside it.
   @shutdown_ms 5_000
   @terminate_ms 4_000
+  # What the connections get to say why they close when the backend is gone.
+  @goodbye_ms 250
   use GenServer, shutdown: @shutdown_ms
   import Bitwise
   require Logger
@@ -141,8 +143,10 @@ defmodule SwarmCode.Daemon.Service do
   end
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _, _}, %{backend_monitor: ref} = state),
-    do: {:stop, :normal, state}
+  def handle_info({:DOWN, ref, :process, _, _}, %{backend_monitor: ref} = state) do
+    await_clients(state.clients)
+    {:stop, :normal, state}
+  end
 
   def handle_info({:EXIT, pid, _}, %{acceptor: pid} = state), do: {:stop, :normal, state}
   def handle_info({:EXIT, pid, _}, %{clients: pid} = state), do: {:stop, :normal, state}
@@ -156,6 +160,26 @@ defmodule SwarmCode.Daemon.Service do
     stop_within(state.clients, &Supervisor.stop(&1, :normal, &2), deadline)
     stop_within(state[:desktop_watch], &GenServer.stop(&1, :normal, &2), deadline)
     cleanup(state.path, state.stat)
+  end
+
+  # Each connection watches the backend too, and ends by itself once it has logged why. One that
+  # is ended from here says nothing. One that is still greeting has no backend to watch.
+  defp await_clients(clients) do
+    refs =
+      for {_, pid, _, _} when is_pid(pid) <- DynamicSupervisor.which_children(clients),
+          do: Process.monitor(pid)
+
+    deadline = System.monotonic_time(:millisecond) + @goodbye_ms
+
+    Enum.each(refs, fn ref ->
+      receive do
+        {:DOWN, ^ref, :process, _, _} -> :ok
+      after
+        max(deadline - System.monotonic_time(:millisecond), 0) -> :ok
+      end
+    end)
+  catch
+    :exit, _reason -> :ok
   end
 
   # Gate C (Service.terminate): the clients and then the watch share one
