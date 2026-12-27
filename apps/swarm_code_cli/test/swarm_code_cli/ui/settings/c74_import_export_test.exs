@@ -426,6 +426,52 @@ defmodule SwarmCodeCLI.UI.Settings.C74ImportExportTest do
     assert page_text(state) =~ "Import · /nc-term/work/in/s.json"
   end
 
+  test "the page says what an import refused and what is left to paste" do
+    {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
+    {state, _} = press(state, "key:transfer.import", :enter)
+    {state, effects} = type_path(state, "in/s.json")
+    {state, _} = answer(state, preview_request(effects), "pv1")
+    {state, _} = state |> task_delta("pv1", :done) |> load_view("pv1", preview_rows())
+    {state, _} = press(state, "imp:apply", :enter)
+    refute page_text(state) =~ "Imported"
+
+    applied = fn task_state, rows ->
+      tasks =
+        Map.put(state.settings.tasks, "ap1", %{
+          "task_id" => "ap1",
+          "action" => "import.apply",
+          "attributes" => %{"preview_id" => "pv1", "rows" => ["1", "2"]},
+          "state" => task_state,
+          "message" => nil,
+          "received_at_ms" => 9
+        })
+
+      views =
+        if rows,
+          do:
+            Map.put(state.settings.data.task_views, "ap1", %{
+              summary: %{"counts" => %{"accepted" => 300, "rejected" => 1}},
+              pages: %{nil => rows}
+            }),
+          else: state.settings.data.task_views
+
+      data = %{state.settings.data | task_views: views}
+      page_text(%{state | settings: %{state.settings | tasks: tasks, data: data}})
+    end
+
+    assert applied.("running", nil) =~ "◷ importing"
+
+    text =
+      applied.("done", [
+        %{"id" => "1", "status" => "rejected", "message" => "must be 1 to 64"},
+        %{"id" => "2", "status" => "accepted", "message" => "paste --api-key after import"}
+      ])
+
+    assert text =~ "✓ Imported: 300 changed, 1 not"
+    assert text =~ "✗ limits.max_concurrent_agents · must be 1 to 64"
+    assert text =~ "terminal.panel · paste --api-key after import"
+  end
+
   test "a file typed again waits for its own preview, never the one before" do
     {state, _fake} = opened(:import_export, put: [launch_facts: @facts])
     {state, _} = press(state, "key:transfer.import", :enter)

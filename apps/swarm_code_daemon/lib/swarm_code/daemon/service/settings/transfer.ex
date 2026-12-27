@@ -7,14 +7,25 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     exclusively, fsynced, renamed; removed on every failure path — the task
     traps exits so a cancel still runs its `after`). No secret is ever
     written: API keys are `"<secret: set>"`, MCP env/header values too unless
-    *include plain MCP values* is on, and a secret-looking one always.
+    *include plain MCP values* is on, and a secret-looking one always. In a
+    server's arguments and in an address only the secret itself is replaced
+    (`SecretPattern.mask_args/1`, `mask_url/1`). The MCP servers are the
+    global ones and those of this project.
   - `import.preview` reads a file (≤ 1 MiB), refuses one that carries a
     secret, and lists what would change as rows (≤ 2 000); the parsed file
     stays in the task cache for 10 minutes.
   - `import.apply` applies the ticked rows: providers, search, MCP servers and
     pricing first (records matched by name or kind), then the scalars in one
-    `values.patch` whose `expected` are the preview's `now` values; terminal
-    rows go back to the client.
+    `values.patch` whose `expected` are the preview's `now` values, sent again
+    without the values it refused; terminal rows go back to the client.
+
+  A hidden place keeps the saved value of that place: an argument is found by
+  its flag, its name or its neighbours, an address by the rest of it. A new
+  record without one is saved with the place empty (a server or a search
+  provider turned off) and its row says what to paste. A row that would lose a
+  saved secret for an empty place is refused. A project's server is added to
+  the current project, turned off, and a name that a server of another scope
+  has is refused: names are unique across all projects.
 
   A model value travels as `{"provider": name, "model"}` in the file (provider
   ids differ between databases) and is resolved by name when applied.
@@ -30,7 +41,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
   @format "swarmcode-settings"
   @formats [@format, "ncode-settings"]
   @version 1
-  @secret "<secret: set>"
+  @secret SecretPattern.mark()
   @scopes ~w(global terminal project providers search mcp pricing lsp desktop_keys)
   @max_file 1_048_576
   @max_rows 2_000
@@ -199,7 +210,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
         "project" -> Map.put(acc, "project", project_values(ctx))
         "providers" -> Map.put(acc, "providers", Enum.map(Providers.list(), &provider_out/1))
         "search" -> Map.put(acc, "search_providers", Enum.map(Search.list(), &search_out/1))
-        "mcp" -> Map.put(acc, "mcp_servers", Enum.map(MCP.list(), &mcp_out(&1, plain?)))
+        "mcp" -> Map.put(acc, "mcp_servers", Enum.map(servers(ctx), &mcp_out(&1, plain?)))
         "pricing" -> Map.put(acc, "pricing", (row && row.pricing) || %{})
         "lsp" -> Map.put(acc, "lsp", (row && row.lsp_servers) || %{})
         "desktop_keys" -> Map.put(acc, "desktop_keys", (row && row.keybindings) || %{})
@@ -253,7 +264,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     %{
       "name" => p.name,
       "kind" => p.kind,
-      "base_url" => p.base_url,
+      "base_url" => SecretPattern.mask_url(p.base_url),
       "models" => p.models || [],
       "default_model" => p.default_model,
       "fallbacks" => p.fallbacks,
@@ -267,20 +278,25 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     %{
       "kind" => s.kind,
       "enabled" => s.enabled,
-      "base_url" => s.base_url,
+      "base_url" => SecretPattern.mask_url(s.base_url),
       "position" => s.position,
       "api_key" => if(blank?(s.api_key), do: nil, else: @secret)
     }
   end
+
+  defp servers(ctx), do: Enum.filter(MCP.list(), &(&1.project_id in [nil, project_id(ctx)]))
+
+  defp project_id(%Context{project: %{id: id}}), do: id
+  defp project_id(_ctx), do: nil
 
   defp mcp_out(server, plain?) do
     %{
       "name" => server.name,
       "transport" => server.transport,
       "command" => server.command,
-      "args" => server.args || [],
+      "args" => SecretPattern.mask_args(server.args || []),
       "env" => masked_kv(server.env, plain?),
-      "url" => server.url,
+      "url" => SecretPattern.mask_url(server.url),
       "headers" => masked_kv(server.headers, plain?),
       "enabled" => server.enabled,
       "scope" => if(server.project_id, do: "project", else: "global"),
@@ -393,7 +409,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
         terminal_rows(document["terminal"], terminal) ++
         provider_rows(document["providers"]) ++
         search_rows(document["search_providers"]) ++
-        mcp_rows(document["mcp_servers"]) ++ pricing_rows(document["pricing"])
+        mcp_rows(document["mcp_servers"], ctx) ++ pricing_rows(document["pricing"])
 
     rows
     |> Enum.take(@max_rows)
@@ -492,22 +508,22 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
   defp terminal_rows(_, _current), do: []
 
   defp provider_rows(providers) do
-    existing = Map.new(Providers.list(), &{&1.name, provider_out(&1)})
+    existing = Map.new(Providers.list(), &{&1.name, &1})
 
     Enum.flat_map(List.wrap(providers), fn
       %{"name" => name} = p when is_binary(name) and name != "" ->
-        now = existing[name] && Map.delete(existing[name], "api_key")
+        saved = existing[name]
+        now = saved && saved |> provider_out() |> Map.delete("api_key")
+        address = fill_url(p["base_url"], saved && saved.base_url)
+        status = if now == provider_shown(p) and address.same?, do: "same", else: "change"
+        main = row("providers", "provider:" <> name, now, provider_shown(p), status)
 
-        after_value =
-          p |> Map.take(Map.keys(provider_out(%Providers.Provider{}))) |> Map.delete("api_key")
+        key =
+          if p["api_key"] == @secret and (saved == nil or blank?(saved.api_key)),
+            do: ["api_key"],
+            else: []
 
-        status = if now == after_value, do: "same", else: "change"
-        main = row("providers", "provider:" <> name, now, after_value, status)
-
-        if p["api_key"] == @secret and
-             (existing[name] == nil or existing[name]["api_key"] == nil),
-           do: [main, secret_row("providers", "provider:#{name}.api_key")],
-           else: [main]
+        [main | secret_rows("providers", "provider:" <> name, key ++ address.missing)]
 
       other ->
         [row("providers", "provider", nil, other, "invalid", "a provider needs a name")]
@@ -515,24 +531,24 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
   end
 
   defp search_rows(rows) do
-    existing = Map.new(Search.list(), &{&1.kind, search_out(&1)})
+    existing = Map.new(Search.list(), &{&1.kind, &1})
     kinds = Search.engine_kinds() ++ Search.reader_kinds()
 
     Enum.flat_map(List.wrap(rows), fn
       %{"kind" => kind} = s when is_binary(kind) ->
         if kind in kinds do
-          now = existing[kind] && Map.delete(existing[kind], "api_key")
+          saved = existing[kind]
+          now = saved && saved |> search_out() |> Map.delete("api_key")
+          address = fill_url(s["base_url"], saved && saved.base_url)
+          status = if now == search_shown(s) and address.same?, do: "same", else: "change"
+          main = row("search", "search:" <> kind, now, search_shown(s), status)
 
-          after_value =
-            s |> Map.take(~w(kind enabled base_url position)) |> Map.put_new("kind", kind)
+          key =
+            if s["api_key"] == @secret and (saved == nil or blank?(saved.api_key)),
+              do: ["api_key"],
+              else: []
 
-          status = if now == after_value, do: "same", else: "change"
-          main = row("search", "search:" <> kind, now, after_value, status)
-
-          if s["api_key"] == @secret and
-               (existing[kind] == nil or existing[kind]["api_key"] == nil),
-             do: [main, secret_row("search", "search:#{kind}.api_key")],
-             else: [main]
+          [main | secret_rows("search", "search:" <> kind, key ++ address.missing)]
         else
           [row("search", "search:" <> kind, nil, s, "invalid", "not a search provider")]
         end
@@ -542,27 +558,99 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     end)
   end
 
-  defp mcp_rows(servers) do
-    existing = Map.new(MCP.list(), &{&1.name, &1})
+  defp mcp_rows(servers, ctx) do
+    existing = MCP.list()
 
     Enum.flat_map(List.wrap(servers), fn
       %{"name" => name} = s when is_binary(name) and name != "" ->
-        current = existing[name]
-        now = current && mcp_out(current, false)
-        after_value = Map.take(s, Map.keys(mcp_out(%MCP.Server{}, false)))
-        status = if now == after_value, do: "same", else: "change"
+        case saved_server(s, existing, ctx) do
+          {:ok, current} ->
+            now = current && mcp_out(current, false)
+            args = fill_args(s["args"], current && current.args)
+            address = fill_url(s["url"], current && current.url)
+            same? = now == mcp_shown(s) and args.same? and address.same?
+            status = if same?, do: "same", else: "change"
 
-        secrets =
-          for part <- ["env", "headers"],
-              {key, @secret} <- map_or_empty(s[part]),
-              current == nil or not Map.has_key?(saved_kv(current, part), key),
-              do: secret_row("mcp", "mcp:#{name}.#{part}.#{key}")
+            hidden =
+              for part <- ["env", "headers"],
+                  {key, @secret} <- map_or_empty(s[part]),
+                  current == nil or not Map.has_key?(saved_kv(current, part), key),
+                  do: "#{part}.#{key}"
 
-        [row("mcp", "mcp:" <> name, now, after_value, status) | secrets]
+            places = hidden ++ Enum.map(args.missing, &("args." <> &1)) ++ url_places(address)
+
+            [
+              row("mcp", "mcp:" <> name, now, mcp_shown(s), status)
+              | secret_rows("mcp", "mcp:" <> name, places)
+            ]
+
+          {:error, words} ->
+            [row("mcp", "mcp:" <> name, nil, mcp_shown(s), "invalid", words)]
+        end
 
       other ->
         [row("mcp", "mcp", nil, other, "invalid", "a server needs a name")]
     end)
+  end
+
+  # The saved server a file's one goes to, nil for a new one. Names are unique across all
+  # projects, so the name can be taken where this file must not write.
+  defp saved_server(%{"name" => name} = s, servers, ctx) do
+    project = project_id(ctx)
+    saved = Enum.find(servers, &(&1.name == name))
+
+    cond do
+      s["scope"] == "project" and project == nil ->
+        {:error, "a project's server: import it from the folder of that project"}
+
+      saved == nil ->
+        {:ok, nil}
+
+      saved.project_id == if(s["scope"] == "project", do: project) ->
+        {:ok, saved}
+
+      not Map.has_key?(s, "scope") and saved.project_id == project ->
+        {:ok, saved}
+
+      true ->
+        owner =
+          case saved.project_id do
+            nil -> "a global server"
+            ^project -> "a server of this project"
+            _other -> "a server of another project"
+          end
+
+        {:error, "#{owner} has this name; rename one of the two"}
+    end
+  end
+
+  # What a row shows of a file's record. A file written before arguments and addresses
+  # were hidden can hold a secret there, and the screen never does.
+  defp provider_shown(p) do
+    p
+    |> Map.take(Map.keys(provider_out(%Providers.Provider{})))
+    |> Map.delete("api_key")
+    |> shown("base_url", &SecretPattern.mask_url/1)
+  end
+
+  defp search_shown(s),
+    do:
+      s
+      |> Map.take(~w(kind enabled base_url position))
+      |> shown("base_url", &SecretPattern.mask_url/1)
+
+  defp mcp_shown(s) do
+    s
+    |> Map.take(Map.keys(mcp_out(%MCP.Server{}, false)))
+    |> shown("url", &SecretPattern.mask_url/1)
+    |> shown("args", &if(is_list(&1), do: SecretPattern.mask_args(&1), else: &1))
+  end
+
+  defp shown(record, key, mask) do
+    case record do
+      %{^key => value} -> %{record | key => mask.(value)}
+      _ -> record
+    end
   end
 
   defp saved_kv(server, "env"), do: server.env || %{}
@@ -611,8 +699,18 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
       "message" => message
     }
 
-  defp secret_row(scope, key),
-    do: row(scope, key, nil, nil, "secret_skipped", "paste the key after import")
+  defp secret_rows(scope, record, places) do
+    for place <- places,
+        do:
+          row(
+            scope,
+            "#{record}.#{place}",
+            nil,
+            nil,
+            "secret_skipped",
+            "paste the key after import"
+          )
+  end
 
   defp counts(rows), do: Enum.frequencies_by(rows, & &1["status"])
 
@@ -624,7 +722,7 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
     {records, rest} = Enum.split_with(ticked, &(&1["scope"] in ~w(providers search mcp pricing)))
     {terminal, scalars} = Enum.split_with(rest, &(&1["scope"] == "terminal"))
 
-    record_results = Enum.map(records, &safe_apply(&1, document))
+    record_results = Enum.map(records, &safe_apply(&1, document, ctx))
     scalar_results = apply_scalars(scalars, ctx)
 
     terminal_results =
@@ -636,7 +734,12 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
           row["status"] != "change",
           do: %{"id" => row["id"], "status" => "skipped", "message" => row["message"]}
 
-    results = record_results ++ scalar_results ++ terminal_results ++ skipped
+    # What a person has to read comes first: a terminal shows the first page.
+    results =
+      Enum.sort_by(
+        record_results ++ scalar_results ++ terminal_results ++ skipped,
+        &(&1["message"] == nil)
+      )
 
     {:ok,
      %{
@@ -646,82 +749,77 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
      }}
   end
 
-  defp safe_apply(row, document) do
-    apply_record(row, document)
+  defp safe_apply(row, document, ctx) do
+    apply_record(row, document, ctx)
   rescue
     _ -> %{"id" => row["id"], "status" => "rejected", "message" => "could not be saved"}
   catch
     :exit, _ -> %{"id" => row["id"], "status" => "rejected", "message" => "could not be saved"}
   end
 
-  defp apply_record(%{"scope" => "providers", "after" => attrs} = row, _document) do
+  defp apply_record(%{"scope" => "providers"} = row, document, _ctx) do
+    p = file_record(document["providers"], row, &provider_shown/1)
+    saved = Enum.find(Providers.list(), &(&1.name == p["name"]))
+    address = fill_url(p["base_url"], saved && saved.base_url)
+
     fields =
-      Map.take(
-        attrs,
+      p
+      |> Map.take(
         ~w(name kind base_url models default_model fallbacks effort_levels model_effort_levels)
       )
+      |> Map.replace("base_url", address.value)
 
-    result =
-      case Enum.find(Providers.list(), &(&1.name == attrs["name"])) do
-        nil -> Providers.create(fields)
-        provider -> Providers.update(provider, fields)
-      end
-
-    record_result(row, result)
-  end
-
-  # A search provider that needs a key stays off until one is pasted.
-  defp apply_record(%{"scope" => "search", "after" => attrs} = row, _document) do
-    fields = Map.take(attrs, ~w(enabled base_url position))
-    enabling? = fields["enabled"] == true
-
-    case Search.upsert(attrs["kind"], fields) do
-      {:error, _changeset} when enabling? ->
-        case Search.upsert(attrs["kind"], Map.put(fields, "enabled", false)) do
-          {:ok, _} ->
-            %{
-              "id" => row["id"],
-              "status" => "accepted",
-              "message" => "paste the key after import, then turn it on"
-            }
-
-          other ->
-            record_result(row, other)
-        end
-
-      result ->
-        record_result(row, result)
+    if lost?([address]) do
+      refused(row, address.missing)
+    else
+      result = if saved, do: Providers.update(saved, fields), else: Providers.create(fields)
+      row |> record_result(result) |> said(paste(address.missing, false))
     end
   end
 
-  defp apply_record(%{"scope" => "mcp", "after" => attrs} = row, _document) do
-    current = Enum.find(MCP.list(), &(&1.name == attrs["name"]))
-    {env, dropped_env} = keep_secrets(attrs["env"], current && current.env)
-    {headers, dropped_headers} = keep_secrets(attrs["headers"], current && current.headers)
+  # A search provider that needs a key, or has a hidden place in its address,
+  # stays off until that is pasted.
+  defp apply_record(%{"scope" => "search"} = row, document, _ctx) do
+    s = file_record(document["search_providers"], row, &search_shown/1)
+    saved = Search.get(s["kind"])
+    address = fill_url(s["base_url"], saved && saved.base_url)
+    on? = s["enabled"] == true
 
     fields =
-      attrs
-      |> Map.take(~w(name transport command args url enabled disabled_tools))
-      |> Map.merge(%{"env" => env, "headers" => headers})
+      s
+      |> Map.take(~w(enabled base_url position))
+      |> Map.replace("base_url", address.value)
 
-    result =
-      case current do
-        nil -> MCP.create(fields)
-        server -> MCP.update(server, fields)
+    fields = if address.missing == [], do: fields, else: Map.put(fields, "enabled", false)
+
+    if lost?([address]) do
+      refused(row, address.missing)
+    else
+      case Search.upsert(s["kind"], fields) do
+        {:error, _changeset} when on? and address.missing == [] ->
+          result = Search.upsert(s["kind"], Map.put(fields, "enabled", false))
+          row |> record_result(result) |> said("paste the key after import, then turn it on")
+
+        result ->
+          row |> record_result(result) |> said(paste(address.missing, on?))
       end
-
-    dropped = dropped_env ++ dropped_headers
-
-    case record_result(row, result) do
-      %{"status" => "accepted"} = ok when dropped != [] ->
-        %{ok | "message" => "paste #{Enum.join(dropped, ", ")} after import"}
-
-      other ->
-        other
     end
   end
 
-  defp apply_record(%{"scope" => "pricing", "key_or_record" => "pricing:" <> model} = row, _doc) do
+  defp apply_record(%{"scope" => "mcp"} = row, document, ctx) do
+    s = file_record(document["mcp_servers"], row, &mcp_shown/1)
+
+    case saved_server(s, MCP.list(), ctx) do
+      {:ok, current} -> apply_server(row, s, current, ctx)
+      {:error, words} -> %{"id" => row["id"], "status" => "rejected", "message" => words}
+    end
+  end
+
+  defp apply_record(
+         %{"scope" => "pricing", "key_or_record" => "pricing:" <> model} = row,
+         _doc,
+         _ctx
+       ) do
     current = (Values.settings_row() || %{pricing: %{}}).pricing || %{}
 
     record_result(
@@ -729,6 +827,171 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
       SwarmCode.Domain.Settings.update(%{pricing: Map.put(current, model, row["after"])})
     )
   end
+
+  defp apply_server(row, s, current, ctx) do
+    {env, no_env} = keep_secrets(s["env"], current && current.env)
+    {headers, no_headers} = keep_secrets(s["headers"], current && current.headers)
+    args = fill_args(s["args"], current && current.args)
+    address = fill_url(s["url"], current && current.url)
+    places = args.missing ++ url_places(address)
+    names = no_env ++ no_headers ++ places
+
+    # A server that lacks a part of its command, and a new one that lacks any value,
+    # could only fail to start. A project's server is new here: its owner turns it on.
+    of_project? = current == nil and s["scope"] == "project"
+    off? = of_project? or places != [] or (current == nil and names != [])
+
+    fields =
+      s
+      |> Map.take(~w(name transport command args url enabled disabled_tools))
+      |> Map.replace("args", args.value)
+      |> Map.replace("url", address.value)
+      |> Map.merge(%{"env" => env, "headers" => headers})
+
+    fields = if off?, do: Map.put(fields, "enabled", false), else: fields
+    fields = if of_project?, do: Map.put(fields, "project_id", project_id(ctx)), else: fields
+
+    if lost?([args, address]) do
+      refused(row, places)
+    else
+      result = if current, do: MCP.update(current, fields), else: MCP.create(fields)
+      added = if of_project?, do: "a project's server: added to this project, turned off"
+      words = [added, paste(names, off? and s["enabled"] != false)]
+      row |> record_result(result) |> said(words |> Enum.reject(&is_nil/1) |> Enum.join("; "))
+    end
+  end
+
+  # The row shows its record without secrets; the values are in the file.
+  defp file_record(records, %{"after" => after_value}, shown),
+    do: Enum.find(List.wrap(records), after_value, &(is_map(&1) and shown.(&1) == after_value))
+
+  defp paste([], _turn_on?), do: nil
+
+  defp paste(names, turn_on?),
+    do:
+      "paste #{Enum.join(names, ", ")} after import" <>
+        if(turn_on?, do: ", then turn it on", else: "")
+
+  defp said(%{"status" => "accepted"} = result, words) when words not in [nil, ""],
+    do: %{result | "message" => words}
+
+  defp said(result, _words), do: result
+
+  defp refused(row, places) do
+    words =
+      "nothing was changed: the file hides the value of #{Enum.join(places, ", ")}, " <>
+        "and none of the saved ones is for it; change it by hand"
+
+    %{"id" => row["id"], "status" => "rejected", "message" => words}
+  end
+
+  ## ----------------------------------------------------------- hidden places
+
+  # A file's arguments or address with the saved values at its hidden places: `value`, the
+  # names of the places without one (`missing`, left empty in `value`), whether it is what
+  # is saved (`same?`), and whether a saved secret is not in it any more (`loses?`).
+  defp fill_args(args, saved) when is_list(args) do
+    saved = saved || []
+    shown = SecretPattern.mask_args(saved)
+    places = places(args)
+
+    have =
+      shown
+      |> places()
+      |> Enum.group_by(&elem(&1, 0), fn {_key, i} -> Enum.at(saved, i) end)
+
+    values =
+      places
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+      |> Enum.flat_map(fn {key, indexes} -> saved_values(indexes, Map.get(have, key, [])) end)
+      |> Map.new()
+
+    missing = Enum.reject(places, fn {_key, i} -> Map.has_key?(values, i) end)
+    empty = MapSet.new(Enum.flat_map(missing, &left_out/1))
+
+    value =
+      for {arg, i} <- Enum.with_index(args),
+          i not in empty,
+          do: Map.get(values, i) || without_mark(arg)
+
+    %{
+      value: value,
+      missing: Enum.map(missing, &place_name/1),
+      same?: value == saved,
+      loses?: have |> Map.values() |> List.flatten() |> Enum.any?(&(&1 not in value))
+    }
+  end
+
+  defp fill_args(args, _saved), do: %{value: args, missing: [], same?: true, loses?: false}
+
+  # As many saved values as places: one for each, in order. One value for all of them is
+  # as certain. Else nothing says which belongs where.
+  defp saved_values(indexes, saved) when length(indexes) == length(saved),
+    do: Enum.zip(indexes, saved)
+
+  defp saved_values(indexes, saved) do
+    case Enum.uniq(saved) do
+      [value] -> Enum.map(indexes, &{&1, value})
+      _none_or_several -> []
+    end
+  end
+
+  # The hidden places of a list of arguments, each with what tells it from the others: the
+  # text around the mark, else the flag before it, else both neighbours.
+  defp places(args) do
+    all = List.to_tuple(args)
+    at = fn i -> if i in 0..(tuple_size(all) - 1)//1, do: elem(all, i) end
+
+    for {arg, i} <- Enum.with_index(args), hidden?(arg) do
+      cond do
+        arg != @secret -> {arg, i}
+        SecretPattern.secret_flag?(at.(i - 1)) -> {{:after, at.(i - 1)}, i}
+        true -> {{at.(i - 1), at.(i + 1)}, i}
+      end
+    end
+  end
+
+  # An empty argument cannot be saved, and a flag without its value would take the next one.
+  defp left_out({{:after, _flag}, i}), do: [i - 1, i]
+  defp left_out({{_before, _next}, i}), do: [i]
+  defp left_out({_text, _i}), do: []
+
+  defp place_name({{:after, flag}, _i}), do: flag
+  defp place_name({{_before, _next}, i}), do: "argument #{i + 1}"
+
+  defp place_name({text, _i}) do
+    case Regex.run(~r/\A-{0,2}[A-Za-z_][A-Za-z0-9_.-]*(?=[=:][ \t]*<secret: set>\z)/, text) do
+      [name] -> name
+      nil -> String.slice(text, 0, 80)
+    end
+  end
+
+  defp fill_url(url, saved) do
+    {value, missing} =
+      cond do
+        not hidden?(url) -> {url, []}
+        is_binary(saved) and SecretPattern.mask_url(saved) == url -> {saved, []}
+        true -> {without_mark(url), ["base_url"]}
+      end
+
+    %{
+      value: value,
+      missing: missing,
+      same?: value == saved,
+      loses?: value != saved and SecretPattern.mask_url(saved) != saved
+    }
+  end
+
+  defp url_places(%{missing: []}), do: []
+  defp url_places(_address), do: ["url"]
+
+  defp hidden?(text), do: is_binary(text) and String.contains?(text, @secret)
+  defp without_mark(text) when is_binary(text), do: String.replace(text, @secret, "")
+  defp without_mark(other), do: other
+
+  # A saved secret gives way to what the file says, never to an empty place.
+  defp lost?(parts),
+    do: Enum.any?(parts, &(&1.missing != [])) and Enum.any?(parts, & &1.loses?)
 
   # `<secret: set>` keeps the saved value of that name, or leaves the entry out.
   defp keep_secrets(values, saved) do
@@ -779,35 +1042,50 @@ defmodule SwarmCode.Daemon.Service.Settings.Transfer do
         {changes ++ [change], Map.put(expected, entry.key, from_file(entry, row["now"], ids))}
       end)
 
-    by_key = Map.new(rows, &{&1["key_or_record"], &1["id"]})
+    answers =
+      changes
+      |> Enum.chunk_every(Registry.max_patch())
+      |> Enum.reduce(%{}, &Map.merge(&2, patch(&1, expected, ctx)))
 
-    changes
-    |> Enum.chunk_every(Registry.max_patch())
-    |> Enum.flat_map(fn chunk ->
-      keys = Enum.map(chunk, & &1["key"])
-
-      command = %Command{
-        action: "values.patch",
-        attributes: %{"changes" => chunk},
-        expected: Map.take(expected, keys),
-        request_id: ctx.request_id
-      }
-
-      case Values.command(command, ctx) do
-        {:ok, %Result{results: results}} ->
-          for r <- results,
-              do: %{
-                "id" => by_key[r.target],
-                "status" => Atom.to_string(r.status),
-                "message" => r.message
-              }
-
-        {:error, %Error{message: message}} ->
-          for key <- keys,
-              do: %{"id" => by_key[key], "status" => "rejected", "message" => message}
-      end
-    end)
+    for row <- rows, do: Map.put(answers[row["key_or_record"]], "id", row["id"])
   end
+
+  # One refused value makes `values.patch` write none of them, so the others go again
+  # without it, until none is refused or none is left.
+  defp patch(changes, expected, ctx) do
+    keys = Enum.map(changes, & &1["key"])
+
+    command = %Command{
+      action: "values.patch",
+      attributes: %{"changes" => changes},
+      expected: Map.take(expected, keys),
+      request_id: ctx.request_id
+    }
+
+    case Values.command(command, ctx) do
+      {:ok, %Result{results: results}} ->
+        {held, answered} = Enum.split_with(results, &(&1.status == :skipped))
+        answers = Map.new(answered, &{&1.target, scalar_answer(&1)})
+        held_keys = MapSet.new(held, & &1.target)
+
+        if held == [] or answered == [] do
+          Map.merge(Map.new(held, &{&1.target, scalar_answer(&1)}), answers)
+        else
+          changes
+          |> Enum.filter(&(&1["key"] in held_keys))
+          |> patch(expected, ctx)
+          |> Map.merge(answers)
+        end
+
+      {:error, %Error{message: message}} ->
+        Map.new(keys, &{&1, %{"status" => "rejected", "message" => message}})
+    end
+  end
+
+  defp scalar_answer(%{status: :conflict, message: nil}),
+    do: %{"status" => "conflict", "message" => "changed since the preview"}
+
+  defp scalar_answer(r), do: %{"status" => Atom.to_string(r.status), "message" => r.message}
 
   ## ------------------------------------------------------------------ values
 

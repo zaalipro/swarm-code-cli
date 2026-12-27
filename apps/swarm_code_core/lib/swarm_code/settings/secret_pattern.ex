@@ -8,6 +8,24 @@ defmodule SwarmCode.Settings.SecretPattern do
   start with a known token prefix (`sk_live_`, `ghp_`, `AKIA`) and URLs with a
   `user:password@` part. Masking only changes what the terminal shows, so the
   CLI may be stricter than the desktop.
+
+  `mask_args/1` and `mask_url/1` write `mark/0` over the secrets of a command
+  line and of an address, for a settings file that leaves this machine. They
+  are narrower than `secret_kv?/2`, because every place they hide has to be
+  pasted again on another machine. They hide
+
+    * the value of a name that ends like a credential (`--api-key X`,
+      `GITHUB_TOKEN=X`, `Authorization: X`, `"apiKey":"X"`, `-k X`), and of one
+      that has such a word in it, unless the value is plainly something else
+      (a number, a file, a short word);
+    * a value that can only be a key by its shape;
+    * the password or token before the `@` of an address, and what looks like
+      a key in its path and query.
+
+  They leave a name that says it is about something else (`--token-file`,
+  `--api-key-env`, `--max-tokens 4096`), a reference to a variable
+  (`${API_KEY}`) and an unnamed hash of a commit or an image. An unnamed value
+  without the shape of a key is not recognised.
   """
 
   @kv_key_source "(authorization|cookie|api[-_ ]?key|apikey|token|secret|password|credential)"
@@ -18,6 +36,23 @@ defmodule SwarmCode.Settings.SecretPattern do
 
   @token_prefixes ~w(sk_live_ sk_test_ rk_live_ sk-ant- sk-proj- ghp_ gho_ ghu_ ghs_ github_pat_
                      glpat- xoxa- xoxb- xoxp- xoxr- xapp- AKIA ASIA AIza hf_ tvly-)
+
+  # Prefixes that ordinary words have too (`hf_transfer`, `sk-learn`): these
+  # need more than the prefix.
+  @loose_prefixes ~w(sk- hf_ AKIA ASIA gsk_ ntn_ lin_api_ figd_ sbp_ pplx- xai- npm_)
+  @sure_prefixes @token_prefixes -- @loose_prefixes
+
+  @mark "<secret: set>"
+  # The mark while a text is read: one byte that no argument can hold.
+  @hole <<0>>
+
+  # A name that ends with one of these says what its value is, and it is no secret.
+  @about ~w(file files path dir directory folder env var variable name names id ids limit limits
+            count counts budget size length len type kind format url uri endpoint host issuer
+            audience scope scopes ttl timeout expiry expires seconds ms prefix suffix header mode
+            provider algorithm alg jar store manager cache usage window)
+  # What goes before `key` when it is no secret one.
+  @open_keys ~w(public publishable primary foreign sort partition group)
 
   @doc "The desktop's name rule (caseless)."
   @spec kv_key_regex() :: Regex.t()
@@ -71,6 +106,281 @@ defmodule SwarmCode.Settings.SecretPattern do
   end
 
   def hint(_secret), do: nil
+
+  ## ---------------------------------------------------- arguments and addresses
+
+  @doc "What stands in a settings file where a secret was."
+  @spec mark() :: String.t()
+  def mark, do: @mark
+
+  @doc "The arguments of a command with `mark/0` for each secret, one for one."
+  @spec mask_args([term()]) :: [term()]
+  def mask_args(args) when is_list(args) do
+    [nil | args]
+    |> Enum.zip(args)
+    |> Enum.map(fn
+      {before, arg} when is_binary(arg) -> marked(arg, &argument(before, &1))
+      {_before, other} -> other
+    end)
+  end
+
+  @doc "An address with `mark/0` for its password, its token and its secret parts."
+  @spec mask_url(term()) :: term()
+  def mask_url(url) when is_binary(url), do: marked(url, &address/1)
+  def mask_url(other), do: other
+
+  @doc "Whether the argument after `flag` is its value and a secret."
+  @spec secret_flag?(term()) :: boolean()
+  def secret_flag?(flag), do: flag?(flag) and level(flag) != nil
+
+  defp marked(text, mask),
+    do: text |> String.replace(@mark, @hole) |> mask.() |> String.replace(@hole, @mark)
+
+  # A flag's value is the next argument, unless that is a flag as well.
+  defp argument(before, arg) do
+    if flag?(before) and not next_flag?(arg), do: value(before, arg), else: value(nil, arg)
+  end
+
+  defp flag?(arg), do: is_binary(arg) and arg =~ ~r/\A--?[A-Za-z][A-Za-z0-9_.-]*\z/
+
+  # A key can begin with a dash, so `-9fQab` after a flag is its value.
+  defp next_flag?(arg), do: arg =~ ~r/\A(?:--[A-Za-z]|-[A-Za-z](?:[a-z-]*(?:=|\z)))/
+
+  defp value(name, text) do
+    level = level(name)
+
+    cond do
+      level != nil and not shown?(level, text) -> @hole
+      not about?(name) and text =~ ~r/\A[A-Za-z0-9_-]{32,}\z/ and mixed?(text) -> @hole
+      true -> text(text)
+    end
+  end
+
+  # `NAME=value`, `--flag=value` or `Header: value` as a whole, else what is in the text.
+  defp text(text) do
+    case Regex.run(~r/\A(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)(=|:(?!\/\/)[ \t]*)(.+)\z/s, text,
+           capture: :all_but_first
+         ) do
+      [name, sign, rest] -> name <> sign <> value(name, rest)
+      nil -> parts(text)
+    end
+  end
+
+  # Each pattern starts at the beginning of a word, so that a long text is read once.
+  defp parts(text) do
+    text =
+      Regex.replace(
+        ~r/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/,
+        text,
+        &address/1
+      )
+
+    text =
+      Regex.replace(
+        ~r/(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]++)((?:\\*["'])?[ \t]*[:=][ \t]*)(\\+["'].*?\\+["']|"(?:[^"\\]++|\\.)*+"|'[^']*'|[^\s"'\\&;,|<>(){}\[\]]+)/s,
+        text,
+        fn _all, name, sign, value -> name <> sign <> quoted(name, value) end
+      )
+
+    text =
+      Regex.replace(
+        ~r/(?<![A-Za-z0-9_-])(--?[A-Za-z][A-Za-z0-9_-]*)([ \t]+)("[^"]*"|'[^']*'|[^\s"'&;|<>()]+)/,
+        text,
+        fn all, flag, blank, value ->
+          if next_flag?(value), do: all, else: flag <> blank <> quoted(flag, value)
+        end
+      )
+
+    text =
+      Regex.replace(~r/\b(bearer[ \t]+)([^\s"'\\&;,|<>()]{4,})/i, text, fn _all, word, value ->
+        word <> if(shown?(:sure, value), do: value, else: @hole)
+      end)
+
+    Regex.replace(~r/(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]{5,}/, text, fn word ->
+      if token?(word), do: @hole, else: word
+    end)
+  end
+
+  # A named value in a text, with its quotes kept.
+  defp quoted(name, value) do
+    [open, inner, close] =
+      Regex.run(~r/\A(\\*["'])?(.*?)(\\*["'])?\z/s, value, capture: :all_but_first)
+      |> then(&Enum.take(&1 ++ ["", ""], 3))
+
+    level = level(name)
+    if level == nil or shown?(level, inner), do: value, else: open <> @hole <> close
+  end
+
+  ## ------------------------------------------------------------------ names
+
+  # How sure a name is about its value: `:sure` ends like a credential, `:key` is as
+  # often a file or a number, `:near` only has such a word in it.
+  defp level(nil), do: nil
+
+  defp level(name) do
+    words = words(name)
+    last = List.last(words)
+    joined = Enum.join(words, "_")
+
+    cond do
+      words == [] or hd(words) == "no" or last in @about ->
+        nil
+
+      last == "key" and Enum.at(words, -2) in @open_keys ->
+        nil
+
+      joined =~
+          ~r/(?:token|secret|password|passwd|passphrase|passcode|authorization|bearer|jwt|signature|api_?key|access_?key|auth_?key|secret_?key|basic_?auth|(?:^|_)(?:pass|pat|sig))\z/ ->
+        :sure
+
+      name == "-k" or (last == "key" and (tl(words) != [] or String.starts_with?(name, "-"))) ->
+        :key
+
+      last in ~w(keys tokens pwd credential credentials cookie cookies) ->
+        :key
+
+      joined =~
+          ~r/token(?!iz)|secret|passw|passphrase|credential|cookie|api_?key|(?:^|_)key(?:_|\z)/ ->
+        :near
+
+      true ->
+        nil
+    end
+  end
+
+  defp about?(nil), do: false
+  defp about?(name), do: name |> words() |> List.last() |> Kernel.in(@about)
+
+  # `--apiKey`, `API_KEY_2` and `-eAPI_KEY` in lower-case words, without a number at the end.
+  defp words(name) do
+    name
+    |> String.replace(~r/([a-z0-9])([A-Z])/, "\\1_\\2")
+    |> String.replace(~r/([A-Z])([A-Z][a-z])/, "\\1_\\2")
+    |> String.downcase()
+    |> String.replace(~r/[^a-z]*\z/, "")
+    |> String.split(~r/[^a-z0-9]+/, trim: true)
+  end
+
+  ## ----------------------------------------------------------------- values
+
+  # What is no secret whatever its name says.
+  defp shown?(_level, value) when value in ["", @hole, "true", "false"], do: true
+
+  defp shown?(level, value) do
+    # A variable that the command, or its shell, fills in.
+    value =~ ~r/\A(?:[A-Za-z]+[ \t]+)?\$(?:[A-Z_][A-Z0-9_]*|\{[^}]*\})\z/ or
+      (level != :sure and plain?(value)) or
+      (level == :near and value =~ ~r/\A[a-z]{1,12}(?:-[a-z]{1,12})*\z/)
+  end
+
+  defp plain?(value) do
+    value =~ ~r/\A[0-9][0-9_.]*\z/ or
+      value =~ ~r/\A(?:(?:~|\.{1,2})?[\/\\]|[A-Za-z]:\\|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/ or
+      value =~ ~r/\.(?:pem|key|crt|cer|p12|pfx|json|txt|env|ya?ml|toml|ini)\z/
+  end
+
+  # A key by its first letters, or a signed web token.
+  defp token?(word) do
+    loose = Enum.find(@loose_prefixes, &String.starts_with?(word, &1))
+    sure = Enum.find(@sure_prefixes, &String.starts_with?(word, &1))
+
+    cond do
+      sure != nil -> byte_size(word) >= byte_size(sure) + 4
+      loose != nil -> loose_key?(loose, String.replace_prefix(word, loose, ""))
+      true -> word =~ ~r/\AeyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\./
+    end
+  end
+
+  defp loose_key?("sk-", rest),
+    do: rest =~ ~r/[A-Za-z0-9]{12}/ or (byte_size(rest) >= 8 and rest =~ ~r/[A-Z0-9]/)
+
+  defp loose_key?(_prefix, rest), do: byte_size(rest) >= 8 and rest =~ ~r/[0-9]/
+
+  # A long run of small and capital letters and digits: no word, no hash.
+  defp mixed?(text) do
+    ~r/[A-Za-z0-9]{16,}/
+    |> Regex.scan(text)
+    |> Enum.any?(fn [run] -> run =~ ~r/[a-z]/ and run =~ ~r/[A-Z]/ and run =~ ~r/[0-9]/ end)
+  end
+
+  ## -------------------------------------------------------------- addresses
+
+  defp address(url) do
+    # A password may hold a `/`, which ends the host of every other address.
+    case Regex.run(
+           ~r/\A([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/?#@:\s\[]*:)(?!\d+(?:[\/?#]|\z))[^@\/?#]*[\/?#].*@(.*)\z/s,
+           url,
+           capture: :all_but_first
+         ) do
+      [user, host] -> split_address(user <> @hole <> "@" <> host)
+      nil -> split_address(url)
+    end
+  end
+
+  defp split_address(url) do
+    case Regex.run(
+           ~r/\A([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\/?#]*)([^?#]*)((?:\?[^#]*)?)((?:#.*)?)\z/s,
+           url,
+           capture: :all_but_first
+         ) do
+      [scheme, authority, path, query, fragment] ->
+        scheme <> authority(scheme, authority) <> path(path) <> query(query) <> query(fragment)
+
+      nil ->
+        url
+    end
+  end
+
+  defp authority(scheme, authority) do
+    case Regex.run(~r/\A(.*)@([^@]*)\z/s, authority, capture: :all_but_first) do
+      [info, host] -> userinfo(scheme, String.split(info, ":", parts: 2)) <> "@" <> host
+      nil -> authority
+    end
+  end
+
+  defp userinfo(_scheme, [user, password]) do
+    user = if token?(user), do: @hole, else: user
+    user <> ":" <> if(shown?(:sure, password), do: password, else: @hole)
+  end
+
+  # Alone before the `@` of a web address stands a token, elsewhere a user.
+  defp userinfo(scheme, [user]) do
+    web? = String.starts_with?(String.downcase(scheme), "http")
+    name? = user =~ ~r/\A[a-z][a-z._-]{0,15}\z/
+
+    if user != "" and (token?(user) or mixed?(user) or (web? and not name?)),
+      do: @hole,
+      else: user
+  end
+
+  defp path(path) do
+    path
+    |> String.split("/")
+    |> Enum.map_join("/", fn part ->
+      if token?(part) or mixed?(part) or
+           part =~ ~r/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i,
+         do: @hole,
+         else: part
+    end)
+  end
+
+  defp query(""), do: ""
+
+  defp query(<<sign::binary-size(1), rest::binary>>) do
+    sign <>
+      (rest
+       |> String.split("&")
+       |> Enum.map_join("&", fn pair ->
+         case String.split(pair, "=", parts: 2) do
+           [name, value] when name != "" -> name <> "=" <> query_value("--" <> name, value)
+           _other -> pair
+         end
+       end))
+  end
+
+  defp query_value(name, value) do
+    if mixed?(value) and not about?(name), do: @hole, else: value(name, value)
+  end
 
   defp token_prefix?(value) do
     trimmed = String.trim_leading(value)

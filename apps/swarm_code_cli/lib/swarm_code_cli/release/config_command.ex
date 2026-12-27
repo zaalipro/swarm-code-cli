@@ -1288,7 +1288,7 @@ defmodule SwarmCodeCLI.Release.ConfigCommand do
           print_plan(rows)
 
           if flags["--apply"],
-            do: {:applied, apply_import(preview, ctx)},
+            do: {:applied, rows, apply_import(preview, ctx)},
             else: {:planned, rows}
 
         other ->
@@ -1301,8 +1301,9 @@ defmodule SwarmCodeCLI.Release.ConfigCommand do
         out("Nothing was changed; add --apply to import.")
         @ok
 
-      {:ok, {:applied, {:ok, %{"rows" => results, "terminal" => terminal}}}} ->
+      {:ok, {:applied, rows, {:ok, %{"rows" => results, "terminal" => terminal}}}} ->
         cli = apply_terminal(terminal, env)
+        print_answers(rows, results)
         failed = Enum.count(results, &(&1["status"] in ["rejected", "conflict"]))
 
         out(
@@ -1311,7 +1312,7 @@ defmodule SwarmCodeCLI.Release.ConfigCommand do
 
         if failed > 0 or cli != @ok, do: max(cli, @failed), else: @ok
 
-      {:ok, {:applied, other}} ->
+      {:ok, {:applied, _rows, other}} ->
         answer_code(other, "import")
 
       {:ok, {:done, answer}} ->
@@ -1352,6 +1353,18 @@ defmodule SwarmCodeCLI.Release.ConfigCommand do
           show(row["now"]) <> " -> " <> show(row["after"])
         ]
       end
+    )
+  end
+
+  # What an import refused and why, and what is left to paste.
+  defp print_answers(rows, results) do
+    names = Map.new(rows, &{&1["id"], &1["key_or_record"]})
+
+    table(
+      for %{"status" => status, "message" => message} = result <- results,
+          status != "accepted" or message != nil,
+          status != "unchanged",
+          do: [status, names[result["id"]], message || ""]
     )
   end
 

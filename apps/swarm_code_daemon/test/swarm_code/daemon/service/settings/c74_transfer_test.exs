@@ -302,6 +302,425 @@ defmodule SwarmCode.Daemon.Service.Settings.C74TransferTest do
     # Export still writes the old name: "exports with mode 0600…" pins it above.
   end
 
+  ## ------------------------------------------- secrets outside env and headers
+
+  defp mcp!(attrs) do
+    {:ok, server} =
+      MCP.create(Map.merge(%{transport: "stdio", command: "npx", enabled: false}, attrs))
+
+    server
+  end
+
+  defp write!(fixture, name, fields) do
+    path = Path.join(fixture.dir, name)
+    base = %{"format" => "swarmcode-settings", "version" => 1}
+    File.write!(path, Jason.encode!(Map.merge(base, fields)))
+    path
+  end
+
+  defp preview!(ctx, path) do
+    command = C74S1.command("import.preview", target: %{"path" => path})
+    assert {:task, spec, _} = Settings.command(command, ctx)
+    assert {:ok, result} = run(spec)
+    result
+  end
+
+  # Preview the file, tick every change and answer the results by record.
+  defp import!(ctx, path) do
+    %{"rows" => rows} = result = preview!(ctx, path)
+    ids = for row <- rows, row["status"] == "change", do: row["id"]
+    command = C74S1.command("import.apply", attributes: %{"preview_id" => "p", "rows" => ids})
+    entry = %{state: "done", result: result}
+    ctx = %{ctx | task_results: %{{"import.preview", "p"} => entry}}
+    assert {:task, spec, _} = Settings.command(command, ctx)
+    assert {:ok, %{"rows" => results}} = run(spec)
+    names = Map.new(rows, &{&1["id"], &1["key_or_record"]})
+    Map.new(results, &{names[&1["id"]], &1})
+  end
+
+  defp stored(table), do: Repo.query!("SELECT * FROM #{table} ORDER BY id").rows
+
+  defp server(name), do: Enum.find(MCP.list(), &(&1.name == name))
+
+  @arguments [
+    "-y",
+    "pkg",
+    "--api-key",
+    "hunter2",
+    "--token=swordfish",
+    "-e",
+    "DB_PASSWORD=opensesame",
+    "postgres://me:letmein@db:5432/x",
+    "--port",
+    "3000"
+  ]
+  @secrets ~w(hunter2 swordfish opensesame letmein xyzzy plugh)
+
+  test "the secrets of arguments and addresses stay out of the file", fixture do
+    mcp!(%{name: "stdio-keys", args: @arguments})
+
+    mcp!(%{
+      name: "http-keys",
+      transport: "http",
+      command: nil,
+      url: "https://h.example/mcp?token=xyzzy&v=1"
+    })
+
+    {:ok, _} = Providers.update(fixture.deepseek, %{base_url: "https://me:plugh@gw.example/v1"})
+    {:ok, _} = Search.upsert("tavily", %{base_url: "https://gw.example/s?api_key=plugh"})
+
+    path = Path.join(fixture.dir, "keys.json")
+    assert {:ok, _} = export!(fixture, path, %{"mcp_plain_values" => true})
+    text = File.read!(path)
+    for secret <- @secrets, do: refute(text =~ secret, secret)
+
+    document = Jason.decode!(text)
+    servers = Map.new(document["mcp_servers"], &{&1["name"], &1})
+
+    assert servers["stdio-keys"]["args"] == [
+             "-y",
+             "pkg",
+             "--api-key",
+             "<secret: set>",
+             "--token=<secret: set>",
+             "-e",
+             "DB_PASSWORD=<secret: set>",
+             "postgres://me:<secret: set>@db:5432/x",
+             "--port",
+             "3000"
+           ]
+
+    assert servers["http-keys"]["url"] == "https://h.example/mcp?token=<secret: set>&v=1"
+
+    assert %{"base_url" => "https://me:<secret: set>@gw.example/v1"} =
+             Enum.find(document["providers"], &(&1["name"] == "DeepSeek"))
+
+    assert %{"base_url" => "https://gw.example/s?api_key=<secret: set>"} =
+             Enum.find(document["search_providers"], &(&1["kind"] == "tavily"))
+  end
+
+  test "importing the file it came from changes nothing that is saved", fixture do
+    mcp!(%{name: "stdio-keys", args: @arguments})
+    mcp!(%{name: "of-project", args: ["--key", "abc123"], project_id: fixture.ailogic.id})
+
+    mcp!(%{
+      name: "http-keys",
+      transport: "http",
+      command: nil,
+      url: "https://h.example/mcp?token=xyzzy&v=1"
+    })
+
+    {:ok, _} = Providers.update(fixture.deepseek, %{base_url: "https://me:plugh@gw.example/v1"})
+    {:ok, _} = Search.upsert("tavily", %{base_url: "https://gw.example/s?api_key=plugh"})
+    path = Path.join(fixture.dir, "same.json")
+
+    for attributes <- [%{}, %{"mcp_plain_values" => true}] do
+      assert {:ok, _} = export!(fixture, path, Map.put(attributes, "overwrite", true))
+      before = Enum.map(~w(mcp_servers providers search_providers settings), &stored/1)
+      results = import!(ctx(fixture), path)
+      refute Enum.any?(Map.values(results), &(&1["status"] == "rejected"))
+      assert Enum.map(~w(mcp_servers providers search_providers settings), &stored/1) == before
+    end
+
+    # A change beside a hidden value is applied, and the value stays.
+    document = path |> File.read!() |> Jason.decode!()
+
+    edited =
+      Enum.map(document["mcp_servers"], fn
+        %{"name" => "stdio-keys"} = s -> Map.put(s, "command", "bunx")
+        %{"name" => "http-keys"} = s -> Map.put(s, "disabled_tools", ["x"])
+        s -> s
+      end)
+
+    path = write!(fixture, "edited.json", %{"mcp_servers" => edited})
+    assert %{"mcp:stdio-keys" => %{"status" => "accepted"}} = import!(ctx(fixture), path)
+    assert %{command: "bunx", args: @arguments} = server("stdio-keys")
+
+    assert %{disabled_tools: ["x"], url: "https://h.example/mcp?token=xyzzy&v=1"} =
+             server("http-keys")
+  end
+
+  test "a hidden argument finds its value by its flag when the saved ones moved", fixture do
+    mcp!(%{
+      name: "moved",
+      args: ["--token", "tok-1", "pkg", "--api-key", "key-1", "serve", "ghp_abcdef12", "--port"]
+    })
+
+    args = [
+      "pkg",
+      "--api-key",
+      "<secret: set>",
+      "--verbose",
+      "serve",
+      "<secret: set>",
+      "--port",
+      "--token",
+      "<secret: set>"
+    ]
+
+    path = write!(fixture, "moved.json", %{"mcp_servers" => [record("moved", args)]})
+
+    assert %{"mcp:moved" => %{"status" => "accepted", "message" => nil}} =
+             import!(ctx(fixture), path)
+
+    assert server("moved").args ==
+             ~w(pkg --api-key key-1 --verbose serve ghp_abcdef12 --port --token tok-1)
+  end
+
+  test "two hidden places of one name are filled in order only when none is missing", fixture do
+    mcp!(%{name: "twice", args: ["--token", "one-1", "--token", "two-2"]})
+    mark = "<secret: set>"
+    both = record("twice", ["--token", mark, "--token", mark, "--port", "1"])
+    path = write!(fixture, "both.json", %{"mcp_servers" => [both]})
+    assert %{"mcp:twice" => %{"status" => "accepted"}} = import!(ctx(fixture), path)
+    assert server("twice").args == ~w(--token one-1 --token two-2 --port 1)
+
+    one = record("twice", ["--token", mark, "--port", "2"])
+    path = write!(fixture, "one.json", %{"mcp_servers" => [one]})
+    assert %{"mcp:twice" => %{"status" => "rejected"}} = import!(ctx(fixture), path)
+    assert server("twice").args == ~w(--token one-1 --token two-2 --port 1)
+  end
+
+  test "a saved secret is never lost for a place the file hides", fixture do
+    mcp!(%{name: "other", args: ["pkg", "--key", "abc123"], enabled: false})
+    before = stored("mcp_servers")
+    file = record("other", ["pkg", "--api-key", "<secret: set>"])
+    path = write!(fixture, "other.json", %{"mcp_servers" => [file]})
+
+    assert %{"mcp:other" => %{"status" => "rejected", "message" => message}} =
+             import!(ctx(fixture), path)
+
+    assert message =~ "nothing was changed"
+    assert message =~ "--api-key"
+    assert stored("mcp_servers") == before
+  end
+
+  test "a new server with a hidden place arrives turned off and says what to paste", fixture do
+    args = ["pkg", "--api-key", "<secret: set>", "TOKEN=<secret: set>", "--port", "3000"]
+
+    http =
+      Map.merge(record("web", []), %{
+        "transport" => "http",
+        "command" => nil,
+        "url" => "https://h.example/mcp?token=<secret: set>"
+      })
+
+    # They are on in the file.
+    servers = Enum.map([record("fresh", args), http], &Map.put(&1, "enabled", true))
+    path = write!(fixture, "new.json", %{"mcp_servers" => servers})
+    rows = preview!(ctx(fixture), path)["rows"]
+
+    assert Enum.sort(for r <- rows, r["status"] == "secret_skipped", do: r["key_or_record"]) ==
+             ["mcp:fresh.args.--api-key", "mcp:fresh.args.TOKEN", "mcp:web.url"]
+
+    for _again <- 1..2 do
+      results = import!(ctx(fixture), path)
+
+      assert %{
+               "status" => "accepted",
+               "message" => "paste --api-key, TOKEN after import, then turn it on"
+             } = results["mcp:fresh"]
+
+      assert %{"message" => "paste url after import, then turn it on"} = results["mcp:web"]
+      assert %{enabled: false} = fresh = server("fresh")
+      assert fresh.args == ["pkg", "TOKEN=", "--port", "3000"]
+      assert %{enabled: false, url: "https://h.example/mcp?token="} = server("web")
+    end
+
+    refute inspect(stored("mcp_servers")) =~ "<secret"
+  end
+
+  test "a provider's hidden address keeps the saved one or is left open", fixture do
+    {:ok, _} = Providers.update(fixture.deepseek, %{base_url: "https://me:plugh@gw.example/v1"})
+
+    provider = fn name, url ->
+      %{"name" => name, "kind" => "openai_compatible", "base_url" => url, "models" => ["m"]}
+    end
+
+    path =
+      write!(fixture, "providers.json", %{
+        "providers" => [
+          provider.("DeepSeek", "https://me:<secret: set>@gw.example/v1"),
+          provider.("New", "https://me:<secret: set>@gw.example/v1")
+        ],
+        "search_providers" => [
+          %{
+            "kind" => "jina",
+            "enabled" => true,
+            "base_url" => "https://x.example?key=<secret: set>"
+          }
+        ]
+      })
+
+    results = import!(ctx(fixture), path)
+    assert %{"status" => "accepted", "message" => nil} = results["provider:DeepSeek"]
+    assert %{"message" => "paste base_url after import"} = results["provider:New"]
+    assert %{"message" => "paste base_url after import, then turn it on"} = results["search:jina"]
+    urls = Map.new(Providers.list(), &{&1.name, &1.base_url})
+    assert urls["DeepSeek"] == "https://me:plugh@gw.example/v1"
+    assert urls["New"] == "https://me:@gw.example/v1"
+    assert %{enabled: false, base_url: "https://x.example?key="} = Search.get("jina")
+  end
+
+  test "a file written before arguments were hidden still imports, and its rows do not show them",
+       fixture do
+    path = write!(fixture, "old.json", %{"mcp_servers" => [record("old", @arguments)]})
+    result = preview!(ctx(fixture), path)
+    shown = Jason.encode!(result["rows"])
+    for secret <- @secrets, do: refute(shown =~ secret, secret)
+
+    assert %{"mcp:old" => %{"status" => "accepted", "message" => nil}} =
+             import!(ctx(fixture), path)
+
+    assert %{args: @arguments} = server("old")
+    # The same again is nothing to import; another key is.
+    assert import!(ctx(fixture), path) == %{}
+    other = List.replace_at(@arguments, 3, "hunter3")
+    path = write!(fixture, "old2.json", %{"mcp_servers" => [record("old", other)]})
+    assert %{"mcp:old" => %{"status" => "accepted"}} = import!(ctx(fixture), path)
+    assert server("old").args == other
+  end
+
+  ## ----------------------------------------------------------- project servers
+
+  test "the export holds the global servers and those of this project only", fixture do
+    other = C74S1.project!(fixture.dir, "elsewhere")
+    mcp!(%{name: "mine", project_id: fixture.ailogic.id})
+    mcp!(%{name: "theirs", project_id: other.id})
+    path = Path.join(fixture.dir, "scopes.json")
+    assert {:ok, _} = export!(fixture, path)
+    servers = Jason.decode!(File.read!(path))["mcp_servers"]
+
+    assert Enum.map(servers, &{&1["name"], &1["scope"]}) == [
+             {"github", "global"},
+             {"mine", "project"}
+           ]
+
+    assert [%{"name" => "github"}] =
+             Transfer.document(["mcp"], %{}, false, ctx(ailogic: nil))["mcp_servers"]
+  end
+
+  test "a project's server is added to this project, turned off", fixture do
+    file = Map.merge(record("tools", ["pkg"]), %{"scope" => "project", "enabled" => true})
+    path = write!(fixture, "project.json", %{"mcp_servers" => [file]})
+
+    assert %{"mcp:tools" => %{"status" => "accepted", "message" => message}} =
+             import!(ctx(fixture), path)
+
+    assert message == "a project's server: added to this project, turned off"
+    assert %{enabled: false, project_id: project_id} = server("tools")
+    assert project_id == fixture.ailogic.id
+
+    # Without a project there is nowhere to add it, and it never becomes a global one.
+    {:ok, _} = MCP.delete(server("tools"))
+
+    assert [%{"status" => "invalid", "message" => "a project's server: import it" <> _}] =
+             preview!(ctx(ailogic: nil), path)["rows"]
+  end
+
+  test "a name that another scope uses is refused, with the advice to rename it", fixture do
+    other = C74S1.project!(fixture.dir, "elsewhere")
+    mcp!(%{name: "theirs", project_id: other.id, args: ["keep"]})
+    mcp!(%{name: "mine", project_id: fixture.ailogic.id, args: ["keep"]})
+    before = stored("mcp_servers")
+
+    file = [
+      record("theirs", ["x"]),
+      Map.put(record("theirs", ["y"]), "scope", "project"),
+      record("mine", ["x"]),
+      Map.put(record("github", ["x"]), "scope", "project")
+    ]
+
+    path = write!(fixture, "names.json", %{"mcp_servers" => file})
+    rows = preview!(ctx(fixture), path)["rows"]
+
+    assert Enum.map(rows, &{&1["status"], &1["now"], &1["message"]}) == [
+             {"invalid", nil, "a server of another project has this name; rename one of the two"},
+             {"invalid", nil, "a server of another project has this name; rename one of the two"},
+             {"invalid", nil, "a server of this project has this name; rename one of the two"},
+             {"invalid", nil, "a global server has this name; rename one of the two"}
+           ]
+
+    assert stored("mcp_servers") == before
+
+    # The name was taken between the preview and the import.
+    path = write!(fixture, "late.json", %{"mcp_servers" => [record("late", ["x"])]})
+    result = preview!(ctx(fixture), path)
+    mcp!(%{name: "late", project_id: other.id, args: ["keep"]})
+    ids = for row <- result["rows"], do: row["id"]
+    command = C74S1.command("import.apply", attributes: %{"preview_id" => "p", "rows" => ids})
+    entry = %{state: "done", result: result}
+
+    assert {:task, spec, _} =
+             Settings.command(command, %{
+               ctx(fixture)
+               | task_results: %{{"import.preview", "p"} => entry}
+             })
+
+    assert {:ok, %{"rows" => [%{"status" => "rejected", "message" => message}]}} = run(spec)
+    assert message =~ "rename one of the two"
+    assert server("late").args == ["keep"]
+  end
+
+  ## ------------------------------------------------------------------- scalars
+
+  test "one refused value does not hold back the others", fixture do
+    path =
+      write!(fixture, "scalars.json", %{
+        # The provider's row is in the file, but it is not imported.
+        "providers" => [%{"name" => "Gone", "base_url" => "https://gone.example"}],
+        "global" => %{
+          "limits.max_concurrent_agents" => 9,
+          "models.chat" => %{"provider" => "Gone", "model" => "m"},
+          "research.max_live" => 3
+        }
+      })
+
+    ctx = ctx(fixture)
+    %{"rows" => rows} = result = preview!(ctx, path)
+    scalars = Enum.filter(rows, &(&1["scope"] == "global"))
+    assert Enum.map(scalars, & &1["status"]) == ~w(change change change)
+    ids = Enum.map(scalars, & &1["id"])
+    # A second one is refused for another reason: it was changed since the preview.
+    {:ok, _} = SwarmCode.Domain.Settings.update(%{research_max_live: 5})
+    Cache.clear()
+    entry = %{state: "done", result: result}
+    command = C74S1.command("import.apply", attributes: %{"preview_id" => "p", "rows" => ids})
+    ctx = %{ctx | task_results: %{{"import.preview", "p"} => entry}}
+    assert {:task, spec, _} = Settings.command(command, ctx)
+    assert {:ok, %{"rows" => results, "counts" => counts}} = run(spec)
+
+    assert Enum.sort(Enum.map(results, & &1["id"])) == Enum.sort(ids)
+    # What there is to read comes first.
+    assert List.last(results)["message"] == nil
+    names = Map.new(scalars, &{&1["id"], &1["key_or_record"]})
+    by_key = Map.new(results, &{names[&1["id"]], &1})
+    assert %{"status" => "accepted"} = by_key["limits.max_concurrent_agents"]
+    assert %{"status" => "rejected", "message" => words} = by_key["models.chat"]
+    assert is_binary(words)
+    assert %{"status" => "conflict"} = by_key["research.max_live"]
+    assert counts == %{"accepted" => 1, "rejected" => 1, "conflict" => 1}
+    Cache.clear()
+    assert SwarmCode.Domain.Settings.get().max_concurrent_agents == 9
+    assert SwarmCode.Domain.Settings.get().research_max_live == 5
+  end
+
+  # A server's record as a file has it.
+  defp record(name, args) do
+    %{
+      "name" => name,
+      "transport" => "stdio",
+      "command" => "npx",
+      "args" => args,
+      "env" => %{},
+      "url" => nil,
+      "headers" => %{},
+      "enabled" => false,
+      "scope" => "global",
+      "disabled_tools" => []
+    }
+  end
+
   test "doctor lists its checks and reports a research root that cannot be made", fixture do
     blocker = Path.join(fixture.dir, "a-file")
     File.write!(blocker, "x")

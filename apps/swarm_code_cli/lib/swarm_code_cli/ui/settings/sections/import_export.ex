@@ -368,8 +368,74 @@ defmodule SwarmCodeCLI.UI.Settings.Sections.ImportExport do
         shown = if state.path == "", do: task_path(ctx, task_id), else: state.path
 
         [Row.info("imp-summary", summary_words(summary, shown)), path_row, head] ++
-          body ++ [apply_row]
+          body ++ [apply_row] ++ applied_rows(ctx, task_id, rows)
     end
+  end
+
+  # What became of the preview's newest import: how much was written, what was
+  # refused and why, and what is left to paste.
+  defp applied_rows(ctx, preview_id, rows) do
+    applied =
+      ctx
+      |> R.tasks()
+      |> Enum.filter(fn {_id, t} ->
+        R.field(t, "action") == "import.apply" and
+          get(R.field(t, "attributes"), :preview_id) == preview_id
+      end)
+      |> Enum.max_by(fn {_id, t} -> R.field(t, "received_at_ms") || 0 end, fn -> nil end)
+
+    with {id, _task} <- applied, %{state: state} = task <- task(ctx, id) do
+      case state do
+        "running" ->
+          [Row.info("imp-applied", "◷ importing", role: :info)]
+
+        "done" ->
+          view = ctx.data |> Map.get(:task_views, %{}) |> Map.get(id)
+          results = (get(view, :pages) || %{}) |> Map.values() |> Enum.concat()
+          answer_rows(results, view |> get(:summary) |> get(:counts), rows)
+
+        _ ->
+          words = task.message || "the import did not finish"
+          [Row.info("imp-applied", "✗ " <> words, role: :error)]
+      end
+    else
+      _ -> []
+    end
+  end
+
+  defp answer_rows([], _counts, _rows), do: []
+
+  # The counts are of the whole import, the results its first page: the
+  # service puts first what there is to read.
+  defp answer_rows(results, counts, rows) do
+    names = Map.new(rows, &{&1.id, &1.key})
+    counts = counts || Enum.frequencies_by(results, &get(&1, :status))
+    all = counts |> Map.values() |> Enum.sum()
+    done = (get(counts, :accepted) || 0) + (get(counts, :unchanged) || 0)
+
+    [
+      Row.info(
+        "imp-applied",
+        "✓ Imported: #{done} changed, #{all - done} not",
+        role: :success
+      )
+      | Enum.flat_map(results, fn result ->
+          id = to_string(get(result, :id))
+          message = get(result, :message)
+          words = Enum.join([names[id] || id | List.wrap(message)], " · ")
+
+          cond do
+            get(result, :status) not in ["accepted", "unchanged"] ->
+              [Row.info("imp-applied:" <> id, "✗ " <> words, role: :error)]
+
+            message != nil ->
+              [Row.info("imp-applied:" <> id, words, role: :warning)]
+
+            true ->
+              []
+          end
+        end)
+    ]
   end
 
   defp task_path(ctx, task_id) do

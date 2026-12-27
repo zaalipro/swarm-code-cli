@@ -401,6 +401,43 @@ defmodule SwarmCodeCLI.Release.C74ConfigCommandTest do
     assert out =~ "cli.json"
   end
 
+  test "an import says what it refused, what to paste, and applies the rest", c do
+    file = Path.join(c.base, "partly.json")
+
+    server = %{
+      "name" => "fresh",
+      "transport" => "stdio",
+      "command" => "npx",
+      "args" => ["pkg", "--api-key", "<secret: set>"],
+      "enabled" => true,
+      "scope" => "global"
+    }
+
+    File.write!(
+      file,
+      Jason.encode!(%{
+        "format" => "swarmcode-settings",
+        "version" => 1,
+        # Refused as it is written: its address is not one. The model below needs it.
+        "providers" => [%{"name" => "Gone", "base_url" => "nowhere"}],
+        "mcp_servers" => [server],
+        "global" => %{
+          "limits.max_concurrent_agents" => 7,
+          "models.chat" => %{"provider" => "Gone", "model" => "m"}
+        }
+      })
+    )
+
+    assert {1, out, _} = config(c, ["import", file, "--apply"])
+    assert out =~ "Imported: 2 changed, 2 not."
+    assert out =~ ~r/rejected\s+provider:Gone\s+base_url must start with/
+    assert out =~ ~r/rejected\s+models\.chat\s+\S+/
+    assert out =~ ~r/accepted\s+mcp:fresh\s+paste --api-key after import, then turn it on/
+    refute out =~ ~r/accepted\s+limits\.max_concurrent_agents/
+    assert {0, out, _} = config(c, ["get", "limits.max_concurrent_agents"])
+    assert out =~ ~r/max_concurrent_agents\s+7\s/
+  end
+
   test "human sinks escape fields and paths while JSON and stored values stay semantic", c do
     hostile = "日本語\e]52;c;payload\a\r\nnext"
     provider = Enum.find(Providers.list(), &(&1.name == "DeepSeek"))
